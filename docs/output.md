@@ -15,8 +15,8 @@ OUTPUT/
   quality.json
   initialization.json
   supervision.json            # 默认生成，--no-las-supervision 省略
-  trainer.json                # 导出时按场景规模与本机显存自适应生成
-  # masks 默认为持续人物及表面/室内天空误检改回静态后的掩码，--no-static-masks 时为 SAM3 掩码
+  trainer.json                # 导出时按场景规模与本机显存自适应生成，并自动注入 ROI cropbox
+  # masks 默认为持续人物及表面/室内天空误检改回静态、并经室外 MoGe-2 天空融合后的掩码；--no-static-masks 时为 SAM3 掩码
   rolling_shutter.json        # 卷帘校正被采用时生成
   result.json                 # 各阶段报告，与工作目录 result.json 相同，不参与 check
 ```
@@ -48,7 +48,7 @@ MoGe-2 监督导出流程：每个镜头按监督图相机规划一组 560×560 
 
 最终应用静态掩码（仅保留 `255`，排除天空 `128`、动态人物及有效域外 `0`）、可选 `--supervision-mask-dir` 排除掩码以及 `--supervision-boundary`（默认 4 个监督图像素，1–32）膨胀边界屏蔽区：屏蔽区及 MoGe-2 无效像素在 `depths/` 置 `0`、在 `normals/` 置 `(0, 0, 0)`。原照片及 RGB 掩码保持不变；整包须同时具有有效深度与有效法向像素。几何引擎取自 `--supervision-models` 的模型包；未指定时 `run` 用 `--models`，否则用默认模型目录，缺少 `geometry` 引擎时在解析参数阶段即报错。
 
-`supervision.json` 记录 `source = "moge2_ssi"`、`depth_source = "moge2_ssi"`、`depth_alignment = "las_face_bilateral_v1"`、`depth_encoding = "linear_[min_d,max_d]_to_[0.02,1.0]*65535"`、`normal_source = "moge2_normals"`、`normal_alignment = "las_surfel_robust_v1"`、`photo_input = "delivered_images"`、`depth_format = "uint16_png_ssi"`、`depth_type = "ray_distance"`、`normal_format = "rgb8_png"`、`normal_frame = "opencv_camera"`、`normal_estimator`、`semantic_margin_pixels`、`photometric_weights`、`geometry_model`（模型包、引擎 SHA256 与文件身份、来源、子图尺寸、token 数）、`lenses`、逐图字节数/有效像素/距离范围/分面尺度和偏移及 `las_alignment`、`las_normal_fusion` 统计、`inference` 与 `timing`；请求身份包含 `max_size`、`boundary_pixels`、`rolling_shutter`、`depth_alignment`、`normal_alignment`、`photo_input`、`las_file`、几何引擎身份、静态掩码与额外排除掩码元数据（以及裁剪窗口）。
+`supervision.json` 记录 `source = "moge2_ssi"`、`depth_source = "moge2_ssi"`、`depth_alignment = "las_face_bilateral_v1"`、`depth_encoding = "linear_[min_d,max_d]_to_[0.02,1.0]*65535"`、`normal_source = "moge2_normals"`、`normal_alignment = "las_surfel_robust_v1"`、`photo_input = "delivered_images"`、`depth_format = "uint16_png_ssi"`、`depth_type = "ray_distance"`、`normal_format = "rgb8_png"`、`normal_frame = "opencv_camera"`、`normal_estimator`、`semantic_margin_pixels`、`photometric_weights`、`geometry_model`（模型包、引擎 SHA256 与文件身份、来源、子图尺寸、token 数）、`lenses`、逐图字节数/有效像素/距离范围/分面尺度和偏移及 `las_alignment`、`las_normal_fusion`、`moge_sky_fusion`（室外启用时）统计、`inference` 与 `timing`；请求身份包含 `max_size`、`boundary_pixels`、`rolling_shutter`、`depth_alignment`、`normal_alignment`、`photo_input`、`las_file`、几何引擎身份、静态掩码（含室外 MoGe-2 天空融合标记）与额外排除掩码元数据（以及裁剪窗口）。
 
 manifest 的 request.supervision 记录监督请求身份。supervision 字段与 `supervision.json` 相同，保存按已注册照片原顺序排列的尺寸、文件字节数及有效像素数量。`check` 逐图回读，核对 `supervision.json` 合同字段、类型、尺寸、身份、有效像素数量、SSI 深度编码范围（非零像素 `>= 1311`）、法向单位长度及其对应有效深度（`has_normal => has_depth`）。关闭监督时不生成这些字段和文件。
 
@@ -116,4 +116,5 @@ images         [{image_id, camera_id, name, rotation_rad[3], velocity_m_s[3], tr
 - **训练图像数 `N_train`**：由已注册图像数扣除 `test_every` 留出测试集得到（当 `eval_all: true` 或 `test_every <= 1` 时取全部已注册图像）。
 - **迭代步数与调度同步缩放**：以 `550` 张训练图对应模板 `base_iters`（默认 `30000`）为锚点按幂律 `round_1000(clamp(base_iters * (N_train / 550)^0.6, 20000, 120000))` 推导 `iterations`，并按同一比例同步缩放 `start_refine`、`stop_refine`、`reset_every`、`refine_every`、`morton_reorder_interval`、`sh_degree_interval`、`grow_until_iter`、`color_variance_warmup_iters`、`exposure_correction_grid_start_iter`、`eval_steps` 与 `save_steps`，同时将 `steps_scaler`、`image_count_scaler`、`image_count_scaler_total` 保持为 `1.0` 避免下游二次缩放。
 - **高斯上限 `max_cap` 与初始化点云封顶**：综合几何表面预算 `cap_geom = 3.0 * geom_points`（取抽稀前的 `voxel_points_before_cap`）、视角支撑上限 `cap_views = 8000 * N_train` 与显存硬上限 `cap_vram = round_100k(clamp((vram_gb - 2.5) * 1800000, 4000000, 24000000))`，取 `max_cap = round_100k(clamp(min(cap_geom, cap_views), 1500000, cap_vram))`（下游通过模板的 `grow_fraction = -1`、`shs_lr = -1` 自动跟随 `max_cap` 联动）；`points3D.ply` 总点数封顶联动为 `min(2500000, max(100000, round(0.75 * max_cap)))`。
-- **存量交付补生成与校验**：对于未包含 `trainer.json` 的已有交付包，可执行 `geosunpre trainer-config --output DIR [--vram-gb GB] [--trainer-config JSON]` 从 `manifest.json` 直接生成；新交付包会在 `manifest.json` 的 `trainer_config`（及 `request.trainer_config`）记录摘要，由 `check` 核验文件尺寸与合法性。
+- **自动 ROI 裁剪框注入（`cropbox`）**：若 `initialization.json`（及 `manifest.initialization`）存在 `roi_cropbox`，自动在 `<output>/trainer.json` 顶层写出 `"cropbox": [min_x, min_y, min_z, max_x, max_y, max_z]`，并在偏航角非零（OBB 平面面积相对轴对齐缩减超 `10%`）时同步写出 `"cropbox_rotation": [0, 0, yaw_deg]`，同步记入 `manifest.trainer_config` 摘要；配合模板默认的 `crop_to_cropbox: true`、`cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05` 与 `cropbox_lr_scale: 0.1` 限制盒外远景高斯生长并在结束时裁切干净。
+- **存量交付补生成与校验**：对于未包含 `trainer.json` 的已有交付包，可执行 `geosunpre trainer-config --output DIR [--vram-gb GB] [--trainer-config JSON]` 从 `manifest.json`（含 `initialization.roi_cropbox`）直接生成；新交付包会在 `manifest.json` 的 `trainer_config`（及 `request.trainer_config`）记录摘要，由 `check` 核验文件尺寸与合法性。

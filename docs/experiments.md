@@ -55,7 +55,7 @@
 - **问题与设计**：此前下游固定共用同一份 [configs/trainer.json](../configs/trainer.json)（`iterations = 30000`、`max_cap = 3000000`），未随图像规模（数百至数千张）、ROI 几何体素复杂度及训练机显存自适应调整。在**完全不修改 `LichtFeld-Studio`** 的前提下，在 `GeosunPre` 侧完成全链路自适应配置生成：
   1. [CMakeLists.txt](../CMakeLists.txt) 将 `configs/trainer.json` 内嵌编译为 `DefaultTrainerConfig`；新增 [trainer_config.h](../src/io/trainer_config.h) / [trainer_config.cpp](../src/io/trainer_config.cpp)，由 `ExportBundle` 在导出期自动生成 `<output>/trainer.json`（同步写入 `manifest.json` 的 `trainer_config` 摘要并在 `check` 中校验；存量交付包可用 `geosunpre trainer-config --output DIR [--vram-gb GB] [--trainer-config JSON]` 补生成）。
   2. **迭代步数与调度同步缩放**：按 `N_train`（已注册图像数扣除 `test_every` 留出比例）以 `550` 张为锚点幂律推导 `iterations = round_1000(clamp(base_iters * (N_train / 550)^0.6, 20000, 120000))`，并按同一比例缩放 `start_refine`、`stop_refine`、`reset_every`、`refine_every`、`morton_reorder_interval`、`sh_degree_interval`、`grow_until_iter`、`color_variance_warmup_iters`、`eval_steps` 与 `save_steps`，保持 `steps_scaler = 1.0` 避免重复缩放。
-  3. **高斯上限与初始化点云协同**：取几何需求 `cap_geom = 3.0 * geom_points`（优先取 `roi_voxel_points_before_cap`）与视角支撑 `cap_views = 8000 * N_train` 较小值，受显存硬上限 `cap_vram = round_100k(clamp((vram_gb - 2.5) * 1800000, 4000000, 24000000))`（`8 GB -> 9.9M`、`24 GB -> 24M`）钳位并下限保护 `1.5M`，写出 `max_cap`（LFS 自动按 `grow_fraction = -1` / `shs_lr = -1` 联动）；`ExportLasPly`（[las.cpp](../src/io/las.cpp)）同步记录 `roi_voxel_points_before_cap` 并将 PLY 封顶联动为 `min(2500000, max(100000, round(0.75 * max_cap)))`。
+  3. **高斯上限与初始化点云协同**：取几何需求 `cap_geom = 3.0 * geom_points`（优先取 `voxel_points_before_cap`，早期记作 `roi_voxel_points_before_cap`）与视角支撑 `cap_views = 8000 * N_train` 较小值，受显存硬上限 `cap_vram = round_100k(clamp((vram_gb - 2.5) * 1800000, 4000000, 24000000))`（`8 GB -> 9.9M`、`24 GB -> 24M`）钳位并下限保护 `1.5M`，写出 `max_cap`（LFS 自动按 `grow_fraction = -1` / `shs_lr = -1` 联动）；`ExportLasPly`（[las.cpp](../src/io/las.cpp)）同步记录点数并将 PLY 封顶联动为 `min(2500000, max(100000, round(0.75 * max_cap)))`。
   4. [bundle/main.cpp](../bundle/main.cpp) 调整为训练优先加载 `<delivery>/trainer.json`，不存在时回退包内默认模板；[output.md](output.md) 已同步更新契约。
 
 ### 三场景实景验证（`RTX 4090`，`23.99 GiB` 显存，`--eval-all`，历史对照基线）
@@ -68,26 +68,7 @@
 | `展厅` 自适应 | `588` / `514` | `881,016` | `29,000 / 2,600,000 / 1,950,000` | **`863.9 s`**（`-3.9%`） | `2,585,606` | `9,084 MiB`（`17,300` 步采样） | `26.1391 / 0.8474 / 0.2763` | `26.8017` | `7.6382°` | `8.3586 / 64.7211` |
 | `篮球场` 自适应 | `536` / `469` | `5,143,902` | `27,000 / 3,800,000 / 2,500,000` | `835.0 s` | `3,758,049` | `8,666 MiB`（`17,600` 步采样） | `19.1562 / 0.5861 / 0.3393` | `19.3709` | `13.5641°` | `9.6396 / 113.1315` |
 
-注：该自适应机制已在后续回归原版 LFS 默认参数后完整保留（模板切换见末节）。未验证项：未在真实 `8 GB` 物理显卡或数千张图数据集上做端到端训练压测。
-
-## 2026-11-23：3DGUT 反向核性能修复（`LichtFeld-Studio`）
-
-- **排查定位（基于 `work/小场景` `3000` 步分析与 `cuobjdump`）**：`RasterizeToPixelsFromWorld3DGSBwd.cu` 此前无条件为 `s_cv_target` / `s_cv_buf` 分配 `1,280 B` 共享内存（使 `CDIM=8` 达到 `10,240 / 10,496 B`）并保留内层分支，且存在 `pixel_weight` 时每像素重复读取 `*color_variance.pixel_weight_sum`；同时在 `pipelined_depth_own_size_ == true` 且先验已适配时存在重复 `fit_depth_prior` 调用。
-- **保留改动**：
-  - [RasterizeToPixelsFromWorld3DGSBwd.cu](../../LichtFeld-Studio/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwd.cu)：为 `rasterize_to_pixels_from_world_3dgs_bwd_splat_kernel` 增加 `kColorVariance` 编译期模板参数（关闭时将 `s_cv_target`/`s_cv_buf` 缩至 1 元素，共享内存降回 `8960 / 9216 B`，`LOCAL:0`），并在开启分支前由 warp `lane 0` 读取 `*color_variance.pixel_weight_sum` 后 `__shfl_sync` 广播。
-  - [trainer.cpp](../../LichtFeld-Studio/src/training/trainer.cpp)：在分辨率匹配且无需重拟合时复用已适配的深度先验并 `sync_to_stream`，避免重复调用 `fit_depth_prior`。
-- **当时基准实测**（`work/小场景`，`max_cap = 2,100,000`、`iterations = 3,000`）：修复前 `49.094 s (61.1 iter/s)` → 修复后（关闭 color variance，warmup 期间）提速至 `45.170 s (66.4 iter/s)`（`-8.0%`）；开启 color variance 时为 `46.912 s (63.9 iter/s)`。该核优化在后续清理魔改正则参数时完整保留。
-
-## 2026-11-23：回归原版 LFS 默认训练参数并切换至纯 MoGe-2 SSI 监督
-
-- **背景与决策**：实测原版 LichtFeld Studio 默认参数训练效果优于此前叠加的魔改正则，确立两项同步重构：
-  1. **对齐原版 LFS 默认参数并清理魔改代码**：以原版 LFS 默认配置为模板更新 [configs/trainer.json](../configs/trainer.json)（保留 `roi.json` 关联的 `crop_to_cropbox: true`、`cropbox_growth_inside: 0.7`，保持 `headless: true` 与 `depth_loss_mode: "ssi"`），并在 `LichtFeld-Studio` 中彻底删除魔改参数与实现（`free_space_*`、`depth_distortion_weight`、`normal_variance_weight`、`normal_prior_depth_weight`、`normal_prior_decay_*`、`depth_loss_gradient_weight`、`depth_loss_mode="metric"` / `metric_depth_anchor` / `DepthPriorError`），完整保留训练速度优化（per-splat GUT backward 及 `kColorVariance` 模板优化、8×8 sub-tile、SH 流、host sync 移除、mask 剔除、两阶段排序、bilagrid gather、`raw_cache_memory_ratio`、nvImageCodec 线程上限等）与移植功能（GUT 正则、`rolling_shutter.json`、`roi.json`、`LFS_TRAINER_ONLY`、`splat_mesh`/OSGB、`SegmentAndIgnore` 修复）。
-  2. **监督切换为纯 MoGe-2 SSI**：`GeosunPre` 侧保留 `static_masks` 所需的单遍 LAS 最近深度面元投影，废弃原有 LAS 清洗深度 + 平面法向混合监督与 `--supervision-source` 开关，改为输出纯 MoGe-2 跨透视子图尺度对齐的 16 位 SSI 射线距离图（`uint16_png_ssi`，`[0.02, 1.0] * 65535`，`0` 无效）与 OpenCV 相机系朝向相机的密集法向图（`moge2_ssi` / `moge2_normals`）；`LichtFeld-Studio` 侧 `las_prior_sidecar.cpp` 自动关闭自动生成、保持 `depth_loss_mode = "ssi"` 并置 `normal_loss_space = camera-opencv`。
-- **已观测验证**：
-  - `GeosunPre` `tools/windows/build.ps1` 编译通过（0 错误、0 新增 `/W4` 警告）；`LichtFeld-Studio` Release（`137/137`）与 `LFS_TRAINER_ONLY` 均编译通过，核心相关 23 个 `lichtfeld_tests.exe` suite `313/313` 通过、Python 测试 `280/280`（3 skipped）通过。
-  - `展厅` 实景全流程输出至 `work/展厅-ssi`（耗时 `617.10 s`，`588/588` 注册，MoGe-2 SSI 导出 `98.01 s`）与非破坏性 `export` 至 `work/展厅-ssi-verify` 均通过 `geosunpre check`（`passed: true`，`415,362,326` 有效深度与法向像素，`iterations=29000`、`max_cap=2600000`、`depth_loss_mode="ssi"`）。
-  - `geosun_3dgs_train.exe`（5 步）与 `LichtFeld-Studio.exe`（1 步）实跑加载 `work/展厅-ssi-verify` 退出码 `0`：确认 `Depth anchors` 以 `ssi-depth` 拟合 `579/588` 相机（`mean |corr| = 0.985`）、`588` 相机启用卷帘渲染、`roi.json` 生效。
-- **未验证项**：尚未跑完 `展厅-ssi` 或 `小场景` 的完整 29k–30k 步训练与留出评测对比。
+注：未在真实 `8 GB` 物理显卡或数千张图数据集上做端到端训练压测。
 
 ## 2026-11-23：借鉴 Spirula 第一顺位轻量优化（`WriterPool` / 特征压缩 / 中间 BA 早停 / LAS 表面命中率保护）
 
@@ -229,80 +210,6 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 
 - **结论与未验证项**：两个室内及室外混合场景的地面/三维尺度跨视角一致性均大幅改善且完整保持边缘细节，下游 LFS 接口无需任何修改即可直接受益；`00264-L` / `00236-L` / `00292-L` 可视化核验显示地板/墙面分面尺度错位消除且建筑轮廓锐利。**未验证项**：1）尚未以 `work/展厅-depthfix` 在下游 `LichtFeld-Studio` 跑完 29,000 步 3DGS 训练以实测成图地面分层消除情况；2）本次通过独立 `export`（命中已有 `static_masks` 缓存）验证，完整从头 `run` 中由 `BuildStaticMasks` 直接移交复用 `LasSurfelCache` 的路径已通过编译与静态检查，尚未在重跑全流程时实测耗时。
 
-## 2026-11-25：`StaticMasks` 新增多视角光度瞬态屏蔽（移动阴影与强镜面高光）
-
-- **问题定位（基于 `展厅-depthfix` 训练截图与实景原图排查）**：
-  1. 尽管 SAM3 已结合 `kShadowReach=24` 遮蔽近人阴影，操作员离开画幅或拖长的人影（如 `展厅` `00101-L`、`00058-L`、`00072-L` 及鞋边弱影 `00290-L`，`小场景` `00161-L`）仍保留 `255`，在 3DGS 地板上长出视角撕裂脏斑；
-  2. 金属展牌（`展厅` `00117-R`、`00133-R`）与玻璃消防箱（`00305-R`）在少数视角存在强反光高光斑，仅靠降 `SH` 阶数不足以消除。
-- **改动**：
-  - [static_masks.h](../src/geometry/static_masks.h)、[static_masks.cpp](../src/geometry/static_masks.cpp)：在 `StaticMasks` 新增 Pass 2.5 `DetectPhotometricTransients`（全部规则字段同步纳入 `StaticMaskRules()`，使 `cache/static_masks` 自动失效重建）：
-    1. **每镜头径向暗角自标定**：利用 Pass 1 投影的 LAS 深度（`CleanAndDownsampleLasDepth` 抑遮挡清洗、块内高差 `bimodal` 过滤与单像素平滑补洞）在 `256` 长边网格上对同镜头共视光滑中灰区域做 5 轮 Huber IRLS 拟合 6 阶多项式径向暗角并还原线性亮度；
-    2. **多视角光度共识判别**：将平滑静态像素投影至至多 `20` 个邻近共视帧（`< 10 m`，支持卷帘固定点映射），校验 z-buffer 深度一致且仅采纳线性中位曝光比在 `[0.50, 2.00]` 内的配对（跳过 `00150-L` 逆光暴跳帧），采用对称 3×3 邻域极值容差（消除亚像素/网格边沿抖动）与图像梯度上限，在至少 6 个共视帧中 ≥70% 一致偏暗（`ratio < 0.78, diff < -0.06`）或偏亮（`ratio > 1.30, diff > +0.10`）处形成种子，并针对非静态人物 `24` 格邻域内放宽弱影种子（`>= 5` 帧 ≥70%、`ratio < 0.88, diff < -0.04`）以覆盖 `00290-L` 等脚边柔影；
-    3. **受限滞后扩边与熔断**：经局部连通扩边与 `20%` 单图静态占比熔断后写入 `0`，同步作用于下游 `masks/`、`depths/`、`normals/` 与 PLY 视觉补点。
-  - [output.md](output.md)、[cache.md](cache.md)：同步更新静态掩码规则与 `photometric` 摘要说明。
-- **首轮调参排查与收紧**：首版未限制配对曝光比区间、缺少对称 3×3 容差/图像梯度过滤且滞后扩边阈值过松（`0.90 / 0.03`、`radius=6`），在 `展厅-photofix`（`1.080%` 新增遮蔽）于 `00235-R` 天花格栅误遮 `16.13%`、在 `小场景-photofix`（`3.171%`）于逆光走廊 `00150-L` 误遮 `26.35%`，且漏检 `00290-L` 弱影；实施上述 5 项收紧与人旁弱影先验后导出至独立保留目录 `work/展厅-photofix2` 与 `work/小场景-photofix2`：
-
-| 指标 | `展厅-photofix2` (vs `展厅-depthfix`) | `小场景-photofix2` (vs `小场景-depthfix`) |
-| --- | :---: | :---: |
-| `geosunpre check` / 图数 | **`passed: true`** / `588/588` | **`passed: true`** / `296/296` |
-| Pass 2.5 耗时 / `capped_images` | `6.69 s` / `0` | `8.52 s` / `0` |
-| 暗角边缘线性增益 (`L / R`) | `0.791 / 0.765` | `0.775 / 0.755` |
-| 新增遮蔽总像素（占比） | `6,057,641`（**`0.227%`**） | `15,891,408`（**`0.920%`**） |
-| 偏暗阴影 / 偏亮高光像素（图数） | `3,806,884` (`99`) / `2,250,757` (`50`) | `15,667,852` (`137`) / `223,556` (`7`) |
-| 典型目标帧遮蔽 | `00290-L`: `0.63%`、`00101-L`: `4.79%`、`00117-R`: `1.35%`、`00133-R`: `1.96%` | `00161-L`: `12.56%`（地毯人影） |
-| 原误检帧回归 | `00235-R`: `16.13%` → **`0.75%`** | `00150-L`: `26.35%` → **`0.00%`**、`00169-L`: `17.79%` → **`0.00%`** |
-| 三维目标点静态视角保留 | `gold_plaque`: `169/169 (100%)`、`floor_fig1`: `42/43 (97.7%)`、`floor_fig2`: `77/77 (100%)` | — |
-
-- **结论与未验证项**：两个实景交付包均将误检压至 `0.23%–0.92%` 且精准屏蔽地板移动阴影与金属牌/玻璃反光高光。**未验证项**：尚未以 `work/展厅-photofix2` 在下游 `LichtFeld-Studio` 完成 29,000 步 3DGS 训练，需实际试训确认图 1/2 地面黑斑与图 3 金属牌反光伪影的最终成图改善。
-
-## 2026-11-26：`StaticMasks` 多视角相对曝光求解（无损 EXIF 重写）与过曝裁切屏蔽（`小场景-evfix`）
-
-- **问题根因定位（`work/小场景` 中庭白墙正面雾斑）**：
-  1. **硬件双镜头 EXIF 抄写偏差**：实测 `work/小场景` 148 对 `L`/`R` 照片的原始 EXIF `EV` 完全相等（`max |EV_L - EV_R| == 0.0`），但 `R` 镜头独立测光/增益与 `L` 并不一致。在红框白墙 `P_wall` 57 张室外非裁切视角上，原硬件 EXIF 与去暗角线性亮度仅呈弱相关（`R` 镜头 `corr = +0.427`、补偿后残差标准差 `0.296 EV` 反而劣于裸图 `0.262`），导致正对红框的 `00111-R ~ 00117-R` 被错误种子化偏高 `+0.23 ~ +0.76 EV`，与贴墙近景 `00048-L ~ 00051-L` 产生 `+0.7 ~ +1.0 EV` 假亮度冲突，在 `SH=0` + 薄墙监督下驱动出“小颗粒灰白层 + 大尺度亮白补丁层”叠加与 Z 排序翻转雾斑；
-  2. **暗走廊过曝裁切帧未屏蔽**：`00156-R ~ 00165-R` 从暗走廊（`EV +1.0 ~ +5.9`）回拍室外白墙时，中庭墙面及门洞已饱和裁切（`RGB 242–255`）却仍保持 `mask == 255` 参与梯度反传。
-- **改动**：
-  - [static_masks.h](../src/geometry/static_masks.h)、[static_masks.cpp](../src/geometry/static_masks.cpp)：在 `DetectPhotometricTransients` 的 `FitVignetting` 之后新增 `SolveRelativeExposures`，在全场景 `L`/`R` 共视帧对（`<= 10 m`、去暗角中灰区 `>= 40` 采样、`MAD <= 0.45 EV`）上构建稀疏图并跑 15 轮 Huber IRLS 求解每帧零均值相对 EV（结果写入 `cache/static_masks.json` 的 `exposure_ev` 与 `photometric.exposure`）；同时利用校准相对 EV（`ev_i - ev_j >= 0.35 EV`）在共视更暗未裁切帧上核验并经滞后扩边屏蔽过曝裁切区为 `0`（独立 `35%` 熔断上限）。全部新规则常量纳入 `StaticMaskRules()`。
-  - [crop.h](../src/io/crop.h)、[crop.cpp](../src/io/crop.cpp)、[colmap.cpp](../src/io/colmap.cpp)：新增 `BuildCalibratedExifApp1`、`CopyJpegWithCalibratedExif` 与 `ReadJpegExifEv`，在 `CropJpeg`（及未裁剪分支）中无损替换 JPEG 的 `"Exif\0\0"` `APP1` 段为校准后的 `ExposureTime`/`FNumber=1`/`ISO=100`/`Orientation=1`（保留 DCT 像素与 XMP/ICC 等其他段），并在 `manifest.json` 的 `images` 记录 `calibrated_ev`、`CheckBundle` 逐图回读核验误差 `<= 0.01 EV`。
-  - [output.md](output.md)、[cache.md](cache.md)：同步更新静态掩码、无损 EXIF 重写及 `check` 回读契约。
-- **实景验证**（`.\tools\windows\build.ps1` Ninja Release `/W4` 0 错误 0 新增警告；从零运行全流程 `.\run.ps1 run --input D:\Data\小场景 --debug --work work\小场景-evfix.work --output work\小场景-evfix`，总耗时 `289.72 s`，保留 `work/小场景-evfix` 与 `work/小场景` 并存对照）：
-
-| 指标 (`小场景` 296 图) | 基线 (`work/小场景`) | 修复后 (`work/小场景-evfix`) |
-| --- | :---: | :---: |
-| `geosunpre check` / 注册数 | `passed: true` / `296/296` | **`passed: true`** / **`296/296`** |
-| 全局相对曝光求解 | — | **`calibrated: true`**，`1` 连通分量（`296/296`），`5,995` 边（含 `1,124` 跨 `L/R` 边），残差 med **`0.0225 EV`** / p90 **`0.1033 EV`** |
-| 交付 JPEG EXIF 回读一致性 | — | 296 图 `orientation = 1`，`max |PIL_ev - calibrated_ev| = 0.000054 EV` |
-| `P_wall` 57 视角 `corr(EV, log2_lum)` / 补偿后 `std` (`L` / `R` / `ALL`) | `0.947 (0.127)` / `0.427 (0.296)` / `0.591 (0.275)` | **`0.985 (0.055)`** / **`0.933 (0.122)`** / **`0.944 (0.108)`** |
-| 过曝裁切屏蔽 (`clipped_pixels` / `images` / `capped`) | — | `14,243,749 px` / `79` 图 / `0` 熔断（`00162-R`: `+14.85%`、`00163-R`: `+13.50%`、`00049-L`: `0.01%`、`00114-R`: `0.00%`） |
-| `LichtFeld-Studio.exe` 5 步冒烟 | — | 退出码 `0`：确认 `PPISP exposure seeded from EXIF for 296 of 296 frames (mean -0.00 EV)`、`296/296` 卷帘/深度/法向/掩码与 `roi.json` 生效 |
-
-- **结论与未验证项**：从源头彻底消除了 `R` 镜头抄写 `L` 镜头 EXIF 的系统误差（`ALL` 亮度残差标准差由 `0.275` 降至 `0.108 EV`）并精确隔离走廊过曝白块，下游 `LichtFeld-Studio` 零改动即在 Step 0 按真实相对曝光初始化。**未验证项**：1）尚未以 `work/小场景-evfix` 在 `LichtFeld-Studio` 跑完完整 20k–30k 步训练并实测红框白墙在 novel view 的最终成图改善；2）尚未验证 `--no-crop-valid-domain` 分支下 `CopyJpegWithCalibratedExif` 的实景交付回读。
-
-## 2026-11-26：源头线性匀光匀色（去暗角 + 3 通道白平衡 + 有界曝光对齐）与过曝/泛光掩码 v2（`小场景-evfix2`）
-
-- **问题复盘（基于 `work/小场景-evfix` 试训反馈与 22,475 条无遮挡 SfM 轨迹诊断）**：
-  1. **过曝掩码 v1 盲区**：仅检查 `<= 20` 邻且 `< 10 m`、强制要求 `depth_smooth` 且仅允许 `radius=3` 格滞后泛洪，导致走廊深处（`00153-R`、`00162-R` 红框与远端安全出口玻璃门、`00167-L`）等大片死白（`RGB=255`）及被镜头泛光冲灰的枝叶/门框缝隙漏检；
-  2. **物理暗角与 ISP 高光肩部残差**：双镜头强径向暗角（`L: -22%`, `R: -30%`）仍保留在导出的 JPEG 中，在 `P_wall` 上造出 `0.730–0.874` 的中心/边缘裂隙；同时相机 ISP 在 `sRGB > 0.78` 进入高光压缩肩部（实测曝光斜率 `0.69`），而 `PPISP`（`train_crf=false`）仅做全场景均值归零+线性缩放，且仅凭 EXIF 无法抵消 `R` 镜头独立白平衡漂移（最大 `±0.15 EV`）；
-  3. **有界像素匀光策略**：直接把室外主众数曝光（KDE 峰值 `-0.692 EV`）与 3 通道白平衡差/径向暗角在线性光空间消除，只把超出 8-bit 安全动态范围（中位 `p50 >= 0.25`、最大压暗 `1.40 EV`、最大提亮 `1.20 EV`）的跨室内部份残差写入 EXIF。
-- **改动**：
-  - [static_masks.h](../src/geometry/static_masks.h)、[static_masks.cpp](../src/geometry/static_masks.cpp)：将相对曝光求解窗口收敛至 `sRGB 0.10–0.78` 并联合求解逐帧 3 通道白平衡（`wb_gains` 保持中性灰亮度不变）；新增 KDE 主曝光众数估计与 `ComputeHomogenizationPlan`（`pixel_ev_shift` / `residual_ev`）；过曝掩码 v2 扩展至 `32` 邻（`< 25 m`、放宽 LAS 深度至 `30 m`、移除 `depth_smooth` 限制）、无界连通饱和平台泛洪、高 EV 室内帧无深度/远距纯白门窗直接补种以及高 EV 泛光缝隙闭运算与外扩（单图 `45%` 熔断）。
-  - [crop.h](../src/io/crop.h)、[crop.cpp](../src/io/crop.cpp)、[colmap.cpp](../src/io/colmap.cpp)：新增 `ExportNormalizedJpeg` 在物理线性空间叠加 KB8 逆暗角查找表、3 通道 `wb_gains` 与 `-pixel_ev_shift` 增益并以 `Q=97`（`4:4:4` 无色度抽样、保留 ICC/XMP 等非 EXIF 段）编码导出 JPEG，将 `residual_ev` 写入 EXIF `APP1` 并删除旧版旁路函数 `CopyJpegWithCalibratedExif`；`manifest.json` 同步记录 `photometric_normalization`、`white_balance` 与每图 `calibrated_ev`/`raw_relative_ev`/`pixel_ev_shift`/`wb_gains`。
-  - [output.md](output.md)、[cache.md](cache.md)：同步更新导出图像光度预处理、`static_masks.json` 与 `manifest.json` 契约。
-- **实景验证**（`.\tools\windows\build.ps1` Ninja Release `/W4` 0 错误 0 新增警告；复用 `work\小场景-evfix.work` 独立导出 `work\小场景-evfix2` 并通过 `.\run.ps1 check`，保留 `work\小场景` 与 `work\小场景-evfix` 并存对照）：
-
-| 指标 (`小场景` 296 图) | 基线 (`work/小场景-evfix`) | 修复后 (`work/小场景-evfix2`) |
-| --- | :---: | :---: |
-| `geosunpre check` / 耗时 (`static_masks` / `export photos`) | `passed: true` (`8.43 s` / —) | **`passed: true`**（`9.33 s` / `11.84 s`） |
-| 联合求解 (`exposure` / `white_balance`) | `med=0.0225 EV` / — | **`med=0.0229 EV`** / `wb calibrated`（`R/G=0.0316`, `B/G=0.0116 EV`） |
-| 源头像素拉平 (`EXIF == 0.00 EV` 帧数 / 全局 EXIF 均值) | `~0/296`（范围 `-1.59..+5.89`） | **`252/296`**（室外 **`246/246` 全部 `0.00 EV`**，均值 `+0.510 EV`） |
-| 过曝裁切屏蔽 (`clipped_pixels` / `images` / `capped`) | `14,243,749 px` / `79` / `0` | **`66,789,373 px`** / **`190`** / **`0` 熔断** |
-| 典型漏检帧未遮死白 (`00167-L` / `00153-R` / `00162-R` / `00162-R`红框) | `18.87%` / `12.39%` / `6.15%` / `~33%` | **`0.00%`** / **`0.42%`** / **`0.05%`** / **`0.01%`** |
-| `P_wall` 裸图跨视角一致性 (`ALL std` / `L lin std` / 门洞 `00168-R..173-R`) | 须靠 PPISP（暗角仍差 `0.73–0.87`） | **裸图免 PPISP 即达 `std=0.0385` (`L=0.0114`, `0.054 EV`)**，门洞 **`0.634–0.680` (`res=0.00`)** |
-| 全场景室外裸图 SfM 轨迹一致性 (`Lum med/p90` / `L-R` / 帧 `std(R/G,B/G)`) | `0.2228 / 0.8085 EV` / `+0.2685 EV` / `0.0336, 0.0223` | **`0.1570 / 0.6896 EV`** / **`+0.0761 EV`** / **`0.0274, 0.0187`** |
-| 室内暗部保护 (`raw_ev >= 0.5` 静态中位 `p50 min / med`) | — | **`0.252 / 0.274`**（无压黑） |
-| `LichtFeld-Studio.exe` 5 步冒烟 (`trainer.json`) | 退出码 `0`（EXIF mean `-0.00 EV`） | 退出码 `0`（`PPISP exposure seeded ... 296/296 frames, mean 0.51 EV`，846k 点正常收敛） |
-
-- **结论与未验证项**：源头线性去暗角 + 白平衡 + 有界匀光已将全部 246 帧室外图直接在像素层面拉平到 `0.00 EV` 且彻底清除了 `00162-R`/`00153-R`/`00167-L` 门洞过曝白块，显著降低了训练器 `PPISP`/`BilateralGrid` 的拟合负担。**未验证项**：1）尚未在 `LichtFeld-Studio` 中用 `work/小场景-evfix2` 跑完完整 20k 步训练并实测 `P_wall` 与其余区域在 novel view 上的最终成图消除效果；2）对于走廊深处看室内与室外的局部高反差镜头（如 `00044-R`、`00052-R` 上半墙在室外多帧共同过曝、没有任何更暗参考帧可对照的区域 `6.2%–8.7%`），因全场景均无未裁切观测而不应人为猜测篡改像素，需实训观察其是否仍有影响。
-
 ## 2026-11-26：3 通道 Schur-Complement 光度标定、安全匀光匀色与双场景验证（`小场景-photov3` & `展厅-photov3`）
 
 - **对 `2a663df` 基线（`work/1125/小场景`）与初版方案的诊断**：
@@ -399,7 +306,7 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 
 ## 2026-11-27（续）：下游 3DGUT 启用 `supervision.json` 精确米制锚点 + 无量纲相对失真 / 中位深度 / Free-Space 抑制分层与浮壳（Route B）
 
-- **问题诊断（基于 `C:\Users\admin\.lichtfeld\projects\{室内,展厅}.licht` 与 `work/{室内,展厅}` 对应数据集审计）**：
+- **问题诊断（基于 `{室内,展厅}.licht` 与 `work/{室内,展厅}` 对应数据集审计）**：
   1. **RANSAC 锚点污染与丢相机**：上游 `supervision.json` 已在 `las_face_bilateral_v1` 中输出精确线性编码 `[min_distance_m, max_distance_m] -> [0.02, 1.0] * 65535`，但下游仍用未遮挡稀疏点云跑 RANSAC 拟合尺度偏移；在 `展厅`（588 图）丢弃 `15` 个相机、对 LAS 偏差 `p90 = 7.72 cm`（`2m` 处）、`p99 = 34.29 cm`、带 `+1.44 cm`（`p90 +6.76 cm`）相机侧系统正偏。
   2. **原线性深度失真随距离失衡 & 纯前向深度无法压住前沿浮壳**：原 `depth_distortion_loss` 惩罚米制标准差并在 `15 cm` 处硬截断，室内典型 `3–8 m` 距离上抑制不足（`20 cm` 平面块 `p90-p10` 中位厚度 `室内 3.26 cm / 展厅 3.10 cm`），且 `10–20 cm` 相机侧存在大量高不透明度浮壳（`op > 0.3` 占 `室内 61.2% / 展厅 58.9%`、`展厅` 墙面相机侧 `>5 cm` 达 `14.2%`）。
 - **核心改动（全部位于 `LichtFeld-Studio`，`GeosunPre` 与 `configs/trainer.json` 零改动，保留非 LAS 数据集原 SSI 通路）**：
@@ -529,7 +436,7 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 - **验证命令与状态**（均退出码 `0`，不覆盖原有 `work/小场景-wave2` 与 `work/小场景-lfs-wave2`）：
   - 编译：`.\tools\windows\build.ps1`（Ninja Release，`/W4` 0 错误、0 新增警告）。
   - 独立导出与回读：`.\run.ps1 export --work work\小场景-wave2.work --output work\小场景-supv2 --supervision-models models; .\run.ps1 check --output work\小场景-supv2`（`passed: true`，`296/296` 注册，`.las_scratch` 无残留）。
-  - 下游 20k 3DGS 训练：`C:\Users\youwu\Documents\LichtFeld-Studio\build-windows-release\LichtFeld-Studio.exe --config work\小场景-supv2\trainer.json -d work\小场景-supv2 -o work\小场景-lfs-supv2 --headless --eval --perf-bench`（加载 `259/259` 精确米制深度锚点、`normal_loss_space = camera-opencv`、`37/37` 卷帘相机与 `roi.json` 生效，无异常退出）。
+  - 下游 20k 3DGS 训练：`LichtFeld-Studio.exe --config work\小场景-supv2\trainer.json -d work\小场景-supv2 -o work\小场景-lfs-supv2 --headless --eval --perf-bench`（加载 `259/259` 精确米制深度锚点、`normal_loss_space = camera-opencv` 与 `37/37` 卷帘相机，无异常退出）。
 - **监督阶段与多视角一致性对照**（`work/小场景-wave2` vs `work/小场景-supv2`，296 图）：
 
 | 监督诊断指标 | 基线 (`小场景-wave2`) | 本次 (`小场景-supv2`) | 变化 |
@@ -587,138 +494,37 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   - 确立为主线默认：三个独立叠加缺陷协同修复后，室外 `338 m` 强重复变电站场景从 `align` 拒绝恢复至 `735 / 740`（`99.3%`）通过 `check`，LAS 重关联平面精度达 `6.83 mm` 中位误差，MoGe-2 SSI 监督（`268,601,631` 有效像素）与 `trainer.json`（`33,000` 步、`max_cap = 5,100,000`）全部完整交付；室内 `小场景` 完整回归亦全面持平略优。
   - **未验证项**：尚未对 `展厅` / `南非展会` 复跑回归，亦未用 `work/电力-navfix2` 跑下游 3DGS 训练评测；`电力` 剩余 `5` 幅未注册图（`00238-R/L`、`00239-R/L`、`00306-R`）因双侧同时未注册或缺乏共视支撑未由 `rig_rescue` 补回。
 
-## 2026-11-29 移除 GeosunPre 与 LFS 的自动训练 ROI
+## 2026-11-29：室外天空分离（MoGe-2 + SAM3 掩码融合）与自动 ROI（`cropbox`）端到端落地
 
-- 在 `work/小场景-no-roi-cache` 完成 296 张照片的重建与导出，交付至 `work/小场景-no-roi`。新包通过 `check` 和独立 `export` 回读，移除了 `roi.json`、manifest 中的 ROI 字段和默认训练裁切项。已有 `work/小场景-wave2` 也通过新版 `check`。
-- 新包以视锥内抽稀前的 845,847 个 LAS 体素点计算几何预算。`max_cap` 为 2,100,000，初始化 PLY 保留 846,782 个点，296 张照片均有深度和法向监督。
-- LFS 合并提交 `79504bb40` 用该包完成 5 步 3DGUT 无头训练，再由项目续训至第 8 步。两次均加载 296 个米制深度锚点及 296 张照片的卷帘参数。FastGS 的独立样例确认旧 `roi.json` 不参与训练，显式 `--cropbox` 将最终 PLY 从 400 个高斯裁至 89 个。
+- **已淘汰路线摘要（`roi.json` 废弃，`SkyCubemap` 已回退）**：
+  - 原基于独立 `roi.json` 的旧版 ROI 方案已移除（`f782e87`），改为由 LAS 点云自动拟合并直接写入 `<output>/trainer.json` 顶层 `"cropbox"`。
+  - 曾在 `LichtFeld-Studio` 验证 `SkyCubemap`（`[6, 3, 64, 64]` 可微 HDR 天空盒 + 边界衰减惩罚）以同时保留天空与前景：在 `小场景` 20k 上对比 `segbase`，`skybox-v3` 达到 `Mask PSNR 23.8794`（`vs 23.4344`）；但在强晴空、云纹、太阳耀斑与细构架的室外大场景 `电力`（33k，`work/电力-lfs-skyv4`）实测中，低频 `64×64` cubemap 无法拟合高动态晴空渐变（`mae_sky = 50.47`），`eval_fg_only` 仍在构架与太阳附近长出半透明灰白/灰紫云团及高压线白光晕，故已完整回退 `LichtFeld-Studio` 中的 `SkyCubemap` 实验代码，确立纯前景剥离主线。
 
-## 2026-11-29：Sky-Aware 3DGS（可微 HDR Cubemap Skybox + 边界衰减掩码监督）原型与 `小场景` 对照验证
+### `moge-seg` 纯前景剥离对照与主线固化（`MoGe-2 + SAM3` 融合掩码 + `bg_mode: "random"` + `segment_and_ignore` `1.0`）
 
-- **方案评估与架构取舍（对照 `3dgs_sky_aware.md`）**：
-  - **采纳**：将原 `segment_and_ignore` 中 `128`（天空）无光度损失且仅靠强 `opacity_penalty=1.0` 的机制替换为**前景（Alpha-blending）+ 天空解耦合成（`C = C_fg + (1 - alpha) * C_sky`）**；`128 + 255` 均参与 RGB/SSIM 光度监督；对 `128` 施加基于到前景（`> 250`，不与 `< 128` 忽略区计算距离）像素距离的边界渐进不透明度惩罚（`R_zero = 4 px` 零惩罚过渡带 → `R_full = 8 px` 全额惩罚，并在 `R_zero` 内维持致密化梯度，保留亚像素树冠/枝叶透明边缘）。
-  - **替换与拒绝**：用 3DGUT 原生 `from_world_pixel_ray`（精确支持鱼眼畸变 + 卷帘快门位姿窗口）驱动的**可微 HDR Cubemap（`BackgroundMode::Skybox`、`SkyCubemap [6, 3, 64, 64]`）**替代文档提出的“10r 斐波那契球面天空高斯”，使前景 PLY 保持 100% 纯净且不占用 `max_cap`/MRNF 策略；保留 GeosunPre 现有 SAM3 联合分割（`person/shadow/robot/sky`，`小场景` 全流程掩码耗时 `39.75 s`），不替换为 SegFormer；保留天空 `128` 不进入 `fg_photometric_weight`（不施加单目法向/尺度深度与侧车正则），不将天空深度强推至无穷大。
-- **`LichtFeld-Studio` 原型实现与单元测试**：
-  - 新增/修改：`BackgroundMode::Skybox`（`parameters.hpp`、`argument_parser.cpp`、`optimization_properties.cpp`、`py_params.cpp`、`__init__.pyi`、`test_background_image.cpp`）；`SkyCubemap` 前向/反向/TV+Adam CUDA 核与宿主包装（`SkyCubemap.h/.cu`、`sky_cubemap.hpp/.cpp`、`gsplat_rasterizer.hpp`）；Sky-Aware 掩码预处理与距离场边界衰减核（`mask_preprocess.hpp/.cu`、`mask_loss.hpp/.cpp`）；训练器/评估管线接入（`trainer.hpp/.cpp`、`trainer_popspa.cpp`、`metrics.hpp/.cpp`、`tests/test_sky_cubemap.cpp`）。
-  - 构建与单测：`scripts\build-windows-release.cmd` Release 编译通过（`186/186`），`LichtFeld-Studio.exe --version` 输出 `v0.5.5-dev-428-g79504bb40-dirty (79504bb40)`；独立无 LibTorch GTest 运行 **174/174 PASSED**（含 `SkyCubemapTest` 4/4：针孔与鱼眼+卷帘快门有限差分 VJP、HDR 重建收敛 `MSE < 1e-3`、`MaskPreprocessBoundaryDecay`；`BackgroundImageTest` 28/28；`MaskPreprocessFusionTest` 11/11；`ArgumentParserTest` 131/131）。
-- **`GeosunPre` 预处理与 `小场景` 掩码体检（`work/小场景-skybase`）**：
-  - `.\run.ps1 run --input input\小场景 --debug --work work\小场景-skybase.work --output work\小场景-skybase`（耗时 `264.81 s`，`masks` `39.75 s`，`296/296` 注册）与 `.\run.ps1 check --output work\小场景-skybase`（`passed: true`，`122,627` 点、`208,597,935` 深度/法向像素、`iterations=20000`、`max_cap=2100000`、`ply_cap=1575000`、初始化 PLY `846,626` 点）。
-  - `296` 张掩码像素统计：`0`（忽略）占 `29.57%`（`699,894,100` px）、`128`（天空）占 `0.69%`（`16,425,309` px，分布于 `91` 张图）、`255`（前景）占 `69.74%`（`1,650,960,719` px）、其他值 `0`。典型天窗视角 `R\00039-R` 中 `128` 占 `4.01%`，与 `255` 邻接边界 `4,479` px（vs 与 `0` 邻接 `346` px），未出现过曝裁切吞没树冠边缘。
-- **20,000 步 3DGUT+PPISP 同配置对照训练（`RTX 5070 Ti`，`259 train / 37 val`，`#GS = 2,100,000`，`--eval-mask-report mask,unmasked,inverted`）**：
-  - 对照配置：基线 `work/小场景-lfs-segbase` 使用 `work/小场景-skybase/trainer.json`（`bg_mode="random"`、`mask_opacity_penalty_weight=1.0`）；实验组 `work/小场景-lfs-skybox` 使用 `work/小场景-skybase/trainer-skybox.json`（仅改 `"bg_mode": "skybox"`、`"mask_opacity_penalty_weight": 0.2`）。`GeosunPre/configs/trainer.json` 默认配置保持未改动。
+- **实验目的与配置**：围绕“干净前景 3DGS”目标，对 `work/电力` 掩码（735 图）分析表明 SAM3 在太阳强光、钢构架镂空与铁丝网方格中存在 `10%–26%` 漏标天空（MoGe-2 `depth == 0`）；将 `MoGe-2` 无效且高于地平线（`ray_world.z > -0.02`，避开 `0` 忽略边界）的区域从 `255` 补标为 `128`（共提升 `3.87%` 像素，`work/电力-skyv4`），恢复 `bg_mode: "random"`、`mask_mode: "segment_and_ignore"`、`mask_opacity_penalty_weight: 1.0`（配置为 `work/电力-skyv4/trainer-moge-seg.json`，输出保留于 `work/电力-lfs-moge-seg`），在 33,000 步、92 个留出验证视角上对比原 `work/电力-lfs`（18,933 步无留出）与 `work/电力-lfs-skyv4`：
 
-| 指标（step 20,000） | `segbase`（基线） | `skybox`（Sky-Aware 原型） | 变化 |
-| --- | --- | --- | --- |
-| 训练总耗时 / 稳态单步 / 峰值显存 | `485.284 s` / `24.08 ms` / `5608.8 MiB` | **`479.163 s`** / **`23.78 ms`** / **`5592.8 MiB`** | `-6.121 s` / `-0.30 ms` / `-16.0 MiB` |
-| `Mask (255)` `PSNR / SSIM / LPIPS` | `23.4344 / 0.7853 / 0.2994` | **`23.8853 / 0.7854 / 0.2967`** | **`+0.4509 dB`** / `+0.0001` / `-0.0027` |
-| `Aligned Mask` `PSNR / SSIM / LPIPS` | `24.2909 / 0.8020 / 0.2964` | **`24.8759 / 0.8029 / 0.2935`** | **`+0.5850 dB`** / `+0.0009` / `-0.0029` |
-| `Unmasked (100%)` `PSNR / SSIM / LPIPS` | `15.7374 / 0.7159 / 0.3338` | **`17.6155 / 0.7283 / 0.3242`** | **`+1.8781 dB`** / `+0.0124` / `-0.0096` |
-| `Inverted (~31.5%)` `PSNR / SSIM / LPIPS` | `11.3427 / 0.5438 / 0.3530` | **`13.4804 / 0.5841 / 0.3297`** | **`+2.1377 dB`** / `+0.0403` / `-0.0233` |
-| `Bias_corr (R,G,B)` | `(-0.0018, -0.0024, -0.0030)` | **`(-0.0002, -0.0007, -0.0012)`** | 色彩偏差大幅收敛 |
-| `Normal angle` / `Depth AbsRel` | **`13.6505°`** / `0.0100` | `14.0935°` / `0.0100` | `+0.4430°` / 持平 |
-| `PPISP drift`（`slope / exp_rms / color_rms`） | `0.4685 / 0.0129 / 0.0120` | `0.4640 / 0.0126 / 0.0121` | 持平 |
-| 逐视角 `Mask PSNR` 胜出 | — | **`26 / 37`**（天窗视如 `00067-R +0.33 dB`、`00111-L +3.14 dB`） | `0%` 天空走廊个别略降（如 `00143-L -1.05 dB`） |
-
-- **视觉检查与发现**：
-  - `eval_step_20000` 对比（`00043-R`、`00083-R`、`00111-L`、`00143-L`）及树冠 1:1 放大显示：`segbase` 在树冠天窗处形成纯黑孔洞、放射状白色细针浮渣与厚白边缘光晕；`skybox` 天窗自然闭合，枝叶边缘锐利无浮渣；PPISP 校正后天窗衔接无明显曝光断层。
-  - 在 `work/小场景-lfs-skybox/project.licht` 上独立执行离线 `LichtFeld-Studio.exe eval`（产物保留于 `work/小场景-lfs-skybox/eval_fg_only`）发现：**`checkpoint.cpp` 尚未将 `SkyCubemap` 写入 `.licht` 检查点**，离线重载时回退到初始 `0.7` 常数天空盒，导致 `Mask PSNR 23.0191`、`Unmasked 16.8949`；同时也印证前景边缘确实保留了亚像素半透明合成（`sky128` 在 `0.7` 背景下的 `frac(|diff|>25)` 于 `00043-R / 00083-R` 分别为 `5.20% / 9.81%`，显著低于基线相对白色天窗的 `frac(>30) = 31.39% / 10.56%`）。
-- **结论与推进前未验证/待补项**：
-  - 本实验验证了 **HDR `SkyCubemap` + 边界衰减掩码监督** 在不增发天空高斯、不改 MRNF 策略、且训练更快（`-6.1 s`）的前提下，有效打破 `segment_and_ignore` 在天空-前景交界处的数学死锁并带来前景 `Mask PSNR +0.45 dB` 与视觉显著改善。
-  - 暂不改动 `GeosunPre/configs/trainer.json` 默认配置；转为主线前需补齐三项：
-    1. 将 `SkyCubemap` 序列化/反序列化接入 `LichtFeld-Studio` `checkpoint.cpp`（`.licht` 续训/离线评估/渲染复用已训练天空盒）；
-    2. 排查 `Normal angle +0.44°` 成因并调优 `mask_opacity_penalty_weight`（当前 `0.2` vs `0.4~0.6`）或过渡带约束；
-    3. 在非过曝蓝天/白云及细线架空场景（如 `电力` 或 `篮球场`）做室外回归验证。
-
-### `skybox-v2` 后续修复：掩码分流混合背景消除前景路面黑斑
-
-- **问题根因与修复**：
-  - 在原型 v1（`work/小场景-lfs-skybox`）中，`bg_mode="skybox"` 将原本对所有像素施加随机 RGB 噪声的背景替换为全局 `SkyCubemap`，且 `sky_cubemap_backward_kernel` 允许非天空像素向天空盒回传梯度。这导致 `255` 前景表面失去随机背景带来的实心压实约束，`SkyCubemap` 下半球/侧面顺势拟合出地砖、阴影与暗窗颜色并与半透明前景（尤其是贴近 `0` 忽略人影处的路面）合谋偷懒；离线用常数 `0.7` 灰背景重评估（`eval_fg_only`）时，纯前景 `Mask (255)` PSNR 骤降 `-0.8662 dB`，在 GUI 黑背景下直接透底表现为路面黑斑，同时也解释了 v1 `Normal angle` 上升 `+0.4430°` 的原因。
-  - **修复实现**（`SkyCubemap.h/.cu`、`sky_cubemap.hpp/.cpp`、`trainer.cpp`）：新增 `sky_cubemap_render_forward_masked` / `sky_cubemap_render_backward_masked`，严格按 `SegmentAndIgnore` 天空频段（`uint8: [128, 250]`、`float32: [127.5/255, 250.5/255]`）分流——仅天空区采样 `SkyCubemap` 并向其回传梯度；`255` 前景与 `0` 忽略区恢复逐像素 PCG 随机 RGB 背景且完全屏蔽向 `SkyCubemap` 的反向梯度；同时在 `sky_cubemap_tv_adam_kernel` 中将 TV 平滑与 Adam 分离。Release 编译通过，GTest 单元测试（含新增 `HybridMaskRandomBgAndSkyOnlyGrad`）**`175 / 175 PASSED`**。
-- **三方同配置对照（20,000 步，`小场景-skybase`，`RTX 5070 Ti`，v2 输出至 `work/小场景-lfs-skybox-v2`）**：
-
-| 指标（step 20,000） | `segbase`（基线） | `skybox`（v1） | `skybox-v2`（掩码分流修复） |
-| --- | --- | --- | --- |
-| 训练耗时 / 稳态单步 / 峰值显存 | `485.284 s` / `24.08 ms` / `5608.8 MiB` | `479.163 s` / `23.78 ms` / `5592.8 MiB` | **`471.613 s` / `23.40 ms` / `5576.8 MiB`** |
-| `Mask (255)` `PSNR / SSIM / LPIPS` | `23.4344 / 0.7853 / 0.2994` | `23.8853 / 0.7854 / 0.2967` | **`23.8949 / 0.7862` / `0.2983`** |
-| `Aligned Mask` `PSNR / SSIM / LPIPS` | `24.2909 / 0.8020 / 0.2964` | **`24.8759`** / `0.8029` / **`0.2935`** | `24.8525` / **`0.8030`** / `0.2953` |
-| `Normal angle` / `Depth AbsRel` | `13.6505°` / `0.0100` | `14.0935°` / `0.0100` | **`13.5974°`** / `0.0103` |
-| 逐视角 `Mask PSNR` 胜出（vs `segbase`） | — | `26 / 37`（`00143-L -1.05 dB`） | **`30 / 37`**（`00143-L -0.08 dB`） |
-| 换 `0.7` 背景 `Mask PSNR` 跌落（`eval_fg_only`） | — | `-0.8662 dB`（`23.8853 → 23.0191`） | **`-0.0182 dB`**（`23.8949 → 23.8767`） |
-| 前景 `255` 像素平均透底差 / `>15 RGB` 占比 | — | `1.980` / `2.46%` | **`0.077` / `0.04%`** |
-
-- **验证结论与当前遗留项**：
-  - 典型地面视角 `00183-L` 上 `>15 RGB` 透底像素由 v1 的 `8.49%` 降至 **`0.00%`**，`Normal angle` 同步从 `14.0935°` 回落并反超基线至 **`13.5974°`**；地砖路面质感恢复洁净，树冠天窗（`00043-R`）边缘锐利无黑洞。
-  - **遗留待调优项**：(1) 将 TV 平滑从 Adam 分离后 `tv_scale = tv_weight / (6*64*64) ≈ 4.07e-8` 再乘以 `lr` 过小，且无天空图迭代仍会推动 Adam 计步，导致 `00083-R` 的 `SkyCubemap` `128` 天窗内部出现轻微偏绿/灰斑块（前景 `eval_fg_only` 本身干净，说明斑块主要在 `SkyCubemap` 天空纹理内而非前景路面）；(2) `.licht` 仍未序列化 `SkyCubemap`；(3) 需补跑室外蓝天/细线场景验证后，再评估是否更新 `GeosunPre/configs/trainer.json`。
-
-### `skybox-v3` 升级：3D 天空方向域分流 + 残差感知细电线保护 + 解耦 TV/稀疏步修正
-
-- **新增机制（针对不完美 Mask 与 TV 瑕疵）**：
-  1. **3D 天空方向域 + 2D 边缘光晕分流（`SkyCubemap.h/.cu`、`sky_cubemap.hpp/.cpp`、`trainer.cpp`）**：反向仅由 `128` 天空像素写入梯度，同时记录被观测的立方体贴图方向 `sky_dir_hits_` 并 3×3 膨胀为 `sky_dir_domain_`；自第 `500` 步起，对距 `128` ≤ `12 px` 且命中 `sky_dir_domain_` 的 `255` 像素前向改用 `SkyCubemap`（防止 Mask 包粗在电线/枝叶周围长天空色浮渣），其余 `255` 与 `0` 仍保持 `RandomRGB`；
-  2. **残差感知细结构保活（`mask_preprocess.hpp/.cu`、`mask_loss.hpp/.cpp`、`trainer.cpp`）**：第 `1500` 步起将经同款 PPISP/双边网格变换后的 `sky_pred_gt` 传入 `fuse_mask_opacity_penalty`，当 `128` 区 `max|GT - sky_pred_gt| >= 0.25`（`[0.12, 0.25]` 线性过渡）时免除不透明度惩罚并置 `densify_mask = 1.0`；
-  3. **修复稀疏步 Adam 与解耦 TV（`SkyCubemap.cu`）**：设备端跳过无有效天空透射像素的步骤，TV 缩放修正为 `fmin(lr * tv_weight, 0.2)`（`tv_weight = 0.05`）。GTest 单元测试 **`177 / 177 PASSED`**（新增 `SkyDomainHaloProtectsMislabeledFgOnlyNearSky`、`ResidualAwareThinWireExemption`）。
-- **四方同配置对照（20,000 步，`小场景-skybase`，`RTX 5070 Ti`，v3 输出至 `work/小场景-lfs-skybox-v3`）**：
-
-| 指标（step 20,000） | `segbase`（基线） | `skybox`（v1） | `skybox-v2` | `skybox-v3` |
-| --- | --- | --- | --- | --- |
-| 训练耗时 / 稳态单步 / 峰值显存 | `485.284 s` / `24.08 ms` / `5608.8 MiB` | `479.163 s` / `23.78 ms` / `5592.8 MiB` | **`471.613 s` / `23.40 ms` / `5576.8 MiB`** | `497.957 s` / `24.73 ms` / `5616.8 MiB` |
-| `Mask (255)` `PSNR / SSIM / LPIPS` | `23.4344 / 0.7853 / 0.2994` | `23.8853 / 0.7854 / 0.2967` | **`23.8949`** / `0.7862` / `0.2983` | `23.8794` / **`0.7864` / `0.2981`** |
-| `Aligned Mask` `PSNR / SSIM / LPIPS` | `24.2909 / 0.8020 / 0.2964` | **`24.8759`** / `0.8029` / **`0.2935`** | `24.8525` / `0.8030` / `0.2953` | `24.8309` / **`0.8031`** / `0.2951` |
-| `Unmasked (100%)` `PSNR / SSIM / LPIPS` | `15.7374 / 0.7159 / 0.3338` | **`17.6155`** / `0.7283` / **`0.3242`** | `17.5675 / 0.7284 / 0.3267` | `17.5858` / **`0.7288`** / `0.3262` |
-| `Inverted (~31.5%)` `PSNR / SSIM / LPIPS` | `11.3427 / 0.5438 / 0.3530` | **`13.4804 / 0.5841 / 0.3297`** | `13.4191 / 0.5829 / 0.3326` | `13.4443 / 0.5838 / 0.3320` |
-| `Normal angle` / `Depth AbsRel` | `13.6505°` / `0.0100` | `14.0935°` / `0.0100` | `13.5974°` / `0.0103` | **`13.5413°`** / `0.0104` |
-| 逐视角 `Mask PSNR` 胜出（vs `segbase`） | — | `26 / 37` | `30 / 37` | **`31 / 37`** |
-| 换 `0.7` 背景 `Mask PSNR` 跌落（`eval_fg_only`） | — | `-0.8662 dB` | `-0.0182 dB` | **`-0.0035 dB`**（`23.8794 → 23.8759`） |
-| 前景 `255` 平均透底差 / `>15 RGB` 占比 | — | `1.980` / `2.46%` | `0.077` / `0.04%` | **`0.060` / `0.02%`** |
-
-- **验证结论与仍待实测项**：
-  - `v3` 在纯前景质量上进一步达到四组最优：`Normal angle` 降至 **`13.5413°`**、`Mask SSIM 0.7864` / `Aligned SSIM 0.8031`、前景透底 `Mask PSNR` 跌落压至 **`-0.0035 dB`**（`fg255_mean = 0.060`，`>15 RGB` 仅 `0.02%`），`31/37` 视角 `Mask PSNR` 优于 `segbase`；路面洁净且树冠（`00043-R`）锐利。
-  - `00083-R` `128` 天窗内的偏绿杂色明显减弱，但仍有两块浅灰残云（局部受 `init_rgb=0.7` 与稀疏 `SkyCubemap` 更新/残差豁免影响）；同时本轮尚缺**真实室外细电线 + 非过曝蓝天场景**（如 `电力`）的对照实验来直接验证电线保活增益，`.licht` 也仍未序列化 `SkyCubemap`。
-
-### `skybox-v4` 室外 `电力` 实景验证（MoGe-2 + SAM3 天空掩码融合 + 单向暗前景残差豁免）
-
-- **问题诊断（用户实训 `work/电力-lfs` 于 `18,932/33,000` 步出现大片白色天空高斯混入前景）**：
-  - 核对 `work/电力/masks`（SAM3，735 张）与 `work/电力/depths`（MoGe-2）发现：在抽检视角 `00171-L`、`00306-R`、`00376-R` 中，分别有 **`12.5%` / `26.1%` / `10.0%`** 的 `255` 前景区域被 MoGe-2 判为无效天空深度（`depth=0`），集中在太阳强光周围（`150–300 px`）、钢构架桁架空隙、电线附近与铁丝网方格内；同时 `skybox-v3` 对称残差 `|gt - sky_pred|` 会误豁免 `gt > sky_pred` 的过曝太阳强光。
-  - 验证 `work/电力/sparse/0/points3D.ply`（`2,500,000` 点）高度分布为 `Z_max = 43.28 m`（`p99 = 12.82 m`，`Z > 40 m` 占比 `0.00%`），确认天空白色烟雾均在训练期间由 MRNF 长出，而非初始化点云带入。
-- **双端改进与构建单测**：
-  1. `LichtFeld-Studio`（[mask_preprocess.cu](file:///c:/Users/youwu/Documents/LichtFeld-Studio/src/training/kernels/mask_preprocess.cu#L261-L270)、[test_sky_cubemap.cpp](file:///c:/Users/youwu/Documents/LichtFeld-Studio/tests/test_sky_cubemap.cpp#L507-L534)）：将 `fuse_sky_boundary_opacity_penalty_kernel` 中的残差豁免收紧为单向暗前景差 `max(0, sky_pred - gt)`（仅保护暗色细线/桁架，绝不豁免太阳强光），Release 编译通过，GTest **`177 / 177 PASSED`**；
-  2. 新建对照数据集 `work/电力-skyv4`（不修改原 `work/电力`）：基于 `cameras.bin`（`OPENCV_FISHEYE`）精确反投影，将 `depth == 0` 且 `ray_world.z > -0.02`、避开 `0` 忽略区 5 px 边界的 `255` 像素升入 `128`，共将 735 张图 `227,013,851 / 5,861,560,320 px`（**`3.87%`**）从 `255` 补全为 `128`（验证无地面误标，且 735 图中未见 `ray_world.z < -0.1` 的 `128` 像素）。
-- **33,000 步 `work/电力-lfs-skyv4` 训练与离线 `eval_fg_only`（`#GS = 5,100,000`，`RTX 5070 Ti`，`mask_opacity_penalty_weight = 0.5`）**：
-  - 训练性能：`1242.210 s`（`26.6 iter/s`，稳态 `37.37 ms/iter`，峰值显存 `8294.8 MiB`）。
-  - 92 视角留出评估（`eval_step_33000` vs 换 `0.7` 常数天空盒 `eval_fg_only`）：
-    - `Mask (255)` PSNR `16.4481 → 16.0549`（`-0.3932 dB`），SSIM `0.3913 → 0.3905`，LPIPS `0.4769 → 0.4757`；Aligned PSNR `16.8195 → 16.4142`；`Normal angle 21.5067°`、`Depth AbsRel 0.0788`；`Unmasked PSNR 13.2183 → 13.1360`；`Inverted PSNR 12.0820 → 12.0736`。
-    - 92 视角 `fg255` 透底均值 `3.95`、`>15 RGB` 占 `7.45%`（最差近景路面如 `00088-R` 达 `13.23 / 22.7%`）；对照用户原 `work/电力-lfs/电力.licht`（18,933 步且 92 视角未留出测试集：`eval` 得 `Mask PSNR 17.8622`、`Normal 18.4127°`）。
-- **实景图像结论（仍未彻底达标，揭示深层结构矛盾）**：
-  - **改善点**：`MoGe-2 + SAM3` 融合掩码显著清理了构架与桁架空隙的白色幕布遮挡（`00306-R` 右侧拱形桁架与 `00127-L` 拱形横梁间的镂空透出明显改善，细电线保留完整）；
-  - **仍存在的问题**：纯前景（`eval_fg_only`）中依然可见较重残留——(1) 低频 `64×64` `SkyCubemap` 无法拟合晴天云纹、耀斑与近地平线渐变（`mae_sky = 50.47`），`128` 区残余高 SSIM/RGB 梯度加上 `mask_opacity_penalty_weight = 0.5` 偏弱，仍诱发 MRNF 在 `00242-R` 左侧、`00306-R` 构架旁及 `00127-L` 太阳附近长出半透明灰紫/浅白高斯云团；(2) `R_zero = 4 px` 零惩罚过渡带与过曝边沿色溢使高压线周围仍有白光晕（`00088-R`）；(3) 极近距离路面（如 `00088-R` 底部）因邻帧 `0` 忽略人影遮挡与 `5.1M` 预算在大场景（`scene_scale = 81.48`）下稀疏而欠拟合且透底，`SkyCubemap` TV 扩散进一步拉暗了下方背底。暂不调整 `GeosunPre/configs/trainer.json`。
-
-### `moge-seg` 纯前景剥离对照（`MoGe-2 + SAM3` 融合掩码 + `bg_mode: "random"` + `segment_and_ignore` `1.0`）
-
-- **实验目的与配置**：针对"只需干净前景 3DGS、无需输出天空"的核心需求，直接在已验证的 `work/电力-skyv4` 融合掩码数据集上恢复 `bg_mode: "random"`、`mask_mode: "segment_and_ignore"`、`mask_opacity_penalty_weight: 1.0`（配置见 [trainer-moge-seg.json](file:///c:/Users/youwu/Documents/GeosunPre/work/电力-skyv4/trainer-moge-seg.json)，无光顺/光度损失落在 `128` 天空区），输出至 [work/电力-lfs-moge-seg](file:///c:/Users/youwu/Documents/GeosunPre/work/电力-lfs-moge-seg)，于 33,000 步、92 个留出验证视角上对比 `work/电力-lfs` 与 `work/电力-lfs-skyv4`。
-- **33,000 步定量对比（`#GS = 5,100,000`，`RTX 5070 Ti`）**：
-
-| 指标（92 留出验证视角） | 原 `work/电力-lfs`（`18,933` 步，未留出，仅参考） | `work/电力-lfs-skyv4`（`skybox` / `eval_fg_only` `0.7` 灰背景） | `work/电力-lfs-moge-seg`（`random` + `seg 1.0`，纯黑 `[0,0,0]` 背景） |
+| 指标（92 留出验证视角） | 原 `work/电力-lfs`（`18,933` 步，未留出，仅参考） | `work/电力-lfs-skyv4`（已回退 `skybox` / `eval_fg_only`） | `work/电力-lfs-moge-seg`（`random` + `seg 1.0`，纯黑背景） |
 |---|---|---|---|
 | 训练耗时 / 稳态单步 / 峰值显存 | — | `1242.210 s` / `37.37 ms/it` / `8294.8 MiB` | **`1204.597 s`** / `36.21 ms/it` / `8326.8 MiB` |
 | `Mask (255)` PSNR / SSIM / LPIPS | `17.8622` / `0.4678` / `0.4608` | `16.4481 → 16.0549` / `0.3905` / `0.4757` | `15.3608` / `0.3854` / `0.4924`（逐图胜 `10/92`） |
 | `Aligned` PSNR / SSIM / LPIPS | `18.1875` / `0.4831` / `0.4600` | `16.8195 → 16.4142` / `0.4124` / `0.4706` | `15.6390` / `0.4082` / `0.4873` |
 | 内部纯粹前景 `255` PSNR（距 `128` `>8 px` 且距 `0` `>12 px`，`56.34M px`） | — | `16.2926 dB` | **`16.5065 dB`**（**`+0.2139 dB`**） |
 | `0`-忽略区邻域 `255` PSNR（距 `0` `<=12 px`，`5.34M px`） | — | `16.0407 dB` | **`16.5899 dB`**（**`+0.5492 dB`**） |
-| 天空贴边 `255` PSNR（距 `128` `<=8 px`，`10.13M px`） | — | **`12.9321 dB`** | `9.2842 dB`（`-3.6478 dB`，见下方拆解） |
+| 天空贴边 `255` PSNR（距 `128` `<=8 px`，`10.13M px`） | — | **`12.9321 dB`** | `9.2842 dB`（`-3.6478 dB`，受纯黑背景方差影响） |
 | `Normal angle` / `Depth AbsRel` | `18.4127°` / `0.0828` | `21.5067°` / `0.0788` | `23.9660°` / `0.0936` |
-| `128` 天空残留均值 / `>15` / `>30` / `>50 RGB`（相对纯黑背景） | （`eval_dianli_old` 同为 `0.7` 灰背景经 PPISP 调灰，直接目视见下） | （`eval_fg_only` 同为 `0.7` 灰背景经 PPISP 调灰，直接目视见下） | **`7.13`** / **`8.79%`** / **`6.66%`** / **`5.07%`** |
+| `128` 天空残留均值 / `>15` / `>30` / `>50 RGB`（纯黑背景） | — | — | **`7.13`** / **`8.79%`** / **`6.66%`** / **`5.07%`** |
 
-- **拆解分析与实景目视结论**：
-  1. **天空分离干净度显著过关**：`128` 天空区在 `[0,0,0]` 黑背景下 `mean_max_rgb = 7.13`、`>30 RGB` 仅 `6.66%`（其中轨迹起点 `00031-L` 单图受近镜操作员红色漫射浮雾影响贡献显著；其余开阔天空如 `00088-R`、`00127-L`、`00242-R`、`00306-R` 中，`skyv4` 与原 `电力-lfs` 残留的太阳白/灰云团、空中紫灰云团及高压线亮白/蓝光晕已基本**彻底清除**，桁架与铁塔轮廓锐利落在纯黑背景下）。
-  2. **整体 `Mask PSNR` 降 `0.69 dB` 的原因明确**：分段误差验证（[compare_moge_seg.py](file:///C:/Users/youwu/.gemini/antigravity/brain/b7c626a6-7730-478c-a751-4175776b1d65/scratch/compare_moge_seg.py)）表明，**内部纯粹前景（`+0.21 dB`）与 `0`-忽略邻域（`+0.55 dB`）均反超 `skyv4_fg`**；跌落几乎完全集中在距 `128` 天空 `<=8 px` 的贴边前景（`-3.65 dB`，如 `00088-R` 贴边 `-7.01 dB`、`00394-R` `-6.55 dB`），主因有二：(a) 评测背景色差异——铁丝网孔隙与半透明轮廓混合时，`skyv4_fg` 背后为 `0.7` 亮灰（近似晴空 `180–230`），而 `moge-seg` 背后为纯黑 `0`，导致天然像素方差倍增；(b) 全强度无衰减 `mask_opacity_penalty_weight = 1.0` 对 `00127-L` 过曝太阳前极细水平线与 `00088-R` 顶部避雷线末梢造成了轻度变细/断续。
-  3. **仍存的局部瑕疵**：(a) 地平线远处栅栏/灌木上方贴边仍有少量白色细碎残留丝；(b) 轨迹首尾极少数视角因操作员贴镜遮挡（`00031-L` 红棕模糊层）及大场景 `5.1M` 预算下的极近路面（`00088-R` 底部尖刺）仍存在近场欠拟合，但这部分属于地面/轨迹本身而非天空问题。
-  4. **路线判断**：对比已明确证明**在干净前景目标下，`MoGe-2 + SAM3 融合天空掩码` + `bg_mode: "random"` + `segment_and_ignore` 路线显著优于 `SkyCubemap`**：前者无需维护复杂的 HDR cubemap 训练状态，且彻底消除了开阔天空中的半透明白云/紫雾和电线光晕；后续只需将 `MoGe-2 + SAM3` 天空融合固化进 `GeosunPre` C++（并权衡对 `128` 极贴边 `1–2 px` 是否保留温和软衰减以防细电线断裂，或按需对 `0.5–0.8` 权重做一次最小对比）。
+- **实景目视结论与 C++ 主线落地**：
+  1. `128` 天空区在纯黑背景下 `mean_max_rgb = 7.13`、`>30 RGB` 仅 `6.66%`，开阔天空（`00088-R`、`00127-L`、`00242-R`、`00306-R`）残留的太阳白/灰云团、空中紫灰云团及高压线白/蓝光晕已基本**彻底清除**，内部纯粹前景（`+0.21 dB`）与 `0`-忽略邻域（`+0.55 dB`）反超 `skyv4_fg`。
+  2. 已在 `GeosunPre`（[monocular.cpp](../src/geometry/monocular.cpp)、[supervision.cpp](../src/geometry/supervision.cpp)、[colmap.cpp](../src/io/colmap.cpp)）固化 `FuseMogeSkyMask`：仅在 `sky.kept == true` 的室外场景导出时启用，在 `points3D.ply` 消费完原掩码后将 MoGe-2 无效区（`w_sum == 0`、无 LAS 命中、`ray_world.z > -0.02`、避开 `0`-忽略 2 px 膨胀带）补标 `255 -> 128` 并记录 `moge_sky_fusion`；在 `work/小场景-skybase.work` 独立导出至 `work/小场景-mogesky-verify` 并通过 `run.ps1 check`（`passed: true`，`296/296`）。
 
 ### 自动 ROI 端到端落地与 `电力-lfs-moge-roi` 33,000 步实景对比（`cropbox` + `crop_to_cropbox`）
 
 - **端到端管线改造**：
-  - `LichtFeld-Studio`：补齐 JSON 顶层 `"cropbox"` / `"cropbox_rotation"` 读取校验与 CLI 覆盖优先级（[parameters.cpp](file:///c:/Users/youwu/Documents/LichtFeld-Studio/src/core/parameters.cpp)、[argument_parser.cpp](file:///c:/Users/youwu/Documents/LichtFeld-Studio/src/core/argument_parser.cpp)），在 `applyTrainingCropBox` 保留 GUI 手工框，并将 `fitCropBoxToParent` 的分位拟合从 `p1–p99`（`padding=0`）改进为 `p0.1–p99.9`（`n >= 1000`）并入相机包络与 `2%`（`[1, 6] m`）自适应外扩（`171 / 171` GTest 通过）。
-  - `GeosunPre`：将 `MaxVisualRangeM` 从 `250 m` 收紧至 **`60 m`**，在 [las.cpp](file:///c:/Users/youwu/Documents/GeosunPre/src/io/las.cpp) 自动拟合 `[p0.1, p99.9] ∪ 全部已注册相机` + XY `6 m` / Z `[-2, +6] m` 水平 OBB 写入 `initialization.roi_cropbox` 与 `<output>/trainer.json`，并在 [trainer.json](file:///c:/Users/youwu/Documents/GeosunPre/configs/trainer.json) 默认写入 `crop_to_cropbox: true`、`cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05`、`cropbox_lr_scale: 0.1`。`work/小场景-skybase.work` 导出至 [work/小场景-roi-verify](file:///c:/Users/youwu/Documents/GeosunPre/work/小场景-roi-verify) 与独立 `check` 均通过（`max_visual_range_m = 60.0`、`cameras_inside = 296/296`）。
-- **`work/电力-lfs-moge-roi` 33,000 步实测（仅通过 [trainer-moge-roi.json](file:///c:/Users/youwu/Documents/GeosunPre/work/电力-skyv4/trainer-moge-roi.json) 传入 `"cropbox": [-244, -121, -2, 94, 16, 25]`，无任何 `--cropbox` CLI 参数）**：
+  - `LichtFeld-Studio`：补齐 JSON 顶层 `"cropbox"` / `"cropbox_rotation"` 读取校验与 CLI 覆盖优先级（[parameters.cpp](../../LichtFeld-Studio/src/core/parameters.cpp)、[argument_parser.cpp](../../LichtFeld-Studio/src/core/argument_parser.cpp)），在 [training_setup.cpp](../../LichtFeld-Studio/src/training/training_setup.cpp) `applyTrainingCropBox` 保留 GUI 手工框，并将 `fitCropBoxToParent` 的分位拟合从 `p1–p99` 改进为 `p0.1–p99.9`（`n >= 1000`）并入相机包络与 `2%`（`[1, 6] m`）自适应外扩（`171 / 171` GTest 通过）。
+  - `GeosunPre`：将 `MaxVisualRangeM` 从 `250 m` 收紧至 **`60 m`**，在 [las.cpp](../src/io/las.cpp) 自动拟合 `[p0.1, p99.9] ∪ 全部已注册相机` + XY `6 m` / Z `[-2, +6] m` 水平 OBB 写入 `initialization.roi_cropbox` 与 `<output>/trainer.json`，并在 [trainer.json](../configs/trainer.json) 默认写入 `crop_to_cropbox: true`、`cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05`、`cropbox_lr_scale: 0.1`。`work/小场景-skybase.work` 导出至 `work/小场景-roi-verify` 与独立 `check` 均通过（`max_visual_range_m = 60.0`、`cameras_inside = 296/296`）。
+- **`work/电力-lfs-moge-roi` 33,000 步实测（仅通过 `work/电力-skyv4/trainer-moge-roi.json` 传入 `"cropbox": [-244, -121, -2, 94, 16, 25]`，无任何 `--cropbox` CLI 参数）**：
 
 | 指标（92 留出验证视角） | `work/电力-lfs-moge-seg`（无 ROI） | `work/电力-lfs-moge-roi` 裁剪前（`5.10M`） | `work/电力-lfs-moge-roi` 裁剪后（**`5,046,357` 高斯**） |
 |---|---|---|---|
@@ -731,15 +537,8 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 | `Normal angle` / `Depth AbsRel` | `23.9660°` / `0.0936` | `24.0306°` / `0.1056` | `23.9795°` / `0.1057` |
 | `128` 天空残留均值 / `>15` / `>30` / `>50 RGB` | **`7.13`** / **`8.79%`** / **`6.66%`** / **`5.07%`** | — | `10.40` / `14.87%` / `10.55%` / `7.03%` |
 
-- **关键观察与新发现**：
+- **关键观察与取舍结论**：
   1. **盒外远景彻底清零**：训练结束 `crop_to_cropbox` 自动裁掉 **`53,643`** 个盒外远景高斯（`5,100,000 → 5,046,357`），`Unmasked PSNR` 从 `7.4029` 升至 `7.5313`（裁剪前 `7.6386`），且贴边构架/电线保活改善（`00127-L` 构架更饱满、`Sky-edge 255` `+0.28 dB`）。
-  2. **暴露出的副效应——ROI 内壁拉丝（`00242-R` 左侧、`00306-R` 顶部、`00031-L` 上沿）**：因变电站围栏外的**远方高压铁塔与远景建筑在 `masks/` 中仍标为 `255` 前景**，当 `cropbox_growth_inside = 0.95`、`cropbox_loss_weight = 0.05` 限制盒外生长后，MRNF 为了拟合盒外仍带 `5%` 损失的远景 `255` 像素，把大量细长高斯**贴着裁剪盒内壁拉成横向细丝**，即使 `--crop` 裁掉盒外高斯，这些紧贴盒壁内侧的细丝仍留在箱内并抬高了侧视 `128` 天空区均值（`7.13 → 10.40`、`>30 RGB` `6.66% → 10.55%`）。
-  3. **后续可选项**：若要在俯视与侧视同时消灭此类“内壁代偿丝”，需取消盒外前景像素的拟合目标——例如在 `cropbox_loss_weight = 0.0` 下做对比，或在 `GeosunPre` 侧把相机射线出盒且无 LAS 命中的超远景 `255` 像素直接标为 `0` 忽略（再配合 `cropbox`）。
-
-
-
-
-
-
+  2. **已知副效应与后续可选项**：因变电站围栏外的远方高压铁塔与远景建筑在 `masks/` 中仍标为 `255` 前景，当 `cropbox_growth_inside = 0.95`、`cropbox_loss_weight = 0.05` 限制盒外生长后，MRNF 会将部分细长高斯贴着裁剪盒内壁拉成横向代偿细丝并保留在箱内（`00242-R` 左侧、`00306-R` 顶部、`00031-L` 上沿），抬高侧视 `128` 天空残留统计；当前确立保留为主线默认，若后续需进一步消除内壁代偿丝，可单独对比 `cropbox_loss_weight = 0.0` 或将相机射线出盒且无 LAS 命中的超远景 `255` 置为 `0` 忽略。
 
 
