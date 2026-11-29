@@ -552,4 +552,39 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   - 确立保留为主线默认：仅增加 `2.0 s` 导出时间，显著提升了监督法向的多视角一致性（共视点世界法向中位夹角 `6.46° -> 4.33°`），并带动下游 20k 3DGS 全项几何与渲染指标全面超越 `wave2` 基线（`Normal` `-0.68°` 至 `13.955°`，`Depth AbsRel` `-8.6%` 至 `0.0098`，`PSNR/Aligned PSNR` `+0.068 dB`，`SSIM/LPIPS` 同步改善，且暗走廊与白墙视角收益突出）。
   - **未验证项**：尚未在 `展厅` / `南非展会` 等更大场景回归验证 `supv2` 覆盖率与下游训练表现；尚未对无光度校准（`--no-static-masks`）旁路下的 `delivered_images` 读取做实景导出回归。
 
+---
+
+## 2026-11-29：室外强重复结构大场景导航入系、碗状弯曲与 LAS 远景拟合点修复（`电力`）
+
+- **故障现象**：`work/电力.work`（`740` 幅异步双鱼眼，室外变电站 `338 m × 162 m × 49 m`，轨迹总长 `1,116 m`，`8,070 万`点 LAS）在 `align` 阶段报错退出：`LAS alignment rejected: ["Stable surface support fraction below minimum"]`（支持率约 `22.0% < 25%`），且前置 `sfm` 仅注册 `654 / 740` 幅、`navigation_frame.used = false`。
+- **根因链路定位**：
+  1. **重复结构错配叠加 `to_navigation()` 死锁（[reconstruction.cpp](../src/sfm/reconstruction.cpp)）**：变电站设备每隔 `13–14 m` 周期性重复，候选配对中 `> 10 m` 占 `37.3%`；同方向过道跨 `13 m` 假回环与真实运动的相对旋转及平移方向一致，直接通过两视图验证。种子 `(122, 151)` 起步于直线过道（横向展开 `< 0.3 m`）未切入导航系，等拐弯满足展开度时错位离群图已超过 `10%`，永久卡死 `to_navigation(false)`；最终 `176 / 654` 幅（`26.9%`）错位 `13–26 m`，剩余 `478` 幅在 `338 m` 跨度上累积 `±0.25–0.40 m` 纯视觉弯曲，导致停滞兜底 `to_navigation(true)` 内点仅 `32.9% < 50%` 亦失败。
+  2. **导航先验 `2σ` Huber 过窄引发大场景垂直碗状弯曲（[optimization.cpp](../src/sfm/optimization.cpp)）**：在仅启用 IMU 锚定入系后的中间对照 `work/电力-navfix.work` 中，`13–26 m` 错位完全消除（`< 0.5 m` 内点率 `67.6% -> 99.7%`），但因 `Position`（`σ = 0.03 m`）复用了重投影 `HuberLoss(2.0)`（`6 cm` 即线性截断、失去二阶刚度），`338 m` 跨度上仍被像素重投影拉出 `0.88°` 倾角与 `±0.35 m` 二次碗状弯曲（去除二次弯曲后 `dz` 中位仅 `2.7 cm`），使边缘约 `98` 幅图偏出 `0.25 m` 门限漏注册并造成终局混合精度 `cusolverDnSpotrf` 非正定失败。
+  3. **室外远景高空构架点稀释 `align` 平面支持率（[alignment.cpp](../src/alignment/alignment.cpp)）**：`Align()` 原将包络盒内全部 `track >= 4` 点计入拟合分母，变电站中有 `47.4%` 的点距最近相机超过 `20 m`（P90 `70.6 m`、最远 `2,060 m`），多为无稳定 LAS 平面的高空铁塔/细构架（有效平面率仅 `1.4%–5.7%`），将近中景（`<= 20 m`，`小场景` 占 `99.7%`）的有效平面支持率腰斩至 `21.3%`。
+- **代码改动**：
+  - [reconstruction.cpp](../src/sfm/reconstruction.cpp)：新增 `FitImuAnchoredSimilarity`，在尚未满足 7-DOF 横向展开（含基线 `>= 1.2 m` 的 2 图种子与直线走廊）且手眼 IMU 外参通过时，锁定 3-DOF 世界旋转并在 `<= 8°` 基线方向一致性自检下求解 4-DOF 尺度与平移切入导航系（后续增长每满 8 帧补刷导航系 IMU 视轴）；增长期满 24 幅仍未入系时即允许多数内点转换，避免无 IMU 场景拖延至大尺度漂移。
+  - [optimization.cpp](../src/sfm/optimization.cpp)：将 `Position` 先验改为专用 `HuberLoss(NavigationGate / NavigationSigma)`，在 `0.25 m` 合法导航门限内保持完整二次刚度。
+  - [alignment.cpp](../src/alignment/alignment.cpp)：`Align()` 拟合与平面验收筛选近中景且深度精度受控的点（`min_range <= 20 m` 且 `scale * FixedCameraPositionSigma <= limits.p90_m`，不足 100 点时回退全量），并在对齐拒绝报错中附带支持率与平面残差统计。
+  - [reconstruction.md](reconstruction.md)：同步更新导航入系、位置先验与 `align` 拟合选点说明。
+- **实景验证**（`.\tools\windows\build.ps1` Ninja Release `/W4` 0 错误 0 新增警告；复用 `work/电力.work` 前端缓存，于独立目录 `work/电力-navfix2.work` 跑完 `sfm -> export` 并保留交付于 `work/电力-navfix2`）：
+
+| 指标 (`电力` 740 图室外变电站) | 修复前 (`work/电力.work`) | 仅 IMU 入系 (`work/电力-navfix.work`) | 完整修复 (`work/电力-navfix2`) |
+| --- | :---: | :---: | :---: |
+| `sfm.navigation_frame` | `used=false` | `used=true` (`imu_anchored`, 2 图) | **`used=true` (`imu_anchored`, 2 图)** |
+| SfM 注册 / `sfm` 耗时 | `654 / 740`（`176` 幅错位 `13–26 m`）/ `141.98 s` | `642 / 740`（0 幅错位，但 `dz ±0.35 m` 弯曲）/ `151.16 s` | **`690 / 740` / `120.05 s`** |
+| `align` 拟合点 / 稳定平面支持率 | `~21,023` / `~22.0%`（**拒绝**） | `20,913` / `21.28%`（**拒绝**） | **`12,321` / `40.47%`**（`101` 块，**通过**） |
+| `align` 点到面 `med / p90` / `joint.used` | — | `80.99 / 262.65 mm`（拒绝） | **`30.92 / 110.82 mm` / `true`** |
+| `align` `las_surface_check` 最低命中 / 剔除 | — | — | `53.81%`（`690/690`）/ `0` |
+| 导航位置残差 `med / p90` | `332.7 / 13,674 mm`（全局相似） | `187.8 / 399.7 mm`（碗状弯曲） | **`61.7 / 86.2 mm`** |
+| 卷帘 `used` / `readout_s` / `time_offset` | — | — | **`true` / `[+0.03580, -0.03558] s` / `+5.5 ms`** |
+| 卷帘 IMU 视轴 (`L/R`) / 解释率 (`L/R`) | — | — | **`0.191° / 0.180°` / `74.4% / 79.6%`** |
+| `polish` 重关联 LAS 平面 `med / p90` | — | — | **`6.83 / 29.80 mm`**（`16` 步零失败收敛） |
+| `rig_rescue` / 最终注册 / `check` | 失败 | 失败 | **`45/46` 救回 → `735 / 740`（`99.3%`），`passed: true`** |
+| 交付点数 / 观测 / 重投影 `med / p90` | — | — | `223,194` / `642,516` / **`0.7688 / 2.1236 px`** |
+
+- **室内回归验证（`work/小场景` vs `work/小场景-wave2`，`296/296` 全流程 + `check` `passed: true`）**：`sfm.navigation_frame` 于 `4` 幅图通过 `imu_anchored` 切入，`sfm` 耗时 `44.22 s -> 40.25 s`（全部 BA `converged=true`）；`align` 平面支持率 `80.3% -> 81.5%`、点到面 `6.27/23.82 mm -> 6.22/20.08 mm`、`joint=true`；`shutter` 保持 `used=true`、`readout_s=[-41.90, +38.06] ms`、`polish` 重关联平面 `3.83/14.71 mm -> 3.77/13.89 mm`（`15` 步收敛）；交付重投影 `0.7265/1.7687 px -> 0.7256/1.7637 px`、`tracks>=3` `58,002 -> 58,418`，全项持平略优无退化。
+- **结论与未验证项**：
+  - 确立为主线默认：三个独立叠加缺陷协同修复后，室外 `338 m` 强重复变电站场景从 `align` 拒绝恢复至 `735 / 740`（`99.3%`）通过 `check`，LAS 重关联平面精度达 `6.83 mm` 中位误差，MoGe-2 SSI 监督（`268,601,631` 有效像素）与 `trainer.json`（`33,000` 步、`max_cap = 5,100,000`）全部完整交付；室内 `小场景` 完整回归亦全面持平略优。
+  - **未验证项**：尚未对 `展厅` / `南非展会` 复跑回归，亦未用 `work/电力-navfix2` 跑下游 3DGS 训练评测；`电力` 剩余 `5` 幅未注册图（`00238-R/L`、`00239-R/L`、`00306-R`）因双侧同时未注册或缺乏共视支撑未由 `rig_rescue` 补回。
+
 

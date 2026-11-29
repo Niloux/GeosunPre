@@ -596,6 +596,176 @@ struct ImuPriorContext {
   }
 };
 
+// When hand-eye IMU boresights are verified, world-to-camera orientations are known up to ~0.5 deg,
+// removing the roll ambiguity along collinear trajectories. Lock the 3-DOF rotation from the IMU
+// prior and solve the remaining 4-DOF scale + translation with strict direction verification.
+std::optional<Similarity> FitImuAnchoredSimilarity(const Scene& scene, const Reconstruction& model,
+                                                   const ImuPriorContext& imu,
+                                                   const std::vector<uint32_t>& ids,
+                                                   const std::vector<Eigen::Vector3d>& centers,
+                                                   const std::vector<Eigen::Vector3d>& targets) {
+  if (!imu.available || ids.size() < 2)
+    return std::nullopt;
+  std::vector<size_t> imu_idx;
+  std::vector<Eigen::Quaterniond> rot_samples;
+  for (size_t k = 0; k < ids.size(); ++k) {
+    const uint32_t id = ids[k];
+    const uint32_t cid = scene.images[id].camera;
+    if (!imu.verified[cid])
+      continue;
+    const Eigen::Quaterniond q_prior =
+        (Eigen::Quaterniond(imu.boresight[cid]) * imu.body_rotation[id].conjugate()).normalized();
+    const Eigen::Quaterniond q_sim =
+        (q_prior.conjugate() * model.images[id].pose.Rotation()).normalized();
+    imu_idx.push_back(k);
+    rot_samples.push_back(q_sim);
+  }
+  if (rot_samples.size() < 2)
+    return std::nullopt;
+
+  Eigen::Quaterniond q_mean = rot_samples[0];
+  if (rot_samples.size() == 2) {
+    Eigen::Quaterniond q1 = rot_samples[1];
+    if (q_mean.dot(q1) < 0)
+      q1.coeffs() = -q1.coeffs();
+    if (q_mean.angularDistance(q1) * 180.0 / Pi > 3.0)
+      return std::nullopt;
+    q_mean = q_mean.slerp(0.5, q1).normalized();
+  } else {
+    std::vector<uint8_t> rot_inlier(rot_samples.size(), 1);
+    for (int pass = 0; pass < 3; ++pass) {
+      Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
+      size_t count = 0;
+      for (size_t i = 0; i < rot_samples.size(); ++i)
+        if (rot_inlier[i]) {
+          sum += rot_samples[i].coeffs() * rot_samples[i].coeffs().transpose();
+          ++count;
+        }
+      if (count < 2)
+        return std::nullopt;
+      const Eigen::Vector4d eig =
+          Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
+      q_mean = Eigen::Quaterniond(eig[3], eig[0], eig[1], eig[2]).normalized();
+      for (size_t i = 0; i < rot_samples.size(); ++i)
+        rot_inlier[i] = rot_samples[i].angularDistance(q_mean) <= 5.0 * Pi / 180.0;
+    }
+    std::vector<double> ang_deg;
+    ang_deg.reserve(rot_samples.size());
+    for (const auto& q : rot_samples)
+      ang_deg.push_back(q.angularDistance(q_mean) * 180.0 / Pi);
+    if (Quantile(ang_deg, .5) > 3.0)
+      return std::nullopt;
+  }
+
+  std::vector<size_t> good_rot;
+  for (size_t i = 0; i < rot_samples.size(); ++i)
+    if (rot_samples[i].angularDistance(q_mean) * 180.0 / Pi <= 3.0)
+      good_rot.push_back(imu_idx[i]);
+  if (good_rot.size() < 2)
+    return std::nullopt;
+
+  std::vector<Eigen::Vector3d> rotated(ids.size());
+  for (size_t k = 0; k < ids.size(); ++k)
+    rotated[k] = q_mean * centers[k];
+
+  const double min_baseline = ids.size() == 2 ? 1.2 : 1.0;
+  const double cos_dir_limit = std::cos(8.0 * Pi / 180.0);
+  double best_scale = 0.0;
+  Eigen::Vector3d best_t = Eigen::Vector3d::Zero();
+  size_t best_inliers = 0;
+  double best_cost = INFINITY;
+
+  auto evaluate_pair = [&](size_t ia, size_t ib) {
+    const Eigen::Vector3d du = rotated[ib] - rotated[ia];
+    const Eigen::Vector3d dp = targets[ib] - targets[ia];
+    const double len_u = du.norm(), len_p = dp.norm();
+    if (len_u <= 1e-6 || len_p < min_baseline)
+      return;
+    if (du.dot(dp) / (len_u * len_p) < cos_dir_limit)
+      return;
+    const double s = ids.size() == 2 ? (len_p / len_u) : (du.dot(dp) / (len_u * len_u));
+    if (!(s > 0.0) || !std::isfinite(s))
+      return;
+    const Eigen::Vector3d t = 0.5 * (targets[ia] + targets[ib]) - s * 0.5 * (rotated[ia] + rotated[ib]);
+    size_t count = 0;
+    double cost = 0.0;
+    for (size_t k = 0; k < ids.size(); ++k) {
+      const double e = (s * rotated[k] + t - targets[k]).norm();
+      if (e <= NavigationGate) {
+        ++count;
+        cost += e * e;
+      } else {
+        cost += NavigationGate * NavigationGate;
+      }
+    }
+    if (count > best_inliers || (count == best_inliers && cost < best_cost)) {
+      best_inliers = count;
+      best_cost = cost;
+      best_scale = s;
+      best_t = t;
+    }
+  };
+
+  if (good_rot.size() <= 32) {
+    for (size_t a = 0; a < good_rot.size(); ++a)
+      for (size_t b = a + 1; b < good_rot.size(); ++b)
+        evaluate_pair(good_rot[a], good_rot[b]);
+  } else {
+    std::mt19937 rng(0);
+    std::uniform_int_distribution<size_t> pick(0, good_rot.size() - 1);
+    for (size_t trial = 0; trial < 512; ++trial) {
+      const size_t a = pick(rng);
+      size_t b = pick(rng);
+      if (a == b)
+        continue;
+      evaluate_pair(good_rot[a], good_rot[b]);
+    }
+  }
+  if (best_inliers < 2)
+    return std::nullopt;
+
+  // Closed-form 4-DOF refinement on the consensus inliers.
+  std::vector<size_t> consensus;
+  for (size_t k = 0; k < ids.size(); ++k)
+    if ((best_scale * rotated[k] + best_t - targets[k]).norm() <= NavigationGate)
+      consensus.push_back(k);
+  if (consensus.size() < 2)
+    return std::nullopt;
+
+  double final_scale = best_scale;
+  Eigen::Vector3d final_t = best_t;
+  if (consensus.size() >= 3) {
+    Eigen::Vector3d mu_u = Eigen::Vector3d::Zero(), mu_p = Eigen::Vector3d::Zero();
+    for (size_t k : consensus) {
+      mu_u += rotated[k];
+      mu_p += targets[k];
+    }
+    mu_u /= double(consensus.size());
+    mu_p /= double(consensus.size());
+    double num = 0.0, den = 0.0;
+    for (size_t k : consensus) {
+      const Eigen::Vector3d du = rotated[k] - mu_u;
+      const Eigen::Vector3d dp = targets[k] - mu_p;
+      num += du.dot(dp);
+      den += du.squaredNorm();
+    }
+    if (den <= 1e-12 || !(num > 0.0))
+      return std::nullopt;
+    final_scale = num / den;
+    final_t = mu_p - final_scale * mu_u;
+  }
+
+  // Verify the final inlier span along the trajectory is non-trivial.
+  double max_span = 0.0;
+  for (size_t a = 0; a < consensus.size(); ++a)
+    for (size_t b = a + 1; b < consensus.size(); ++b)
+      max_span = std::max(max_span, (targets[consensus[a]] - targets[consensus[b]]).norm());
+  if (max_span < min_baseline || !(final_scale > 0.0) || !final_t.allFinite())
+    return std::nullopt;
+
+  return Similarity{final_scale, q_mean, final_t};
+}
+
 bool RefineNearRotation(const std::vector<Measurement>& ra, const std::vector<Measurement>& rb,
                         const std::vector<size_t>& inliers, const Eigen::Matrix3d& R_prior,
                         double sigma_rad, double radius_px, Eigen::Matrix3d& R_inout,
@@ -2007,10 +2177,10 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       ++resumed_counts[image.camera];
   bool calibrated =
       resumed && m.Registered() >= 32 && resumed_counts[0] >= 8 && resumed_counts[1] >= 8;
-  // Move the visual model into the navigation frame once the registered exposures span at least
-  // 0.3 m across their main direction, so the similarity is also fixed about that axis. Exposures
-  // beyond the navigation gate are unregistered and may register again under the gate. A model
-  // that is already in the navigation frame (a resumed checkpoint) fits to about the identity.
+  // Move the visual model into the navigation frame as soon as the 7-DOF transform is well
+  // constrained: either from >= 8 images spanning >= 0.3 m transversely, or (even on collinear
+  // corridors / seeds) via 4-DOF scale+translation anchored to verified hand-eye IMU orientations.
+  // Exposures beyond the navigation gate are unregistered and may register again under the gate.
   auto to_navigation = [&](bool allow_majority = false) -> bool {
     std::vector<uint32_t> ids;
     std::vector<Eigen::Vector3d> centers, targets;
@@ -2022,21 +2192,34 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         targets.push_back(positions[id]);
         mean += positions[id];
       }
-    if (ids.size() < 8)
+    if (ids.size() < 2)
       return false;
     mean /= double(ids.size());
-    Eigen::Matrix3d spread = Eigen::Matrix3d::Zero();
-    for (const auto& p : targets)
-      spread += (p - mean) * (p - mean).transpose();
-    if (Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(spread / double(ids.size()))
-            .eigenvalues()[1] < .3 * .3)
-      return false;
     Similarity fit;
-    try {
-      fit = RobustSimilarity(centers, targets, NavigationGate);
-    } catch (const std::runtime_error&) {
-      return false;
+    bool have_fit = false;
+    bool imu_anchored = false;
+    if (ids.size() >= 8) {
+      Eigen::Matrix3d spread = Eigen::Matrix3d::Zero();
+      for (const auto& p : targets)
+        spread += (p - mean) * (p - mean).transpose();
+      if (Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(spread / double(ids.size()))
+              .eigenvalues()[1] >= .3 * .3) {
+        try {
+          fit = RobustSimilarity(centers, targets, NavigationGate);
+          have_fit = true;
+        } catch (const std::runtime_error&) {
+        }
+      }
     }
+    if (!have_fit) {
+      if (auto anchored = FitImuAnchoredSimilarity(scene, m, imu, ids, centers, targets)) {
+        fit = *anchored;
+        have_fit = true;
+        imu_anchored = true;
+      }
+    }
+    if (!have_fit)
+      return false;
     std::vector<uint32_t> inliers, outliers;
     std::vector<Eigen::Vector3d> inlier_targets;
     std::vector<uint8_t> is_inlier(m.images.size(), 0);
@@ -2052,23 +2235,36 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         is_inlier[ids[k]] = 1;
       }
     }
+    const size_t min_inliers = imu_anchored ? 2 : 8;
+    if (ids.size() == 2 && !outliers.empty())
+      return false;
     if (!allow_majority && outliers.size() > ids.size() / 10)
       return false;
-    if (allow_majority && inliers.size() < std::max<size_t>(8, ids.size() / 2 + 1))
+    if (allow_majority && inliers.size() < std::max<size_t>(min_inliers, ids.size() / 2 + 1))
       return false;
     if (!outliers.empty()) {
-      if (inliers.size() < 8)
+      if (inliers.size() < min_inliers)
         return false;
-      Eigen::Vector3d inlier_mean = Eigen::Vector3d::Zero();
-      for (const auto& p : inlier_targets)
-        inlier_mean += p;
-      inlier_mean /= double(inlier_targets.size());
-      Eigen::Matrix3d inlier_spread = Eigen::Matrix3d::Zero();
-      for (const auto& p : inlier_targets)
-        inlier_spread += (p - inlier_mean) * (p - inlier_mean).transpose();
-      if (Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(inlier_spread / double(inlier_targets.size()))
-              .eigenvalues()[1] < .3 * .3)
-        return false;
+      if (!imu_anchored) {
+        Eigen::Vector3d inlier_mean = Eigen::Vector3d::Zero();
+        for (const auto& p : inlier_targets)
+          inlier_mean += p;
+        inlier_mean /= double(inlier_targets.size());
+        Eigen::Matrix3d inlier_spread = Eigen::Matrix3d::Zero();
+        for (const auto& p : inlier_targets)
+          inlier_spread += (p - inlier_mean) * (p - inlier_mean).transpose();
+        if (Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(inlier_spread /
+                                                           double(inlier_targets.size()))
+                .eigenvalues()[1] < .3 * .3)
+          return false;
+      } else {
+        double max_span = 0.0;
+        for (size_t a = 0; a < inlier_targets.size(); ++a)
+          for (size_t b = a + 1; b < inlier_targets.size(); ++b)
+            max_span = std::max(max_span, (inlier_targets[a] - inlier_targets[b]).norm());
+        if (max_span < 1.0)
+          return false;
+      }
       size_t supported_points = 0;
       for (const auto& point : m.points) {
         if (point.track.empty())
@@ -2128,6 +2324,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     imu.RefreshFromNavigationModel(m);
     rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
     navigation_frame = {{"used", true},
+                        {"method", imu_anchored ? "imu_anchored" : "similarity"},
                         {"registered_images", ids.size()},
                         {"scale", fit.scale},
                         {"unregistered", omitted}};
@@ -2136,7 +2333,8 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     optimization.push_back(ba(calibrated ? "radial" : "fixed", 100, {}, {}, 5e-4));
     filter();
     last_global = m.Registered();
-    Log("Navigation frame at " + std::to_string(m.Registered()) + " registered images");
+    Log("Navigation frame (" + std::string(imu_anchored ? "imu_anchored" : "similarity") +
+        ") at " + std::to_string(m.Registered()) + " registered images");
     return true;
   };
   to_navigation();
@@ -2171,7 +2369,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         AddPoint(m, graph.tracks[track], points[track]);
       triangulation_seconds += Seconds(triangulation_started);
       if (nav.empty())
-        to_navigation();
+        to_navigation(m.Registered() >= 24);
       const auto registered = m.Registered();
       if (registered % 8 == 0) {
         std::set<uint32_t> local = recent;
@@ -2191,6 +2389,13 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         optimization.push_back(ba("fixed", 30, local, {}, 1e-3));
         filter();
         recent.clear();
+        if (!nav.empty() && imu.available &&
+            (imu.source[0] != "navigation" || imu.source[1] != "navigation")) {
+          const auto prev_source = imu.source;
+          imu.RefreshFromNavigationModel(m);
+          if (imu.source != prev_source)
+            rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
+        }
       }
       if (registered >= 32 && !calibrated) {
         std::array<size_t, 2> counts{};

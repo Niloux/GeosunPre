@@ -657,17 +657,22 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     if (problem.HasParameterBlock(m.points.at(p.point).xyz.data()))
       problem.AddResidualBlock(new PlaneCost(p.center, p.normal, p.sigma), loss,
                                m.points[p.point].xyz.data());
-  if (!nav.empty())
+  if (!nav.empty()) {
+    // Keep full quadratic stiffness across the entire NavigationGate (0.25 m) so large-extent
+    // outdoor scenes cannot bow vertically under pixel-only reprojection pull, while still
+    // limiting extreme GPS glitches beyond the gate.
+    auto* nav_loss = new ceres::HuberLoss(NavigationGate / NavigationSigma);
     for (uint32_t id : used_images) {
       if (shutter)
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<Position, 3, 10>(new Position{nav.at(id)}), loss,
+            new ceres::AutoDiffCostFunction<Position, 3, 10>(new Position{nav.at(id)}), nav_loss,
             shutter_images[id].data());
       else
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<Position, 3, 7>(new Position{nav.at(id)}), loss,
+            new ceres::AutoDiffCostFunction<Position, 3, 7>(new Position{nav.at(id)}), nav_loss,
             m.images[id].pose.params.data());
     }
+  }
   if (shutter && !imu_omega.empty()) {
     if (imu_omega.size() != m.images.size())
       throw std::runtime_error("IMU angular velocity count differs from image count");

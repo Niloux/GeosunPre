@@ -985,18 +985,44 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
       distances{coarse, std::max(4 * fine, coarse / 2), 2 * fine};
   Points source, partition;
   std::vector<uint64_t> identities;
-  for (uint64_t id = 0; id < model.points.size(); ++id) {
-    const auto& p = model.points[id];
-    if (p.track.size() < 4 || p.error > 2)
-      continue;
-    const auto v = initial.Apply(p.xyz);
-    if (((v - (header.lower - origin)).array() >= -coarse).all() &&
-        (((header.upper - origin) - v).array() >= -coarse).all()) {
+  std::vector<Eigen::Vector3d> aligned_centers(model.images.size(), Eigen::Vector3d::Zero());
+  for (size_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered)
+      aligned_centers[i] = initial.Apply(model.images[i].pose.Center());
+  // Fit and evaluate LAS plane alignment on near/mid-range points with well-constrained depth;
+  // distant skyline/tower points (> 20 m or sigma > p90_m) have sparse/non-planar LiDAR support
+  // and weak triangulation precision in wide outdoor scenes.
+  constexpr double kMaxFitRangeM = 20.0;
+  auto collect_source = [&](bool filter_range_and_sigma) {
+    source.clear();
+    partition.clear();
+    identities.clear();
+    for (uint64_t id = 0; id < model.points.size(); ++id) {
+      const auto& p = model.points[id];
+      if (p.track.size() < 4 || p.error > 2)
+        continue;
+      const auto v = initial.Apply(p.xyz);
+      if (!(((v - (header.lower - origin)).array() >= -coarse).all() &&
+            (((header.upper - origin) - v).array() >= -coarse).all()))
+        continue;
+      if (filter_range_and_sigma) {
+        double min_range_sq = INFINITY;
+        for (const auto& o : p.track)
+          if (model.images[o.image].registered)
+            min_range_sq = std::min(min_range_sq, (v - aligned_centers[o.image]).squaredNorm());
+        if (min_range_sq > kMaxFitRangeM * kMaxFitRangeM)
+          continue;
+        if (initial.scale * FixedCameraPositionSigma(model, p) > limits.p90_m)
+          continue;
+      }
       source.push_back(p.xyz);
       partition.push_back(v);
       identities.push_back(id);
     }
-  }
+  };
+  collect_source(true);
+  if (source.size() < 100)
+    collect_source(false);
   if (source.size() < 100)
     throw std::runtime_error("Insufficient visual points in LAS overlap");
   Log("LAS alignment: " + std::to_string(source.size()) + " visual points, " +
@@ -1014,7 +1040,12 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
   auto acceptance = Acceptance(Residuals(aligned, *surface, limits.p90_m), regions,
                                limits.support_fraction, limits.median_m, limits.p90_m);
   if (!acceptance.at("passed").get<bool>())
-    throw std::runtime_error("LAS alignment rejected: " + acceptance.at("failures").dump());
+    throw std::runtime_error(
+        "LAS alignment rejected: " + acceptance.at("failures").dump() +
+        " (support=" + std::to_string(acceptance.at("supported_fit_fraction").get<double>()) +
+        ", supported=" + std::to_string(acceptance.at("supported_fit_points").get<size_t>()) +
+        "/" + std::to_string(acceptance.at("fit_points").get<size_t>()) +
+        ", plane_m=" + acceptance.at("point_to_plane_m").dump() + ")");
   transform.translation += origin;
   model.Apply(transform);
   auto base_quality = model.Quality(scene, limits.median_px, limits.p90_px);
