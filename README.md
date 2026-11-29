@@ -41,7 +41,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 **调试模式**（`--debug`）：工作目录（默认 `work/<输出目录名>`）及 `cache/` 全部保留，可 `run --work WORK` 续跑或 `--stage` 单独执行阶段，也可用于独立 `export`。模式在首次运行时记入 `state.json`；生产工作目录续跑时加 `--debug` 可改为保留，调试工作目录不会被删除。
 
-交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出且将残余曝光写入 EXIF；采用卷帘校正时另附读出运动参数）、掩码、连续漫反射光度权重（`weights/`，320 长边单通道）、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限随自适应 `max_cap` 联动且封顶 250 万点）、自动生成的多边形 ROI（`roi.json`）、按场景规模与显存自适应生成的训练配置（`trainer.json`），以及 LAS 尺度对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY 与 `roi.json`，`--no-roi` 仅省略 `roi.json`，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `configs/trainer.json` 统一的 `segment_and_ignore`），`masks/` 仅保留人物、有效域外与真过曝裁切为 `0`，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
+交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出且将残余曝光写入 EXIF；采用卷帘校正时另附读出运动参数）、掩码、连续漫反射光度权重（`weights/`，320 长边单通道）、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限随自适应 `max_cap` 联动且封顶 250 万点）、按场景规模与显存自适应生成的训练配置（`trainer.json`），以及 LAS 尺度对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `configs/trainer.json` 统一的 `segment_and_ignore`），`masks/` 仅保留人物、有效域外与真过曝裁切为 `0`，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
 
 监督尺寸、额外几何掩码、显存预算及 LFS 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
 

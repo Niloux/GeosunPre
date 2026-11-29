@@ -155,9 +155,7 @@ Json WriteTrainerConfigForBundle(const fs::path& output, double vram_gb,
   uint64_t geom_points = 0;
   if (manifest.contains("initialization") && !manifest.at("initialization").is_null()) {
     const auto& init = manifest.at("initialization");
-    if (init.contains("roi_voxel_points_before_cap"))
-      geom_points = init.at("roi_voxel_points_before_cap").get<uint64_t>();
-    else if (init.contains("voxel_points_before_cap"))
+    if (init.contains("voxel_points_before_cap"))
       geom_points = init.at("voxel_points_before_cap").get<uint64_t>();
     else if (init.contains("points"))
       geom_points = init.at("points").get<uint64_t>();

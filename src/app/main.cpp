@@ -35,7 +35,7 @@ const Command Commands[] = {
      "--project FILE.pro --images DIR [--images DIR ...] --camera-pos FILE --pos FILE "
      "--pos-enh FILE --las FILE --output OUT [--work WORK] [--debug]",
      RunCommand},
-    {"export", "--work WORK --output OUT [--no-ply] [--no-roi] [--ply-voxel METRES] [--no-las-supervision]",
+    {"export", "--work WORK --output OUT [--no-ply] [--ply-voxel METRES] [--no-las-supervision]",
      Export},
     {"trainer-config", "--output DIR [--vram-gb GB] [--trainer-config JSON]",
      [](const Arguments& args) {
@@ -94,7 +94,7 @@ void Help(const Arguments&) {
                "  Delivery options: [--supervision-models MODELS] [--supervision-max-size PIXELS]\n"
                "    [--supervision-boundary PIXELS] [--supervision-mask-dir DIR]\n"
                "    [--supervision-cache-mb MIB] [--no-las-supervision] [--no-static-masks]\n"
-               "    [--no-crop-valid-domain] [--no-ply] [--no-roi] [--ply-voxel METRES]\n"
+               "    [--no-crop-valid-domain] [--no-ply] [--ply-voxel METRES]\n"
                "    [--vram-gb GB] [--trainer-config JSON]\n"
                "  See README.md and docs/output.md for defaults and delivery details.\n";
 }

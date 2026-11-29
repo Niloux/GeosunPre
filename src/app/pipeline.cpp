@@ -174,7 +174,6 @@ AlignmentLimits Limits(const Json& settings) {
 // Delivery options shared by run and export.
 struct Delivery {
   bool ply;
-  bool roi;
   double voxel;
   SupervisionOptions supervision;
   bool crop;
@@ -184,7 +183,7 @@ struct Delivery {
 // The options ParseDelivery reads, accepted by every command that writes a delivery.
 std::vector<std::string> WithDeliveryOptions(std::vector<std::string> options) {
   for (const auto* option :
-       {"--no-ply", "--no-roi", "--ply-voxel", "--no-las-supervision", "--supervision-max-size",
+       {"--no-ply", "--ply-voxel", "--no-las-supervision", "--supervision-max-size",
         "--supervision-boundary", "--supervision-mask-dir", "--supervision-cache-mb",
         "--supervision-models", "--no-crop-valid-domain", "--no-static-masks", "--vram-gb",
         "--trainer-config"})
@@ -198,7 +197,6 @@ Delivery ParseDelivery(const Arguments& args) {
   if (!trainer_config.empty())
     LoadTrainerTemplate(trainer_config);
   return {args.Get("--no-ply") != "true",
-          args.Get("--no-roi") != "true",
           args.Number("--ply-voxel", .05),
           ParseSupervisionOptions(args),
           args.Get("--no-crop-valid-domain") != "true",
@@ -267,7 +265,7 @@ Json ExportSelected(const Scene& scene, const fs::path& work, const fs::path& ou
                     const Delivery& delivery) {
   const auto result = ReadJson(work / "result.json");
   return ExportBundle(scene, ReadModel(SelectedModelPath(work, result)), work, output, delivery.ply,
-                      delivery.voxel, result, delivery.supervision, delivery.crop, delivery.roi,
+                      delivery.voxel, result, delivery.supervision, delivery.crop,
                       delivery.vram_gb, delivery.trainer_config);
 }
 std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work,
