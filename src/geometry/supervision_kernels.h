@@ -41,6 +41,11 @@ std::vector<Surfel> SlabSurfels(const std::vector<int3>& points, size_t own, int
 void ProjectNearest(const Surfel* points, size_t count, size_t images, const Projection* cameras,
                     const float3* rays, float* nearest, int width, int height, cudaStream_t stream);
 void ResolveNearest(float* depths, size_t count, cudaStream_t stream);
+void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images,
+                               const Projection* cameras, const float3* rays, uint64_t* packed,
+                               int width, int height, cudaStream_t stream);
+void ResolveNearestWithNormals(const uint64_t* packed, uint16_t* depth_mm, uint32_t* normals,
+                               size_t count, cudaStream_t stream);
 void SampleMogeFaces(const uint8_t* prefiltered, int pre_w, int pre_h, const double* source_params,
                      int src_w, int src_h, double source_radius, double sx, double sy,
                      const double* to_camera, double3 omega, int rolling, int axis, int faces,

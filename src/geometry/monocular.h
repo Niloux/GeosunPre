@@ -80,5 +80,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const cv::Mat& allowed,
                                 const Eigen::Vector3d* omega,
                                 int axis,
-                                const cv::Mat* las_depth = nullptr);
+                                const cv::Mat* las_depth = nullptr,
+                                const std::vector<uint32_t>* las_normal_codes = nullptr);
 }  // namespace geosun

@@ -727,6 +727,190 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
   }
   return stats;
 }
+
+cv::Vec3f DecodeOctahedralNormal(uint32_t code) {
+  const uint32_t hi = code >> 16;
+  const uint32_t lo = code & 65535u;
+  if (code == 0u || hi == 0u || lo == 0u)
+    return cv::Vec3f(0.f, 0.f, 0.f);
+  float x = float(hi - 1u) / 65534.f * 2.f - 1.f;
+  float y = float(lo - 1u) / 65534.f * 2.f - 1.f;
+  const float z = 1.f - std::abs(x) - std::abs(y);
+  if (z < 0.f) {
+    const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+    const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+    x = fx;
+    y = fy;
+  }
+  const float len = std::sqrt(x * x + y * y + z * z);
+  if (!(len > 1e-6f) || !std::isfinite(len))
+    return cv::Vec3f(0.f, 0.f, 0.f);
+  const float inv = 1.f / len;
+  return cv::Vec3f(x * inv, y * inv, z * inv);
+}
+
+float SmoothRamp(float v, float lo, float hi) {
+  const float t = std::clamp((v - lo) / (hi - lo), 0.f, 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+
+struct NormalFusionStats {
+  size_t las_normal_pixels = 0;
+  size_t fused_pixels = 0;
+  double mean_weight = 0.0;
+  double median_angle_before_deg = 0.0;
+  double p90_angle_before_deg = 0.0;
+  double median_angle_after_deg = 0.0;
+};
+
+NormalFusionStats FuseLasNormals(int w, int h, const cv::Mat& rays, const uint8_t* allowed_ptr,
+                                 const float* las_clean_ptr,
+                                 const std::vector<uint32_t>* las_normal_codes,
+                                 const std::vector<double>& merged,
+                                 const std::vector<double>& merged_weight,
+                                 const std::vector<uint8_t>& has_normal,
+                                 std::vector<cv::Vec3f>& blended_normals) {
+  NormalFusionStats stats;
+  const size_t pixels = size_t(w) * size_t(h);
+  if (!las_clean_ptr || !las_normal_codes || las_normal_codes->size() != pixels ||
+      rays.type() != CV_32FC3 || rays.cols != w || rays.rows != h)
+    return stats;
+
+  const cv::Mat rays_contig = rays.isContinuous() ? rays : rays.clone();
+  const cv::Vec3f* rays_ptr = rays_contig.ptr<cv::Vec3f>();
+
+  std::vector<uint8_t> las_ok(pixels, 0);
+  std::vector<cv::Vec3f> las_n(pixels, cv::Vec3f(0.f, 0.f, 0.f));
+  std::vector<cv::Vec3f> las_p(pixels, cv::Vec3f(0.f, 0.f, 0.f));
+  for (size_t i = 0; i < pixels; ++i) {
+    const float d = las_clean_ptr[i];
+    const uint32_t code = (*las_normal_codes)[i];
+    if (!allowed_ptr[i] || !(d > 0.f) || code == 0u)
+      continue;
+    const cv::Vec3f n = DecodeOctahedralNormal(code);
+    if (n[0] == 0.f && n[1] == 0.f && n[2] == 0.f)
+      continue;
+    const cv::Vec3f& r = rays_ptr[i];
+    if (-(n.dot(r)) < 0.15f)
+      continue;
+    las_ok[i] = 1;
+    las_n[i] = n;
+    las_p[i] = d * r;
+    ++stats.las_normal_pixels;
+  }
+  if (stats.las_normal_pixels == 0)
+    return stats;
+
+  constexpr float RadToDeg = 180.f / float(Pi);
+  constexpr float Cos12Deg = 0.9781476f;
+  double weight_sum = 0.0;
+  std::vector<double> angles_before;
+  std::vector<double> angles_after;
+  angles_before.reserve(stats.las_normal_pixels / 8 + 16);
+  angles_after.reserve(stats.las_normal_pixels / 8 + 16);
+
+  for (int y = 0; y < h; ++y) {
+    const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * size_t(w) + size_t(x);
+      if (!allowed_ptr[i] || !has_normal[i] || !las_ok[i] || !(merged_weight[i] > 0.0) ||
+          !(merged[i] > 0.05))
+        continue;
+
+      const float d_p = las_clean_ptr[i];
+      if (!(d_p < 30.0f))
+        continue;
+      const float w_dist = 1.f - SmoothRamp(d_p, 15.0f, 30.0f);
+
+      const float log_d = std::abs(std::log(d_p / float(merged[i])));
+      if (!(log_d < 0.16f))
+        continue;
+      const float w_depth = 1.f - SmoothRamp(log_d, 0.05f, 0.16f);
+
+      const float plane_tol = std::max(0.025f, 0.008f * d_p);
+      const float max_dd = 0.25f * d_p;
+      const cv::Vec3f& ni = las_n[i];
+      const cv::Vec3f& pi = las_p[i];
+      cv::Vec3f sn(0.f, 0.f, 0.f);
+      int n_in = 0;
+      const int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
+      for (int yy = y0; yy <= y1; ++yy) {
+        const size_t row = size_t(yy) * size_t(w);
+        for (int xx = x0; xx <= x1; ++xx) {
+          const size_t q = row + size_t(xx);
+          if (!las_ok[q])
+            continue;
+          if (std::abs(las_clean_ptr[q] - d_p) > max_dd)
+            continue;
+          if (std::abs((las_p[q] - pi).dot(ni)) > plane_tol)
+            continue;
+          sn += las_n[q];
+          ++n_in;
+        }
+      }
+      if (n_in <= 12)
+        continue;
+      const float sn_norm = std::sqrt(sn.dot(sn));
+      if (!(sn_norm > 1e-6f))
+        continue;
+      const cv::Vec3f ns = sn * (1.f / sn_norm);
+      const float r_len = std::clamp(sn_norm / float(n_in), 0.f, 1.f);
+      const float disp_deg = std::sqrt(2.f * std::max(0.f, 1.f - r_len)) * RadToDeg;
+      if (!(disp_deg < 12.0f) || ni.dot(ns) < Cos12Deg)
+        continue;
+
+      const cv::Vec3f& r_exp = rays_ptr[i];
+      const float cos_inc = -(ns.dot(r_exp));
+      if (!(cos_inc > 0.15f))
+        continue;
+      const float w_inc = SmoothRamp(cos_inc, 0.15f, 0.35f);
+
+      const cv::Vec3f nm = blended_normals[i];
+      const float angle_before_deg = std::acos(std::clamp(nm.dot(ns), -1.f, 1.f)) * RadToDeg;
+      if (!(angle_before_deg < 55.0f))
+        continue;
+      const float w_agree = 1.f - SmoothRamp(angle_before_deg, 30.0f, 55.0f);
+
+      const float w_density = SmoothRamp(float(n_in), 12.0f, 20.0f);
+      const float w_coherence = 1.f - SmoothRamp(disp_deg, 5.0f, 12.0f);
+      const float w_blend = 0.85f * w_density * w_coherence * w_depth * w_inc * w_dist * w_agree;
+      if (!(w_blend > 1e-4f))
+        continue;
+
+      Eigen::Vector3d nf(
+          (1.0 - double(w_blend)) * double(nm[0]) + double(w_blend) * double(ns[0]),
+          (1.0 - double(w_blend)) * double(nm[1]) + double(w_blend) * double(ns[1]),
+          (1.0 - double(w_blend)) * double(nm[2]) + double(w_blend) * double(ns[2]));
+      const double nf_len = nf.norm();
+      if (!(nf_len > 1e-6) || !std::isfinite(nf_len))
+        continue;
+      nf /= nf_len;
+      const Eigen::Vector3d re(r_exp[0], r_exp[1], r_exp[2]);
+      if (nf.dot(re) > 0.0)
+        nf = -nf;
+      blended_normals[i] = cv::Vec3f(float(nf.x()), float(nf.y()), float(nf.z()));
+
+      ++stats.fused_pixels;
+      weight_sum += double(w_blend);
+      if ((stats.fused_pixels & 7u) == 1u) {
+        angles_before.push_back(double(angle_before_deg));
+        const float dot_after =
+            float(nf.x()) * ns[0] + float(nf.y()) * ns[1] + float(nf.z()) * ns[2];
+        angles_after.push_back(double(std::acos(std::clamp(dot_after, -1.f, 1.f)) * RadToDeg));
+      }
+    }
+  }
+
+  if (stats.fused_pixels > 0) {
+    stats.mean_weight = weight_sum / double(stats.fused_pixels);
+    if (!angles_before.empty()) {
+      stats.median_angle_before_deg = Quantile(angles_before, 0.5);
+      stats.p90_angle_before_deg = Quantile(std::move(angles_before), 0.9);
+      stats.median_angle_after_deg = Quantile(std::move(angles_after), 0.5);
+    }
+  }
+  return stats;
+}
 }  // namespace
 
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
@@ -734,7 +918,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const cv::Mat& allowed,
                                 const Eigen::Vector3d* omega,
                                 int axis,
-                                const cv::Mat* las_depth) {
+                                const cv::Mat* las_depth,
+                                const std::vector<uint32_t>* las_normal_codes) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.type() != CV_8UC1 || allowed.cols != w ||
       allowed.rows != h)
@@ -887,6 +1072,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
 
   const BilateralStats bilateral =
       ApplyBilateralLasRefinement(w, h, allowed_ptr, las_clean_ptr, merged_weight, merged);
+  const NormalFusionStats normal_fusion =
+      FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, las_normal_codes, merged,
+                     merged_weight, has_normal, blended_normals);
 
   std::vector<double> valid_depths;
   valid_depths.reserve(pixels);
@@ -947,7 +1135,14 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                   {"las_inlier_pixels", bilateral.las_inlier_pixels},
                   {"las_aligned_faces", las_aligned_faces},
                   {"bilateral_applied", bilateral.bilateral_applied},
-                  {"las_median_abs_err_m", bilateral.las_median_abs_err_m}}}};
+                  {"las_median_abs_err_m", bilateral.las_median_abs_err_m}}},
+                {"las_normal_fusion",
+                 {{"las_normal_pixels", normal_fusion.las_normal_pixels},
+                  {"fused_pixels", normal_fusion.fused_pixels},
+                  {"mean_weight", normal_fusion.mean_weight},
+                  {"median_angle_before_deg", normal_fusion.median_angle_before_deg},
+                  {"p90_angle_before_deg", normal_fusion.p90_angle_before_deg},
+                  {"median_angle_after_deg", normal_fusion.median_angle_after_deg}}}};
   return out;
 }
 }  // namespace geosun

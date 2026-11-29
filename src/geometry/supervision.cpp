@@ -20,6 +20,8 @@ constexpr const char* SupervisionSource = "moge2_ssi";
 constexpr const char* DepthSource = "moge2_ssi";
 constexpr const char* DepthAlignment = "las_face_bilateral_v1";
 constexpr const char* NormalSource = "moge2_normals";
+constexpr const char* NormalAlignment = "las_surfel_robust_v1";
+constexpr const char* PhotoInput = "delivered_images";
 constexpr const char* DepthFormat = "uint16_png_ssi";
 constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
@@ -342,9 +344,9 @@ class LasPointCache {
         " with normals, " + std::to_string(slabs_) + " slabs, " +
         (resident_ ? "GPU cache" : "compact file with double-buffered upload"));
   }
-  cudaStream_t StreamHandle() const { return compute_.value; }
-  void ProjectNearest(const Projection* cameras, const float3* rays, float* nearest, int width,
-                      int height, size_t images, const RawBounds* batch_bounds = nullptr) {
+ private:
+  template <class Run>
+  void StreamSurfelChunks(const RawBounds* batch_bounds, Run&& run) {
     std::ifstream packed;
     if (!resident_) {
       packed.open(file_, std::ios::binary);
@@ -382,13 +384,30 @@ class LasPointCache {
         CudaCheck(cudaStreamWaitEvent(compute_.value, transfer->copied.value, 0));
         points = static_cast<const Surfel*>(transfer->device.data);
       }
-      supervision_gpu::ProjectNearest(points, chunk.count, images, cameras, rays, nearest, width,
-                                      height, compute_.value);
+      run(points, chunk.count);
       if (transfer) {
         CudaCheck(cudaEventRecord(transfer->consumed.value, compute_.value));
         transfer->used = true;
       }
     }
+  }
+
+ public:
+  cudaStream_t StreamHandle() const { return compute_.value; }
+  void ProjectNearest(const Projection* cameras, const float3* rays, float* nearest, int width,
+                      int height, size_t images, const RawBounds* batch_bounds = nullptr) {
+    StreamSurfelChunks(batch_bounds, [&](const Surfel* points, uint32_t count) {
+      supervision_gpu::ProjectNearest(points, count, images, cameras, rays, nearest, width,
+                                      height, compute_.value);
+    });
+  }
+  void ProjectNearestWithNormals(const Projection* cameras, const float3* rays, uint64_t* packed,
+                                 int width, int height, size_t images,
+                                 const RawBounds* batch_bounds = nullptr) {
+    StreamSurfelChunks(batch_bounds, [&](const Surfel* points, uint32_t count) {
+      supervision_gpu::ProjectNearestWithNormals(points, count, images, cameras, rays, packed,
+                                                 width, height, compute_.value);
+    });
   }
   void Finish() {
     if (compute_.value)
@@ -551,6 +570,8 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"depth_source", DepthSource},
                   {"depth_alignment", DepthAlignment},
                   {"normal_source", NormalSource},
+                  {"normal_alignment", NormalAlignment},
+                  {"photo_input", PhotoInput},
                   {"max_size", options.max_size},
                   {"boundary_pixels", options.boundary},
                   {"exclusion_mask_dir", options.mask_dir.u8string()},
@@ -614,6 +635,21 @@ Projection MakeProjection(const LasHeader& header, const Reconstruction& model,
   }
   return p;
 }
+std::vector<float3> BuildCameraRays(const Camera& camera) {
+  const int w = camera.width, h = camera.height, size = w * h;
+  std::vector<float3> ray_host(size);
+  const double valid_radius = camera.Radius();
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const double dx = (x + .5 - camera.params[2]) / camera.params[0],
+                   dy = (y + .5 - camera.params[3]) / camera.params[1];
+      const Eigen::Vector3d ray = dx * dx + dy * dy <= valid_radius * valid_radius
+                                      ? camera.Ray({x + .5, y + .5})
+                                      : Eigen::Vector3d::Zero();
+      ray_host[size_t(y) * w + x] = make_float3(float(ray.x()), float(ray.y()), float(ray.z()));
+    }
+  return ray_host;
+}
 }  // namespace
 struct LasSurfelCache::Implementation : LasPointCache {
   using LasPointCache::LasPointCache;
@@ -639,16 +675,7 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
     const int w = camera.width, h = camera.height, size = w * h;
     const size_t batch =
         std::min<size_t>(160, std::max<size_t>(1, DepthBudget / (size * sizeof(float))));
-    std::vector<float3> ray_host(size);
-    const double valid_radius = camera.Radius();
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        const double dx = (x + .5 - camera.params[2]) / camera.params[0],
-                     dy = (y + .5 - camera.params[3]) / camera.params[1];
-        const Eigen::Vector3d ray = dx * dx + dy * dy <= valid_radius * valid_radius
-                                       ? camera.Ray({x + .5, y + .5}) : Eigen::Vector3d::Zero();
-        ray_host[y * w + x] = make_float3(float(ray.x()), float(ray.y()), float(ray.z()));
-      }
+    const auto ray_host = BuildCameraRays(camera);
     DeviceBuffer nearest(batch * size * sizeof(float)), cameras(batch * sizeof(Projection)),
         rays(size * sizeof(float3));
     CudaCheck(
@@ -679,6 +706,69 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
   }
   CudaCheck(cudaStreamSynchronize(stream));
 }
+namespace {
+void ProjectLasDepthsAndNormals(
+    LasSurfelCache& cache, const LasHeader& header, const Reconstruction& model,
+    const ShutterMotion* motion, int max_size,
+    const std::function<void(uint32_t, int, int, const std::vector<uint16_t>&,
+                             const std::vector<uint32_t>&)>& consume) {
+  auto& points = cache.Impl();
+  const auto stream = points.StreamHandle();
+  for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
+    std::vector<uint32_t> images;
+    for (uint32_t i = 0; i < model.images.size(); ++i)
+      if (model.images[i].registered && model.images[i].camera == cid)
+        images.push_back(i);
+    if (images.empty())
+      continue;
+    const auto camera = MapCamera(model.cameras[cid], max_size);
+    const int w = camera.width, h = camera.height, size = w * h;
+    size_t free_bytes = 0, total_bytes = 0;
+    CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const size_t budget = std::min<size_t>(
+        size_t(2) * 1024 * 1024 * 1024,
+        std::max<size_t>(size_t(size) * sizeof(uint64_t), free_bytes / 4));
+    const size_t batch =
+        std::min<size_t>(160, std::max<size_t>(1, budget / (size_t(size) * sizeof(uint64_t))));
+    const auto ray_host = BuildCameraRays(camera);
+    DeviceBuffer packed(batch * size_t(size) * sizeof(uint64_t)),
+        cameras(batch * sizeof(Projection)), rays(size_t(size) * sizeof(float3)),
+        depth_mm(size_t(size) * sizeof(uint16_t)), normals(size_t(size) * sizeof(uint32_t));
+    CudaCheck(
+        cudaMemcpyAsync(rays.data, ray_host.data(), rays.bytes, cudaMemcpyHostToDevice, stream));
+    std::vector<uint16_t> host_depth(static_cast<size_t>(size));
+    std::vector<uint32_t> host_normals(static_cast<size_t>(size));
+    for (size_t first = 0; first < images.size(); first += batch) {
+      const size_t count = std::min(batch, images.size() - first);
+      std::vector<Projection> projection(count);
+      for (size_t j = 0; j < count; ++j)
+        projection[j] = MakeProjection(header, model, motion, images[first + j], cid, camera);
+      CudaCheck(cudaMemcpyAsync(cameras.data, projection.data(), count * sizeof(Projection),
+                                cudaMemcpyHostToDevice, stream));
+      CudaCheck(cudaMemsetAsync(packed.data, 0xff, count * size_t(size) * sizeof(uint64_t), stream));
+      const auto batch_bounds =
+          BatchReachBounds(header, model, motion, images, first, count, cid);
+      points.ProjectNearestWithNormals(static_cast<const Projection*>(cameras.data),
+                                       static_cast<const float3*>(rays.data),
+                                       static_cast<uint64_t*>(packed.data), w, h, count,
+                                       &batch_bounds);
+      for (size_t j = 0; j < count; ++j) {
+        supervision_gpu::ResolveNearestWithNormals(
+            static_cast<const uint64_t*>(packed.data) + j * size_t(size),
+            static_cast<uint16_t*>(depth_mm.data), static_cast<uint32_t*>(normals.data),
+            size_t(size), stream);
+        CudaCheck(cudaMemcpyAsync(host_depth.data(), depth_mm.data,
+                                  size_t(size) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        CudaCheck(cudaMemcpyAsync(host_normals.data(), normals.data,
+                                  size_t(size) * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        CudaCheck(cudaStreamSynchronize(stream));
+        consume(images[first + j], w, h, host_depth, host_normals);
+      }
+    }
+  }
+  CudaCheck(cudaStreamSynchronize(stream));
+}
+}  // namespace
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache) {
@@ -700,13 +790,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   fs::create_directories(scratch_dir);
   LasScratchGuard scratch_guard{scratch_dir};
 
-  struct LasDepthRecord {
+  struct LasProjRecord {
     uint64_t offset = 0;
     int width = 0, height = 0;
     bool valid = false;
   };
-  std::vector<LasDepthRecord> las_records(model.images.size());
-  const fs::path las_depths_path = scratch_dir / "las_depths.u16";
+  std::vector<LasProjRecord> las_records(model.images.size());
+  const fs::path las_proj_path = scratch_dir / "las_proj.bin";
   double las_project_seconds = 0.0;
   {
     const auto las_started = Clock::now();
@@ -718,42 +808,35 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                                      options.cache_mb, &model);
       active_cache = owned_cache.get();
     }
-    std::ofstream out(las_depths_path, std::ios::binary);
+    std::ofstream out(las_proj_path, std::ios::binary);
     if (!out)
-      throw std::runtime_error("Cannot create temporary LAS depth cache");
+      throw std::runtime_error("Cannot create temporary LAS projection cache");
     uint64_t offset = 0;
-    std::vector<uint16_t> buffer;
-    ProjectLasDepths(*active_cache, header, model, motion, options.max_size,
-                     [&](uint32_t id, cv::Mat&& depth) {
-                       if (depth.type() != CV_32FC1)
-                         throw std::runtime_error("Unexpected projected LAS depth map format");
-                       const int mw = depth.cols, mh = depth.rows;
-                       const size_t n = size_t(mw) * size_t(mh);
-                       buffer.resize(n);
-                       const cv::Mat contig = depth.isContinuous() ? depth : depth.clone();
-                       const float* src = contig.ptr<float>();
-                       for (size_t i = 0; i < n; ++i) {
-                         const float d = src[i];
-                         buffer[i] = d > 0.f && std::isfinite(d)
-                                         ? uint16_t(std::clamp(std::lround(double(d) * 1000.0),
-                                                               1L, 65535L))
-                                         : uint16_t(0);
-                       }
-                       out.write(reinterpret_cast<const char*>(buffer.data()),
-                                 std::streamsize(n * sizeof(uint16_t)));
-                       if (!out)
-                         throw std::runtime_error("Cannot write temporary LAS depth cache");
-                       las_records[id] = {offset, mw, mh, true};
-                       offset += uint64_t(n * sizeof(uint16_t));
-                     });
+    ProjectLasDepthsAndNormals(
+        *active_cache, header, model, motion, options.max_size,
+        [&](uint32_t id, int mw, int mh, const std::vector<uint16_t>& depth_mm,
+            const std::vector<uint32_t>& normals) {
+          const size_t n = size_t(mw) * size_t(mh);
+          if (depth_mm.size() != n || normals.size() != n)
+            throw std::runtime_error("Unexpected projected LAS buffer size");
+          out.write(reinterpret_cast<const char*>(depth_mm.data()),
+                    std::streamsize(n * sizeof(uint16_t)));
+          out.write(reinterpret_cast<const char*>(normals.data()),
+                    std::streamsize(n * sizeof(uint32_t)));
+          if (!out)
+            throw std::runtime_error("Cannot write temporary LAS projection cache");
+          las_records[id] = {offset, mw, mh, true};
+          offset += uint64_t(n * (sizeof(uint16_t) + sizeof(uint32_t)));
+        });
     out.close();
     if (!out)
-      throw std::runtime_error("Incomplete temporary LAS depth cache write");
+      throw std::runtime_error("Incomplete temporary LAS projection cache write");
     las_project_seconds = Seconds(las_started);
     // Release LAS GPU buffers and temporary files before TensorRT loads the geometry engine.
     active_cache->Finish();
     owned_cache.reset();
-    Log("Supervision LAS depths projected in " + std::to_string(las_project_seconds) + " s");
+    Log("Supervision LAS depths and normals projected in " + std::to_string(las_project_seconds) +
+        " s");
   }
 
   std::vector<Json> rows(model.images.size());
@@ -788,6 +871,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     int static_pixels = 0;
     cv::Mat prefiltered;
     cv::Mat las_depth;
+    std::vector<uint32_t> las_normal_codes;
   };
   // Lens plans outlive their camera's loop: the CPU blend/write tasks run concurrently.
   std::array<std::optional<MonocularLens>, 2> lens_plans;
@@ -828,36 +912,39 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
           const auto static_mask = StaticMask(scene, masks_dir, id, camera, options);
           const int static_count = cv::countNonZero(static_mask);
           cv::Mat allowed = AllowedMask(static_mask, options.boundary);
-          auto photo = ReadImage(scene.images[id].source, cv::IMREAD_COLOR);
-          if (options.crop) {
-            const auto& window = (*options.crop)[cid];
-            cv::cvtColor(photo(cv::Rect(window.x, window.y, window.width, window.height)), photo,
-                         cv::COLOR_BGR2RGB);
-          } else {
-            cv::cvtColor(photo, photo, cv::COLOR_BGR2RGB);
-          }
+          const fs::path photo_path = output / "images" / fs::u8path(scene.images[id].name);
+          auto photo = ReadImage(photo_path, cv::IMREAD_COLOR);
+          if (photo.empty() || photo.cols != model.cameras[cid].width ||
+              photo.rows != model.cameras[cid].height)
+            throw std::runtime_error("Delivered image missing or differs from model camera: " +
+                                     scene.images[id].name);
+          cv::cvtColor(photo, photo, cv::COLOR_BGR2RGB);
           cv::Mat las_depth;
+          std::vector<uint32_t> las_normal_codes;
           const auto& rec = las_records[id];
           if (rec.valid) {
             if (rec.width != w || rec.height != h)
               throw std::runtime_error(
-                  "Projected LAS depth dimensions differ from supervision grid");
-            std::ifstream in(las_depths_path, std::ios::binary);
+                  "Projected LAS dimensions differ from supervision grid");
+            std::ifstream in(las_proj_path, std::ios::binary);
             if (!in)
-              throw std::runtime_error("Cannot read temporary LAS depth cache");
+              throw std::runtime_error("Cannot read temporary LAS projection cache");
             in.seekg(std::streamoff(rec.offset), std::ios::beg);
             const size_t n = size_t(rec.width) * size_t(rec.height);
             std::vector<uint16_t> raw(n);
+            las_normal_codes.resize(n);
             if (!in.read(reinterpret_cast<char*>(raw.data()),
-                         std::streamsize(n * sizeof(uint16_t))))
-              throw std::runtime_error("Truncated temporary LAS depth cache");
+                         std::streamsize(n * sizeof(uint16_t))) ||
+                !in.read(reinterpret_cast<char*>(las_normal_codes.data()),
+                         std::streamsize(n * sizeof(uint32_t))))
+              throw std::runtime_error("Truncated temporary LAS projection cache");
             las_depth = cv::Mat(rec.height, rec.width, CV_32FC1);
             float* dst = las_depth.ptr<float>();
             for (size_t k = 0; k < n; ++k)
               dst[k] = raw[k] ? float(raw[k]) * 0.001f : 0.f;
           }
           return LoadedInput{std::move(allowed), static_count, lens->Prefilter(photo),
-                             std::move(las_depth)};
+                             std::move(las_depth), std::move(las_normal_codes)};
         }));
     };
     load_inputs();
@@ -887,10 +974,15 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       writes.push_back(std::async(
           std::launch::async,
           [=, allowed = std::move(loaded.allowed), estimates = std::move(estimates),
-           las_depth = std::move(loaded.las_depth), static_pixels = loaded.static_pixels]() mutable {
+           las_depth = std::move(loaded.las_depth),
+           las_normal_codes = std::move(loaded.las_normal_codes),
+           static_pixels = loaded.static_pixels]() mutable {
             const Eigen::Vector3d* omega_ptr = rolling_moge ? &omega : nullptr;
             const cv::Mat* las_ptr = las_depth.empty() ? nullptr : &las_depth;
-            auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr);
+            const std::vector<uint32_t>* las_norm_ptr =
+                las_normal_codes.empty() ? nullptr : &las_normal_codes;
+            auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
+                                         las_norm_ptr);
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
             WriteImage(dp, ssi.depth_u16);
             WriteImage(np, ssi.normal_rgb);
@@ -928,6 +1020,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
           {"depth_source", DepthSource},
           {"depth_alignment", DepthAlignment},
           {"normal_source", NormalSource},
+          {"normal_alignment", NormalAlignment},
+          {"photo_input", PhotoInput},
           {"projection", motion ? "rolling_shutter_readout_line" : "global_shutter"},
           {"depth_format", DepthFormat},
           {"depth_type", DepthType},

@@ -60,10 +60,13 @@ __device__ void RodriguesRotate(double wx, double wy, double wz, double x, doubl
   oy = y + a * ky + b * kky;
   oz = z + a * kz + b * kkz;
 }
-// Keeps each pixel's nearest ray distance. A surfel covers the pixels whose rays meet its tangent
-// disk; a point without a footprint covers only its projected pixel.
+// Keeps each pixel's nearest ray distance (and optionally camera-frame surfel normal). A surfel
+// covers the pixels whose rays meet its tangent disk; a point without a footprint covers only its
+// projected pixel.
+template <bool WithNormals>
 __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Projection* cameras,
-                                      const float3* rays, float* nearest, int width, int height) {
+                                      const float3* rays, float* nearest,
+                                      unsigned long long* packed, int width, int height) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
@@ -124,14 +127,25 @@ __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Pro
     n = make_float3(float(rx * facing), float(ry * facing), float(rz * facing));
   }
   const size_t image = size_t(blockIdx.y) * width * height;
-  auto cover = [&](int pixel, float t) {
-    atomicMin(reinterpret_cast<unsigned*>(nearest + image + pixel), __float_as_uint(t));
+  auto cover = [&](int pixel, float t, unsigned ncode) {
+    if constexpr (WithNormals) {
+      const unsigned long long key =
+          (static_cast<unsigned long long>(__float_as_uint(t)) << 32) |
+          static_cast<unsigned long long>(ncode);
+      atomicMin(packed + image + pixel, key);
+    } else {
+      atomicMin(reinterpret_cast<unsigned*>(nearest + image + pixel), __float_as_uint(t));
+    }
   };
   const int cu = int(u), cv = int(v);
   const float d = float(distance), radius = point.radius;
   if (!point.normal || radius <= 0) {
-    cover(cv * width + cu, d);
+    cover(cv * width + cu, d, 0u);
     return;
+  }
+  unsigned cam_normal_code = 0u;
+  if constexpr (WithNormals) {
+    cam_normal_code = EncodeNormal(n.x, n.y, n.z);
   }
   // Fisheye magnification stays below 1.6 within MaxTheta, so the box holds the footprint.
   const int reach = min(MaxSplat, int(1.6 * p[0] * radius / d) + 1);
@@ -147,13 +161,13 @@ __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Pro
       const float t = plane / den, ex = t * ray.x - q.x, ey = t * ray.y - q.y,
                   ez = t * ray.z - q.z, e2 = (ex * ex + ey * ey + ez * ez) / (radius * radius);
       if (e2 <= 1 && t >= .05f && t <= float(MaxDepth)) {
-        cover(yy * width + xx, t);
+        cover(yy * width + xx, t, den <= -.15f ? cam_normal_code : 0u);
         centre = centre || (xx == cu && yy == cv);
       }
     }
   // The point's own pixel is covered even when the tangent plane meets its ray obliquely.
   if (!centre)
-    cover(cv * width + cu, d);
+    cover(cv * width + cu, d, 0u);
 }
 // Grid-cell key of a slab-relative position; each index fits 21 bits.
 __device__ unsigned long long CellKey(int x, int y, int z) {
@@ -498,9 +512,23 @@ std::vector<Surfel> SlabSurfels(const std::vector<int3>& points, size_t own, int
 void ProjectNearest(const Surfel* points, size_t count, size_t images, const Projection* cameras,
                     const float3* rays, float* nearest, int width, int height,
                     cudaStream_t stream) {
+  if (!count || !images)
+    return;
   const dim3 grid(unsigned((count + 255) / 256), unsigned(images));
-  ProjectNearestSurfels<<<grid, 256, 0, stream>>>(points, int(count), cameras, rays, nearest,
-                                                  width, height);
+  ProjectNearestSurfels<false><<<grid, 256, 0, stream>>>(points, int(count), cameras, rays, nearest,
+                                                         nullptr, width, height);
+  CudaCheck(cudaGetLastError());
+}
+
+void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images,
+                               const Projection* cameras, const float3* rays, uint64_t* packed,
+                               int width, int height, cudaStream_t stream) {
+  if (!count || !images)
+    return;
+  const dim3 grid(unsigned((count + 255) / 256), unsigned(images));
+  ProjectNearestSurfels<true><<<grid, 256, 0, stream>>>(
+      points, int(count), cameras, rays, nullptr, reinterpret_cast<unsigned long long*>(packed),
+      width, height);
   CudaCheck(cudaGetLastError());
 }
 
@@ -511,7 +539,35 @@ __global__ void ClearEmptyNearest(float* depths, size_t count) {
 }
 
 void ResolveNearest(float* depths, size_t count, cudaStream_t stream) {
+  if (!count)
+    return;
   ClearEmptyNearest<<<unsigned((count + 255) / 256), 256, 0, stream>>>(depths, count);
+  CudaCheck(cudaGetLastError());
+}
+
+__global__ void ResolveNearestWithNormalsKernel(const unsigned long long* packed,
+                                                uint16_t* depth_mm, uint32_t* normals,
+                                                size_t count) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const unsigned long long v = packed[i];
+  const float d = __uint_as_float(unsigned(v >> 32));
+  if (isfinite(d) && d > 0.f && d <= float(MaxDepth)) {
+    depth_mm[i] = uint16_t(min(65535, max(1, __float2int_rn(d * 1000.f))));
+    normals[i] = uint32_t(v & 0xffffffffull);
+  } else {
+    depth_mm[i] = 0;
+    normals[i] = 0;
+  }
+}
+
+void ResolveNearestWithNormals(const uint64_t* packed, uint16_t* depth_mm, uint32_t* normals,
+                               size_t count, cudaStream_t stream) {
+  if (!count)
+    return;
+  ResolveNearestWithNormalsKernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
+      reinterpret_cast<const unsigned long long*>(packed), depth_mm, normals, count);
   CudaCheck(cudaGetLastError());
 }
 

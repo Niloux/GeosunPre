@@ -514,4 +514,42 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   2. 下游 LichtFeld Studio 3DGS 全量 20k 闭环训练一次跑通且零报错：`259/259` 精确米制锚点与 `37/37` 卷帘相机全部生效，`eval_step_20000` 导出 `37` 张评测 PNG；法线角略优（`14.6340°` vs `14.6517°`）、裸 `SSIM` (`0.7874`) 与 `LPIPS` (`0.2963`) 持平略优，`PSNR` 微差 `-0.08 dB`（难点视角 `00163-R` 升至 `20.18 dB`），`Depth AbsRel` 微差 `+0.0010`，训练总耗时 `434.8 s`（稳态 `21.60 ms/it`）。
   3. **未验证项**：默认 `models/` 已替换为验证通过的 `work/models-wave2` 引擎包；尚未在 `展厅`/`南非展会` 等更大场景做 Wave 1+2 预处理及下游训练回归。
 
+---
+
+## 2026-11-29：MoGe-2 消费校准交付图 + LAS 切平面法向 GPU 投影与稳健融合（`小场景-supv2`）
+
+- **实验目的**：针对 Wave 2 后影响 3DGS 几何法向与暗角/走廊白墙质量的两项监督短板进行升级：
+  1. **MoGe-2 改吃去暗角 + 匀光校准交付图**：此前 [supervision.cpp](../src/geometry/supervision.cpp) 直接解码未校准原始鱼眼图送入 MoGe-2，而前序导出已经把 3 通道去暗角、白平衡、有界匀光及软拐点压缩后的校准图写至 `images/`；直接读取交付图（避免重复裁剪，并记 `photo_input = "delivered_images"`）可改善暗角边缘、背光墙面及暗走廊的局部对比度与单目预测稳定性。
+  2. **LAS 平面法向 GPU 投影与 MoGe-2 法向稳健融合**：`LasSurfelCache` 已在单遍解析中算出千万级 LAS 切平面法向，但此前仅保留了最近射线深度；新增 `(float_depth << 32) | normal_code` 64 位原子最小联合投影，并在局部共面且稠密的平面区域将平滑 LAS 面元法向稳健加权融合进 MoGe-2 法向（`normal_alignment = "las_surfel_robust_v1"`），同时保持边缘/植被/玻璃/稀疏区原生 MoGe-2 法向细节。
+- **代码改动**：
+  - [supervision_kernels.h](../src/geometry/supervision_kernels.h) / [supervision_kernels.cu](../src/geometry/supervision_kernels.cu)：参数化 `ProjectNearestSurfels<WithNormals>`，新增 `ProjectNearestWithNormals` 与 `ResolveNearestWithNormals`，将满足 `point.normal != 0 && point.radius > 0` 且非掠射（`den <= -0.15`）的读出线相机系八面体编码法向与最近射线深度打包原子求小，并允许较近非平面前景点（`ncode = 0`）干净遮挡背景法向。
+  - [supervision.cpp](../src/geometry/supervision.cpp)：将 `las_depths.u16` 临时缓存升级为 `las_proj.bin`（单遍投影 16 位毫米深度 + 32 位法向编码），MoGe-2 输入改从 `output/images/` 读取已交付图像，并在 `supervision.json` 请求与结果中新增 `normal_alignment` 与 `photo_input` 字段。
+  - [monocular.h](../src/geometry/monocular.h) / [monocular.cpp](../src/geometry/monocular.cpp)：在 `EncodeMogeSsiMaps`（[ApplyBilateralLasRefinement] 之后）新增 `FuseLasNormals`：仅采纳经过 5×5 抑遮挡清洗且 `d < 30 m`、深度一致 `|log(d_las / d_moge)| < 0.16`、5×5 局部共面检验（`n_in > 12`、`plane_tol = max(0.025, 0.008*d)`、角离散度 `disp < 12°`、中心一致性 `< 12°`）、非掠射且法向夹角 `< 55°` 的像素，以 `0.85` 上限平滑权重融合（统计写入 `las_normal_fusion`）。
+  - [supervision.md](supervision.md)、[output.md](output.md)、[cache.md](cache.md)：同步更新监督导出流程与字段契约。
+- **验证命令与状态**（均退出码 `0`，不覆盖原有 `work/小场景-wave2` 与 `work/小场景-lfs-wave2`）：
+  - 编译：`.\tools\windows\build.ps1`（Ninja Release，`/W4` 0 错误、0 新增警告）。
+  - 独立导出与回读：`.\run.ps1 export --work work\小场景-wave2.work --output work\小场景-supv2 --supervision-models models; .\run.ps1 check --output work\小场景-supv2`（`passed: true`，`296/296` 注册，`.las_scratch` 无残留）。
+  - 下游 20k 3DGS 训练：`C:\Users\youwu\Documents\LichtFeld-Studio\build-windows-release\LichtFeld-Studio.exe --config work\小场景-supv2\trainer.json -d work\小场景-supv2 -o work\小场景-lfs-supv2 --headless --eval --perf-bench`（加载 `259/259` 精确米制深度锚点、`normal_loss_space = camera-opencv`、`37/37` 卷帘相机与 `roi.json` 生效，无异常退出）。
+- **监督阶段与多视角一致性对照**（`work/小场景-wave2` vs `work/小场景-supv2`，296 图）：
+
+| 监督诊断指标 | 基线 (`小场景-wave2`) | 本次 (`小场景-supv2`) | 变化 |
+| --- | :---: | :---: | :---: |
+| `las_project_seconds` / 监督总耗时 | `6.57 s` / `55.86 s` | `6.92 s` / `57.88 s` | `+0.35 s` / `+2.02 s` |
+| LAS 深度绝对误差 `p10 / p50 / p90 / mean` (cm) | `0.402 / 1.218 / 4.192 / 1.855` | `0.396 / 1.242 / 4.190 / 1.839` | 基本持平（均值 `-0.016 cm`） |
+| LAS 法向融合覆盖率 (`fused / depth_px`, 全图 / p10 / p50 / p90) | — | **`64.71%`** (`39.9% / 61.5% / 89.7%`) | 均值权重 `p50 = 0.798` |
+| 融合前/后相对 LAS 法向夹角 `p50 / p90` (°) | — | 前 `3.67° / 11.84°` → 后 `0.58°` | 稳健收敛 |
+| **独立 SfM 共视点世界法向对夹角** (`3,919` 点 / `64,092` 对，`p25 / p50 / p75 / p90`) | `3.02° / 6.46° / 15.55° / 29.61°` | **`0.82° / 4.33° / 14.19° / 29.19°`** | **中位降 `33.0%`（`-2.13°`），`p25` 压至 `0.82°`** |
+
+- **下游 LichtFeld Studio 20k 3DGS 全量对照**（同卡 RTX 5070 Ti，`259` 训 / `37` 留出，`eval_all = false`）：
+
+| 组别 (`小场景`, 20k) | 总耗时 / 稳态 (`#GS`) | `PSNR` / `Aligned` | `SSIM` / `Aligned` | `LPIPS` / `Aligned` | `Normal (°)` ↓ | `Depth AbsRel` ↓ | `Bias_corr (R,G,B)` | `00039-L` / `00163-R` / `00175-L` PSNR |
+| --- | :---: | :---: | :---: | :---: | ---: | ---: | :---: | :---: |
+| 基线 (`小场景-lfs-wave2`) | `434.8 s` / `21.60 ms/it` (`2,064,355`) | `23.1319` / `23.8867` | `0.7874` / `0.8025` | `0.2963` / `0.2934` | `14.6340°` | `0.0107` | `(-0.0030,-0.0035,-0.0039)` | `20.96` / **`20.18`** / `25.10` |
+| **本次 (`小场景-lfs-supv2`)** | `445.0 s` / `22.05 ms/it` (`2,066,437`) | **`23.2001`** / **`23.9553`** | **`0.7885`** / **`0.8037`** | **`0.2960`** / **`0.2931`** | **`13.9552°`** | **`0.0098`** | **`(-0.0025,-0.0031,-0.0036)`** | **`21.03`** / `20.17` / **`25.20`** |
+| **相对变化（37 视角胜率）** | `+10.2 s` (`+2,082`) | **`+0.068 dB`** (`19/37`) / **`+0.069 dB`** (`21/37`) | **`+0.0011`** (`23/37`) / **`+0.0012`** (`21/37`) | **`-0.0004`** (`25/37`) / **`-0.0003`** (`24/37`) | **`-0.679°`** | **`-0.0009`** (`-8.6%`) | 全通道微降 | 暗走廊 `00151-L` **`+2.13 dB`**、`00155-R` `+0.46 dB`、`00167-L` `+0.39 dB` |
+
+- **结论与未验证项**：
+  - 确立保留为主线默认：仅增加 `2.0 s` 导出时间，显著提升了监督法向的多视角一致性（共视点世界法向中位夹角 `6.46° -> 4.33°`），并带动下游 20k 3DGS 全项几何与渲染指标全面超越 `wave2` 基线（`Normal` `-0.68°` 至 `13.955°`，`Depth AbsRel` `-8.6%` 至 `0.0098`，`PSNR/Aligned PSNR` `+0.068 dB`，`SSIM/LPIPS` 同步改善，且暗走廊与白墙视角收益突出）。
+  - **未验证项**：尚未在 `展厅` / `南非展会` 等更大场景回归验证 `supv2` 覆盖率与下游训练表现；尚未对无光度校准（`--no-static-masks`）旁路下的 `delivered_images` 读取做实景导出回归。
+
 
