@@ -381,6 +381,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     }
     static_summary.erase("component_rows");
     static_summary.erase("exposure_ev");
+    options.fuse_moge_sky = options.enabled && options.static_masks &&
+                            static_summary.contains("sky") &&
+                            static_summary.at("sky").value("kept", false);
     timed("static masks");
   }
   // Photos and masks are independent files; their decoding and writing run on all cores.
@@ -428,8 +431,10 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                               {"max_size", 320},
                                               {"encoding", "uint8_linear_0_255"}}}};
   if (include_ply)
-    request["ply_filter"] = {
-        {"max_range_m", 50.0}, {"max_points", 2500000}, {"max_visual_supplement_points", 100000}};
+    request["ply_filter"] = {{"max_range_m", 50.0},
+                             {"max_points", 2500000},
+                             {"max_visual_supplement_points", 100000},
+                             {"max_visual_range_m", 60.0}};
   request["trainer_config"] = {
       {"vram_gb", resolved_vram_gb},
       {"template",
@@ -648,12 +653,20 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   }
   surfel_cache.reset();
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
-  uint64_t geom_points = 0;
-  if (!initialization.is_null()) {
-    geom_points = initialization.at("voxel_points_before_cap").get<uint64_t>();
+  if (options.fuse_moge_sky) {
+    fs::remove_all(pending / "masks");
+    fs::rename(pending / "masks_fused", pending / "masks");
+    for (size_t i = 0; i < registered.size(); ++i) {
+      const auto mask = pending / "masks" / fs::u8path(registered[i]->name + ".png");
+      photos[i]["mask_size"] = fs::file_size(mask);
+    }
   }
-  const auto trainer_result = BuildAdaptiveTrainerConfig(
-      {registered_count, geom_points, resolved_vram_gb, trainer_template});
+  AdaptiveTrainerInput trainer_input{registered_count, 0, resolved_vram_gb, trainer_template};
+  if (!initialization.is_null()) {
+    trainer_input.geom_points = initialization.at("voxel_points_before_cap").get<uint64_t>();
+    ApplyRoiCropBoxFromInit(initialization, trainer_input);
+  }
+  const auto trainer_result = BuildAdaptiveTrainerConfig(trainer_input);
   WriteJson(pending / "trainer.json", trainer_result.config);
   timed("PLY and supervision");
   const auto registration = model.Registration(scene);

@@ -948,6 +948,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
 
   std::vector<cv::Vec3f> blended_normals(pixels, cv::Vec3f(0.f, 0.f, 0.f));
   std::vector<uint8_t> has_normal(pixels, 0);
+  cv::Mat moge_invalid = cv::Mat::zeros(h, w, CV_8UC1);
 
   std::vector<Eigen::Matrix3d> r_neg, r_pos;
   if (rolling) {
@@ -993,6 +994,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         w_sum += sample.weight;
         n_sum += sample.weight * n;
       }
+
+      if (count > 0 && !(w_sum > 0.0))
+        moge_invalid.at<uint8_t>(y, x) = 255;
 
       if (!allowed_ptr[i] || !(w_sum > 0.0))
         continue;
@@ -1088,6 +1092,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   MogeSsiResult out;
   out.depth_u16 = cv::Mat::zeros(h, w, CV_16UC1);
   out.normal_rgb = cv::Mat::zeros(h, w, CV_8UC3);
+  out.moge_invalid = std::move(moge_invalid);
   out.face_scales = face_a;
 
   if (!valid_depths.empty()) {

@@ -17,6 +17,28 @@ uint64_t RoundToNearest(double value, uint64_t step) {
 }
 }  // namespace
 
+void ApplyRoiCropBoxFromInit(const Json& init, AdaptiveTrainerInput& input) {
+  if (!init.is_object() || !init.contains("roi_cropbox") || !init.at("roi_cropbox").is_object())
+    return;
+  const auto& roi = init.at("roi_cropbox");
+  if (!roi.contains("min") || !roi.contains("max") || !roi.at("min").is_array() ||
+      !roi.at("max").is_array() || roi.at("min").size() != 3 || roi.at("max").size() != 3)
+    return;
+  std::array<double, 6> box{};
+  for (size_t i = 0; i < 3; ++i) {
+    box[i] = roi.at("min")[i].get<double>();
+    box[i + 3] = roi.at("max")[i].get<double>();
+  }
+  input.cropbox = box;
+  if (roi.contains("rotation_deg") && roi.at("rotation_deg").is_array() &&
+      roi.at("rotation_deg").size() == 3) {
+    std::array<double, 3> rot{};
+    for (size_t i = 0; i < 3; ++i)
+      rot[i] = roi.at("rotation_deg")[i].get<double>();
+    input.cropbox_rotation = rot;
+  }
+}
+
 double QueryGpuVramGiB() {
   const auto gpu = GpuInfo();
   const double total_bytes = gpu.at("memory_total").get<double>();
@@ -131,6 +153,16 @@ AdaptiveTrainerResult BuildAdaptiveTrainerConfig(const AdaptiveTrainerInput& inp
       std::max<uint64_t>(100000ULL,
                          static_cast<uint64_t>(std::llround(0.75 * static_cast<double>(max_cap)))));
 
+  if (input.cropbox) {
+    const auto& b = *input.cropbox;
+    config["cropbox"] = {b[0], b[1], b[2], b[3], b[4], b[5]};
+  }
+  if (input.cropbox && input.cropbox_rotation) {
+    const auto& r = *input.cropbox_rotation;
+    if (std::abs(r[0]) > 1e-4 || std::abs(r[1]) > 1e-4 || std::abs(r[2]) > 1e-4)
+      config["cropbox_rotation"] = {r[0], r[1], r[2]};
+  }
+
   Json summary = {
       {"vram_gb", input.vram_gb},
       {"registered_images", input.registered_images},
@@ -144,6 +176,10 @@ AdaptiveTrainerResult BuildAdaptiveTrainerConfig(const AdaptiveTrainerInput& inp
       {"cap_vram", cap_vram},
       {"ply_cap", ply_cap},
   };
+  if (config.contains("cropbox"))
+    summary["cropbox"] = config["cropbox"];
+  if (config.contains("cropbox_rotation"))
+    summary["cropbox_rotation"] = config["cropbox_rotation"];
   return {std::move(config), std::move(summary), ply_cap};
 }
 
@@ -152,17 +188,17 @@ Json WriteTrainerConfigForBundle(const fs::path& output, double vram_gb,
   const auto manifest = ReadJson(output / "manifest.json");
   const size_t registered_images =
       manifest.at("registration").at("registered_images").get<size_t>();
-  uint64_t geom_points = 0;
+  const double resolved_vram = vram_gb > 0.0 ? vram_gb : QueryGpuVramGiB();
+  AdaptiveTrainerInput input{registered_images, 0, resolved_vram, template_path};
   if (manifest.contains("initialization") && !manifest.at("initialization").is_null()) {
     const auto& init = manifest.at("initialization");
     if (init.contains("voxel_points_before_cap"))
-      geom_points = init.at("voxel_points_before_cap").get<uint64_t>();
+      input.geom_points = init.at("voxel_points_before_cap").get<uint64_t>();
     else if (init.contains("points"))
-      geom_points = init.at("points").get<uint64_t>();
+      input.geom_points = init.at("points").get<uint64_t>();
+    ApplyRoiCropBoxFromInit(init, input);
   }
-  const double resolved_vram = vram_gb > 0.0 ? vram_gb : QueryGpuVramGiB();
-  const auto built =
-      BuildAdaptiveTrainerConfig({registered_images, geom_points, resolved_vram, template_path});
+  const auto built = BuildAdaptiveTrainerConfig(input);
   const auto config_path = output / "trainer.json";
   WriteJson(config_path, built.config);
   Json report = built.summary;

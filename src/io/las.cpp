@@ -346,6 +346,227 @@ void VerifyInitializationPly(const fs::path& path, uint64_t points) {
       }
   }
 }
+
+namespace {
+struct RoiCropBoxEval {
+  double area_uv = 0.0;
+  double u_lo = 0.0, u_hi = 0.0;
+  double v_lo = 0.0, v_hi = 0.0;
+  double z_lo = 0.0, z_hi = 0.0;
+  double yaw_rad = 0.0;
+};
+
+double NormalizeQuarterTurnYaw(double yaw) {
+  const double half_pi = 0.5 * Pi;
+  while (yaw <= -0.25 * Pi)
+    yaw += half_pi;
+  while (yaw > 0.25 * Pi)
+    yaw -= half_pi;
+  return yaw;
+}
+
+std::vector<Eigen::Vector2d> ConvexHull2D(std::vector<Eigen::Vector2d> pts) {
+  std::sort(pts.begin(), pts.end(), [](const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
+    return a.x() < b.x() || (a.x() == b.x() && a.y() < b.y());
+  });
+  pts.erase(std::unique(pts.begin(), pts.end(),
+                        [](const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
+                          return (a - b).squaredNorm() < 1e-12;
+                        }),
+            pts.end());
+  if (pts.size() <= 2)
+    return pts;
+  auto cross = [](const Eigen::Vector2d& o, const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
+    return (a.x() - o.x()) * (b.y() - o.y()) - (a.y() - o.y()) * (b.x() - o.x());
+  };
+  std::vector<Eigen::Vector2d> hull(2 * pts.size());
+  size_t k = 0;
+  for (const auto& p : pts) {
+    while (k >= 2 && cross(hull[k - 2], hull[k - 1], p) <= 0.0)
+      --k;
+    hull[k++] = p;
+  }
+  const size_t t = k + 1;
+  for (size_t i = pts.size(); i-- > 0;) {
+    while (k >= t && cross(hull[k - 2], hull[k - 1], pts[i]) <= 0.0)
+      --k;
+    hull[k++] = pts[i];
+  }
+  hull.resize(k - 1);
+  return hull;
+}
+
+Json ComputeRoiCropBox(const std::vector<Eigen::Vector3d>& samples,
+                       const std::vector<Eigen::Vector3d>& cam_centers) {
+  if (samples.empty() && cam_centers.empty())
+    return nullptr;
+  constexpr double PadXY = 6.0;
+  constexpr double PadZDown = 2.0;
+  constexpr double PadZUp = 6.0;
+  constexpr double ObbAreaRatioThreshold = 0.90;
+
+  double z_lo = std::numeric_limits<double>::infinity();
+  double z_hi = -std::numeric_limits<double>::infinity();
+  if (!samples.empty()) {
+    std::vector<double> zs;
+    zs.reserve(samples.size());
+    for (const auto& p : samples)
+      zs.push_back(p.z());
+    if (zs.size() >= 1000) {
+      const size_t lo_idx = zs.size() / 1000;
+      const size_t hi_idx = zs.size() - 1 - lo_idx;
+      std::nth_element(zs.begin(), zs.begin() + std::ptrdiff_t(lo_idx), zs.end());
+      z_lo = zs[lo_idx];
+      std::nth_element(zs.begin() + std::ptrdiff_t(lo_idx + 1), zs.begin() + std::ptrdiff_t(hi_idx),
+                       zs.end());
+      z_hi = zs[hi_idx];
+    } else {
+      const auto [mn, mx] = std::minmax_element(zs.begin(), zs.end());
+      z_lo = *mn;
+      z_hi = *mx;
+    }
+  }
+  for (const auto& c : cam_centers) {
+    z_lo = std::min(z_lo, c.z());
+    z_hi = std::max(z_hi, c.z());
+  }
+  z_lo = std::floor((z_lo - PadZDown) * 10.0) / 10.0;
+  z_hi = std::ceil((z_hi + PadZUp) * 10.0) / 10.0;
+
+  std::vector<double> us, vs;
+  us.reserve(samples.size());
+  vs.reserve(samples.size());
+  auto eval_yaw = [&](double yaw_rad) -> RoiCropBoxEval {
+    const double c = std::cos(yaw_rad), s = std::sin(yaw_rad);
+    double u_lo = std::numeric_limits<double>::infinity();
+    double u_hi = -std::numeric_limits<double>::infinity();
+    double v_lo = std::numeric_limits<double>::infinity();
+    double v_hi = -std::numeric_limits<double>::infinity();
+    if (!samples.empty()) {
+      us.clear();
+      vs.clear();
+      for (const auto& p : samples) {
+        us.push_back(p.x() * c + p.y() * s);
+        vs.push_back(-p.x() * s + p.y() * c);
+      }
+      if (samples.size() >= 1000) {
+        const size_t lo_idx = samples.size() / 1000;
+        const size_t hi_idx = samples.size() - 1 - lo_idx;
+        std::nth_element(us.begin(), us.begin() + std::ptrdiff_t(lo_idx), us.end());
+        u_lo = us[lo_idx];
+        std::nth_element(us.begin() + std::ptrdiff_t(lo_idx + 1),
+                         us.begin() + std::ptrdiff_t(hi_idx), us.end());
+        u_hi = us[hi_idx];
+        std::nth_element(vs.begin(), vs.begin() + std::ptrdiff_t(lo_idx), vs.end());
+        v_lo = vs[lo_idx];
+        std::nth_element(vs.begin() + std::ptrdiff_t(lo_idx + 1),
+                         vs.begin() + std::ptrdiff_t(hi_idx), vs.end());
+        v_hi = vs[hi_idx];
+      } else {
+        const auto [umn, umx] = std::minmax_element(us.begin(), us.end());
+        const auto [vmn, vmx] = std::minmax_element(vs.begin(), vs.end());
+        u_lo = *umn;
+        u_hi = *umx;
+        v_lo = *vmn;
+        v_hi = *vmx;
+      }
+    }
+    for (const auto& cam : cam_centers) {
+      const double cu = cam.x() * c + cam.y() * s;
+      const double cv = -cam.x() * s + cam.y() * c;
+      u_lo = std::min(u_lo, cu);
+      u_hi = std::max(u_hi, cu);
+      v_lo = std::min(v_lo, cv);
+      v_hi = std::max(v_hi, cv);
+    }
+    u_lo = std::floor((u_lo - PadXY) * 10.0) / 10.0;
+    u_hi = std::ceil((u_hi + PadXY) * 10.0) / 10.0;
+    v_lo = std::floor((v_lo - PadXY) * 10.0) / 10.0;
+    v_hi = std::ceil((v_hi + PadXY) * 10.0) / 10.0;
+    return {(u_hi - u_lo) * (v_hi - v_lo), u_lo, u_hi, v_lo, v_hi, z_lo, z_hi, yaw_rad};
+  };
+
+  const RoiCropBoxEval axis_aligned = eval_yaw(0.0);
+  RoiCropBoxEval chosen = axis_aligned;
+
+  // Screen candidate yaw angles from the 2D convex hull before running quantile bounds.
+  std::vector<Eigen::Vector2d> xy;
+  xy.reserve(samples.size() + cam_centers.size());
+  for (const auto& p : samples)
+    xy.emplace_back(p.x(), p.y());
+  for (const auto& c : cam_centers)
+    xy.emplace_back(c.x(), c.y());
+  const auto hull = ConvexHull2D(std::move(xy));
+  if (hull.size() >= 3) {
+    std::vector<std::pair<double, double>> ranked_yaws;
+    ranked_yaws.reserve(hull.size());
+    for (size_t i = 0; i < hull.size(); ++i) {
+      const Eigen::Vector2d edge = hull[(i + 1) % hull.size()] - hull[i];
+      if (edge.squaredNorm() < 1e-8)
+        continue;
+      const double yaw = NormalizeQuarterTurnYaw(std::atan2(edge.y(), edge.x()));
+      const double c = std::cos(yaw), s = std::sin(yaw);
+      double h_ulo = INFINITY, h_uhi = -INFINITY, h_vlo = INFINITY, h_vhi = -INFINITY;
+      for (const auto& vtx : hull) {
+        const double u = vtx.x() * c + vtx.y() * s;
+        const double v = -vtx.x() * s + vtx.y() * c;
+        h_ulo = std::min(h_ulo, u);
+        h_uhi = std::max(h_uhi, u);
+        h_vlo = std::min(h_vlo, v);
+        h_vhi = std::max(h_vhi, v);
+      }
+      ranked_yaws.emplace_back((h_uhi - h_ulo) * (h_vhi - h_vlo), yaw);
+    }
+    std::sort(ranked_yaws.begin(), ranked_yaws.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    RoiCropBoxEval best_rot = axis_aligned;
+    int tested = 0;
+    for (const auto& [area_est, yaw] : ranked_yaws) {
+      (void)area_est;
+      if (std::abs(yaw) < 1e-4)
+        continue;
+      const auto cand = eval_yaw(yaw);
+      if (cand.area_uv < best_rot.area_uv)
+        best_rot = cand;
+      if (++tested >= 4)
+        break;
+    }
+    if (best_rot.area_uv < ObbAreaRatioThreshold * axis_aligned.area_uv)
+      chosen = best_rot;
+  }
+
+  const double c = std::cos(chosen.yaw_rad), s = std::sin(chosen.yaw_rad);
+  const double uc = 0.5 * (chosen.u_lo + chosen.u_hi);
+  const double vc = 0.5 * (chosen.v_lo + chosen.v_hi);
+  const double zc = 0.5 * (chosen.z_lo + chosen.z_hi);
+  const double cx = uc * c - vc * s;
+  const double cy = uc * s + vc * c;
+  const double hx = 0.5 * (chosen.u_hi - chosen.u_lo);
+  const double hy = 0.5 * (chosen.v_hi - chosen.v_lo);
+  const double hz = 0.5 * (chosen.z_hi - chosen.z_lo);
+  const double yaw_deg = std::round((chosen.yaw_rad * 180.0 / Pi) * 100.0) / 100.0;
+
+  auto contains = [&](const Eigen::Vector3d& p) {
+    const double u = p.x() * c + p.y() * s;
+    const double v = -p.x() * s + p.y() * c;
+    return std::abs(u - uc) <= hx + 1e-6 && std::abs(v - vc) <= hy + 1e-6 &&
+           p.z() >= chosen.z_lo - 1e-6 && p.z() <= chosen.z_hi + 1e-6;
+  };
+  size_t pts_inside = 0;
+  for (const auto& p : samples)
+    pts_inside += contains(p) ? 1 : 0;
+  size_t cams_inside = 0;
+  for (const auto& cam : cam_centers)
+    cams_inside += contains(cam) ? 1 : 0;
+
+  return {{"min", {cx - hx, cy - hy, zc - hz}},
+          {"max", {cx + hx, cy + hy, zc + hz}},
+          {"rotation_deg", {0.0, 0.0, yaw_deg}},
+          {"points_inside_ratio", samples.empty() ? 1.0 : double(pts_inside) / double(samples.size())},
+          {"cameras_inside", cams_inside},
+          {"registered_cameras", cam_centers.size()}};
+}
+}  // namespace
 Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& output, double voxel,
                   const Reconstruction* model, const Reconstruction* visual_model,
                   const std::function<fs::path(uint32_t)>& static_mask_path,
@@ -384,7 +605,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   constexpr uint64_t MaxPlyPoints = 2500000;
   constexpr uint64_t MaxVisualSupplementPoints = 100000;
   constexpr double VisualCoverRadiusM = 0.25;
-  constexpr double MaxVisualRangeM = 250.0;
+  constexpr double MaxVisualRangeM = 60.0;
   constexpr int64_t VisualCellLimit = int64_t(1) << 20;
   auto visual_cell_coord = [&](const Eigen::Vector3d& p, double step,
                                std::array<int64_t, 3>& out) -> bool {
@@ -825,6 +1046,16 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   const auto pending = workspace / "points3D.ply";
   std::ofstream final(pending, std::ios::binary);
   final << Header(total_vertices);
+  std::vector<Eigen::Vector3d> roi_samples;
+  uint64_t roi_emitted = 0;
+  const uint64_t roi_stride = std::max<uint64_t>(1ULL, total_vertices / 250000ULL);
+  if (model)
+    roi_samples.reserve(size_t(std::min<uint64_t>(total_vertices, 255000ULL)));
+  auto record_roi_sample = [&](double x, double y, double z) {
+    if (model && (roi_emitted % roi_stride == 0))
+      roi_samples.emplace_back(x, y, z);
+    ++roi_emitted;
+  };
   if (model && voxel_vertices > las_cap) {
     std::ifstream data(payload, std::ios::binary);
     minimum = Eigen::Vector3d::Constant(INFINITY);
@@ -843,6 +1074,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           minimum[j] = std::min(minimum[j], double(xyz[j]));
           maximum[j] = std::max(maximum[j], double(xyz[j]));
         }
+        record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
         final.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
         ++emitted;
       }
@@ -850,6 +1082,18 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     data.close();
     if (emitted != las_cap)
       throw std::runtime_error("Unexpected PLY subsample count");
+  } else if (model) {
+    std::ifstream data(payload, std::ios::binary);
+    std::array<uint8_t, 27> vertex{};
+    for (uint64_t i = 0; i < voxel_vertices; ++i) {
+      if (!data.read(reinterpret_cast<char*>(vertex.data()), vertex.size()))
+        throw std::runtime_error("Truncated PLY vertex cache");
+      float xyz[3];
+      std::memcpy(xyz, vertex.data(), sizeof(xyz));
+      record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
+      final.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
+    }
+    data.close();
   } else {
     std::ifstream data(payload, std::ios::binary);
     final << data.rdbuf();
@@ -864,6 +1108,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       maximum[j] = std::max(maximum[j], double(xyz));
       vertex[24 + j] = vc.color[j];
     }
+    record_roi_sample(double(float(vc.xyz[0])), double(float(vc.xyz[1])), double(float(vc.xyz[2])));
     final.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
   }
   vertices = total_vertices;
@@ -890,7 +1135,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                   model ? (visual_model
                                ? "registered camera frustums (<=50 m) distance-tiered voxels "
                                  "(1x/2x/4x/8x at 10/20/40/50 m) plus static multi-view visual "
-                                 "anchors beyond LAS cover (>0.25 m, <=250 m), capped at " +
+                                 "anchors beyond LAS cover (>0.25 m, <=60 m), capped at " +
                                      std::to_string(effective_max_points)
                                : "registered camera frustums (<=50 m), distance-tiered voxels "
                                  "(1x/2x/4x/8x at 10/20/40/50 m), capped at " +
@@ -909,6 +1154,13 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     result["voxel_points_before_cap"] = voxel_vertices;
     result["max_range_m"] = MaxPlyRange;
     result["max_points"] = effective_max_points;
+    std::vector<Eigen::Vector3d> cam_centers;
+    for (const auto& img : model->images)
+      if (img.registered)
+        cam_centers.push_back(img.pose.Center());
+    Json roi = ComputeRoiCropBox(roi_samples, cam_centers);
+    if (!roi.is_null())
+      result["roi_cropbox"] = std::move(roi);
   }
   if (visual_model) {
     result["max_visual_supplement_points"] = MaxVisualSupplementPoints;

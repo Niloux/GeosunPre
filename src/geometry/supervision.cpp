@@ -27,6 +27,9 @@ constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
+constexpr int MogeSkyFusionVersion = 1;
+constexpr double MogeSkyMinWorldRayZ = -0.02;
+constexpr int MogeSkyIgnoreMarginGridPx = 2;
 
 using namespace supervision_gpu;
 constexpr size_t DepthBudget = 1024 * 1024 * 1024;
@@ -506,6 +509,76 @@ Json GeometryIdentity(const fs::path& root) {
           {"face_size", manifest.at("geometry_size")},
           {"tokens", manifest.at("geometry_tokens")}};
 }
+std::pair<uint64_t, uint64_t> FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
+                                              const Eigen::Vector3d* omega, int axis,
+                                              const cv::Mat& moge_invalid, const cv::Mat* las_depth,
+                                              const fs::path& src_mask_path,
+                                              const fs::path& dst_mask_path) {
+  const int w = lens.grid.width, h = lens.grid.height;
+  if (moge_invalid.type() != CV_8UC1 || moge_invalid.cols != w || moge_invalid.rows != h)
+    throw std::runtime_error("MoGe invalid mask differs from supervision grid");
+  cv::Mat full_mask = ReadImage(src_mask_path, cv::IMREAD_GRAYSCALE);
+  if (full_mask.empty() || full_mask.type() != CV_8UC1 || full_mask.cols != lens.source.width ||
+      full_mask.rows != lens.source.height)
+    throw std::runtime_error("Delivered static mask differs from camera dimensions: " +
+                             src_mask_path.u8string());
+
+  const bool rolling = omega && !omega->isZero();
+  std::vector<Eigen::Matrix3d> r_neg;
+  if (rolling) {
+    const int axis_len = axis ? h : w;
+    r_neg.resize(size_t(axis_len));
+    for (int c = 0; c < axis_len; ++c) {
+      const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
+      r_neg[size_t(c)] = RodriguesMatrix(-s * (*omega));
+    }
+  }
+
+  const Eigen::Matrix3d r_cw = pose.Rotation().toRotationMatrix();
+  const Eigen::Vector3d up_cam = r_cw.col(2);
+  cv::Mat moge_sky_grid = cv::Mat::zeros(h, w, CV_8UC1);
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* inv_row = moge_invalid.ptr<uint8_t>(y);
+    const float* las_row =
+        (las_depth && !las_depth->empty()) ? las_depth->ptr<float>(y) : nullptr;
+    const cv::Vec3f* ray_row = lens.rays.ptr<cv::Vec3f>(y);
+    uint8_t* dst_row = moge_sky_grid.ptr<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      if (!inv_row[x])
+        continue;
+      if (las_row && las_row[x] > 0.f)
+        continue;
+      const cv::Vec3f& r_cv = ray_row[x];
+      if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
+        continue;
+      Eigen::Vector3d r_ref(r_cv[0], r_cv[1], r_cv[2]);
+      if (rolling) {
+        const int line = axis ? y : x;
+        r_ref = (r_neg[size_t(line)] * r_ref).normalized();
+      }
+      if (up_cam.dot(r_ref) > MogeSkyMinWorldRayZ)
+        dst_row[x] = 255;
+    }
+  }
+
+  const cv::Mat ignore_full = (full_mask == 0);
+  cv::Mat ignore_down;
+  cv::resize(ignore_full, ignore_down, {w, h}, 0, 0, cv::INTER_AREA);
+  const cv::Mat ignore_grid = (ignore_down > 0);
+  cv::Mat ignore_rim;
+  const cv::Mat kernel = cv::getStructuringElement(
+      cv::MORPH_ELLIPSE, {2 * MogeSkyIgnoreMarginGridPx + 1, 2 * MogeSkyIgnoreMarginGridPx + 1});
+  cv::dilate(ignore_grid, ignore_rim, kernel, {-1, -1}, 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+  moge_sky_grid.setTo(0, ignore_rim);
+
+  cv::Mat moge_sky_up;
+  cv::resize(moge_sky_grid, moge_sky_up, full_mask.size(), 0, 0, cv::INTER_LINEAR);
+  const cv::Mat promote = (full_mask == 255) & (moge_sky_up >= 128);
+  const uint64_t promoted = uint64_t(cv::countNonZero(promote));
+  full_mask.setTo(128, promote);
+  WriteImage(dst_mask_path, full_mask, 1);
+  return {promoted, uint64_t(full_mask.total())};
+}
 }  // namespace
 Camera MapCamera(const Camera& source, int max_size) {
   auto camera = source;
@@ -582,6 +655,12 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};
+  if (options.fuse_moge_sky) {
+    request["moge_sky_fusion"] = {{"enabled", true},
+                                  {"version", MogeSkyFusionVersion},
+                                  {"min_world_ray_z", MogeSkyMinWorldRayZ},
+                                  {"ignore_margin_grid_px", MogeSkyIgnoreMarginGridPx}};
+  }
   return request;
 }
 namespace {
@@ -844,10 +923,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   auto estimator = std::make_unique<MonocularEstimator>(*geometry);
   Json lenses = Json::array();
   uint64_t depth_pixels = 0, normal_pixels = 0;
+  uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
   size_t done = 0;
   struct Written {
     uint32_t id;
     Json row;
+    uint64_t sky_promoted_pixels = 0;
+    uint64_t sky_total_pixels = 0;
   };
   std::deque<std::future<Written>> writes;
   double estimate_seconds = 0, write_wait_seconds = 0, load_wait_seconds = 0;
@@ -860,6 +942,10 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     write_wait_seconds += Seconds(waiting);
     depth_pixels += written.row.at("depth_pixels").get<uint64_t>();
     normal_pixels += written.row.at("normal_pixels").get<uint64_t>();
+    sky_promoted_pixels += written.sky_promoted_pixels;
+    sky_total_pixels += written.sky_total_pixels;
+    if (written.sky_promoted_pixels > 0)
+      ++sky_promoted_images;
     rows[written.id] = std::move(written.row);
     ++done;
     if (done % 16 == 0 || done == model.Registered())
@@ -967,8 +1053,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto& name = scene.images[id].name;
       const auto dp = output / "depths" / fs::u8path(name + ".png"),
                  np = output / "normals" / fs::u8path(name + ".png");
+      const bool fuse_sky = options.fuse_moge_sky;
+      const auto src_mask = output / "masks" / fs::u8path(name + ".png"),
+                 dst_mask = output / "masks_fused" / fs::u8path(name + ".png");
+      const Pose pose = model.images[id].pose;
       fs::create_directories(dp.parent_path());
       fs::create_directories(np.parent_path());
+      if (fuse_sky)
+        fs::create_directories(dst_mask.parent_path());
       if (writes.size() >= Lookahead)
         finish();
       writes.push_back(std::async(
@@ -996,7 +1088,15 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                         {"depth_pixels", valid.first},
                         {"normal_pixels", valid.second},
                         {"monocular", std::move(ssi.report)}};
-            return Written{id, std::move(row)};
+            uint64_t sky_promoted = 0, sky_total = 0;
+            if (fuse_sky) {
+              const auto counts = FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid,
+                                                  las_ptr, src_mask, dst_mask);
+              sky_promoted = counts.first;
+              sky_total = counts.second;
+              row["moge_sky_promoted_pixels"] = sky_promoted;
+            }
+            return Written{id, std::move(row), sky_promoted, sky_total};
           }));
     }
   }
@@ -1015,36 +1115,49 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       images.push_back(row);
   if (request != SupervisionRequest(scene, model, masks_dir, options, motion != nullptr))
     throw std::runtime_error("Static or geometry exclusion masks changed during supervision export");
-  return {{"request", request},
-          {"source", SupervisionSource},
-          {"depth_source", DepthSource},
-          {"depth_alignment", DepthAlignment},
-          {"normal_source", NormalSource},
-          {"normal_alignment", NormalAlignment},
-          {"photo_input", PhotoInput},
-          {"projection", motion ? "rolling_shutter_readout_line" : "global_shutter"},
-          {"depth_format", DepthFormat},
-          {"depth_type", DepthType},
-          {"depth_encoding", "linear_[min_d,max_d]_to_[0.02,1.0]*65535"},
-          {"invalid_depth", 0},
-          {"normal_format", "rgb8_png"},
-          {"normal_frame", NormalFrame},
-          {"normal_encoding", "round(127.5 * (n + 1))"},
-          {"invalid_normal_rgb", {0, 0, 0}},
-          {"normal_estimator", motion ? "moge2_faces_readout_line" : "moge2_faces"},
-          {"semantic_margin_pixels", options.boundary},
-          {"geometry_model", request.at("geometry")},
-          {"lenses", lenses},
-          {"depth_pixels", depth_pixels},
-          {"normal_pixels", normal_pixels},
-          {"images", images},
-          {"inference", geometry_profile},
-          {"timing",
-           {{"las_project_seconds", las_project_seconds},
-            {"moge_estimate_seconds", estimate_seconds},
-            {"photo_and_mask_wait_seconds", load_wait_seconds},
-            {"result_write_wait_seconds", write_wait_seconds}}},
-          {"seconds", Seconds(started)}};
+  Json summary = {{"request", request},
+                  {"source", SupervisionSource},
+                  {"depth_source", DepthSource},
+                  {"depth_alignment", DepthAlignment},
+                  {"normal_source", NormalSource},
+                  {"normal_alignment", NormalAlignment},
+                  {"photo_input", PhotoInput},
+                  {"projection", motion ? "rolling_shutter_readout_line" : "global_shutter"},
+                  {"depth_format", DepthFormat},
+                  {"depth_type", DepthType},
+                  {"depth_encoding", "linear_[min_d,max_d]_to_[0.02,1.0]*65535"},
+                  {"invalid_depth", 0},
+                  {"normal_format", "rgb8_png"},
+                  {"normal_frame", NormalFrame},
+                  {"normal_encoding", "round(127.5 * (n + 1))"},
+                  {"invalid_normal_rgb", {0, 0, 0}},
+                  {"normal_estimator", motion ? "moge2_faces_readout_line" : "moge2_faces"},
+                  {"semantic_margin_pixels", options.boundary},
+                  {"geometry_model", request.at("geometry")},
+                  {"lenses", lenses},
+                  {"depth_pixels", depth_pixels},
+                  {"normal_pixels", normal_pixels},
+                  {"images", images},
+                  {"inference", geometry_profile},
+                  {"timing",
+                   {{"las_project_seconds", las_project_seconds},
+                    {"moge_estimate_seconds", estimate_seconds},
+                    {"photo_and_mask_wait_seconds", load_wait_seconds},
+                    {"result_write_wait_seconds", write_wait_seconds}}},
+                  {"seconds", Seconds(started)}};
+  if (options.fuse_moge_sky) {
+    summary["moge_sky_fusion"] = {
+        {"enabled", true},
+        {"version", MogeSkyFusionVersion},
+        {"min_world_ray_z", MogeSkyMinWorldRayZ},
+        {"ignore_margin_grid_px", MogeSkyIgnoreMarginGridPx},
+        {"images_promoted", sky_promoted_images},
+        {"promoted_pixels", sky_promoted_pixels},
+        {"total_pixels", sky_total_pixels},
+        {"promoted_ratio",
+         sky_total_pixels ? double(sky_promoted_pixels) / double(sky_total_pixels) : 0.0}};
+  }
+  return summary;
 }
 void CheckSupervision(const fs::path& output, const Reconstruction& model, const Json& photos,
                       const Json& summary) {

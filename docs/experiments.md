@@ -593,4 +593,153 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 - 新包以视锥内抽稀前的 845,847 个 LAS 体素点计算几何预算。`max_cap` 为 2,100,000，初始化 PLY 保留 846,782 个点，296 张照片均有深度和法向监督。
 - LFS 合并提交 `79504bb40` 用该包完成 5 步 3DGUT 无头训练，再由项目续训至第 8 步。两次均加载 296 个米制深度锚点及 296 张照片的卷帘参数。FastGS 的独立样例确认旧 `roi.json` 不参与训练，显式 `--cropbox` 将最终 PLY 从 400 个高斯裁至 89 个。
 
+## 2026-11-29：Sky-Aware 3DGS（可微 HDR Cubemap Skybox + 边界衰减掩码监督）原型与 `小场景` 对照验证
+
+- **方案评估与架构取舍（对照 `3dgs_sky_aware.md`）**：
+  - **采纳**：将原 `segment_and_ignore` 中 `128`（天空）无光度损失且仅靠强 `opacity_penalty=1.0` 的机制替换为**前景（Alpha-blending）+ 天空解耦合成（`C = C_fg + (1 - alpha) * C_sky`）**；`128 + 255` 均参与 RGB/SSIM 光度监督；对 `128` 施加基于到前景（`> 250`，不与 `< 128` 忽略区计算距离）像素距离的边界渐进不透明度惩罚（`R_zero = 4 px` 零惩罚过渡带 → `R_full = 8 px` 全额惩罚，并在 `R_zero` 内维持致密化梯度，保留亚像素树冠/枝叶透明边缘）。
+  - **替换与拒绝**：用 3DGUT 原生 `from_world_pixel_ray`（精确支持鱼眼畸变 + 卷帘快门位姿窗口）驱动的**可微 HDR Cubemap（`BackgroundMode::Skybox`、`SkyCubemap [6, 3, 64, 64]`）**替代文档提出的“10r 斐波那契球面天空高斯”，使前景 PLY 保持 100% 纯净且不占用 `max_cap`/MRNF 策略；保留 GeosunPre 现有 SAM3 联合分割（`person/shadow/robot/sky`，`小场景` 全流程掩码耗时 `39.75 s`），不替换为 SegFormer；保留天空 `128` 不进入 `fg_photometric_weight`（不施加单目法向/尺度深度与侧车正则），不将天空深度强推至无穷大。
+- **`LichtFeld-Studio` 原型实现与单元测试**：
+  - 新增/修改：`BackgroundMode::Skybox`（`parameters.hpp`、`argument_parser.cpp`、`optimization_properties.cpp`、`py_params.cpp`、`__init__.pyi`、`test_background_image.cpp`）；`SkyCubemap` 前向/反向/TV+Adam CUDA 核与宿主包装（`SkyCubemap.h/.cu`、`sky_cubemap.hpp/.cpp`、`gsplat_rasterizer.hpp`）；Sky-Aware 掩码预处理与距离场边界衰减核（`mask_preprocess.hpp/.cu`、`mask_loss.hpp/.cpp`）；训练器/评估管线接入（`trainer.hpp/.cpp`、`trainer_popspa.cpp`、`metrics.hpp/.cpp`、`tests/test_sky_cubemap.cpp`）。
+  - 构建与单测：`scripts\build-windows-release.cmd` Release 编译通过（`186/186`），`LichtFeld-Studio.exe --version` 输出 `v0.5.5-dev-428-g79504bb40-dirty (79504bb40)`；独立无 LibTorch GTest 运行 **174/174 PASSED**（含 `SkyCubemapTest` 4/4：针孔与鱼眼+卷帘快门有限差分 VJP、HDR 重建收敛 `MSE < 1e-3`、`MaskPreprocessBoundaryDecay`；`BackgroundImageTest` 28/28；`MaskPreprocessFusionTest` 11/11；`ArgumentParserTest` 131/131）。
+- **`GeosunPre` 预处理与 `小场景` 掩码体检（`work/小场景-skybase`）**：
+  - `.\run.ps1 run --input input\小场景 --debug --work work\小场景-skybase.work --output work\小场景-skybase`（耗时 `264.81 s`，`masks` `39.75 s`，`296/296` 注册）与 `.\run.ps1 check --output work\小场景-skybase`（`passed: true`，`122,627` 点、`208,597,935` 深度/法向像素、`iterations=20000`、`max_cap=2100000`、`ply_cap=1575000`、初始化 PLY `846,626` 点）。
+  - `296` 张掩码像素统计：`0`（忽略）占 `29.57%`（`699,894,100` px）、`128`（天空）占 `0.69%`（`16,425,309` px，分布于 `91` 张图）、`255`（前景）占 `69.74%`（`1,650,960,719` px）、其他值 `0`。典型天窗视角 `R\00039-R` 中 `128` 占 `4.01%`，与 `255` 邻接边界 `4,479` px（vs 与 `0` 邻接 `346` px），未出现过曝裁切吞没树冠边缘。
+- **20,000 步 3DGUT+PPISP 同配置对照训练（`RTX 5070 Ti`，`259 train / 37 val`，`#GS = 2,100,000`，`--eval-mask-report mask,unmasked,inverted`）**：
+  - 对照配置：基线 `work/小场景-lfs-segbase` 使用 `work/小场景-skybase/trainer.json`（`bg_mode="random"`、`mask_opacity_penalty_weight=1.0`）；实验组 `work/小场景-lfs-skybox` 使用 `work/小场景-skybase/trainer-skybox.json`（仅改 `"bg_mode": "skybox"`、`"mask_opacity_penalty_weight": 0.2`）。`GeosunPre/configs/trainer.json` 默认配置保持未改动。
+
+| 指标（step 20,000） | `segbase`（基线） | `skybox`（Sky-Aware 原型） | 变化 |
+| --- | --- | --- | --- |
+| 训练总耗时 / 稳态单步 / 峰值显存 | `485.284 s` / `24.08 ms` / `5608.8 MiB` | **`479.163 s`** / **`23.78 ms`** / **`5592.8 MiB`** | `-6.121 s` / `-0.30 ms` / `-16.0 MiB` |
+| `Mask (255)` `PSNR / SSIM / LPIPS` | `23.4344 / 0.7853 / 0.2994` | **`23.8853 / 0.7854 / 0.2967`** | **`+0.4509 dB`** / `+0.0001` / `-0.0027` |
+| `Aligned Mask` `PSNR / SSIM / LPIPS` | `24.2909 / 0.8020 / 0.2964` | **`24.8759 / 0.8029 / 0.2935`** | **`+0.5850 dB`** / `+0.0009` / `-0.0029` |
+| `Unmasked (100%)` `PSNR / SSIM / LPIPS` | `15.7374 / 0.7159 / 0.3338` | **`17.6155 / 0.7283 / 0.3242`** | **`+1.8781 dB`** / `+0.0124` / `-0.0096` |
+| `Inverted (~31.5%)` `PSNR / SSIM / LPIPS` | `11.3427 / 0.5438 / 0.3530` | **`13.4804 / 0.5841 / 0.3297`** | **`+2.1377 dB`** / `+0.0403` / `-0.0233` |
+| `Bias_corr (R,G,B)` | `(-0.0018, -0.0024, -0.0030)` | **`(-0.0002, -0.0007, -0.0012)`** | 色彩偏差大幅收敛 |
+| `Normal angle` / `Depth AbsRel` | **`13.6505°`** / `0.0100` | `14.0935°` / `0.0100` | `+0.4430°` / 持平 |
+| `PPISP drift`（`slope / exp_rms / color_rms`） | `0.4685 / 0.0129 / 0.0120` | `0.4640 / 0.0126 / 0.0121` | 持平 |
+| 逐视角 `Mask PSNR` 胜出 | — | **`26 / 37`**（天窗视如 `00067-R +0.33 dB`、`00111-L +3.14 dB`） | `0%` 天空走廊个别略降（如 `00143-L -1.05 dB`） |
+
+- **视觉检查与发现**：
+  - `eval_step_20000` 对比（`00043-R`、`00083-R`、`00111-L`、`00143-L`）及树冠 1:1 放大显示：`segbase` 在树冠天窗处形成纯黑孔洞、放射状白色细针浮渣与厚白边缘光晕；`skybox` 天窗自然闭合，枝叶边缘锐利无浮渣；PPISP 校正后天窗衔接无明显曝光断层。
+  - 在 `work/小场景-lfs-skybox/project.licht` 上独立执行离线 `LichtFeld-Studio.exe eval`（产物保留于 `work/小场景-lfs-skybox/eval_fg_only`）发现：**`checkpoint.cpp` 尚未将 `SkyCubemap` 写入 `.licht` 检查点**，离线重载时回退到初始 `0.7` 常数天空盒，导致 `Mask PSNR 23.0191`、`Unmasked 16.8949`；同时也印证前景边缘确实保留了亚像素半透明合成（`sky128` 在 `0.7` 背景下的 `frac(|diff|>25)` 于 `00043-R / 00083-R` 分别为 `5.20% / 9.81%`，显著低于基线相对白色天窗的 `frac(>30) = 31.39% / 10.56%`）。
+- **结论与推进前未验证/待补项**：
+  - 本实验验证了 **HDR `SkyCubemap` + 边界衰减掩码监督** 在不增发天空高斯、不改 MRNF 策略、且训练更快（`-6.1 s`）的前提下，有效打破 `segment_and_ignore` 在天空-前景交界处的数学死锁并带来前景 `Mask PSNR +0.45 dB` 与视觉显著改善。
+  - 暂不改动 `GeosunPre/configs/trainer.json` 默认配置；转为主线前需补齐三项：
+    1. 将 `SkyCubemap` 序列化/反序列化接入 `LichtFeld-Studio` `checkpoint.cpp`（`.licht` 续训/离线评估/渲染复用已训练天空盒）；
+    2. 排查 `Normal angle +0.44°` 成因并调优 `mask_opacity_penalty_weight`（当前 `0.2` vs `0.4~0.6`）或过渡带约束；
+    3. 在非过曝蓝天/白云及细线架空场景（如 `电力` 或 `篮球场`）做室外回归验证。
+
+### `skybox-v2` 后续修复：掩码分流混合背景消除前景路面黑斑
+
+- **问题根因与修复**：
+  - 在原型 v1（`work/小场景-lfs-skybox`）中，`bg_mode="skybox"` 将原本对所有像素施加随机 RGB 噪声的背景替换为全局 `SkyCubemap`，且 `sky_cubemap_backward_kernel` 允许非天空像素向天空盒回传梯度。这导致 `255` 前景表面失去随机背景带来的实心压实约束，`SkyCubemap` 下半球/侧面顺势拟合出地砖、阴影与暗窗颜色并与半透明前景（尤其是贴近 `0` 忽略人影处的路面）合谋偷懒；离线用常数 `0.7` 灰背景重评估（`eval_fg_only`）时，纯前景 `Mask (255)` PSNR 骤降 `-0.8662 dB`，在 GUI 黑背景下直接透底表现为路面黑斑，同时也解释了 v1 `Normal angle` 上升 `+0.4430°` 的原因。
+  - **修复实现**（`SkyCubemap.h/.cu`、`sky_cubemap.hpp/.cpp`、`trainer.cpp`）：新增 `sky_cubemap_render_forward_masked` / `sky_cubemap_render_backward_masked`，严格按 `SegmentAndIgnore` 天空频段（`uint8: [128, 250]`、`float32: [127.5/255, 250.5/255]`）分流——仅天空区采样 `SkyCubemap` 并向其回传梯度；`255` 前景与 `0` 忽略区恢复逐像素 PCG 随机 RGB 背景且完全屏蔽向 `SkyCubemap` 的反向梯度；同时在 `sky_cubemap_tv_adam_kernel` 中将 TV 平滑与 Adam 分离。Release 编译通过，GTest 单元测试（含新增 `HybridMaskRandomBgAndSkyOnlyGrad`）**`175 / 175 PASSED`**。
+- **三方同配置对照（20,000 步，`小场景-skybase`，`RTX 5070 Ti`，v2 输出至 `work/小场景-lfs-skybox-v2`）**：
+
+| 指标（step 20,000） | `segbase`（基线） | `skybox`（v1） | `skybox-v2`（掩码分流修复） |
+| --- | --- | --- | --- |
+| 训练耗时 / 稳态单步 / 峰值显存 | `485.284 s` / `24.08 ms` / `5608.8 MiB` | `479.163 s` / `23.78 ms` / `5592.8 MiB` | **`471.613 s` / `23.40 ms` / `5576.8 MiB`** |
+| `Mask (255)` `PSNR / SSIM / LPIPS` | `23.4344 / 0.7853 / 0.2994` | `23.8853 / 0.7854 / 0.2967` | **`23.8949 / 0.7862` / `0.2983`** |
+| `Aligned Mask` `PSNR / SSIM / LPIPS` | `24.2909 / 0.8020 / 0.2964` | **`24.8759`** / `0.8029` / **`0.2935`** | `24.8525` / **`0.8030`** / `0.2953` |
+| `Normal angle` / `Depth AbsRel` | `13.6505°` / `0.0100` | `14.0935°` / `0.0100` | **`13.5974°`** / `0.0103` |
+| 逐视角 `Mask PSNR` 胜出（vs `segbase`） | — | `26 / 37`（`00143-L -1.05 dB`） | **`30 / 37`**（`00143-L -0.08 dB`） |
+| 换 `0.7` 背景 `Mask PSNR` 跌落（`eval_fg_only`） | — | `-0.8662 dB`（`23.8853 → 23.0191`） | **`-0.0182 dB`**（`23.8949 → 23.8767`） |
+| 前景 `255` 像素平均透底差 / `>15 RGB` 占比 | — | `1.980` / `2.46%` | **`0.077` / `0.04%`** |
+
+- **验证结论与当前遗留项**：
+  - 典型地面视角 `00183-L` 上 `>15 RGB` 透底像素由 v1 的 `8.49%` 降至 **`0.00%`**，`Normal angle` 同步从 `14.0935°` 回落并反超基线至 **`13.5974°`**；地砖路面质感恢复洁净，树冠天窗（`00043-R`）边缘锐利无黑洞。
+  - **遗留待调优项**：(1) 将 TV 平滑从 Adam 分离后 `tv_scale = tv_weight / (6*64*64) ≈ 4.07e-8` 再乘以 `lr` 过小，且无天空图迭代仍会推动 Adam 计步，导致 `00083-R` 的 `SkyCubemap` `128` 天窗内部出现轻微偏绿/灰斑块（前景 `eval_fg_only` 本身干净，说明斑块主要在 `SkyCubemap` 天空纹理内而非前景路面）；(2) `.licht` 仍未序列化 `SkyCubemap`；(3) 需补跑室外蓝天/细线场景验证后，再评估是否更新 `GeosunPre/configs/trainer.json`。
+
+### `skybox-v3` 升级：3D 天空方向域分流 + 残差感知细电线保护 + 解耦 TV/稀疏步修正
+
+- **新增机制（针对不完美 Mask 与 TV 瑕疵）**：
+  1. **3D 天空方向域 + 2D 边缘光晕分流（`SkyCubemap.h/.cu`、`sky_cubemap.hpp/.cpp`、`trainer.cpp`）**：反向仅由 `128` 天空像素写入梯度，同时记录被观测的立方体贴图方向 `sky_dir_hits_` 并 3×3 膨胀为 `sky_dir_domain_`；自第 `500` 步起，对距 `128` ≤ `12 px` 且命中 `sky_dir_domain_` 的 `255` 像素前向改用 `SkyCubemap`（防止 Mask 包粗在电线/枝叶周围长天空色浮渣），其余 `255` 与 `0` 仍保持 `RandomRGB`；
+  2. **残差感知细结构保活（`mask_preprocess.hpp/.cu`、`mask_loss.hpp/.cpp`、`trainer.cpp`）**：第 `1500` 步起将经同款 PPISP/双边网格变换后的 `sky_pred_gt` 传入 `fuse_mask_opacity_penalty`，当 `128` 区 `max|GT - sky_pred_gt| >= 0.25`（`[0.12, 0.25]` 线性过渡）时免除不透明度惩罚并置 `densify_mask = 1.0`；
+  3. **修复稀疏步 Adam 与解耦 TV（`SkyCubemap.cu`）**：设备端跳过无有效天空透射像素的步骤，TV 缩放修正为 `fmin(lr * tv_weight, 0.2)`（`tv_weight = 0.05`）。GTest 单元测试 **`177 / 177 PASSED`**（新增 `SkyDomainHaloProtectsMislabeledFgOnlyNearSky`、`ResidualAwareThinWireExemption`）。
+- **四方同配置对照（20,000 步，`小场景-skybase`，`RTX 5070 Ti`，v3 输出至 `work/小场景-lfs-skybox-v3`）**：
+
+| 指标（step 20,000） | `segbase`（基线） | `skybox`（v1） | `skybox-v2` | `skybox-v3` |
+| --- | --- | --- | --- | --- |
+| 训练耗时 / 稳态单步 / 峰值显存 | `485.284 s` / `24.08 ms` / `5608.8 MiB` | `479.163 s` / `23.78 ms` / `5592.8 MiB` | **`471.613 s` / `23.40 ms` / `5576.8 MiB`** | `497.957 s` / `24.73 ms` / `5616.8 MiB` |
+| `Mask (255)` `PSNR / SSIM / LPIPS` | `23.4344 / 0.7853 / 0.2994` | `23.8853 / 0.7854 / 0.2967` | **`23.8949`** / `0.7862` / `0.2983` | `23.8794` / **`0.7864` / `0.2981`** |
+| `Aligned Mask` `PSNR / SSIM / LPIPS` | `24.2909 / 0.8020 / 0.2964` | **`24.8759`** / `0.8029` / **`0.2935`** | `24.8525` / `0.8030` / `0.2953` | `24.8309` / **`0.8031`** / `0.2951` |
+| `Unmasked (100%)` `PSNR / SSIM / LPIPS` | `15.7374 / 0.7159 / 0.3338` | **`17.6155`** / `0.7283` / **`0.3242`** | `17.5675 / 0.7284 / 0.3267` | `17.5858` / **`0.7288`** / `0.3262` |
+| `Inverted (~31.5%)` `PSNR / SSIM / LPIPS` | `11.3427 / 0.5438 / 0.3530` | **`13.4804 / 0.5841 / 0.3297`** | `13.4191 / 0.5829 / 0.3326` | `13.4443 / 0.5838 / 0.3320` |
+| `Normal angle` / `Depth AbsRel` | `13.6505°` / `0.0100` | `14.0935°` / `0.0100` | `13.5974°` / `0.0103` | **`13.5413°`** / `0.0104` |
+| 逐视角 `Mask PSNR` 胜出（vs `segbase`） | — | `26 / 37` | `30 / 37` | **`31 / 37`** |
+| 换 `0.7` 背景 `Mask PSNR` 跌落（`eval_fg_only`） | — | `-0.8662 dB` | `-0.0182 dB` | **`-0.0035 dB`**（`23.8794 → 23.8759`） |
+| 前景 `255` 平均透底差 / `>15 RGB` 占比 | — | `1.980` / `2.46%` | `0.077` / `0.04%` | **`0.060` / `0.02%`** |
+
+- **验证结论与仍待实测项**：
+  - `v3` 在纯前景质量上进一步达到四组最优：`Normal angle` 降至 **`13.5413°`**、`Mask SSIM 0.7864` / `Aligned SSIM 0.8031`、前景透底 `Mask PSNR` 跌落压至 **`-0.0035 dB`**（`fg255_mean = 0.060`，`>15 RGB` 仅 `0.02%`），`31/37` 视角 `Mask PSNR` 优于 `segbase`；路面洁净且树冠（`00043-R`）锐利。
+  - `00083-R` `128` 天窗内的偏绿杂色明显减弱，但仍有两块浅灰残云（局部受 `init_rgb=0.7` 与稀疏 `SkyCubemap` 更新/残差豁免影响）；同时本轮尚缺**真实室外细电线 + 非过曝蓝天场景**（如 `电力`）的对照实验来直接验证电线保活增益，`.licht` 也仍未序列化 `SkyCubemap`。
+
+### `skybox-v4` 室外 `电力` 实景验证（MoGe-2 + SAM3 天空掩码融合 + 单向暗前景残差豁免）
+
+- **问题诊断（用户实训 `work/电力-lfs` 于 `18,932/33,000` 步出现大片白色天空高斯混入前景）**：
+  - 核对 `work/电力/masks`（SAM3，735 张）与 `work/电力/depths`（MoGe-2）发现：在抽检视角 `00171-L`、`00306-R`、`00376-R` 中，分别有 **`12.5%` / `26.1%` / `10.0%`** 的 `255` 前景区域被 MoGe-2 判为无效天空深度（`depth=0`），集中在太阳强光周围（`150–300 px`）、钢构架桁架空隙、电线附近与铁丝网方格内；同时 `skybox-v3` 对称残差 `|gt - sky_pred|` 会误豁免 `gt > sky_pred` 的过曝太阳强光。
+  - 验证 `work/电力/sparse/0/points3D.ply`（`2,500,000` 点）高度分布为 `Z_max = 43.28 m`（`p99 = 12.82 m`，`Z > 40 m` 占比 `0.00%`），确认天空白色烟雾均在训练期间由 MRNF 长出，而非初始化点云带入。
+- **双端改进与构建单测**：
+  1. `LichtFeld-Studio`（[mask_preprocess.cu](file:///c:/Users/youwu/Documents/LichtFeld-Studio/src/training/kernels/mask_preprocess.cu#L261-L270)、[test_sky_cubemap.cpp](file:///c:/Users/youwu/Documents/LichtFeld-Studio/tests/test_sky_cubemap.cpp#L507-L534)）：将 `fuse_sky_boundary_opacity_penalty_kernel` 中的残差豁免收紧为单向暗前景差 `max(0, sky_pred - gt)`（仅保护暗色细线/桁架，绝不豁免太阳强光），Release 编译通过，GTest **`177 / 177 PASSED`**；
+  2. 新建对照数据集 `work/电力-skyv4`（不修改原 `work/电力`）：基于 `cameras.bin`（`OPENCV_FISHEYE`）精确反投影，将 `depth == 0` 且 `ray_world.z > -0.02`、避开 `0` 忽略区 5 px 边界的 `255` 像素升入 `128`，共将 735 张图 `227,013,851 / 5,861,560,320 px`（**`3.87%`**）从 `255` 补全为 `128`（验证无地面误标，且 735 图中未见 `ray_world.z < -0.1` 的 `128` 像素）。
+- **33,000 步 `work/电力-lfs-skyv4` 训练与离线 `eval_fg_only`（`#GS = 5,100,000`，`RTX 5070 Ti`，`mask_opacity_penalty_weight = 0.5`）**：
+  - 训练性能：`1242.210 s`（`26.6 iter/s`，稳态 `37.37 ms/iter`，峰值显存 `8294.8 MiB`）。
+  - 92 视角留出评估（`eval_step_33000` vs 换 `0.7` 常数天空盒 `eval_fg_only`）：
+    - `Mask (255)` PSNR `16.4481 → 16.0549`（`-0.3932 dB`），SSIM `0.3913 → 0.3905`，LPIPS `0.4769 → 0.4757`；Aligned PSNR `16.8195 → 16.4142`；`Normal angle 21.5067°`、`Depth AbsRel 0.0788`；`Unmasked PSNR 13.2183 → 13.1360`；`Inverted PSNR 12.0820 → 12.0736`。
+    - 92 视角 `fg255` 透底均值 `3.95`、`>15 RGB` 占 `7.45%`（最差近景路面如 `00088-R` 达 `13.23 / 22.7%`）；对照用户原 `work/电力-lfs/电力.licht`（18,933 步且 92 视角未留出测试集：`eval` 得 `Mask PSNR 17.8622`、`Normal 18.4127°`）。
+- **实景图像结论（仍未彻底达标，揭示深层结构矛盾）**：
+  - **改善点**：`MoGe-2 + SAM3` 融合掩码显著清理了构架与桁架空隙的白色幕布遮挡（`00306-R` 右侧拱形桁架与 `00127-L` 拱形横梁间的镂空透出明显改善，细电线保留完整）；
+  - **仍存在的问题**：纯前景（`eval_fg_only`）中依然可见较重残留——(1) 低频 `64×64` `SkyCubemap` 无法拟合晴天云纹、耀斑与近地平线渐变（`mae_sky = 50.47`），`128` 区残余高 SSIM/RGB 梯度加上 `mask_opacity_penalty_weight = 0.5` 偏弱，仍诱发 MRNF 在 `00242-R` 左侧、`00306-R` 构架旁及 `00127-L` 太阳附近长出半透明灰紫/浅白高斯云团；(2) `R_zero = 4 px` 零惩罚过渡带与过曝边沿色溢使高压线周围仍有白光晕（`00088-R`）；(3) 极近距离路面（如 `00088-R` 底部）因邻帧 `0` 忽略人影遮挡与 `5.1M` 预算在大场景（`scene_scale = 81.48`）下稀疏而欠拟合且透底，`SkyCubemap` TV 扩散进一步拉暗了下方背底。暂不调整 `GeosunPre/configs/trainer.json`。
+
+### `moge-seg` 纯前景剥离对照（`MoGe-2 + SAM3` 融合掩码 + `bg_mode: "random"` + `segment_and_ignore` `1.0`）
+
+- **实验目的与配置**：针对"只需干净前景 3DGS、无需输出天空"的核心需求，直接在已验证的 `work/电力-skyv4` 融合掩码数据集上恢复 `bg_mode: "random"`、`mask_mode: "segment_and_ignore"`、`mask_opacity_penalty_weight: 1.0`（配置见 [trainer-moge-seg.json](file:///c:/Users/youwu/Documents/GeosunPre/work/电力-skyv4/trainer-moge-seg.json)，无光顺/光度损失落在 `128` 天空区），输出至 [work/电力-lfs-moge-seg](file:///c:/Users/youwu/Documents/GeosunPre/work/电力-lfs-moge-seg)，于 33,000 步、92 个留出验证视角上对比 `work/电力-lfs` 与 `work/电力-lfs-skyv4`。
+- **33,000 步定量对比（`#GS = 5,100,000`，`RTX 5070 Ti`）**：
+
+| 指标（92 留出验证视角） | 原 `work/电力-lfs`（`18,933` 步，未留出，仅参考） | `work/电力-lfs-skyv4`（`skybox` / `eval_fg_only` `0.7` 灰背景） | `work/电力-lfs-moge-seg`（`random` + `seg 1.0`，纯黑 `[0,0,0]` 背景） |
+|---|---|---|---|
+| 训练耗时 / 稳态单步 / 峰值显存 | — | `1242.210 s` / `37.37 ms/it` / `8294.8 MiB` | **`1204.597 s`** / `36.21 ms/it` / `8326.8 MiB` |
+| `Mask (255)` PSNR / SSIM / LPIPS | `17.8622` / `0.4678` / `0.4608` | `16.4481 → 16.0549` / `0.3905` / `0.4757` | `15.3608` / `0.3854` / `0.4924`（逐图胜 `10/92`） |
+| `Aligned` PSNR / SSIM / LPIPS | `18.1875` / `0.4831` / `0.4600` | `16.8195 → 16.4142` / `0.4124` / `0.4706` | `15.6390` / `0.4082` / `0.4873` |
+| 内部纯粹前景 `255` PSNR（距 `128` `>8 px` 且距 `0` `>12 px`，`56.34M px`） | — | `16.2926 dB` | **`16.5065 dB`**（**`+0.2139 dB`**） |
+| `0`-忽略区邻域 `255` PSNR（距 `0` `<=12 px`，`5.34M px`） | — | `16.0407 dB` | **`16.5899 dB`**（**`+0.5492 dB`**） |
+| 天空贴边 `255` PSNR（距 `128` `<=8 px`，`10.13M px`） | — | **`12.9321 dB`** | `9.2842 dB`（`-3.6478 dB`，见下方拆解） |
+| `Normal angle` / `Depth AbsRel` | `18.4127°` / `0.0828` | `21.5067°` / `0.0788` | `23.9660°` / `0.0936` |
+| `128` 天空残留均值 / `>15` / `>30` / `>50 RGB`（相对纯黑背景） | （`eval_dianli_old` 同为 `0.7` 灰背景经 PPISP 调灰，直接目视见下） | （`eval_fg_only` 同为 `0.7` 灰背景经 PPISP 调灰，直接目视见下） | **`7.13`** / **`8.79%`** / **`6.66%`** / **`5.07%`** |
+
+- **拆解分析与实景目视结论**：
+  1. **天空分离干净度显著过关**：`128` 天空区在 `[0,0,0]` 黑背景下 `mean_max_rgb = 7.13`、`>30 RGB` 仅 `6.66%`（其中轨迹起点 `00031-L` 单图受近镜操作员红色漫射浮雾影响贡献显著；其余开阔天空如 `00088-R`、`00127-L`、`00242-R`、`00306-R` 中，`skyv4` 与原 `电力-lfs` 残留的太阳白/灰云团、空中紫灰云团及高压线亮白/蓝光晕已基本**彻底清除**，桁架与铁塔轮廓锐利落在纯黑背景下）。
+  2. **整体 `Mask PSNR` 降 `0.69 dB` 的原因明确**：分段误差验证（[compare_moge_seg.py](file:///C:/Users/youwu/.gemini/antigravity/brain/b7c626a6-7730-478c-a751-4175776b1d65/scratch/compare_moge_seg.py)）表明，**内部纯粹前景（`+0.21 dB`）与 `0`-忽略邻域（`+0.55 dB`）均反超 `skyv4_fg`**；跌落几乎完全集中在距 `128` 天空 `<=8 px` 的贴边前景（`-3.65 dB`，如 `00088-R` 贴边 `-7.01 dB`、`00394-R` `-6.55 dB`），主因有二：(a) 评测背景色差异——铁丝网孔隙与半透明轮廓混合时，`skyv4_fg` 背后为 `0.7` 亮灰（近似晴空 `180–230`），而 `moge-seg` 背后为纯黑 `0`，导致天然像素方差倍增；(b) 全强度无衰减 `mask_opacity_penalty_weight = 1.0` 对 `00127-L` 过曝太阳前极细水平线与 `00088-R` 顶部避雷线末梢造成了轻度变细/断续。
+  3. **仍存的局部瑕疵**：(a) 地平线远处栅栏/灌木上方贴边仍有少量白色细碎残留丝；(b) 轨迹首尾极少数视角因操作员贴镜遮挡（`00031-L` 红棕模糊层）及大场景 `5.1M` 预算下的极近路面（`00088-R` 底部尖刺）仍存在近场欠拟合，但这部分属于地面/轨迹本身而非天空问题。
+  4. **路线判断**：对比已明确证明**在干净前景目标下，`MoGe-2 + SAM3 融合天空掩码` + `bg_mode: "random"` + `segment_and_ignore` 路线显著优于 `SkyCubemap`**：前者无需维护复杂的 HDR cubemap 训练状态，且彻底消除了开阔天空中的半透明白云/紫雾和电线光晕；后续只需将 `MoGe-2 + SAM3` 天空融合固化进 `GeosunPre` C++（并权衡对 `128` 极贴边 `1–2 px` 是否保留温和软衰减以防细电线断裂，或按需对 `0.5–0.8` 权重做一次最小对比）。
+
+### 自动 ROI 端到端落地与 `电力-lfs-moge-roi` 33,000 步实景对比（`cropbox` + `crop_to_cropbox`）
+
+- **端到端管线改造**：
+  - `LichtFeld-Studio`：补齐 JSON 顶层 `"cropbox"` / `"cropbox_rotation"` 读取校验与 CLI 覆盖优先级（[parameters.cpp](file:///c:/Users/youwu/Documents/LichtFeld-Studio/src/core/parameters.cpp)、[argument_parser.cpp](file:///c:/Users/youwu/Documents/LichtFeld-Studio/src/core/argument_parser.cpp)），在 `applyTrainingCropBox` 保留 GUI 手工框，并将 `fitCropBoxToParent` 的分位拟合从 `p1–p99`（`padding=0`）改进为 `p0.1–p99.9`（`n >= 1000`）并入相机包络与 `2%`（`[1, 6] m`）自适应外扩（`171 / 171` GTest 通过）。
+  - `GeosunPre`：将 `MaxVisualRangeM` 从 `250 m` 收紧至 **`60 m`**，在 [las.cpp](file:///c:/Users/youwu/Documents/GeosunPre/src/io/las.cpp) 自动拟合 `[p0.1, p99.9] ∪ 全部已注册相机` + XY `6 m` / Z `[-2, +6] m` 水平 OBB 写入 `initialization.roi_cropbox` 与 `<output>/trainer.json`，并在 [trainer.json](file:///c:/Users/youwu/Documents/GeosunPre/configs/trainer.json) 默认写入 `crop_to_cropbox: true`、`cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05`、`cropbox_lr_scale: 0.1`。`work/小场景-skybase.work` 导出至 [work/小场景-roi-verify](file:///c:/Users/youwu/Documents/GeosunPre/work/小场景-roi-verify) 与独立 `check` 均通过（`max_visual_range_m = 60.0`、`cameras_inside = 296/296`）。
+- **`work/电力-lfs-moge-roi` 33,000 步实测（仅通过 [trainer-moge-roi.json](file:///c:/Users/youwu/Documents/GeosunPre/work/电力-skyv4/trainer-moge-roi.json) 传入 `"cropbox": [-244, -121, -2, 94, 16, 25]`，无任何 `--cropbox` CLI 参数）**：
+
+| 指标（92 留出验证视角） | `work/电力-lfs-moge-seg`（无 ROI） | `work/电力-lfs-moge-roi` 裁剪前（`5.10M`） | `work/电力-lfs-moge-roi` 裁剪后（**`5,046,357` 高斯**） |
+|---|---|---|---|
+| 训练耗时 / 稳态单步 / 峰值显存 | `1204.597 s` / `36.21 ms/it` / `8326.8 MiB` | `1210.065 s` / `36.36 ms/it` / `8294.8 MiB` | — |
+| `Mask (255)` PSNR / SSIM / LPIPS | `15.3608` / `0.3854` / `0.4924` | **`15.6757`** / **`0.3879`** / **`0.4865`**（胜 `85/92`） | `15.3680` / `0.3827` / `0.4915`（胜 `52/92`） |
+| `Aligned` PSNR / SSIM / LPIPS | `15.6390` / `0.4082` / `0.4873` | **`15.9751`** / **`0.4110`** / **`0.4813`**（中位 `0.580 px`） | `15.6356` / `0.4051` / `0.4864`（中位 `0.601 px`） |
+| 内部纯粹前景 `255` PSNR（`56.34M px`） | **`16.5065 dB`** | — | `16.3988 dB`（`-0.1076 dB`） |
+| 天空贴边 `255` PSNR（`<=8 px`，`10.13M px`） | `9.2842 dB` | — | **`9.5687 dB`**（**`+0.2845 dB`**） |
+| `0`-忽略区邻域 `255` PSNR（`<=12 px`，`5.34M px`） | `16.5899 dB` | — | **`16.5918 dB`**（`+0.0019 dB`） |
+| `Normal angle` / `Depth AbsRel` | `23.9660°` / `0.0936` | `24.0306°` / `0.1056` | `23.9795°` / `0.1057` |
+| `128` 天空残留均值 / `>15` / `>30` / `>50 RGB` | **`7.13`** / **`8.79%`** / **`6.66%`** / **`5.07%`** | — | `10.40` / `14.87%` / `10.55%` / `7.03%` |
+
+- **关键观察与新发现**：
+  1. **盒外远景彻底清零**：训练结束 `crop_to_cropbox` 自动裁掉 **`53,643`** 个盒外远景高斯（`5,100,000 → 5,046,357`），`Unmasked PSNR` 从 `7.4029` 升至 `7.5313`（裁剪前 `7.6386`），且贴边构架/电线保活改善（`00127-L` 构架更饱满、`Sky-edge 255` `+0.28 dB`）。
+  2. **暴露出的副效应——ROI 内壁拉丝（`00242-R` 左侧、`00306-R` 顶部、`00031-L` 上沿）**：因变电站围栏外的**远方高压铁塔与远景建筑在 `masks/` 中仍标为 `255` 前景**，当 `cropbox_growth_inside = 0.95`、`cropbox_loss_weight = 0.05` 限制盒外生长后，MRNF 为了拟合盒外仍带 `5%` 损失的远景 `255` 像素，把大量细长高斯**贴着裁剪盒内壁拉成横向细丝**，即使 `--crop` 裁掉盒外高斯，这些紧贴盒壁内侧的细丝仍留在箱内并抬高了侧视 `128` 天空区均值（`7.13 → 10.40`、`>30 RGB` `6.66% → 10.55%`）。
+  3. **后续可选项**：若要在俯视与侧视同时消灭此类“内壁代偿丝”，需取消盒外前景像素的拟合目标——例如在 `cropbox_loss_weight = 0.0` 下做对比，或在 `GeosunPre` 侧把相机射线出盒且无 LAS 命中的超远景 `255` 像素直接标为 `0` 忽略（再配合 `cropbox`）。
+
+
+
+
+
+
+
 

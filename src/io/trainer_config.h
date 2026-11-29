@@ -1,6 +1,8 @@
 #pragma once
 #include "app/runtime.h"
+#include <array>
 #include <cstdint>
+#include <optional>
 
 namespace geosun {
 
@@ -9,6 +11,8 @@ struct AdaptiveTrainerInput {
   uint64_t geom_points = 0;
   double vram_gb = 0.0;
   fs::path template_path;
+  std::optional<std::array<double, 6>> cropbox;
+  std::optional<std::array<double, 3>> cropbox_rotation;
 };
 
 struct AdaptiveTrainerResult {
@@ -19,6 +23,7 @@ struct AdaptiveTrainerResult {
 
 double QueryGpuVramGiB();
 Json LoadTrainerTemplate(const fs::path& template_path = {});
+void ApplyRoiCropBoxFromInit(const Json& init, AdaptiveTrainerInput& input);
 AdaptiveTrainerResult BuildAdaptiveTrainerConfig(const AdaptiveTrainerInput& input);
 Json WriteTrainerConfigForBundle(const fs::path& output, double vram_gb = 0.0,
                                  const fs::path& template_path = {});

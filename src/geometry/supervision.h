@@ -8,6 +8,8 @@ struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
   bool static_masks = true;
+  // Fuse raw MoGe-2 invalid sky into delivered outdoor masks when sky.kept is true.
+  bool fuse_moge_sky = false;
   int max_size = 1024, boundary = 4;
   int cache_mb = 4096;
   fs::path mask_dir;
