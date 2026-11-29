@@ -12,6 +12,7 @@
 #include <map>
 #include <numeric>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 namespace geosun {
@@ -31,6 +32,23 @@ constexpr double MaxRange = 12, ValidShare = .8;
 // A static candidate this close (fraction of the image width) to one that stays masked stays
 // masked: a shadow darkens the floor in every view the same way, so it must follow its person.
 constexpr double ShadowReach = .08;
+// Operator / rim self-occlusion protection and spatial deduplication for static-person recovery.
+constexpr double OperatorRimMinShare = 0.03;
+constexpr double JudgeMinSelfDistM = 0.5;
+constexpr double JudgeCellSizeM = 0.5;
+constexpr double JudgeMinFlaggedSpreadM = 1.5;
+// Per-lens fixed rig occluder detection via temporal gradient coherence across moving poses.
+constexpr double RigMinMoveDistM = 0.8;
+constexpr double RigFallbackMoveDistM = 0.4;
+constexpr size_t RigMinFrames = 12;
+constexpr size_t RigMaxFrames = 48;
+constexpr float RigMinGradCoh = 0.62f;
+constexpr float RigMinGradNorm = 0.028f;
+constexpr float RigCohEps = 0.03f;
+constexpr int RigMinCompArea = 12;
+constexpr int RigDilateRadius = 4;
+constexpr double RigMaxCompShare = 0.06;
+constexpr double RigMaxTotalShare = 0.15;
 // Sky verification: erode each 1024-grid sky component so LAS edge spread on trees or roofs does
 // not enter thin outdoor gaps, then check whether the interior has dense LAS depth returns.
 constexpr int SkyCoreErosion = 2;
@@ -131,7 +149,9 @@ struct Context {
   const Reconstruction& model;
   const ShutterMotion* motion = nullptr;
   const std::function<fs::path(uint32_t)> &source, &destination;
-  std::array<cv::Mat, 2> domains, full_domains;
+  std::array<cv::Mat, 2> domains, full_domains, grid_rim_bands, rig_masks;
+  std::array<size_t, 2> rig_selected_frames{0, 0};
+  std::array<double, 2> rig_mask_share{0.0, 0.0};
   std::vector<Eigen::Matrix3d> rotations;
   std::vector<Eigen::Vector3d> translations, centers;
   std::vector<double> seconds;
@@ -395,6 +415,15 @@ void Collect(Context& context, uint32_t id, const cv::Mat& depth) {
                        labelled.stats.at<int>(k, cv::CC_STAT_TOP),
                        labelled.stats.at<int>(k, cv::CC_STAT_WIDTH),
                        labelled.stats.at<int>(k, cv::CC_STAT_HEIGHT));
+    const uint32_t cid = model.images[id].camera;
+    if (context.grid_rim_bands[cid].size() != labelled.labels.size())
+      throw std::runtime_error("Static masks rim band size differs from label grid");
+    if (double(c.area) >= OperatorRimMinShare * double(context.full_domain_grid_pixels[cid]) &&
+        cv::countNonZero((labelled.labels(box) == k) & context.grid_rim_bands[cid](box)) > 0) {
+      c.reason = "operator_rim";
+      found.push_back(std::move(c));
+      continue;
+    }
     std::vector<cv::Point> pixels;
     cv::findNonZero(labelled.labels(box) == k, pixels);
     std::array<std::vector<double>, 3> coordinates;
@@ -478,12 +507,21 @@ void Collect(Context& context, uint32_t id, const cv::Mat& depth) {
     context.skies[id] = std::move(sky_info);
   }
 }
-// Pass 2: how many of the views that see a candidate's place flagged it, and over what time.
+// Pass 2: how many spatially distinct 0.5 m viewpoint cells that see a candidate's place flagged it.
 void Judge(Context& context, Candidate& c) {
   const auto& model = context.model;
-  double first = context.seconds[c.image], last = first;
+  struct CellStat {
+    int total = 0;
+    int flagged = 0;
+    double min_t = 1e30;
+    double max_t = -1e30;
+    Eigen::Vector3d flagged_pos_sum = Eigen::Vector3d::Zero();
+  };
+  std::map<std::tuple<int, int, int>, CellStat> cells;
   for (uint32_t b = 0; b < model.images.size(); ++b) {
     if (b == c.image || !model.images[b].registered)
+      continue;
+    if ((context.centers[b] - context.centers[c.image]).norm() < JudgeMinSelfDistM)
       continue;
     const Eigen::Vector3d seen = context.rotations[b] * c.place + context.translations[b];
     const auto& other = model.cameras[model.images[b].camera];
@@ -495,7 +533,6 @@ void Judge(Context& context, Candidate& c) {
     if (dx * dx + dy * dy > std::pow(other.Radius(), 2) * ValidShare * ValidShare || pixel.x() < 0 ||
         pixel.y() < 0 || pixel.x() >= other.width || pixel.y() >= other.height)
       continue;
-    ++c.seen;
     const cv::Mat& thumb = context.thumbs[b];
     const int tx = int(pixel.x() / ThumbScale), ty = int(pixel.y() / ThumbScale);
     bool flagged = false;
@@ -505,22 +542,46 @@ void Judge(Context& context, Candidate& c) {
           flagged = true;
           break;
         }
+    const Eigen::Vector3d& cam_pos = context.centers[b];
+    const std::tuple<int, int, int> cell_key{int(std::floor(cam_pos.x() / JudgeCellSizeM)),
+                                             int(std::floor(cam_pos.y() / JudgeCellSizeM)),
+                                             int(std::floor(cam_pos.z() / JudgeCellSizeM))};
+    auto& stat = cells[cell_key];
+    ++stat.total;
     if (flagged) {
-      ++c.flagged;
-      first = std::min(first, context.seconds[b]);
-      last = std::max(last, context.seconds[b]);
+      ++stat.flagged;
+      stat.min_t = std::min(stat.min_t, context.seconds[b]);
+      stat.max_t = std::max(stat.max_t, context.seconds[b]);
+      stat.flagged_pos_sum += cam_pos;
     }
   }
+  c.seen = cells.size();
+  double first = context.seconds[c.image], last = first;
+  Eigen::Vector3d bb_min(1e30, 1e30, 1e30), bb_max(-1e30, -1e30, -1e30);
+  for (const auto& [key, stat] : cells) {
+    (void)key;
+    if (stat.flagged > 0 && 2 * stat.flagged >= stat.total) {
+      ++c.flagged;
+      first = std::min(first, stat.min_t);
+      last = std::max(last, stat.max_t);
+      const Eigen::Vector3d mean_p = stat.flagged_pos_sum / double(stat.flagged);
+      bb_min = bb_min.cwiseMin(mean_p);
+      bb_max = bb_max.cwiseMax(mean_p);
+    }
+  }
+  const double flagged_spread_m = c.flagged >= 2 ? (bb_max - bb_min).norm() : 0.0;
   c.span = last - first;
   if (c.seen < size_t(MinSeen))
     c.reason = "few_views";
-  else if (double(c.flagged) / double(c.seen) >= MinRatio && c.span >= MinSpan)
+  else if (double(c.flagged) / double(c.seen) >= MinRatio && c.span >= MinSpan &&
+           flagged_spread_m >= JudgeMinFlaggedSpreadM)
     c.reason = "static";
   else
     c.reason = "dynamic";
 }
 struct ApplyCounts {
   uint64_t person_unmasked = 0;
+  uint64_t rig_masked = 0;
   uint64_t sky_cleared = 0;
   uint64_t sky_edge_to_sky = 0;
   uint64_t sky_edge_to_static = 0;
@@ -1023,6 +1084,141 @@ cv::Mat GrowHysteresisMask(const cv::Mat& seed, const cv::Mat& soft_raw, int gro
   }
   return grown;
 }
+void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& written) {
+  for (int c = 0; c < 2; ++c) {
+    std::vector<uint32_t> cam_ids;
+    for (const uint32_t id : written) {
+      if (context.model.images[id].camera == uint32_t(c) &&
+          !context.photo_data[id].lum_srgb.empty())
+        cam_ids.push_back(id);
+    }
+    auto pick_separated = [&](double min_dist_m) {
+      std::vector<uint32_t> picked;
+      for (const uint32_t id : cam_ids) {
+        const Eigen::Vector3d& pos = context.centers[id];
+        bool ok = true;
+        for (const uint32_t prev : picked) {
+          if ((pos - context.centers[prev]).norm() < min_dist_m) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok)
+          picked.push_back(id);
+      }
+      return picked;
+    };
+    std::vector<uint32_t> selected = pick_separated(RigMinMoveDistM);
+    if (selected.size() < RigMinFrames)
+      selected = pick_separated(RigFallbackMoveDistM);
+    if (selected.size() < RigMinFrames)
+      continue;
+    if (selected.size() > RigMaxFrames) {
+      std::vector<uint32_t> sub;
+      sub.reserve(RigMaxFrames);
+      for (size_t k = 0; k < RigMaxFrames; ++k) {
+        const size_t idx = (k * selected.size()) / RigMaxFrames;
+        sub.push_back(selected[idx]);
+      }
+      selected = std::move(sub);
+    }
+    context.rig_selected_frames[c] = selected.size();
+
+    const auto& pg = context.photo_grids[c];
+    const int dom_area = cv::countNonZero(pg.domain);
+    if (dom_area <= 0)
+      continue;
+
+    cv::Mat sum_gx = cv::Mat::zeros(pg.height, pg.width, CV_32FC1);
+    cv::Mat sum_gy = cv::Mat::zeros(pg.height, pg.width, CV_32FC1);
+    cv::Mat sum_gn = cv::Mat::zeros(pg.height, pg.width, CV_32FC1);
+    cv::Mat gx, gy, gn;
+    for (const uint32_t id : selected) {
+      const cv::Mat& lum = context.photo_data[id].lum_srgb;
+      cv::Sobel(lum, gx, CV_32F, 1, 0, 3);
+      cv::Sobel(lum, gy, CV_32F, 0, 1, 3);
+      cv::magnitude(gx, gy, gn);
+      sum_gx += gx;
+      sum_gy += gy;
+      sum_gn += gn;
+    }
+
+    const float inv_n = 1.0f / float(selected.size());
+    cv::Mat mean_mag;
+    cv::magnitude(sum_gx * inv_n, sum_gy * inv_n, mean_mag);
+    const cv::Mat gn_mean = sum_gn * inv_n;
+    const cv::Mat g_coh = mean_mag / (gn_mean + RigCohEps);
+
+    cv::Mat inner_dom, border_band;
+    cv::erode(pg.domain, inner_dom, cv::getStructuringElement(cv::MORPH_ELLIPSE, {5, 5}),
+              cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+    cv::dilate(inner_dom == 0, border_band,
+               cv::getStructuringElement(cv::MORPH_ELLIPSE, {9, 9}));
+
+    const cv::Mat edges = (g_coh >= RigMinGradCoh) & (gn_mean >= RigMinGradNorm) & (inner_dom > 0);
+    cv::Mat edges_c;
+    cv::morphologyEx(edges, edges_c, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_ELLIPSE, {5, 5}));
+
+    cv::Mat rig = cv::Mat::zeros(pg.height, pg.width, CV_8UC1);
+    const cv::Mat free_mask = (inner_dom > 0) & (edges_c == 0);
+    cv::Mat labels, stats, centroids;
+    const int n_free = cv::connectedComponentsWithStats(free_mask, labels, stats, centroids, 4);
+    int main_label = 0, main_area = -1;
+    for (int k = 1; k < n_free; ++k) {
+      const int area = stats.at<int>(k, cv::CC_STAT_AREA);
+      if (area > main_area) {
+        main_area = area;
+        main_label = k;
+      }
+    }
+    for (int k = 1; k < n_free; ++k) {
+      if (k == main_label)
+        continue;
+      const int area = stats.at<int>(k, cv::CC_STAT_AREA);
+      if (double(area) > RigMaxCompShare * double(dom_area))
+        continue;
+      const cv::Mat comp = (labels == k);
+      if (cv::countNonZero(comp & border_band) > 0)
+        rig.setTo(255, comp);
+    }
+
+    cv::Mat elabels, estats, ecentroids;
+    const int n_edge = cv::connectedComponentsWithStats(edges_c, elabels, estats, ecentroids, 8);
+    const cv::Mat anchor = border_band | rig;
+    for (int k = 1; k < n_edge; ++k) {
+      const int area = estats.at<int>(k, cv::CC_STAT_AREA);
+      if (area < RigMinCompArea || double(area) > RigMaxCompShare * double(dom_area))
+        continue;
+      const cv::Mat comp = (elabels == k);
+      if (cv::countNonZero(comp & anchor) > 0)
+        rig.setTo(255, comp);
+    }
+
+    if (double(cv::countNonZero(rig)) > RigMaxTotalShare * double(dom_area)) {
+      Log("Static masks: rig occluder candidate on camera " + std::to_string(c) +
+          " exceeded share guard; ignored");
+      rig.setTo(0);
+    }
+    if (cv::countNonZero(rig) > 0) {
+      cv::dilate(rig, rig,
+                 cv::getStructuringElement(cv::MORPH_ELLIPSE,
+                                           {2 * RigDilateRadius + 1, 2 * RigDilateRadius + 1}));
+      rig &= pg.domain;
+      context.rig_masks[c] = std::move(rig);
+      context.rig_mask_share[c] = double(cv::countNonZero(context.rig_masks[c])) / double(dom_area);
+    }
+  }
+
+  for (const uint32_t id : written) {
+    const uint32_t cid = context.model.images[id].camera;
+    if (context.rig_masks[cid].empty())
+      continue;
+    context.photo_data[id].static_mask.setTo(0, context.rig_masks[cid]);
+    context.photo_views[id].person_small |= context.rig_masks[cid];
+  }
+}
+
 void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& written,
                                  int workers) {
   const auto started = Clock::now();
@@ -1776,11 +1972,20 @@ ApplyCounts Apply(Context& context, uint32_t id, cv::Size grid) {
       labelled.mask.setTo(255, sky_change);
     }
   }
+  const uint32_t cam_idx = model.images[id].camera;
+  if (!context.rig_masks[cam_idx].empty()) {
+    cv::Mat rig_up;
+    cv::resize(context.rig_masks[cam_idx], rig_up, {camera.width, camera.height}, 0, 0,
+               cv::INTER_LINEAR);
+    const cv::Mat rig_change =
+        (rig_up >= 128) & context.full_domains[cam_idx] & (labelled.mask != 0);
+    counts.rig_masked = uint64_t(cv::countNonZero(rig_change));
+    labelled.mask.setTo(0, rig_change);
+  }
   if (context.keep_sky && cv::countNonZero(labelled.mask == 128) > 0)
     RefineOutdoorSkyBoundary(context, id, labelled.mask, counts);
   const cv::Mat& clip_small = context.photo_views[id].transient_mask;
   if (!clip_small.empty() && cv::countNonZero(clip_small) > 0) {
-    const uint32_t cam_idx = model.images[id].camera;
     const cv::Mat& full_dom = context.full_domains[cam_idx];
     cv::Mat clip_up;
     cv::resize(clip_small, clip_up, {camera.width, camera.height}, 0, 0, cv::INTER_LINEAR);
@@ -1820,6 +2025,20 @@ Json StaticMaskRules() {
           {"views_seeing_minimum", MinSeen},
           {"max_range_m", MaxRange},
           {"shadow_reach", ShadowReach},
+          {"operator_rim_min_share", OperatorRimMinShare},
+          {"judge_min_self_dist_m", JudgeMinSelfDistM},
+          {"judge_cell_size_m", JudgeCellSizeM},
+          {"judge_min_flagged_spread_m", JudgeMinFlaggedSpreadM},
+          {"rig_min_move_dist_m", RigMinMoveDistM},
+          {"rig_fallback_move_dist_m", RigFallbackMoveDistM},
+          {"rig_min_frames", RigMinFrames},
+          {"rig_max_frames", RigMaxFrames},
+          {"rig_min_grad_coherence", RigMinGradCoh},
+          {"rig_min_grad_norm", RigMinGradNorm},
+          {"rig_min_comp_area", RigMinCompArea},
+          {"rig_dilate_radius", RigDilateRadius},
+          {"rig_max_comp_share", RigMaxCompShare},
+          {"rig_max_total_share", RigMaxTotalShare},
           {"sky_core_erosion_pixels", SkyCoreErosion},
           {"sky_las_share_minimum", SkyLasShare},
           {"sky_image_share_minimum", SkyImageMinShare},
@@ -1916,6 +2135,11 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     context.full_domain_grid_pixels[c] = cv::countNonZero(grid_domain);
     cv::erode(domain, domain, cv::getStructuringElement(cv::MORPH_ELLIPSE, {31, 31}));
     context.domains[c] = domain;
+    cv::Mat eroded_grid, inner_grid;
+    cv::resize(domain, eroded_grid, {grid_cam.width, grid_cam.height}, 0, 0, cv::INTER_NEAREST);
+    cv::erode(eroded_grid, inner_grid, cv::getStructuringElement(cv::MORPH_ELLIPSE, {9, 9}),
+              cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+    context.grid_rim_bands[c] = (eroded_grid > 0) & (inner_grid == 0);
 
     auto& pg = context.photo_grids[c];
     pg.grid_cam = MapCamera(model.cameras[c], PhotoGridSize);
@@ -2003,6 +2227,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   context.keep_sky =
       open_sky_images >= min_open_images &&
       double(open_sky_images) >= SkySceneMinImageShare * double(written.size());
+  // Pass 2.25: per-lens fixed rig self-occlusion detection before photometric calibration.
+  DetectFixedRigOccluders(context, written);
   // Pass 2.5: multi-view photometric outlier detection (moving shadows and specular glare).
   DetectPhotometricTransients(context, written, workers);
   // Pass 3: the new masks, on the same grid as pass 1.
@@ -2037,11 +2263,11 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   }
   Json rows = Json::array();
   std::map<std::string, size_t> reasons;
-  uint64_t pixels = 0, sky_pixels = 0, sky_edge_to_sky = 0, sky_edge_to_static = 0;
+  uint64_t pixels = 0, rig_pixels = 0, sky_pixels = 0, sky_edge_to_sky = 0, sky_edge_to_static = 0;
   uint64_t photo_clipped_pixels = 0, glare_atten_px = 0, shadow_atten_px = 0,
            shoulder_atten_px = 0, static_grid_px = 0;
   double weight_sum = 0.0;
-  size_t changed = 0, sky_changed = 0, sky_edge_refined = 0;
+  size_t changed = 0, rig_changed = 0, sky_changed = 0, sky_edge_refined = 0;
   size_t photo_clipped_images = 0, photo_clip_capped_images = 0;
   std::array<std::array<int, 4>, 2> camera_extents{
       {{INT_MAX, INT_MAX, 0, 0}, {INT_MAX, INT_MAX, 0, 0}}};
@@ -2055,6 +2281,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     }
     pixels += applied[id].person_unmasked;
     changed += applied[id].person_unmasked > 0;
+    rig_pixels += applied[id].rig_masked;
+    rig_changed += applied[id].rig_masked > 0;
     sky_pixels += applied[id].sky_cleared;
     sky_changed += applied[id].sky_cleared > 0;
     sky_edge_to_sky += applied[id].sky_edge_to_sky;
@@ -2115,7 +2343,10 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const double shoulder_atten_ratio =
       static_grid_px > 0 ? double(shoulder_atten_px) / double(static_grid_px) : 0.0;
   Log("Static masks: unmasked " + std::to_string(pixels) + " person pixels (" +
-      std::to_string(changed) + " images), sky " +
+      std::to_string(changed) + " images), rig masked " + std::to_string(rig_pixels) + " px (" +
+      std::to_string(rig_changed) + " images, shares=[" +
+      std::to_string(100.0 * context.rig_mask_share[0]) + "%, " +
+      std::to_string(100.0 * context.rig_mask_share[1]) + "%]), sky " +
       std::string(context.keep_sky ? "kept" : "cleared (indoor)") + ", cleared " +
       std::to_string(sky_pixels) + " sky pixels (" + std::to_string(sky_changed) +
       " images), edge refined " + std::to_string(sky_edge_refined) + " images (+" +
@@ -2153,6 +2384,11 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
           {"images_changed", changed},
           {"components", rows.size()},
           {"unmasked_pixels", pixels},
+          {"rig_occluder",
+           {{"selected_frames", {context.rig_selected_frames[0], context.rig_selected_frames[1]}},
+            {"mask_share", {context.rig_mask_share[0], context.rig_mask_share[1]}},
+            {"masked_images", rig_changed},
+            {"masked_pixels", rig_pixels}}},
           {"reasons", reasons},
           {"camera_nonzero_extents", std::move(camera_extents_json)},
           {"sky",

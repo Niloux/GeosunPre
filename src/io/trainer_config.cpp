@@ -139,7 +139,7 @@ AdaptiveTrainerResult BuildAdaptiveTrainerConfig(const AdaptiveTrainerInput& inp
       input.geom_points > 0
           ? static_cast<uint64_t>(std::llround(3.0 * static_cast<double>(input.geom_points)))
           : std::numeric_limits<uint64_t>::max();
-  const uint64_t cap_views = static_cast<uint64_t>(train_images) * 8000ULL;
+  const uint64_t cap_views = static_cast<uint64_t>(train_images) * 12000ULL;
   const uint64_t cap_vram = RoundToNearest(
       std::clamp((input.vram_gb - 2.5) * 1800000.0, 4000000.0, 24000000.0), 100000ULL);
   const uint64_t demand = std::min(cap_geom, cap_views);

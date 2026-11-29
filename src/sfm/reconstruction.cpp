@@ -1356,7 +1356,7 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
           (image.points[o.feature] != NoPoint && image.points[o.feature] != identity))
         continue;
       const auto v = image.pose.Apply(point.xyz);
-      if (v.z() > 0 &&
+      if (v.z() > 1e-4 &&
           (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm() <= 4.5) {
         point.track.push_back(o);
         model.images[o.image].points[o.feature] = identity;
@@ -1402,12 +1402,15 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
   for (const auto& o : track) {
     const auto& im = model.images[o.image];
     const auto v = im.pose.Apply(point);
-    if (v.z() > 0 && (model.cameras[im.camera].Project(v) - im.pixels[o.feature]).norm() <= 6)
+    if (v.z() > 1e-4 && (model.cameras[im.camera].Project(v) - im.pixels[o.feature]).norm() <= 6)
       good.push_back(o);
   }
   if (good.size() < 2)
     return false;
   RefinePoint(model, good, point);
+  for (const auto& o : good)
+    if (model.images[o.image].pose.Apply(point).z() <= 1e-4)
+      return false;
   if (identity == NoPoint) {
     identity = model.points.size();
     model.points.push_back({point, {127, 127, 127}, 0, good});
@@ -1454,7 +1457,7 @@ Json CompleteTracks(Reconstruction& model, const Tracks& graph, std::vector<uint
       for (const auto& o : track) {
         const auto& image = model.images[o.image];
         const auto v = image.pose.Apply(point);
-        valid = valid && v.z() > 0 &&
+        valid = valid && v.z() > 1e-4 &&
                 (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm() <= 4.5;
       }
       if (!valid)

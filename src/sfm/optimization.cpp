@@ -378,7 +378,7 @@ double PointCost(const Reconstruction& model, const std::vector<Observation>& tr
   for (const auto& o : track) {
     const auto& image = model.images[o.image];
     const Eigen::Vector3d v = image.pose.Apply(point);
-    if (v.z() <= 0)
+    if (v.z() <= 1e-4)
       return INFINITY;
     const double error = (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm();
     cost += TrackCost(error);
@@ -720,6 +720,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   Pose rig;
   size_t rig_frames = 0;
   ceres::LossFunction* rig_shutter_loss = nullptr;
+  ceres::LossFunction* async_rig_loss = nullptr;
   bool have_rig = false;
   if (!frames.empty()) {
     if (fixed_rig_and_readout && !variable_images.empty()) {
@@ -734,18 +735,24 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     }
   }
   if (have_rig) {
-    // Quadratic rig constraints follow ReanchorRigOutliers so weak-texture corridor outliers
-    // cannot drift off the calibrated rig.
+    // Quadratic rig constraints for synchronous pairs; 5σ Huber on asynchronous pairs tolerates
+    // residual exposure-timestamp jitter without wrenching individual frames off valid visual poses.
     for (const auto& f : frames)
       if (used_images.count(f.left) && used_images.count(f.right)) {
         const double rot_sigma = f.synchronous ? RigRotationSigma : AsyncRigRotationSigma;
         const double pos_sigma = f.synchronous ? RigPositionSigma : AsyncRigPositionSigma;
+        ceres::LossFunction* rig_loss = nullptr;
+        if (!f.synchronous) {
+          if (!async_rig_loss)
+            async_rig_loss = new ceres::HuberLoss(5.0);
+          rig_loss = async_rig_loss;
+        }
         if (shutter) {
           problem.AddResidualBlock(
               new ceres::AutoDiffCostFunction<RigLink, 6, 10, 10, 7>(
                   new RigLink{f.delta_rotation.normalized(), f.delta_translation, rot_sigma,
                               pos_sigma}),
-              nullptr, shutter_images[f.left].data(), shutter_images[f.right].data(),
+              rig_loss, shutter_images[f.left].data(), shutter_images[f.right].data(),
               rig.params.data());
           if (f.synchronous && m.images[f.left].camera != m.images[f.right].camera) {
             if (!rig_shutter_loss)
@@ -762,7 +769,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
               new ceres::AutoDiffCostFunction<RigLink, 6, 7, 7, 7>(
                   new RigLink{f.delta_rotation.normalized(), f.delta_translation, rot_sigma,
                               pos_sigma}),
-              nullptr, m.images[f.left].pose.params.data(), m.images[f.right].pose.params.data(),
+              rig_loss, m.images[f.left].pose.params.data(), m.images[f.right].pose.params.data(),
               rig.params.data());
         }
         if (!rig_frames++) {

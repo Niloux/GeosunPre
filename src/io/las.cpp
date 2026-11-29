@@ -414,7 +414,8 @@ Json ComputeRoiCropBox(const std::vector<Eigen::Vector3d>& samples,
       zs.push_back(p.z());
     if (zs.size() >= 1000) {
       const size_t lo_idx = zs.size() / 1000;
-      const size_t hi_idx = zs.size() - 1 - lo_idx;
+      const size_t hi_margin = zs.size() >= 10000 ? zs.size() / 10000 : lo_idx;
+      const size_t hi_idx = zs.size() - 1 - hi_margin;
       std::nth_element(zs.begin(), zs.begin() + std::ptrdiff_t(lo_idx), zs.end());
       z_lo = zs[lo_idx];
       std::nth_element(zs.begin() + std::ptrdiff_t(lo_idx + 1), zs.begin() + std::ptrdiff_t(hi_idx),

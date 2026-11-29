@@ -541,4 +541,66 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   1. **盒外远景彻底清零**：训练结束 `crop_to_cropbox` 自动裁掉 **`53,643`** 个盒外远景高斯（`5,100,000 → 5,046,357`），`Unmasked PSNR` 从 `7.4029` 升至 `7.5313`（裁剪前 `7.6386`），且贴边构架/电线保活改善（`00127-L` 构架更饱满、`Sky-edge 255` `+0.28 dB`）。
   2. **已知副效应与后续可选项**：因变电站围栏外的远方高压铁塔与远景建筑在 `masks/` 中仍标为 `255` 前景，当 `cropbox_growth_inside = 0.95`、`cropbox_loss_weight = 0.05` 限制盒外生长后，MRNF 会将部分细长高斯贴着裁剪盒内壁拉成横向代偿细丝并保留在箱内（`00242-R` 左侧、`00306-R` 顶部、`00031-L` 上沿），抬高侧视 `128` 天空残留统计；当前确立保留为主线默认，若后续需进一步消除内壁代偿丝，可单独对比 `cropbox_loss_weight = 0.0` 或将相机射线出盒且无 LAS 命中的超远景 `255` 置为 `0` 忽略。
 
+---
+
+## 2026-11-29：`电力` 当前主线从零全链路诊断基线（`GeosunPre ddc986b` + `LFS 4c6f2d77a`）
+
+- **实验目的**：对 `input/电力`（`740` 幅异步双鱼眼、`80,703,194` 点 LAS、`1,115 m` 变电站室外闭环；原 `input/电力/ResultOut/3DGS` 系旧版 `2081e6a` 仅注册 `112/740` 图产物）使用当前主线从零重跑完整预处理与下游 3DGS 训练，定量拆解前景重建质量受限的根因。
+- **验证命令与保留目录**（均退出码 `0`）：
+  - 预处理与回读：`.\run.ps1 run --input "input\电力" --debug --work "work\电力-diag.work" --output "work\电力-diag"`（`813.57 s`）+ `.\run.ps1 check --output "work\电力-diag"`（`passed: true`）。
+  - 下游 3DGS 训练评测：`LichtFeld-Studio.exe --config "work\电力-diag\trainer.json" -d "work\电力-diag" -o "work\电力-lfs-diag" --headless --eval --perf-bench`（`33,000` 步，`1187.76 s`，`35.75 ms/it`，峰值显存 `9,342.8 MiB`）。
+
+| 阶段 / 口径 | 关键实测指标 |
+| --- | --- |
+| 预处理注册 / 几何 (`quality.json`) | **`733 / 740`**（`rig_rescue` 补回 `62/63`），重投影中位 `L 0.773 / R 0.761 px`（P90 `2.10 px`），导航误差中位 `0.0625 m`（P90 `0.0857 m`） |
+| 对齐与卷帘 (`result.json`) | `align` 支持率 `39.09%`（点到面 `33.79 / 105.48 mm`），`shutter` `rows` `[+0.03267, -0.03261] s`、`polish` 平面 `6.43 / 28.13 mm`，`cleanup` 未采用（`points=220,674`） |
+| 静态掩码与光度 (`static_masks.json`) | `sky.kept = true`（`edge_refined=733`），**操作员误恢复 `17,941,524 px`（`40` 帧，`57 static + 48 static_near_masked`）**；**`photometric.calibrated = false`**（holdout `0.0394 -> 0.0868 EV`，求解曝光跨越 `[-2.17, +4.40] EV`），故未生成 `weights/`、未重着色 PLY、未去暗角/WB/匀光 |
+| 监督与自适应配置 (`supervision.json` / `trainer.json`) | `733/733` 米制锚点（`267,819,927` 有效像素），`moge_sky_fusion` 补标 `144.83M px`（`2.48%`）；`PLY` `2.50M` 点（体素原 `10.17M`），`cropbox = [-244.0, -120.5, -2.8, 93.8, 14.4, 23.0]`，`max_cap = 5,100,000`（裁后 **`5,060,526`**） |
+| 下游 3DGS 全前景 `Mask (255)` (`92` 留出视角，`eval_step_33000`) | `PSNR 15.7242` / `Aligned 16.0819`（`0.565 px`）、`SSIM 0.3925` / `0.4178`、`LPIPS 0.4727` / `0.4674`、`Normal 23.5030°`、`Depth AbsRel 0.0758`、`92/92` 卷帘 |
+| 分区域误差拆解 (`92` 留出视角，`eval_step_33000` 导出图) | 内部纯前景 `255`（`79.87%` px / `57.15%` SE）**`16.383 dB`**；天空贴边 `255`（`<=8 px`，`14.10%` px / **`38.25%` SE**）**`10.596 dB`**；`0`-忽略贴边 `255`（`6.48%` px / `6.85%` SE）`14.686 dB`；无深度监督 `255`（`12.66%` px / **`31.18%` SE**，`57.5%` 属天空 4 px 屏蔽带）**`11.014 dB`**；`128` 天空区 `mean_max_rgb=16.94`、`>30 RGB = 15.30%` |
+
+- **已定位核心根因（按影响排序）**：
+  1. **静态掩码漏标设备自遮挡且误恢复 40 帧操作员**：L 镜头左上角挂接的 UGREEN USB 接头与黑线及机壳边缘未被 `grounding` 掩蔽（L 左上象限 **`14.17%`** 区域在 `>=80%` 帧恒为 `255` 并获 `0.3 m` 近景深度），持续向前景投射悬浮黑灰伪影；同时起终点重合/末端驻留（`>=375` 帧跨度 `53–716 s`）触发 `static_masks` 静态人像恢复条件，将 `40` 帧真实操作员（`17.94M px`）由 `0` 改回 `255`。
+  2. **SAM3 `shadow` 过杀大片静态地面与碎石**：强日照下围栏/设备投影及碎石区被 `shadow` 阈值 `0.25` 误标为 `0`（`2,347` 检出、`289` 裁剪，如 `00338-L` / `00242-L` / `00129-R` 掩码 `0` 占比 `35%–41%`），叠加 `bg_mode: "random"` 使局部路面/碎石失去监督并长出白雾与模糊空洞。
+  3. **光度标定发散回退（`calibrated = false`）连带失效**：`1,115 m` 长闭环室外方向性照明与跨镜头稀疏连接（未引入 EXIF EV 先验）使 `SolveChannelSchur` 曝光估计漂移至 `[-2.17, +4.40] EV`（实际 EXIF 跨度仅 `1.63 EV`）并在 holdout 复核拒用，连带关闭 `weights/` 漫反射权重、去暗角/白平衡/匀光、高光耀斑屏蔽及 PLY 漫反射重着色。
+  4. **采集步距过疏（中位 `3.33 m`/帧）与高频透空结构**：正常行走段（`<=374` 帧）同镜头步距中位 `3.33 m`、留出视角前后训练间隔中位 **`6.57 m`**（`PSNR` 均值仅 `15.35 dB`，最差 `00338-L` `10.58 dB`），而末端驻留段（`>=375` 帧，步距 `0.001 m`）达 `20.85 dB`（最高 `22.32 dB`）；近距铁丝网围栏（`1–2 m`）因极大视差与 `rig_rescue` 段（如 `00332..00349-R` 连续 18 帧依赖引导救援）产生严重重影拉丝，且 MoGe/LAS 深度将镂空网面糊成实体墙、`semantic_margin=4` 屏蔽带剥离了细电线与构架边缘深度监督（`no_depth_255` 占 `31.18%` 误差）。
+  5. **超大场景容量瓶颈与盒内壁代偿**：`338 m × 135 m` 变电站 LAS 基准体素达 `10.17M` 点（`Z_max = 47.85 m` 避雷针高于 `cropbox` `Z_max = 23.0 m`），受 `ply_cap = 2.50M` 与 `max_cap = 5.10M`（`cap_views = 8000 × 641`）制约细节密度，且盒外远景 `255` 叠加 `cropbox_loss_weight = 0.05` 在 `00129-R` 等视角盒内壁拉出代偿细丝。
+
+---
+
+## 2026-11-30：`电力` 四项前景专项改进 + 鲁棒性修复与 `小场景` 回归验证
+
+- **改动内容**：
+  1. **设备自遮挡与操作员误恢复修复**（[static_masks.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/geometry/static_masks.cpp)）：在光度标定前新增基于跨位姿梯度时序一致性的 `DetectFixedRigOccluders` 自动按镜头检出固定挂件（UGREEN 插头/黑线及支架边缘）；`Collect` 对触及有效域外环且面积 `>= 3%` 连通块标记 `operator_rim`、`Judge` 忽略 `0.5 m` 内自身视图并按 `0.5 m` 空间格网去重且要求被标视点展宽 `>= 1.5 m`。
+  2. **室外 SAM3 `shadow` 阈值自适应收紧**（[frontend.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/frontend/frontend.cpp)）：先统计 `sky` 有效域占比（`>= 5%` 判为室外），室外收紧为 `score >= 0.45` / `reach = 10` / `clip = 1.5%, 0.8%, 0.5x`，避免将大片静态路面与碎石阴影硬挖为 `0`，转交后续 `weights/` 连续降权。
+  3. **光度留出槽位索引 Bug 修复与自验 EXIF 软先验**（[photometric.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/geometry/photometric.cpp)）：修复 `EvaluateHoldout` 混用 `img_id` 与 `o.slot` 导致未全部注册场景留出评测错位的 Bug；新增带 tracks 自验门限的 `0.5` 权重 EXIF 曝光先验（仅当有效率 `>= 90%`、`span >= 0.25 EV` 且在至少 `30` 条 `>= 0.20 EV` 轨迹上 `exif_p50 < raw_p50` 时激活）。
+  4. **ROI 高度放宽与视角容量提升**（[las.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/io/las.cpp)、[trainer_config.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/io/trainer_config.cpp)）：`ComputeRoiCropBox` 上界提至 `p99.99`，`cap_views` 提至 `12000 * train_images`；同步完成 `cropbox_loss_weight: 0.0` vs `0.05`（[trainer.json](file:///C:/Users/youwu/Documents/GeosunPre/configs/trainer.json) 保持 `0.05`）对照消融。
+  5. **连带暴露的前序管线鲁棒性修复**：将 SfM `AddPoint`/`PointCost` 正深度门槛与 `Filter()` 对齐至 `1e-4`（[optimization.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/sfm/optimization.cpp)、[reconstruction.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/sfm/reconstruction.cpp)）；在 `BuildRigFrames` 过滤异步固定节奏下的 `> 5 ms` 时间戳跳变配对并对异步 `RigLink` 启用 `5σ` Huber 核；在 `RectifyModel` / `OriginalPhotoObservations` 增加 `0.20 m` 最小景深过滤与单调畸变域半径钳位（[shutter.cpp](file:///C:/Users/youwu/Documents/GeosunPre/src/sfm/shutter.cpp)）。
+- **验证与保留产物**（`.\tools\windows\build.ps1` `/W4` 零新增警告）：
+  - `电力` 预处理：`work\电力-fix4b`（`check passed: true`，`730/740` 注册）。
+  - `电力` 下游 3DGS：`work\电力-lfs-fix4b`（`cropbox_loss_weight = 0.0` 消融）与 `work\电力-lfs-fix4c`（主线 `cropbox_loss_weight = 0.05` 最终版，`1514.3 s` / `45.61 ms/it` / 峰值显存 `13,122.4 MiB` / `7,648,608` splats）。
+  - `小场景` 回归：`work\小场景-fix4`（`267.27 s`，`check passed: true`，`296/296` 全注册）。
+
+| 对比维度 (`input\电力`) | 基线 `电力-diag` | 消融 `电力-fix4b` (`0.0`) | 最终 `电力-fix4c` (`0.05`) |
+| --- | --- | --- | --- |
+| 注册 / 卷帘校正 | `733/740` / `used=true` | `730/740` / `used=true`（`rig_rescue +27`） | 同 `fix4b` |
+| 操作员误恢复像素 | `17,941,524 px` (`40` 图) | **`0 px`**（`418 operator_rim`） | 同 `fix4b` |
+| 固定自遮挡屏蔽 (`rig_occluder`) | 未检出 (`0%`) | **`L=4.36% / R=0.10%`**（`65.13M px`） | 同 `fix4b` |
+| SAM3 `shadow` 检出 (`masks_profile`) | `2,347`（`289` 裁剪） | **`487`**（`215` 裁剪，室外路面保持 `255`） | 同 `fix4b` |
+| 光度校准与漫反射监督 | `calibrated=false` (`0.0868 EV`)，无 `weights/` / 未重着色 PLY | **`calibrated=true` (`0.0176 EV`)**，`weights/`（均值 `0.907`）+ `91.50%` PLY 重着色 | 同 `fix4b` |
+| `cropbox Z_max` / `max_cap` | `23.0 m` / `5,100,000` | `34.2 m` / `7,700,000` | `34.2 m` / `7,700,000` |
+| LFS `Mask (255)` PSNR / Aligned | `15.7242` / `16.0819` | `16.2213` / `16.5898` | **`16.0846` / `16.4337`**（`+0.36 dB`） |
+| LFS SSIM / Normal / Depth AbsRel | `0.3925` / `23.503°` / `0.0758` | `0.4015` / `23.135°` / `0.0756` | **`0.3996` / `23.084°` / `0.0677`** |
+| 分层 `interior_255` PSNR / MAE | `16.164 dB` / `27.18` | `16.643 dB` / `25.41` | **`16.615 dB` / `25.41`**（`+0.45 dB`） |
+| 天空 `128` 残留均值 / `>30 RGB` | `16.94` / `15.30%` | `37.12` / `35.60%`（**回归**） | **`17.73` / `15.41%`**（恢复干净） |
+| 忽略区 `0` 残余 (`>30 RGB`) | `50.84%` | `50.84%` | **`44.92%`**（`-5.92%`） |
+
+- **关键发现与结论**：
+  1. **光度标定失败主因系 `EvaluateHoldout` 索引错位**：未全注册场景上 `o.slot` 与 `img_id` 偏移导致留出误差虚高至 `0.0868 EV`，修复后无须依赖 `电力` 不一致的 R 镜头 EXIF（`exif_prior` 自验正确拒用）即实现 `0.0176 EV` 留出精度、`calibrated=true`、全套漫反射权重与 `91.50%` PLY 漫反射重着色；而在 `小场景-fix4` 上真实 5 EV EXIF 通过自验（`0.1408 < 0.1436 EV`）自动激活，兼顾两类设备。
+  2. **`cropbox_loss_weight = 0.0` 在下游引起 `sky_128` 絮状浮点回归**：`LichtFeld-Studio` 在相机位于盒内时对 `alpha < 0.5` 像素直接回落 `cropbox_loss_weight`，设为 `0.0` 会将半透明天空的不透明度惩罚归零（`>30 RGB` 由 `15.30%` 恶化到 `35.60%`）并削弱浅层深度梯度；恢复 `0.05` 后天空恢复纯净（`15.41%`）且 `Depth AbsRel` 降至 `0.0677`（`-10.7%`）、`Normal` 降至 `23.084°`，碎石地面不再出现白雾与大空洞，保持为当前最优默认配置。
+  3. **地面碎石与前景色质大幅改善**：联合自遮挡掩码、紧致室外阴影阈值与完整光度监督后，碎石路面及围栏区纹理清晰、去除了 L 侧挂件漂浮伪影，`interior_255` 提升 `+0.45 dB`。
+  4. **`小场景` 回归通过**：`296/296` 完整注册、`shutter.used=true`、`rig_occluder=[2.71%, 0.00%]` 精确遮挡左镜袖口、光度校准 `0.0446 EV`、`check passed: true`。
+
+
+
 

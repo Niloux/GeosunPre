@@ -310,16 +310,25 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
   const Eigen::Vector3d c_offset(Quantile(offsets[0], .5), Quantile(offsets[1], .5),
                                  Quantile(offsets[2], .5));
   rig_mode = "asynchronous";
+  std::vector<double> pair_dts;
+  pair_dts.reserve(paired.size());
+  for (const auto& ids : paired)
+    pair_dts.push_back(ExposureTime(scene.images[ids[0]]) - ExposureTime(scene.images[ids[1]]));
+  const double dt_med = Quantile(pair_dts, .5);
+  const double dt_spread = Quantile(pair_dts, .9) - Quantile(pair_dts, .1);
+  const bool filter_dt_glitches = pair_dts.size() >= 10 && dt_spread <= .005;
   for (const auto& ids : paired) {
     const uint32_t l = ids[0], r = ids[1];
+    const double dt_s = ExposureTime(scene.images[l]) - ExposureTime(scene.images[r]);
+    if (filter_dt_glitches && std::abs(dt_s - dt_med) > .005)
+      continue;
     const Eigen::Quaterniond dR =
         (inputs.kinematics.body_rotation[l] * inputs.kinematics.body_rotation[r].conjugate())
             .normalized();
     const Eigen::Vector3d p_l = inputs.kinematics.body_position[l] + c_offset;
     const Eigen::Vector3d p_r = inputs.kinematics.body_position[r] + c_offset;
     const Eigen::Vector3d dt = p_l - dR * p_r;
-    frames.push_back({l, r, ExposureTime(scene.images[l]) - ExposureTime(scene.images[r]), false,
-                      dR, dt});
+    frames.push_back({l, r, dt_s, false, dR, dt});
   }
   return frames;
 }
@@ -427,6 +436,7 @@ struct EvaluatedAxis {
 };
 Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& motion, int workers,
                             std::vector<double>& shift) {
+  constexpr double MinRectifyRangeM = 0.20;
   Reconstruction rectified = model;
   const size_t n = model.images.size();
   std::vector<std::vector<double>> shifts(n);
@@ -438,18 +448,39 @@ Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& mo
     std::vector<double> ranges(image.pixels.size(), 0), known;
     for (uint32_t k = 0; k < image.pixels.size(); ++k)
       if (image.points[k] != NoPoint) {
-        ranges[k] = Exposed(model, motion, {uint32_t(i), k}, model.points[image.points[k]].xyz).norm();
-        known.push_back(ranges[k]);
+        const Eigen::Vector3d exp =
+            Exposed(model, motion, {uint32_t(i), k}, model.points[image.points[k]].xyz);
+        const Eigen::Vector3d ref =
+            model.images[i].pose.Apply(model.points[image.points[k]].xyz);
+        const double exp_d = exp.norm(), ref_d = ref.norm();
+        if (exp.z() > 1e-3 && ref.z() > 1e-3 && exp_d >= MinRectifyRangeM &&
+            ref_d >= MinRectifyRangeM) {
+          ranges[k] = exp_d;
+          known.push_back(exp_d);
+        }
       }
     const double fallback = known.empty() ? MaximumRange : Quantile(known, .5);
     for (uint32_t k = 0; k < image.pixels.size(); ++k) {
       const auto original = model.images[i].pixels[k];
       image.pixels[k] = Rectify(camera, motion, uint32_t(i), image.camera, original,
                                 ranges[k] > 0 ? ranges[k] : fallback);
-      if (image.points[k] != NoPoint)
+      if (image.points[k] != NoPoint && ranges[k] > 0)
         shifts[i].push_back((image.pixels[k] - original).norm());
     }
   });
+  for (auto& p : rectified.points) {
+    if (p.track.empty())
+      continue;
+    p.track.erase(std::remove_if(p.track.begin(), p.track.end(),
+                                 [&](const Observation& o) {
+                                   const Eigen::Vector3d ref =
+                                       rectified.images[o.image].pose.Apply(p.xyz);
+                                   return ref.z() <= 1e-3 || ref.norm() < MinRectifyRangeM;
+                                 }),
+                  p.track.end());
+    if (p.track.size() < 2)
+      p.track.clear();
+  }
   rectified.Filter();
   shift.clear();
   for (const auto& rows : shifts)
@@ -1923,32 +1954,71 @@ double ShutterPointError(const Reconstruction& model, const ShutterMotion& motio
 Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
                                          const ShutterMotion& motion, int workers) {
   auto original = corrected;
+  std::array<double, 2> max_mono_r{};
+  for (size_t c = 0; c < 2; ++c) {
+    const auto& p = corrected.cameras[c].params;
+    double peak_r = 0;
+    for (double t = 0.005; t <= Pi; t += 0.005) {
+      const double t2 = t * t;
+      const double df = 1 + t2 * (3 * p[4] + t2 * (5 * p[5] + t2 * (7 * p[6] + t2 * 9 * p[7])));
+      if (df <= 1e-3)
+        break;
+      const double r = t * (1 + t2 * (p[4] + t2 * (p[5] + t2 * (p[6] + t2 * p[7]))));
+      if (r <= peak_r)
+        break;
+      peak_r = r;
+    }
+    max_mono_r[c] = 0.95 * peak_r;
+  }
   ParallelFor(corrected.images.size(), std::max(1, workers), 4, [&](size_t i) {
     const auto& source = corrected.images[i];
     auto& image = original.images[i];
     if (!image.registered)
       return;
     const auto& camera = corrected.cameras[image.camera];
+    const double max_r = max_mono_r[image.camera];
+    auto clamp_pixel = [&](Eigen::Vector2d& px) {
+      if (max_r <= 0)
+        return;
+      const double nx = (px.x() - camera.params[2]) / camera.params[0];
+      const double ny = (px.y() - camera.params[3]) / camera.params[1];
+      const double nr = std::hypot(nx, ny);
+      if (nr > max_r && nr > 0) {
+        const double scale = max_r / nr;
+        px = {camera.params[0] * nx * scale + camera.params[2],
+              camera.params[1] * ny * scale + camera.params[3]};
+      }
+    };
+    constexpr double MinInvertRangeM = 0.20;
     std::vector<double> known;
     for (uint32_t k = 0; k < image.pixels.size(); ++k)
-      if (image.points[k] != NoPoint)
-        known.push_back(image.pose.Apply(corrected.points[image.points[k]].xyz).norm());
+      if (image.points[k] != NoPoint) {
+        const double d = image.pose.Apply(corrected.points[image.points[k]].xyz).norm();
+        if (d >= MinInvertRangeM)
+          known.push_back(d);
+      }
     const double fallback = known.empty() ? MaximumRange : Quantile(known, .5);
     // Invert the rectification: the original pixel is the one that rectifies to the delivered
     // reference pixel at the range of its point.
     for (uint32_t k = 0; k < image.pixels.size(); ++k) {
       const auto& target = source.pixels[k];
       Eigen::Vector2d pixel = target;
+      clamp_pixel(pixel);
       for (int iteration = 0; iteration < 8; ++iteration) {
         double range = fallback;
-        if (image.points[k] != NoPoint)
-          range = motion
-                      .Apply(uint32_t(i), image.camera, motion.Fraction(camera, pixel),
-                             image.pose.Apply(corrected.points[image.points[k]].xyz))
-                      .norm();
+        if (image.points[k] != NoPoint) {
+          const double r =
+              motion
+                  .Apply(uint32_t(i), image.camera, motion.Fraction(camera, pixel),
+                         image.pose.Apply(corrected.points[image.points[k]].xyz))
+                  .norm();
+          if (r >= MinInvertRangeM)
+            range = r;
+        }
         const Eigen::Vector2d step =
             target - Rectify(camera, motion, uint32_t(i), image.camera, pixel, range);
         pixel += step;
+        clamp_pixel(pixel);
         if (step.norm() < 1e-9)
           break;
       }

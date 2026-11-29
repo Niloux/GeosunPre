@@ -494,7 +494,9 @@ class ArchiveWriterQueue {
 // SAM3 grounding of the centered fisheye square ROI, prompts person, shadow, robot and sky.
 constexpr float kGroundingScore = .5f;
 constexpr float kRimPersonScore = .25f;
-constexpr float kShadowScore = .25f;
+constexpr double kOutdoorSkyShare = .05;
+constexpr float kShadowScoreIndoor = .25f;
+constexpr float kShadowScoreOutdoor = .45f;
 constexpr int kRimBandCells = 10;
 constexpr int kAccessoryCloseRadius = 16;
 constexpr int kAccessoryBridgeDilateRadius = 5;
@@ -503,15 +505,16 @@ constexpr double kAccessoryMaxPersonRatio = .50;
 constexpr double kPocketMaxDomainShare = .03;
 constexpr double kPocketMinPeopleBorderShare = .35;
 constexpr int kTransientMarginRadius = 2;
-// A shadow is transient only within this many mask cells (about 8% of the photo side) of a
-// person: static furniture and exhibit shadows are seen in every view and stay static.
-constexpr int kShadowReach = 24;
-// Oversized shadows (> 8% of the grounding grid, or > 3% and > 3x the touching person component
-// area) are clipped to kShadowReach around people so one pedestrian stepping onto a building
-// shadow does not mask an entire courtyard floor.
-constexpr double kShadowMaxFullShare = .08;
-constexpr double kShadowSmallShare = .03;
-constexpr double kShadowMaxPersonAreaRatio = 3.;
+// A shadow is transient only within this many mask cells of a person; outdoors only high-confidence
+// cast shadows close to a person are hard-masked while softer moving shadows go to diffuse weights.
+constexpr int kShadowReachIndoor = 16;
+constexpr int kShadowReachOutdoor = 10;
+constexpr double kShadowMaxFullShareIndoor = .05;
+constexpr double kShadowSmallShareIndoor = .02;
+constexpr double kShadowMaxPersonAreaRatioIndoor = 1.5;
+constexpr double kShadowMaxFullShareOutdoor = .015;
+constexpr double kShadowSmallShareOutdoor = .008;
+constexpr double kShadowMaxPersonAreaRatioOutdoor = .50;
 struct GroundingCounts {
   size_t persons = 0, rim_persons = 0, robots = 0, accessory_bridges = 0, filled_pockets = 0,
          shadows = 0, clipped_shadows = 0, distant_shadows = 0, skies = 0, sky_images = 0;
@@ -570,8 +573,25 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
     }
     return found;
   };
-  const auto persons = detections(0, kRimPersonScore), shadows = detections(1, kShadowScore),
-             robots = detections(2, kRimPersonScore), skies = detections(3, kGroundingScore);
+  const int dom_area = std::max(1, cv::countNonZero(roi_domain_coarse));
+  const auto persons = detections(0, kRimPersonScore), robots = detections(2, kRimPersonScore),
+             skies = detections(3, kGroundingScore);
+  // Sky is the union of its detections without margin; also gates outdoor vs indoor shadow rules.
+  cv::Mat sky = cv::Mat::zeros(size, size, CV_8UC1);
+  for (const auto& [score, mask] : skies)
+    sky |= mask;
+  counts.skies += skies.size();
+  counts.sky_images += !skies.empty();
+  const bool outdoor =
+      double(cv::countNonZero(sky & roi_domain_coarse)) >= kOutdoorSkyShare * double(dom_area);
+  const float shadow_score = outdoor ? kShadowScoreOutdoor : kShadowScoreIndoor;
+  const int shadow_reach = outdoor ? kShadowReachOutdoor : kShadowReachIndoor;
+  const double shadow_max_full_share =
+      outdoor ? kShadowMaxFullShareOutdoor : kShadowMaxFullShareIndoor;
+  const double shadow_small_share = outdoor ? kShadowSmallShareOutdoor : kShadowSmallShareIndoor;
+  const double shadow_max_person_ratio =
+      outdoor ? kShadowMaxPersonAreaRatioOutdoor : kShadowMaxPersonAreaRatioIndoor;
+  const auto shadows = detections(1, shadow_score);
   cv::Mat people = cv::Mat::zeros(size, size, CV_8UC1);
   for (const auto& [score, mask] : persons) {
     const int area = cv::countNonZero(mask);
@@ -594,7 +614,6 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
   }
   const int people_area = cv::countNonZero(people);
   if (people_area > 0) {
-    const int dom_area = std::max(1, cv::countNonZero(roi_domain_coarse));
     const cv::Mat close_kernel = cv::getStructuringElement(
         cv::MORPH_ELLIPSE, {2 * kAccessoryCloseRadius + 1, 2 * kAccessoryCloseRadius + 1});
     cv::Mat closed;
@@ -654,11 +673,11 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
       counts.distant_shadows += shadows.size();
     } else {
       const cv::Mat reach_kernel = cv::getStructuringElement(
-          cv::MORPH_ELLIPSE, {2 * kShadowReach + 1, 2 * kShadowReach + 1});
+          cv::MORPH_ELLIPSE, {2 * shadow_reach + 1, 2 * shadow_reach + 1});
       cv::Mat reach;
       cv::dilate(people, reach, reach_kernel);
-      const int max_full_cells = int(std::lround(kShadowMaxFullShare * size * size));
-      const int small_cells = int(std::lround(kShadowSmallShare * size * size));
+      const int max_full_cells = int(std::lround(shadow_max_full_share * size * size));
+      const int small_cells = int(std::lround(shadow_small_share * size * size));
       for (const auto& [score, mask] : shadows) {
         const cv::Mat near = mask & reach;
         if (!cv::countNonZero(near)) {
@@ -683,7 +702,7 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
             if (hit[size_t(label)])
               touching_person_area += people_stats.at<int>(label, cv::CC_STAT_AREA);
           oversized =
-              double(shadow_area) > kShadowMaxPersonAreaRatio * double(touching_person_area);
+              double(shadow_area) > shadow_max_person_ratio * double(touching_person_area);
         }
         ++counts.shadows;
         if (oversized) {
@@ -699,13 +718,6 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
   const cv::Mat margin_kernel = cv::getStructuringElement(
       cv::MORPH_ELLIPSE, {2 * kTransientMarginRadius + 1, 2 * kTransientMarginRadius + 1});
   cv::dilate(transient, transient, margin_kernel);
-  // Sky is the union of its detections without margin: indoors a bright ceiling panel or a
-  // printed sky occasionally qualifies and is accepted.
-  cv::Mat sky = cv::Mat::zeros(size, size, CV_8UC1);
-  for (const auto& [score, mask] : skies)
-    sky |= mask;
-  counts.skies += skies.size();
-  counts.sky_images += !skies.empty();
   return {std::move(transient), std::move(sky)};
 }
 cv::Mat ComposeFullMask(const GroundingResult& coarse, const cv::Mat& domain, const cv::Rect& roi) {
@@ -982,14 +994,23 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   Json roi_json = Json::array();
   for (const auto& roi : rois)
     roi_json.push_back({roi.x, roi.y, roi.width, roi.height});
-  report["grounding"] = {{"score_threshold", kGroundingScore},
-                         {"rim_person_score_threshold", kRimPersonScore},
-                         {"shadow_score_threshold", kShadowScore},
-                         {"shadow_reach_cells", kShadowReach},
-                         {"shadow_max_full_share", kShadowMaxFullShare},
-                         {"shadow_small_share", kShadowSmallShare},
-                         {"shadow_max_person_area_ratio", kShadowMaxPersonAreaRatio},
-                         {"rois", roi_json},
+  report["grounding"] = {
+      {"score_threshold", kGroundingScore},
+      {"rim_person_score_threshold", kRimPersonScore},
+      {"outdoor_sky_share", kOutdoorSkyShare},
+      {"shadow_indoor",
+       {{"score_threshold", kShadowScoreIndoor},
+        {"reach_cells", kShadowReachIndoor},
+        {"max_full_share", kShadowMaxFullShareIndoor},
+        {"small_share", kShadowSmallShareIndoor},
+        {"max_person_area_ratio", kShadowMaxPersonAreaRatioIndoor}}},
+      {"shadow_outdoor",
+       {{"score_threshold", kShadowScoreOutdoor},
+        {"reach_cells", kShadowReachOutdoor},
+        {"max_full_share", kShadowMaxFullShareOutdoor},
+        {"small_share", kShadowSmallShareOutdoor},
+        {"max_person_area_ratio", kShadowMaxPersonAreaRatioOutdoor}}},
+      {"rois", roi_json},
                          {"persons", counts.persons},
                          {"rim_persons", counts.rim_persons},
                          {"persons_kept_as_robots", counts.robots},
