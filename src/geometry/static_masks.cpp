@@ -77,10 +77,6 @@ constexpr double PhotoShoulderMinEvDiff = 0.35;
 constexpr int PhotoShoulderMinDarkerSeen = 2;
 constexpr double PhotoShoulderMinDropEv = 0.12;
 constexpr double PhotoShoulderDropC = 0.25;
-constexpr double PhotoGlareMinEv = 0.15, PhotoGlareBrightC = 0.55;
-constexpr double PhotoGlareMinPerceptualDiff = 0.055, PhotoGlarePerceptualC = 0.12;
-constexpr double PhotoGlintMinEv = 0.40, PhotoGlintBrightC = 0.45;
-constexpr double PhotoGlintMinPerceptualDiff = 0.10, PhotoGlintPerceptualC = 0.15;
 constexpr double PhotoShadowMinRefPerceptual = 0.18;
 constexpr double PhotoShadowMinEv = 0.20, PhotoShadowDarkC = 0.65;
 constexpr double PhotoShadowMinPerceptualDiff = 0.075, PhotoShadowPerceptualC = 0.15;
@@ -138,7 +134,6 @@ struct PhotoView {
   cv::Mat person_small;
   cv::Mat transient_mask;
   bool clip_capped = false;
-  uint64_t glare_attenuated_grid_px = 0;
   uint64_t shadow_attenuated_grid_px = 0;
   uint64_t shoulder_attenuated_grid_px = 0;
   uint64_t static_grid_px = 0;
@@ -1519,7 +1514,6 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const cv::Mat& clip_i = final_clip_masks[i];
 
       cv::Mat w_map = cv::Mat::ones(grid_i.height, grid_i.width, CV_32FC1);
-      cv::Mat glare_flag = cv::Mat::zeros(grid_i.height, grid_i.width, CV_8UC1);
       cv::Mat shadow_flag = cv::Mat::zeros(grid_i.height, grid_i.width, CV_8UC1);
       cv::Mat shoulder_flag = cv::Mat::zeros(grid_i.height, grid_i.width, CV_8UC1);
 
@@ -1600,7 +1594,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
 
           struct ValidPx {
             int x = 0, y = 0;
-            float env_i = 0.0f, raw_log2_i = 0.0f;
+            float env_i = 0.0f;
             float raw_srgb_i = 0.0f, raw_max_i = 0.0f;
             uint8_t near_person = 0;
             Eigen::Vector3d world = Eigen::Vector3d::Zero();
@@ -1614,7 +1608,6 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             const uint8_t* cp = clip_i.empty() ? nullptr : clip_i.ptr<uint8_t>(y);
             const uint8_t* np = person_near.empty() ? nullptr : person_near.ptr<uint8_t>(y);
             const float* ep = view_i.env_log2_lum.ptr<float>(y);
-            const float* lp = view_i.lum_lin.ptr<float>(y);
             const float* srp = data_i.lum_srgb.ptr<float>(y);
             const float* mxrp = data_i.max_srgb.ptr<float>(y);
             const float* dp = data_i.depth.ptr<float>(y);
@@ -1633,7 +1626,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
                       : moved;
               const Eigen::Vector3d world =
                   context.rotations[i].transpose() * (cam_pt - context.translations[i]);
-              valid.push_back({x, y, ep[x], std::log2(std::max(lp[x], 1e-4f)), srp[x], mxrp[x],
+              valid.push_back({x, y, ep[x], srp[x], mxrp[x],
                                uint8_t(np && np[x] ? 1 : 0), world});
             }
           }
@@ -1641,7 +1634,6 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           if (!valid.empty()) {
             struct ObsSample {
               float env_j = 0.0f;
-              float raw_log2_j = 0.0f;
               float weight = 0.0f;
               uint8_t is_linear = 0;
               uint8_t is_darker_linear = 0;
@@ -1652,7 +1644,6 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             struct TempHit {
               uint32_t px_idx = 0;
               float env_j = 0.0f;
-              float raw_log2_j = 0.0f;
               float weight = 0.0f;
               uint8_t is_linear = 0;
               uint8_t is_darker_linear = 0;
@@ -1693,9 +1684,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
                 const float cos_j = std::max(0.1f, std::cos(rho_j * float(80.0 * Pi / 180.0)));
                 const float w_j = cos_j / float(1.0 + 0.05 * d_proj * d_proj);
                 const float env_j = SampleBilinear(view_j.env_log2_lum, u, v);
-                const float lum_j = SampleBilinear(view_j.lum_lin, u, v);
-                all_hits.push_back({uint32_t(k), env_j, std::log2(std::max(lum_j, 1e-4f)), w_j,
-                                    is_lin, is_darker_lin});
+                all_hits.push_back({uint32_t(k), env_j, w_j, is_lin, is_darker_lin});
                 ++counts[k];
               }
             }
@@ -1707,14 +1696,12 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             }
             std::vector<ObsSample> packed(offsets.back());
             for (const auto& h : all_hits) {
-              packed[write_pos[h.px_idx]++] = {h.env_j, h.raw_log2_j, h.weight, h.is_linear,
-                                               h.is_darker_linear};
+              packed[write_pos[h.px_idx]++] = {h.env_j, h.weight, h.is_linear, h.is_darker_linear};
             }
             std::vector<TempHit>().swap(all_hits);
 
-            std::vector<std::pair<float, float>> env_buf, raw_buf;
+            std::vector<std::pair<float, float>> env_buf;
             env_buf.reserve(nbrs.size());
-            raw_buf.reserve(nbrs.size());
 
             const float inv_ev_scale_i = float(std::exp2(
                 context.photo_cal.exposure_ev[i] - context.photo_cal.reference_ev));
@@ -1734,48 +1721,16 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
               }
               const bool use_linear_only = linear_cnt >= uint32_t(PhotoDiffuseMinSeen);
               env_buf.clear();
-              raw_buf.clear();
               for (uint32_t m = begin; m < end; ++m) {
                 if (use_linear_only && !packed[m].is_linear)
                   continue;
                 env_buf.emplace_back(packed[m].env_j, packed[m].weight);
-                raw_buf.emplace_back(packed[m].raw_log2_j, packed[m].weight);
               }
               const float ref_env = weighted_quantile(env_buf, float(PhotoDiffuseQuantile));
-              const float ref_raw_p50 = weighted_quantile(raw_buf, 0.50f);
               const auto& px = valid[k];
               const float delta_ev = px.env_i - ref_env;
               const float p_env_i = to_perceptual(std::exp2(px.env_i) * inv_ev_scale_i);
               const float p_ref_i = to_perceptual(std::exp2(ref_env) * inv_ev_scale_i);
-              const float p_raw_i = to_perceptual(std::exp2(px.raw_log2_i) * inv_ev_scale_i);
-              const float p_raw_p50 = to_perceptual(std::exp2(ref_raw_p50) * inv_ev_scale_i);
-
-              float w_bright = 1.0f;
-              const float dp_bright = p_env_i - p_ref_i;
-              if (delta_ev > float(PhotoGlareMinEv) &&
-                  dp_bright > float(PhotoGlareMinPerceptualDiff)) {
-                const float u_ev =
-                    std::min(1.0f, (delta_ev - float(PhotoGlareMinEv)) / float(PhotoGlareBrightC));
-                const float u_p = std::min(
-                    1.0f, (dp_bright - float(PhotoGlareMinPerceptualDiff)) /
-                              float(PhotoGlarePerceptualC));
-                const float u = std::min(u_ev, u_p);
-                const float t = 1.0f - u * u;
-                w_bright = std::max(float(PhotoMinDiffuseWeight), t * t);
-              }
-              const float delta_glint = px.raw_log2_i - ref_raw_p50;
-              const float dp_glint = p_raw_i - p_raw_p50;
-              if (delta_glint > float(PhotoGlintMinEv) &&
-                  dp_glint > float(PhotoGlintMinPerceptualDiff)) {
-                const float ug_ev = std::min(
-                    1.0f, (delta_glint - float(PhotoGlintMinEv)) / float(PhotoGlintBrightC));
-                const float ug_p = std::min(
-                    1.0f, (dp_glint - float(PhotoGlintMinPerceptualDiff)) /
-                              float(PhotoGlintPerceptualC));
-                const float ug = std::min(ug_ev, ug_p);
-                const float tg = 1.0f - ug * ug;
-                w_bright = std::min(w_bright, std::max(float(PhotoMinDiffuseWeight), tg * tg));
-              }
 
               float w_dark = 1.0f;
               if (p_ref_i >= float(PhotoShadowMinRefPerceptual)) {
@@ -1808,9 +1763,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
                 w_shoulder = std::max(float(PhotoMinDiffuseWeight), ts * ts);
               }
 
-              w_map.at<float>(px.y, px.x) = std::min({w_bright, w_dark, w_shoulder});
-              if (w_bright < 0.5f)
-                glare_flag.at<uint8_t>(px.y, px.x) = 1;
+              w_map.at<float>(px.y, px.x) = std::min(w_dark, w_shoulder);
               if (w_dark < 0.5f)
                 shadow_flag.at<uint8_t>(px.y, px.x) = 1;
               if (w_shoulder < 0.5f)
@@ -1845,13 +1798,11 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
         const uint8_t* ccp = clean_core.ptr<uint8_t>(y);
         const uint8_t* chp = core_halo.ptr<uint8_t>(y);
         float* hp = halo_in.ptr<float>(y);
-        uint8_t* gfp = glare_flag.ptr<uint8_t>(y);
         uint8_t* sfp = shadow_flag.ptr<uint8_t>(y);
         uint8_t* shfp = shoulder_flag.ptr<uint8_t>(y);
         for (int x = 0; x < grid_i.width; ++x) {
           if (rcp[x] && !ccp[x]) {
             hp[x] = std::max(hp[x], 0.80f);
-            gfp[x] = 0;
             sfp[x] = 0;
             shfp[x] = 0;
           } else if (chp[x] && !ccp[x]) {
@@ -1868,7 +1819,6 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
         const uint8_t* sp = data_i.static_mask.ptr<uint8_t>(y);
         const uint8_t* cp = clip_i.empty() ? nullptr : clip_i.ptr<uint8_t>(y);
         const uint8_t* pp = view_i.person_small.empty() ? nullptr : view_i.person_small.ptr<uint8_t>(y);
-        const uint8_t* gfp = glare_flag.ptr<uint8_t>(y);
         const uint8_t* sfp = shadow_flag.ptr<uint8_t>(y);
         const uint8_t* shfp = shoulder_flag.ptr<uint8_t>(y);
         const float* wp = w_feathered.ptr<float>(y);
@@ -1883,8 +1833,6 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           if (sp[x]) {
             ++view_i.static_grid_px;
             view_i.weight_sum += double(outp[x]) / 255.0;
-            if (gfp[x])
-              ++view_i.glare_attenuated_grid_px;
             if (sfp[x])
               ++view_i.shadow_attenuated_grid_px;
             if (shfp[x])
@@ -2068,14 +2016,6 @@ Json StaticMaskRules() {
           {"photo_shoulder_min_darker_seen", PhotoShoulderMinDarkerSeen},
           {"photo_shoulder_min_drop_ev", PhotoShoulderMinDropEv},
           {"photo_shoulder_drop_c", PhotoShoulderDropC},
-          {"photo_glare_min_ev", PhotoGlareMinEv},
-          {"photo_glare_bright_c", PhotoGlareBrightC},
-          {"photo_glare_min_perceptual_diff", PhotoGlareMinPerceptualDiff},
-          {"photo_glare_perceptual_c", PhotoGlarePerceptualC},
-          {"photo_glint_min_ev", PhotoGlintMinEv},
-          {"photo_glint_bright_c", PhotoGlintBrightC},
-          {"photo_glint_min_perceptual_diff", PhotoGlintMinPerceptualDiff},
-          {"photo_glint_perceptual_c", PhotoGlintPerceptualC},
           {"photo_shadow_min_ref_perceptual", PhotoShadowMinRefPerceptual},
           {"photo_shadow_min_ev", PhotoShadowMinEv},
           {"photo_shadow_dark_c", PhotoShadowDarkC},
@@ -2264,7 +2204,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   Json rows = Json::array();
   std::map<std::string, size_t> reasons;
   uint64_t pixels = 0, rig_pixels = 0, sky_pixels = 0, sky_edge_to_sky = 0, sky_edge_to_static = 0;
-  uint64_t photo_clipped_pixels = 0, glare_atten_px = 0, shadow_atten_px = 0,
+  uint64_t photo_clipped_pixels = 0, shadow_atten_px = 0,
            shoulder_atten_px = 0, static_grid_px = 0;
   double weight_sum = 0.0;
   size_t changed = 0, rig_changed = 0, sky_changed = 0, sky_edge_refined = 0;
@@ -2291,7 +2231,6 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     photo_clipped_pixels += applied[id].photo_clipped;
     photo_clipped_images += applied[id].photo_clipped > 0;
     photo_clip_capped_images += context.photo_views[id].clip_capped ? 1 : 0;
-    glare_atten_px += context.photo_views[id].glare_attenuated_grid_px;
     shadow_atten_px += context.photo_views[id].shadow_attenuated_grid_px;
     shoulder_atten_px += context.photo_views[id].shoulder_attenuated_grid_px;
     static_grid_px += context.photo_views[id].static_grid_px;
@@ -2336,8 +2275,6 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
                                              : 0.0);
   const double mean_static_weight =
       static_grid_px > 0 ? weight_sum / double(static_grid_px) : 1.0;
-  const double glare_atten_ratio =
-      static_grid_px > 0 ? double(glare_atten_px) / double(static_grid_px) : 0.0;
   const double shadow_atten_ratio =
       static_grid_px > 0 ? double(shadow_atten_px) / double(static_grid_px) : 0.0;
   const double shoulder_atten_ratio =
@@ -2356,8 +2293,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
       " (holdout_p50=" + std::to_string(holdout_p50) + " EV, new_clip=" +
       std::to_string(new_clip_pct) + "%, wb=" +
       std::string(context.photo_cal.wb_calibrated ? "calibrated" : "off") +
-      ", mean_diffuse_w=" + std::to_string(mean_static_weight) + ", glare_atten=" +
-      std::to_string(100.0 * glare_atten_ratio) + "%, shadow_atten=" +
+      ", mean_diffuse_w=" + std::to_string(mean_static_weight) + ", shadow_atten=" +
       std::to_string(100.0 * shadow_atten_ratio) + "%, shoulder_atten=" +
       std::to_string(100.0 * shoulder_atten_ratio) + "%), clipped " +
       std::to_string(photo_clipped_pixels) + " px (" + std::to_string(photo_clipped_images) +
@@ -2368,10 +2304,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   photometric_report["clipped_pixels"] = photo_clipped_pixels;
   photometric_report["clip_capped_images"] = photo_clip_capped_images;
   photometric_report["diffuse_weights"] = {{"static_grid_pixels", static_grid_px},
-                                           {"glare_attenuated_grid_pixels", glare_atten_px},
                                            {"shadow_attenuated_grid_pixels", shadow_atten_px},
                                            {"shoulder_attenuated_grid_pixels", shoulder_atten_px},
-                                           {"glare_attenuated_ratio", glare_atten_ratio},
                                            {"shadow_attenuated_ratio", shadow_atten_ratio},
                                            {"shoulder_attenuated_ratio", shoulder_atten_ratio},
                                            {"mean_static_weight", mean_static_weight}};
