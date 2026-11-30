@@ -30,6 +30,10 @@ constexpr uint16_t MinValidSsiDepth = 1311;
 constexpr int MogeSkyFusionVersion = 1;
 constexpr double MogeSkyMinWorldRayZ = -0.02;
 constexpr int MogeSkyIgnoreMarginGridPx = 2;
+constexpr int OutOfBoxIgnoreVersion = 1;
+constexpr double OutOfBoxLasMarginM = 1.0;
+constexpr double OutOfBoxDepthMarginM = 1.5;
+constexpr int OutOfBoxMinCompArea = 16;
 
 using namespace supervision_gpu;
 constexpr size_t DepthBudget = 1024 * 1024 * 1024;
@@ -432,40 +436,61 @@ fs::path ExtraMask(const SupervisionOptions& options, const std::string& name) {
 fs::path StaticMaskPath(const fs::path& masks, uint32_t image) {
   return masks / (std::to_string(image) + ".png");
 }
-cv::Mat StaticMask(const Scene& scene, const fs::path& masks, uint32_t image, const Camera& camera,
-                   const SupervisionOptions& options) {
-  auto mask = ReadImage(StaticMaskPath(masks, image), cv::IMREAD_GRAYSCALE);
-  mask = mask == 255;
+struct SupervisionMasks {
+  cv::Mat static_mask;
+  cv::Mat allowed;
+};
+SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& masks,
+                                            uint32_t image, const Camera& camera,
+                                            const SupervisionOptions& options) {
+  auto raw = ReadImage(StaticMaskPath(masks, image), cv::IMREAD_GRAYSCALE);
+  cv::Mat ignore_full = (raw == 0);
+  const cv::Mat sky_full = (raw == 128);
   if (!options.mask_dir.empty() && fs::exists(ExtraMask(options, scene.images[image].name))) {
     auto extra = ReadImage(ExtraMask(options, scene.images[image].name), cv::IMREAD_GRAYSCALE);
-    if (extra.size() != mask.size())
+    if (extra.size() != raw.size())
       throw std::runtime_error("Geometry exclusion mask must match its original image");
-    mask &= extra == 255;
+    ignore_full |= (extra != 255);
   }
+  cv::Mat ignore_crop = ignore_full;
+  cv::Mat sky_crop = sky_full;
   if (options.crop) {
     const auto& w = (*options.crop)[scene.images[image].camera];
-    if (w.x + w.width > mask.cols || w.y + w.height > mask.rows)
+    if (w.x + w.width > raw.cols || w.y + w.height > raw.rows)
       throw std::runtime_error("Crop window " + w.ToJson().dump() + " lies outside the " +
-                               std::to_string(mask.cols) + "x" + std::to_string(mask.rows) +
+                               std::to_string(raw.cols) + "x" + std::to_string(raw.rows) +
                                " static mask of " + scene.images[image].name);
-    mask = mask(cv::Rect(w.x, w.y, w.width, w.height)).clone();
+    const cv::Rect rect(w.x, w.y, w.width, w.height);
+    ignore_crop = ignore_full(rect);
+    sky_crop = sky_full(rect);
   }
   // A map pixel is valid only when its whole footprint is. The invalid indicator is resampled,
   // so a fully valid footprint sums exact zeros; resampling the valid one instead lets float
   // area weights fall short of 1 on fixed columns of non-integer scales.
-  cv::Mat invalid, resized;
-  cv::Mat(mask == 0).convertTo(invalid, CV_32F, 1. / 255);
-  cv::resize(invalid, resized, {camera.width, camera.height}, 0, 0, cv::INTER_AREA);
-  mask = resized == 0.f;
-  mask /= 255;
-  return mask;
-}
-cv::Mat AllowedMask(const cv::Mat& static_mask, int boundary) {
-  const cv::Mat invalid = (static_mask == 0);
-  cv::Mat dilated;
-  const cv::Mat kernel = cv::Mat::ones(2 * boundary + 1, 2 * boundary + 1, CV_8UC1);
-  cv::dilate(invalid, dilated, kernel, {-1, -1}, 1, cv::BORDER_CONSTANT, cv::Scalar(0));
-  return dilated == 0;
+  auto downsample_any = [&](const cv::Mat& src) -> cv::Mat {
+    cv::Mat f, resized;
+    src.convertTo(f, CV_32F, 1.0 / 255.0);
+    cv::resize(f, resized, {camera.width, camera.height}, 0, 0, cv::INTER_AREA);
+    return resized > 0.f;
+  };
+  const cv::Mat ignore_grid = downsample_any(ignore_crop);
+  const cv::Mat sky_grid = downsample_any(sky_crop);
+  cv::Mat static_mask = (ignore_grid == 0) & (sky_grid == 0);
+  cv::Mat dilated_ignore;
+  const cv::Mat ignore_kernel =
+      cv::Mat::ones(2 * options.boundary + 1, 2 * options.boundary + 1, CV_8UC1);
+  cv::dilate(ignore_grid, dilated_ignore, ignore_kernel, {-1, -1}, 1, cv::BORDER_CONSTANT,
+             cv::Scalar(0));
+  const int sky_boundary = std::min(options.boundary, 1);
+  cv::Mat dilated_sky = sky_grid;
+  if (sky_boundary > 0) {
+    const cv::Mat sky_kernel =
+        cv::Mat::ones(2 * sky_boundary + 1, 2 * sky_boundary + 1, CV_8UC1);
+    cv::dilate(sky_grid, dilated_sky, sky_kernel, {-1, -1}, 1, cv::BORDER_CONSTANT,
+               cv::Scalar(0));
+  }
+  cv::Mat allowed = (dilated_ignore == 0) & (dilated_sky == 0);
+  return {std::move(static_mask), std::move(allowed)};
 }
 std::pair<uint64_t, uint64_t> Counts(const cv::Mat& depth, const cv::Mat& normal) {
   static const auto squares = [] {
@@ -509,11 +534,102 @@ Json GeometryIdentity(const fs::path& root) {
           {"face_size", manifest.at("geometry_size")},
           {"tokens", manifest.at("geometry_tokens")}};
 }
-std::pair<uint64_t, uint64_t> FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
-                                              const Eigen::Vector3d* omega, int axis,
-                                              const cv::Mat& moge_invalid, const cv::Mat* las_depth,
-                                              const fs::path& src_mask_path,
-                                              const fs::path& dst_mask_path) {
+cv::Mat ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eigen::Vector3d* omega,
+                          int axis, const cv::Mat& metric_depth, const cv::Mat* las_depth,
+                          const RoiCropBox& box) {
+  const int w = lens.grid.width, h = lens.grid.height;
+  if (!box.valid || metric_depth.empty() || metric_depth.cols != w || metric_depth.rows != h)
+    return {};
+  const Eigen::Vector3d box_c = 0.5 * (box.min + box.max);
+  const Eigen::Vector3d box_h = 0.5 * (box.max - box.min);
+  const double cy = std::cos(box.yaw_rad), sy = std::sin(box.yaw_rad);
+  const Eigen::Vector3d dp = pose.Center() - box_c;
+  const Eigen::Vector3d c_loc(dp.x() * cy + dp.y() * sy, -dp.x() * sy + dp.y() * cy, dp.z());
+
+  const bool rolling = omega && !omega->isZero();
+  std::vector<Eigen::Matrix3d> r_neg;
+  if (rolling) {
+    const int axis_len = axis ? h : w;
+    r_neg.resize(size_t(axis_len));
+    for (int c = 0; c < axis_len; ++c) {
+      const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
+      r_neg[size_t(c)] = RodriguesMatrix(-s * (*omega));
+    }
+  }
+  const Eigen::Matrix3d r_wc = pose.Rotation().toRotationMatrix().transpose();
+  cv::Mat raw_oob = cv::Mat::zeros(h, w, CV_8UC1);
+  for (int y = 0; y < h; ++y) {
+    const float* md_row = metric_depth.ptr<float>(y);
+    const float* las_row =
+        (las_depth && !las_depth->empty()) ? las_depth->ptr<float>(y) : nullptr;
+    const cv::Vec3f* ray_row = lens.rays.ptr<cv::Vec3f>(y);
+    uint8_t* dst = raw_oob.ptr<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      const float md = md_row[x];
+      if (!(md > 0.f))
+        continue;
+      const cv::Vec3f& r_cv = ray_row[x];
+      if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
+        continue;
+      Eigen::Vector3d r_ref(r_cv[0], r_cv[1], r_cv[2]);
+      if (rolling) {
+        const int line = axis ? y : x;
+        r_ref = (r_neg[size_t(line)] * r_ref).normalized();
+      }
+      const Eigen::Vector3d dw = r_wc * r_ref;
+      const Eigen::Vector3d d_loc(dw.x() * cy + dw.y() * sy, -dw.x() * sy + dw.y() * cy, dw.z());
+      double t_enter = -std::numeric_limits<double>::infinity();
+      double t_exit = std::numeric_limits<double>::infinity();
+      bool miss = false;
+      for (int k = 0; k < 3; ++k) {
+        if (std::abs(d_loc[k]) < 1e-9) {
+          if (std::abs(c_loc[k]) > box_h[k]) {
+            miss = true;
+            break;
+          }
+        } else {
+          const double inv = 1.0 / d_loc[k];
+          double t0 = (-box_h[k] - c_loc[k]) * inv;
+          double t1 = (box_h[k] - c_loc[k]) * inv;
+          if (t0 > t1)
+            std::swap(t0, t1);
+          t_enter = std::max(t_enter, t0);
+          t_exit = std::min(t_exit, t1);
+          if (t_enter > t_exit) {
+            miss = true;
+            break;
+          }
+        }
+      }
+      if (miss || !(t_exit > std::max(0.5, t_enter)))
+        continue;
+      if (las_row && las_row[x] > 0.f && double(las_row[x]) <= t_exit + OutOfBoxLasMarginM)
+        continue;
+      if (double(md) > t_exit + OutOfBoxDepthMarginM)
+        dst[x] = 255;
+    }
+  }
+  if (cv::countNonZero(raw_oob) < OutOfBoxMinCompArea)
+    return cv::Mat::zeros(h, w, CV_8UC1);
+  cv::Mat labels, stats, centroids;
+  const int cnt = cv::connectedComponentsWithStats(raw_oob, labels, stats, centroids, 8);
+  cv::Mat filtered = cv::Mat::zeros(h, w, CV_8UC1);
+  for (int k = 1; k < cnt; ++k) {
+    if (stats.at<int>(k, cv::CC_STAT_AREA) >= OutOfBoxMinCompArea)
+      filtered.setTo(255, labels == k);
+  }
+  return filtered;
+}
+struct MaskFusionCounts {
+  uint64_t sky_promoted = 0;
+  uint64_t oob_ignored = 0;
+  uint64_t total_pixels = 0;
+};
+MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
+                                 const Eigen::Vector3d* omega, int axis,
+                                 const cv::Mat& moge_invalid, const cv::Mat* las_depth,
+                                 const cv::Mat* oob_grid, const fs::path& src_mask_path,
+                                 const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (moge_invalid.type() != CV_8UC1 || moge_invalid.cols != w || moge_invalid.rows != h)
     throw std::runtime_error("MoGe invalid mask differs from supervision grid");
@@ -576,8 +692,17 @@ std::pair<uint64_t, uint64_t> FuseMogeSkyMask(const MonocularLens& lens, const P
   const cv::Mat promote = (full_mask == 255) & (moge_sky_up >= 128);
   const uint64_t promoted = uint64_t(cv::countNonZero(promote));
   full_mask.setTo(128, promote);
+
+  uint64_t oob_ignored = 0;
+  if (oob_grid && !oob_grid->empty() && cv::countNonZero(*oob_grid) > 0) {
+    cv::Mat oob_up;
+    cv::resize(*oob_grid, oob_up, full_mask.size(), 0, 0, cv::INTER_LINEAR);
+    const cv::Mat oob_mask = (full_mask == 255) & (oob_up >= 128);
+    oob_ignored = uint64_t(cv::countNonZero(oob_mask));
+    full_mask.setTo(0, oob_mask);
+  }
   WriteImage(dst_mask_path, full_mask, 1);
-  return {promoted, uint64_t(full_mask.total())};
+  return {promoted, oob_ignored, uint64_t(full_mask.total())};
 }
 }  // namespace
 Camera MapCamera(const Camera& source, int max_size) {
@@ -647,6 +772,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"photo_input", PhotoInput},
                   {"max_size", options.max_size},
                   {"boundary_pixels", options.boundary},
+                  {"sky_boundary_pixels", std::min(options.boundary, 1)},
                   {"exclusion_mask_dir", options.mask_dir.u8string()},
                   {"las_file", FileMetadata(scene.las)},
                   {"static_masks", static_masks},
@@ -660,6 +786,13 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                                   {"version", MogeSkyFusionVersion},
                                   {"min_world_ray_z", MogeSkyMinWorldRayZ},
                                   {"ignore_margin_grid_px", MogeSkyIgnoreMarginGridPx}};
+    if (options.ignore_out_of_box) {
+      request["out_of_box_ignore"] = {{"enabled", true},
+                                      {"version", OutOfBoxIgnoreVersion},
+                                      {"las_margin_m", OutOfBoxLasMarginM},
+                                      {"depth_margin_m", OutOfBoxDepthMarginM},
+                                      {"min_comp_area", OutOfBoxMinCompArea}};
+    }
   }
   return request;
 }
@@ -850,7 +983,8 @@ void ProjectLasDepthsAndNormals(
 }  // namespace
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                        const fs::path& output, const SupervisionOptions& options,
-                       const ShutterMotion* motion, LasSurfelCache* surfel_cache) {
+                       const ShutterMotion* motion, LasSurfelCache* surfel_cache,
+                       const std::function<std::optional<RoiCropBox>()>& roi_provider) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
@@ -918,17 +1052,25 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         " s");
   }
 
+  std::optional<RoiCropBox> roi_box;
+  if (options.fuse_moge_sky && options.ignore_out_of_box && roi_provider)
+    roi_box = roi_provider();
+  const bool apply_oob = options.fuse_moge_sky && options.ignore_out_of_box && roi_box &&
+                         roi_box->valid;
+
   std::vector<Json> rows(model.images.size());
   auto geometry = std::make_unique<Models>(options.geometry_models);
   auto estimator = std::make_unique<MonocularEstimator>(*geometry);
   Json lenses = Json::array();
   uint64_t depth_pixels = 0, normal_pixels = 0;
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
+  uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   size_t done = 0;
   struct Written {
     uint32_t id;
     Json row;
     uint64_t sky_promoted_pixels = 0;
+    uint64_t oob_ignored_pixels = 0;
     uint64_t sky_total_pixels = 0;
   };
   std::deque<std::future<Written>> writes;
@@ -943,9 +1085,12 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     depth_pixels += written.row.at("depth_pixels").get<uint64_t>();
     normal_pixels += written.row.at("normal_pixels").get<uint64_t>();
     sky_promoted_pixels += written.sky_promoted_pixels;
+    oob_ignored_pixels += written.oob_ignored_pixels;
     sky_total_pixels += written.sky_total_pixels;
     if (written.sky_promoted_pixels > 0)
       ++sky_promoted_images;
+    if (written.oob_ignored_pixels > 0)
+      ++oob_ignored_images;
     rows[written.id] = std::move(written.row);
     ++done;
     if (done % 16 == 0 || done == model.Registered())
@@ -995,9 +1140,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     auto load_inputs = [&] {
       for (; inputs.size() < Lookahead && requested < images.size(); ++requested)
         inputs.push_back(std::async(std::launch::async, [&, id = images[requested]] {
-          const auto static_mask = StaticMask(scene, masks_dir, id, camera, options);
-          const int static_count = cv::countNonZero(static_mask);
-          cv::Mat allowed = AllowedMask(static_mask, options.boundary);
+          auto masks = BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options);
+          const int static_count = cv::countNonZero(masks.static_mask);
+          cv::Mat allowed = std::move(masks.allowed);
           const fs::path photo_path = output / "images" / fs::u8path(scene.images[id].name);
           auto photo = ReadImage(photo_path, cv::IMREAD_COLOR);
           if (photo.empty() || photo.cols != model.cameras[cid].width ||
@@ -1075,6 +1220,15 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
                                          las_norm_ptr);
+            cv::Mat oob_grid;
+            if (apply_oob) {
+              oob_grid = ComputeOutOfBoxGrid(*plan, pose, omega_ptr, axis, ssi.metric_depth,
+                                             las_ptr, *roi_box);
+              if (!oob_grid.empty() && cv::countNonZero(oob_grid) > 0) {
+                ssi.depth_u16.setTo(0, oob_grid);
+                ssi.normal_rgb.setTo(cv::Scalar(0, 0, 0), oob_grid);
+              }
+            }
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
             WriteImage(dp, ssi.depth_u16);
             WriteImage(np, ssi.normal_rgb);
@@ -1088,15 +1242,19 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                         {"depth_pixels", valid.first},
                         {"normal_pixels", valid.second},
                         {"monocular", std::move(ssi.report)}};
-            uint64_t sky_promoted = 0, sky_total = 0;
+            uint64_t sky_promoted = 0, oob_ignored = 0, sky_total = 0;
             if (fuse_sky) {
+              const cv::Mat* oob_ptr = oob_grid.empty() ? nullptr : &oob_grid;
               const auto counts = FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid,
-                                                  las_ptr, src_mask, dst_mask);
-              sky_promoted = counts.first;
-              sky_total = counts.second;
+                                                  las_ptr, oob_ptr, src_mask, dst_mask);
+              sky_promoted = counts.sky_promoted;
+              oob_ignored = counts.oob_ignored;
+              sky_total = counts.total_pixels;
               row["moge_sky_promoted_pixels"] = sky_promoted;
+              if (apply_oob)
+                row["out_of_box_ignored_pixels"] = oob_ignored;
             }
-            return Written{id, std::move(row), sky_promoted, sky_total};
+            return Written{id, std::move(row), sky_promoted, oob_ignored, sky_total};
           }));
     }
   }
@@ -1133,6 +1291,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"invalid_normal_rgb", {0, 0, 0}},
                   {"normal_estimator", motion ? "moge2_faces_readout_line" : "moge2_faces"},
                   {"semantic_margin_pixels", options.boundary},
+                  {"sky_boundary_pixels", std::min(options.boundary, 1)},
                   {"geometry_model", request.at("geometry")},
                   {"lenses", lenses},
                   {"depth_pixels", depth_pixels},
@@ -1156,6 +1315,19 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         {"total_pixels", sky_total_pixels},
         {"promoted_ratio",
          sky_total_pixels ? double(sky_promoted_pixels) / double(sky_total_pixels) : 0.0}};
+    if (options.ignore_out_of_box) {
+      summary["out_of_box_ignore"] = {
+          {"enabled", apply_oob},
+          {"version", OutOfBoxIgnoreVersion},
+          {"las_margin_m", OutOfBoxLasMarginM},
+          {"depth_margin_m", OutOfBoxDepthMarginM},
+          {"min_comp_area", OutOfBoxMinCompArea},
+          {"images_ignored", oob_ignored_images},
+          {"ignored_pixels", oob_ignored_pixels},
+          {"total_pixels", sky_total_pixels},
+          {"ignored_ratio",
+           sky_total_pixels ? double(oob_ignored_pixels) / double(sky_total_pixels) : 0.0}};
+    }
   }
   return summary;
 }

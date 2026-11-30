@@ -66,6 +66,7 @@ struct MogeSsiResult {
   cv::Mat depth_u16;   // CV_16UC1: 0 invalid; valid ray distances mapped [min_d, max_d] -> [0.02, 1.0]*65535
   cv::Mat normal_rgb;  // CV_8UC3 (OpenCV BGR -> PNG RGB): round(127.5*(n+1)), (0,0,0) invalid
   cv::Mat moge_invalid;  // CV_8UC1 on supervision grid: 255 where MoGe-2 had ray coverage but w_sum == 0
+  cv::Mat metric_depth;  // CV_32FC1 on supervision grid: LAS-aligned metric ray distance (m), 0 invalid
   double min_distance = 0.0;
   double max_distance = 0.0;
   std::vector<double> face_scales;

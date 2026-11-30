@@ -384,6 +384,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     options.fuse_moge_sky = options.enabled && options.static_masks &&
                             static_summary.contains("sky") &&
                             static_summary.at("sky").value("kept", false);
+    options.ignore_out_of_box = options.fuse_moge_sky && include_ply;
     timed("static masks");
   }
   // Photos and masks are independent files; their decoding and writing run on all cores.
@@ -433,6 +434,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (include_ply)
     request["ply_filter"] = {{"max_range_m", 50.0},
                              {"max_points", 2500000},
+                             {"adaptive_near_voxel", true},
+                             {"importance_subsampling", true},
                              {"max_visual_supplement_points", 100000},
                              {"max_visual_range_m", 60.0}};
   request["trainer_config"] = {
@@ -624,13 +627,28 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const fs::path diffuse_views_path = masks / "diffuse_views.bin";
   const bool run_recolor =
       include_ply && photometric_calibrated && fs::is_regular_file(diffuse_views_path);
+  std::promise<std::optional<RoiCropBox>> roi_promise;
+  std::shared_future<std::optional<RoiCropBox>> roi_future = roi_promise.get_future().share();
+  struct RoiPromiseGuard {
+    std::promise<std::optional<RoiCropBox>>& promise;
+    bool fulfilled = false;
+    void Fulfill(std::optional<RoiCropBox> value) {
+      if (!fulfilled) {
+        fulfilled = true;
+        promise.set_value(std::move(value));
+      }
+    }
+    ~RoiPromiseGuard() { Fulfill(std::nullopt); }
+  };
   if (include_ply)
     initialization_job = std::async(std::launch::async, [&] {
+      RoiPromiseGuard roi_guard{roi_promise};
       Json init = ExportLasPly(
           scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
           &visual_model,
           [&](uint32_t id) { return pending / "masks" / fs::u8path(scene.images[id].name + ".png"); },
-           cap_resolver);
+          cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); });
+      roi_guard.Fulfill(std::nullopt);
       if (run_recolor) {
         const Json diffuse_ply = RecolorPlyDiffuse(
             pending / "sparse/0/points3D.ply", selected, rolling ? &uncropped_motion : nullptr,
@@ -641,10 +659,13 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       }
       return init;
     });
+  else
+    roi_promise.set_value(std::nullopt);
   Json supervision = nullptr;
   if (options.enabled) {
-    supervision = ExportSupervision(scene, model, masks, pending, options, rolling ? &motion : nullptr,
-                                    surfel_cache.get());
+    supervision = ExportSupervision(
+        scene, model, masks, pending, options, rolling ? &motion : nullptr, surfel_cache.get(),
+        [roi_future]() { return roi_future.get(); });
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"max_size", 320},
                                           {"encoding", "uint8_linear_0_255"}};

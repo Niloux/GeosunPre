@@ -25,6 +25,12 @@ struct LasPoint {
   uint8_t classification = 0;
   double gps_time = 0;
 };
+struct RoiCropBox {
+  Eigen::Vector3d min = Eigen::Vector3d::Zero();
+  Eigen::Vector3d max = Eigen::Vector3d::Zero();
+  double yaw_rad = 0.0;
+  bool valid = false;
+};
 bool KeepLasPoint(const LasPoint& point);
 Eigen::Vector3d LasCoordinates(const LasHeader& header, const LasPoint& point);
 LasHeader ReadLasHeader(const fs::path& path);
@@ -39,6 +45,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& header, const fs::path& 
                   double voxel = .05, const Reconstruction* model = nullptr,
                   const Reconstruction* visual_model = nullptr,
                   const std::function<fs::path(uint32_t)>& static_mask_path = {},
-                  const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {});
+                  const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {},
+                  const std::function<void(const RoiCropBox&)>& on_roi_ready = {});
 void VerifyInitializationPly(const fs::path& path, uint64_t points);
 }  // namespace geosun

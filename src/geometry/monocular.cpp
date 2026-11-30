@@ -1093,6 +1093,15 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   out.depth_u16 = cv::Mat::zeros(h, w, CV_16UC1);
   out.normal_rgb = cv::Mat::zeros(h, w, CV_8UC3);
   out.moge_invalid = std::move(moge_invalid);
+  out.metric_depth = cv::Mat::zeros(h, w, CV_32FC1);
+  for (int y = 0; y < h; ++y) {
+    float* md_row = out.metric_depth.ptr<float>(y);
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * w + x;
+      if (merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.0)
+        md_row[x] = float(merged[i]);
+    }
+  }
   out.face_scales = face_a;
 
   if (!valid_depths.empty()) {

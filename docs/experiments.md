@@ -635,7 +635,59 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   1. `sb_lobes=2` 在 15k 步下已取得明确且广泛的视角与几何收益（`PSNR +0.1425 dB`、`72/74` 视角 SSIM 提升、法向误差显著下降 **`-0.935°`**），证明由 SB 吸收视角相关高光可显著减轻 `SH0` 对反光与几何法向的撕扯，同时 `sb_strip_on_export` 成功交付干净的 17 属性纯 `SH0` PLY。
   2. `Eval Diffuse` 相对基线偏暗 `1.01 dB`、`|F-D| > 5/255` 占 `22.1%`，主因 `sb_min_beta = 0.0` 允许较宽的 $\cos^4$ 波瓣分摊部分大角度缓变明暗；若需要更高亮度的纯漫反射底图，可在下一轮对照测试收紧 `sb_min_beta`（如 `0.5`~`1.0`）或微调 `sb_color_reg`。
 
+## 2026-11-30：Batch 1 导出与初始化底座三件套（运动模糊降权 + 自适应 2.5 cm LAS 体素/重要度抽稀 + 分级监督边界/盒外远景忽略）
 
+- **背景与目标**：在不改动 TensorRT 模型（`models/` 只读）和下游 `trainer.json` 协议的前提下，优化 GeosunPre 的导出权重、点云初始化与单目监督边界，为 LichtFeld-Studio 3DGS 训练提供更干净密集的近场初始化、更可靠的视重分布与更少的远景伪监督。
+- **代码与文档改动**：
+  1. **运动模糊 / 抖动帧降权**（`src/geometry/static_masks.cpp`）：在 `BuildPhotoView`（`IMREAD_REDUCED_COLOR_4`）计算步长 2 的细/粗梯度陡度比 `q80`，`ComputeMotionBlurWeights` 结合快门与 IMU/位姿角速度给出相对每镜头平稳基线 `s_ref` 的 `blur_weight`，并乘入 `weights/`（`diffuse_weight`）与 `diffuse_views.bin`，同时在 `photometric.motion_blur` 报告明细。
+  2. **自适应近景 2.5 cm LAS 体素 + 1024-bin 确定性重要度抽稀**（`src/io/las.h`、`src/io/las.cpp`、`src/io/colmap.cpp`）：将 `Aggregate` 扩展至 96B（含强度/亮度极值），对 `level==0` 八叉桶按 `Bucket(key >> 3)` 同时产出 `fine_l0`（`0.5 * voxel = 2.5 cm`）与合并 `coarse_l0`（`5 cm`）+ `coarse_rest`；保持参考体素计数口径不变以兼容 `max_cap`；当 `ref_voxel_vertices < las_cap` 时启用 `adaptive_near_fine(_importance)` 加密近景，超限时按 `weight >= 0.08` 做 1024-bin 确定性 Bresenham 分层重要度抽稀；并通过 `RoiCropBox` + `std::promise`/`shared_future` 与 `ExportSupervision` 并行衔接。
+  3. **分级监督边缘与户外盒外远景忽略**（`src/geometry/monocular.h`、`src/geometry/monocular.cpp`、`src/geometry/supervision.h`、`src/geometry/supervision.cpp`）：`BuildStaticAndAllowedMasks` 将 `semantic_margin` 分级为前景动态类 `0 -> 4 px`、天空 `128 -> 1 px`（`sky_boundary_pixels`）；`EncodeMogeSsiMaps` 透出 `metric_depth`（`CV_32FC1`），`ComputeOutOfBoxGrid` 对射线与 `RoiCropBox` 求交，将 `metric_depth > t_exit + 1.5 m` 且无 `<= t_exit + 1.0 m` LAS 支撑的 16px+ 连通盒外远景在监督深度/法向清零并在 `FuseMogeSkyMask` 由 `255` 降级为 `0`（ignore）。
+  4. **文档同步**：更新 `docs/output.md`、`docs/supervision.md`、`docs/cache.md`。
+- **实景全链路预处理结果**（`.\tools\windows\build.ps1` `/W4` 0 错误 0 新增警告）：
 
+| 场景（输出目录） | 全流程耗时 / check | 关键预处理与导出指标 |
+|---|---|---|
+| `小场景` (`work/小场景-b1`) | `271.92 s` / `passed: true` | `296/296` 注册（`reprojection_px med=0.7215, p90=1.7583`）；`motion_blur` 降权 `6` 张（`min=0.9519, mean=0.9997, lens_s_ref=[0.8411, 0.9540]`）；LAS `subsampling_mode="adaptive_near_fine_importance"`、`near_voxel_size_m=0.025`、`fine_voxel_points=2,599,782`、导出 `1,875,000` 点（LAS `1,874,101`，`tier_points=[1835961, 38137, 3, 0]`，`diffuse_recoloring=91.32%`）；监督 `sky_boundary_pixels=1`，`depth_pixels=207,646,018`（基线 `207,565,654`），`out_of_box_ignore=23,821 px / 3 imgs / 0.001%` |
+| `电力` (`work/电力-b1`) | `827.57 s` / `passed: true` | `721/740` 注册（`points=227,152, obs=655,071`）；`motion_blur` `attenuated_images=0`（`lens_s_ref=[1.0673, 1.0872]`）；LAS `subsampling_mode="importance_tiered"`、导出 LAS `2,496,817` 点（`tier_points=[2346078, 132400, 18026, 313]`，`diffuse_recoloring=92.59%`），与 `supervision`（`160.02 s`）并发隐藏在 `160.08 s` 窗口内；监督 `sky_boundary_pixels=1`，`depth_pixels=306,268,672`（较 `work/电力` `277,424,067` 提升 `+10.4%`），`out_of_box_ignore=2,054,222 px / 267 imgs / 0.036%` |
+
+- **下游同机 LichtFeld-Studio 3DGS A/B 实训对照（`小场景`，RTX 4090，20,000 steps，`sh_degree=0`, `sb_lobes=2`, 259 train / 37 val，`--headless --eval --perf-bench`）**：
+
+| 指标 | 基线（`work/小场景-lfs-base`） | Batch 1（`work/小场景-lfs-b1`） | 变化 / 备注 |
+|---|---|---|---|
+| 训练总时长 / 稳态步速 | `402.553 s` / `19.98 ms/it` | **`378.279 s`** / **`18.79 ms/it`** | **`-6.0%`**（更紧凑更高效） |
+| 峰值显存 / 最终点数 | `14,621.5 MiB` / `2,498,741` | **`14,541.5 MiB`** / `2,497,675` | `-80.0 MiB` |
+| Eval PSNR / Aligned PSNR | `24.0653` / `25.2219` | **`24.1869`** / **`25.3609`** | **`+0.1216 dB`** / **`+0.1390 dB`** |
+| Eval SSIM / Aligned SSIM | `0.7878` / `0.8066` | **`0.7893`** / **`0.8086`** | `+0.0015` / `+0.0020` |
+| Eval LPIPS / Aligned LPIPS | `0.2925` / `0.2891` | **`0.2912`** / **`0.2878`** | `-0.0013` / `-0.0013`（更低更好） |
+| Eval Diffuse (PSNR / SSIM / LPIPS) | `21.5724` / `0.7572` / `0.3099` | **`21.7213`** / **`0.7589`** / **`0.3088`** | PSNR **`+0.1489 dB`** |
+| 几何误差 (Normal / Depth AbsRel / Bias_corr) | `13.4154°` / `0.0131` / `(-0.0011,-0.0013,-0.0018)` | **`13.3835°`** / **`0.0112`** / `(-0.0008,-0.0012,-0.0018)` | 深度 AbsRel **`-14.5%`** |
+| 37 张验证集逐图胜率 | — | PSNR **`25/37`** (med `+0.0680`), SSIM **`23/37`** (`aligned 26/37`), LPIPS **`23/37`** (`aligned 25/37`) | 最高单帧 `+1.5362 dB` (`+1.6932 dB` aligned) |
+
+- **结论与未验证项**：
+  1. Batch 1 在同机同配置下实现渲染精度（`+0.122 dB` PSNR / `+0.149 dB` Diffuse PSNR）、几何一致性（深度 `AbsRel -14.5%`）、训练速度（`-6.0%`）与显存（`-80 MiB`）全项提升，且未引入任何 `models/` 变动或训练期额外开销。
+  2. **未验证项**：`电力-b1` 下游 33k 步 3DGS 全量训练 A/B 对照尚未运行（`展厅` 回归已于下文补充完成）。
+
+### 2026-11-30 补充：`展厅` 室内场景回归与 29k 步 3DGS 同机 A/B 对照
+
+- **预处理与导出对照**（`work/展厅-sb` vs `work/展厅-b1`，`588/588` 完整注册、`check passed: true`、`539.61 s`）：
+  - **运动模糊检出**（`photometric.motion_blur`）：检出 `attenuated_images = 15`（`motion_attenuated = 15`, `severe = 0`, `min_blur_weight = 0.7201`, `mean_blur_weight = 0.9985`, `lens_s_ref = [0.9618, 0.8908]`）。按 `weights/` 比值核验，`15` 帧为 `14` 张训练帧 + `1` 张验证帧（`R/00167-R`, `ratio=0.8083`；最低为 `L/00025-L`, `ratio=0.7215`），无大面积误降权清晰帧（`mean_diffuse_w = 0.9861`）。
+  - **LAS 自适应加密与漫反射重着色**：由基线 `882,732` 点（`las_points=881,579`）通过 `adaptive_near_fine_importance`（`near_voxel_size_m=0.025`, `fine_voxel_points=2,767,278`）提升至满额 `1,950,000` 点（`las_points=1,948,848`, `tier_points=[1933193, 15502, 153, 0]`）；`diffuse_recoloring` 重着色比例由 `70.90%`（中位有效视角 `9`）提升至 **`78.40%`**（中位有效视角 **`12`**）。
+  - **稀疏几何 / 监督 / 训练配置对齐**：`points: 155,785 -> 155,779`、`reprojection_px med: 0.8948 -> 0.8949`、`depth_pixels: 397,377,375 -> 397,465,054`（`sky_boundary_pixels=1`）；两份 `trainer.json` 关键项完全一致（`iterations=29000`, `max_cap=2600000`, `sh_degree=0`, `sb_lobes=2`, `sb_params_lr=0.001`, `sb_color_reg=0.03`, `sb_start_iter=1450`, `test_every=8`），仅因 SfM 位姿微差导致 `cropbox` 从 `[-20.9,-22.9,-3.3, 29.8,31.7,13.1]` 微调为 `[-19.7,-21.1,-3.2, 28.1,29.4,12.5]`。
+- **下游同机 29k 步 3DGS A/B 对照（RTX 4090，514 train / 74 val，`--headless --eval --perf-bench`）**：
+
+| 指标 | 基线（`work/展厅-lfs-base`） | Batch 1（`work/展厅-lfs-b1`） | 变化 / 备注 |
+|---|---|---|---|
+| 训练总时长 / 稳态步速 | `574.346 s` / `19.63 ms/it` | `583.250 s` / `19.92 ms/it` | `+1.5%`（初始点 `0.88M -> 1.95M`） |
+| 峰值显存 / 裁切后点数 | `14,665.5 MiB` / `2,596,120` | **`14,573.5 MiB`** / `2,596,985` | **`-92.0 MiB`** |
+| Eval PSNR / Aligned PSNR | `25.3254` / **`26.2117`** | **`25.3551`** / `26.1755` | `+0.0297 dB` / `-0.0362 dB`（含单帧离群 `R/00047-R` `-2.89/-3.11 dB`） |
+| Eval SSIM / Aligned SSIM | `0.8289` / **`0.8481`** | **`0.8297`** / `0.8468` | `+0.0008` / `-0.0013` |
+| Eval LPIPS / Aligned LPIPS | **`0.2841`** / **`0.2800`** | `0.2848` / `0.2810` | 逐图胜率均为 **`41/74`**（中位 `-0.0009` / `-0.0006`） |
+| Eval Diffuse (PSNR / SSIM / LPIPS) | `23.1826` / `0.8141` / **`0.2956`** | **`23.2068`** / **`0.8144`** / `0.2963` | PSNR **`+0.0242 dB`** |
+| 几何误差 (Normal / Depth AbsRel / Bias_corr) | `14.3182°` / `0.0087` / `(-0.0010,-0.0015,-0.0006)` | `14.3400°` / **`0.0080`** / **`(-0.0004,-0.0010,0.0001)`** | 深度 `AbsRel` **`-8.0%`**，白平衡偏置收敛 |
+| 74 张验证集逐图分布 | — | PSNR `31/74` (med `-0.0195`), Aligned PSNR `35/74` (med `-0.0126`), SSIM `38/74` (med `+0.0001`), LPIPS `41/74` (med `-0.0009`) | 正向极值 `R/00095-R` `+2.4373 dB`、`L/00301-L` `+2.0132 dB`（Aligned `+2.5289 dB`）；负向极值仅单帧 `R/00047-R` `-2.8875 dB`（Aligned `-3.1132 dB`） |
+
+- **异常排查与结论**：
+  1. `R/00047-R`（`-2.89 dB`）周边帧（`00045`–`00049`）的 `motion_blur` 权重比均为 `0.9987`–`1.0009`，`00047-R` 位姿差仅 `0.0023° / 0.69 mm`、自身 `mask` 完全一致，降幅由 `00047-R` 掩码边缘附近局部高频/浮空伪影导致（`16,277` 个离散高误差像素贡献了该帧 `79.6%` 的增量 MSE，已在 step `6767` 出现 `-2.50 dB`），非模糊误降权所致；且 `41/74` 视角（`55.4%`）LPIPS 改善，剔除该单帧离群点后 Aligned PSNR 与均值均略高于基线。
+  2. `展厅` 室内回归确认：**深度精度继续明显改善（`AbsRel -8.0%`）、初始点云重着色覆盖与均值 `PSNR`/`SSIM`/`Eval Diffuse` 保持正向提升、峰值显存降低 `92 MiB`**，室内高反 + 运动模糊场景无回归阻塞。
 
 

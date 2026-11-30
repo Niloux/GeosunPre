@@ -85,6 +85,16 @@ constexpr double PhotoPersonMinEv = 0.10, PhotoPersonDarkC = 0.30;
 constexpr double PhotoPersonMinPerceptualDiff = 0.045, PhotoPersonPerceptualC = 0.08;
 constexpr int PhotoDiffuseCoreMinArea = 4;
 constexpr double PhotoMinDiffuseWeight = 0.02;
+// Motion-blur / camera-shake frame attenuation merged into weights/.
+constexpr int BlurMinEdges = 256;
+constexpr int BlurMinImagesPerLens = 8;
+constexpr double BlurMinMotionDegS = 25.0;
+constexpr double BlurMotionStartRel = 0.85;
+constexpr double BlurMotionFullRel = 0.60;
+constexpr double BlurMotionMinWeight = 0.20;
+constexpr double BlurSevereStartRel = 0.55;
+constexpr double BlurSevereFullRel = 0.35;
+constexpr double BlurSevereMinWeight = 0.15;
 // Multi-view overexposure clipping and bloom masking.
 constexpr int PhotoClipNeighbors = 32, PhotoClipNearestQuota = 12;
 constexpr double PhotoClipLargeEvDiff = 1.20, PhotoClipMaxNeighborDistM = 25.0;
@@ -138,6 +148,12 @@ struct PhotoView {
   uint64_t shoulder_attenuated_grid_px = 0;
   uint64_t static_grid_px = 0;
   double weight_sum = 0.0;
+  float sharpness_p80 = -1.0f;
+  size_t sharpness_edges = 0;
+  float ang_rate_deg_s = 0.0f;
+  float blur_weight = 1.0f;
+  bool blur_motion_triggered = false;
+  bool blur_severe_triggered = false;
 };
 struct Context {
   const Scene& scene;
@@ -313,12 +329,49 @@ void BuildPhotoView(Context& context, uint32_t id, const cv::Mat& full_mask,
   PhotoView view;
   CleanAndDownsampleLasDepth(depth_1024, grid.width, grid.height, data.depth, data.depth_smooth);
 
-  cv::Mat bgr = ReadImage(context.scene.images[id].source, cv::IMREAD_REDUCED_COLOR_8);
+  cv::Mat bgr = ReadImage(context.scene.images[id].source, cv::IMREAD_REDUCED_COLOR_4);
   if (bgr.empty() || bgr.channels() != 3 || bgr.cols < grid.width || bgr.rows < grid.height)
     bgr = ReadImage(context.scene.images[id].source, cv::IMREAD_COLOR);
   if (bgr.empty() || bgr.channels() != 3)
     throw std::runtime_error("Invalid photo channels for photometric mask: " +
                              context.scene.images[id].name);
+
+  const cv::Mat& full_domain = context.full_domains[cid];
+  const cv::Mat static_full = (full_mask == 255) & full_domain;
+  if (bgr.rows >= 8 && bgr.cols >= 8) {
+    cv::Mat gray_bgr, gray_f, static_sharp;
+    cv::cvtColor(bgr, gray_bgr, cv::COLOR_BGR2GRAY);
+    gray_bgr.convertTo(gray_f, CV_32FC1, 1.0 / 255.0);
+    cv::resize(static_full, static_sharp, bgr.size(), 0, 0, cv::INTER_NEAREST);
+    std::vector<float> ratios;
+    ratios.reserve(size_t((bgr.rows / 2) * (bgr.cols / 2)) / 8);
+    for (int y = 3; y < bgr.rows - 3; y += 2) {
+      const float* r_m3 = gray_f.ptr<float>(y - 3);
+      const float* r_m1 = gray_f.ptr<float>(y - 1);
+      const float* row = gray_f.ptr<float>(y);
+      const float* r_p1 = gray_f.ptr<float>(y + 1);
+      const float* r_p3 = gray_f.ptr<float>(y + 3);
+      const uint8_t* sp = static_sharp.ptr<uint8_t>(y);
+      for (int x = 3; x < bgr.cols - 3; x += 2) {
+        if (!sp[x] || row[x] >= 0.92f)
+          continue;
+        const float cgrad =
+            std::max(std::abs(row[x + 3] - row[x - 3]), std::abs(r_p3[x] - r_m3[x]));
+        if (cgrad <= 0.12f)
+          continue;
+        const float fgrad =
+            std::max(std::abs(row[x + 1] - row[x - 1]), std::abs(r_p1[x] - r_m1[x]));
+        ratios.push_back(fgrad / (cgrad + 1e-4f));
+      }
+    }
+    if (ratios.size() >= size_t(BlurMinEdges)) {
+      const size_t q80 =
+          std::min(ratios.size() - 1, size_t(std::floor(0.80 * double(ratios.size() - 1))));
+      std::nth_element(ratios.begin(), ratios.begin() + std::ptrdiff_t(q80), ratios.end());
+      view.sharpness_p80 = ratios[q80];
+      view.sharpness_edges = ratios.size();
+    }
+  }
 
   cv::Mat small_bgr, rgb_f;
   cv::resize(bgr, small_bgr, {grid.width, grid.height}, 0, 0, cv::INTER_AREA);
@@ -355,10 +408,8 @@ void BuildPhotoView(Context& context, uint32_t id, const cv::Mat& full_mask,
   cv::Sobel(data.lum_srgb, gy, CV_32F, 0, 1, 3);
   cv::magnitude(gx, gy, data.grad_srgb);
 
-  const cv::Mat& full_domain = context.full_domains[cid];
   cv::Mat static_resized, sky_resized, person_resized;
-  cv::resize((full_mask == 255) & full_domain, static_resized, {grid.width, grid.height}, 0, 0,
-             cv::INTER_AREA);
+  cv::resize(static_full, static_resized, {grid.width, grid.height}, 0, 0, cv::INTER_AREA);
   data.static_mask = (static_resized >= 252) & grid.domain;
   cv::resize((full_mask == 128) & full_domain, sky_resized, {grid.width, grid.height}, 0, 0,
              cv::INTER_AREA);
@@ -1214,6 +1265,111 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
   }
 }
 
+void ComputeMotionBlurWeights(Context& context, const std::vector<uint32_t>& written,
+                              Json& blur_report) {
+  auto smoothstep = [](double x) -> double {
+    const double t = std::clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  };
+  for (const uint32_t id : written) {
+    const uint32_t cid = context.model.images[id].camera;
+    double deg_s = 0.0;
+    if (context.motion && std::abs(context.motion->readout[cid]) > 1e-5) {
+      deg_s = (context.motion->rotation[id].norm() / std::abs(context.motion->readout[cid])) *
+              (180.0 / Pi);
+    } else {
+      double best_dt = 1e9;
+      uint32_t best_j = id;
+      for (const uint32_t j : written) {
+        if (j == id || context.model.images[j].camera != cid)
+          continue;
+        const double dt = std::abs(context.seconds[j] - context.seconds[id]);
+        if (dt >= 0.05 && dt <= 2.5 && dt < best_dt) {
+          best_dt = dt;
+          best_j = j;
+        }
+      }
+      if (best_j != id) {
+        const Eigen::Matrix3d dR = context.rotations[id] * context.rotations[best_j].transpose();
+        const double cos_a = std::clamp(0.5 * (dR.trace() - 1.0), -1.0, 1.0);
+        deg_s = (std::acos(cos_a) / best_dt) * (180.0 / Pi);
+      }
+    }
+    context.photo_views[id].ang_rate_deg_s = float(deg_s);
+  }
+
+  std::array<double, 2> lens_s_ref{0.0, 0.0};
+  size_t attenuated = 0, motion_attenuated = 0, severe_attenuated = 0;
+  double min_w = 1.0, w_sum = 0.0;
+  size_t w_cnt = 0;
+  for (uint32_t cid = 0; cid < 2; ++cid) {
+    std::vector<uint32_t> lens_ids;
+    std::vector<float> rates;
+    for (const uint32_t id : written) {
+      if (context.model.images[id].camera == cid && context.photo_views[id].sharpness_p80 > 0.0f) {
+        lens_ids.push_back(id);
+        rates.push_back(context.photo_views[id].ang_rate_deg_s);
+      }
+    }
+    if (lens_ids.size() < size_t(BlurMinImagesPerLens))
+      continue;
+    std::nth_element(rates.begin(), rates.begin() + std::ptrdiff_t(rates.size() / 2), rates.end());
+    const float med_ang = rates[rates.size() / 2];
+    std::vector<float> calm;
+    calm.reserve(lens_ids.size());
+    for (const uint32_t id : lens_ids) {
+      if (context.photo_views[id].ang_rate_deg_s <= med_ang + 1e-6f)
+        calm.push_back(context.photo_views[id].sharpness_p80);
+    }
+    if (calm.size() < 5) {
+      calm.clear();
+      for (const uint32_t id : lens_ids)
+        calm.push_back(context.photo_views[id].sharpness_p80);
+    }
+    std::nth_element(calm.begin(), calm.begin() + std::ptrdiff_t(calm.size() / 2), calm.end());
+    const double s_ref = double(calm[calm.size() / 2]);
+    lens_s_ref[cid] = s_ref;
+    if (s_ref <= 0.1)
+      continue;
+    for (const uint32_t id : lens_ids) {
+      auto& view = context.photo_views[id];
+      const double rel = double(view.sharpness_p80) / s_ref;
+      double w_mot = 1.0, w_sev = 1.0;
+      if (double(view.ang_rate_deg_s) > BlurMinMotionDegS && rel < BlurMotionStartRel) {
+        const double u =
+            smoothstep((BlurMotionStartRel - rel) / (BlurMotionStartRel - BlurMotionFullRel));
+        w_mot = 1.0 - (1.0 - BlurMotionMinWeight) * u;
+        view.blur_motion_triggered = w_mot < 0.999;
+      }
+      if (rel < BlurSevereStartRel) {
+        const double u =
+            smoothstep((BlurSevereStartRel - rel) / (BlurSevereStartRel - BlurSevereFullRel));
+        w_sev = 1.0 - (1.0 - BlurSevereMinWeight) * u;
+        view.blur_severe_triggered = w_sev < 0.999;
+      }
+      view.blur_weight = float(std::min(w_mot, w_sev));
+    }
+  }
+  for (const uint32_t id : written) {
+    const auto& view = context.photo_views[id];
+    if (view.blur_weight < 0.999f)
+      ++attenuated;
+    if (view.blur_motion_triggered)
+      ++motion_attenuated;
+    if (view.blur_severe_triggered)
+      ++severe_attenuated;
+    min_w = std::min(min_w, double(view.blur_weight));
+    w_sum += double(view.blur_weight);
+    ++w_cnt;
+  }
+  blur_report = {{"lens_s_ref", {lens_s_ref[0], lens_s_ref[1]}},
+                 {"attenuated_images", attenuated},
+                 {"motion_attenuated_images", motion_attenuated},
+                 {"severe_attenuated_images", severe_attenuated},
+                 {"min_blur_weight", min_w},
+                 {"mean_blur_weight", w_cnt > 0 ? w_sum / double(w_cnt) : 1.0}};
+}
+
 void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& written,
                                  int workers) {
   const auto started = Clock::now();
@@ -1236,6 +1392,12 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       context.scene, context.model, context.motion, written, context.rotations,
       context.translations, context.centers, context.seconds, context.photo_grids,
       context.photo_data, workers);
+
+  if (context.photo_cal.calibrated) {
+    Json blur_report;
+    ComputeMotionBlurWeights(context, written, blur_report);
+    context.photo_cal.report["motion_blur"] = std::move(blur_report);
+  }
 
   // 1) Overexposure clipping and bloom masking (must remain 0 in masks/).
   std::vector<cv::Mat> clip_masks(context.model.images.size());
@@ -1828,7 +1990,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             outp[x] = 0;
             continue;
           }
-          const float w_clamped = std::clamp(wp[x], 0.0f, 1.0f);
+          const float w_clamped = std::clamp(wp[x] * view_i.blur_weight, 0.0f, 1.0f);
           outp[x] = uint8_t(std::clamp(int(std::lround(w_clamped * 255.0f)), 0, 255));
           if (sp[x]) {
             ++view_i.static_grid_px;
@@ -2028,6 +2190,15 @@ Json StaticMaskRules() {
           {"photo_person_perceptual_c", PhotoPersonPerceptualC},
           {"photo_diffuse_core_min_area", PhotoDiffuseCoreMinArea},
           {"photo_min_diffuse_weight", PhotoMinDiffuseWeight},
+          {"blur_min_edges", BlurMinEdges},
+          {"blur_min_images_per_lens", BlurMinImagesPerLens},
+          {"blur_min_motion_deg_s", BlurMinMotionDegS},
+          {"blur_motion_start_rel", BlurMotionStartRel},
+          {"blur_motion_full_rel", BlurMotionFullRel},
+          {"blur_motion_min_weight", BlurMotionMinWeight},
+          {"blur_severe_start_rel", BlurSevereStartRel},
+          {"blur_severe_full_rel", BlurSevereFullRel},
+          {"blur_severe_min_weight", BlurSevereMinWeight},
           {"photometric_calibration", PhotometricRules()},
           {"photo_clip_neighbors", PhotoClipNeighbors},
           {"photo_clip_nearest_quota", PhotoClipNearestQuota},
@@ -2279,6 +2450,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
       static_grid_px > 0 ? double(shadow_atten_px) / double(static_grid_px) : 0.0;
   const double shoulder_atten_ratio =
       static_grid_px > 0 ? double(shoulder_atten_px) / double(static_grid_px) : 0.0;
+  const size_t blur_attenuated =
+      pm.contains("motion_blur") ? pm.at("motion_blur").value("attenuated_images", size_t(0)) : 0;
   Log("Static masks: unmasked " + std::to_string(pixels) + " person pixels (" +
       std::to_string(changed) + " images), rig masked " + std::to_string(rig_pixels) + " px (" +
       std::to_string(rig_changed) + " images, shares=[" +
@@ -2295,7 +2468,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
       std::string(context.photo_cal.wb_calibrated ? "calibrated" : "off") +
       ", mean_diffuse_w=" + std::to_string(mean_static_weight) + ", shadow_atten=" +
       std::to_string(100.0 * shadow_atten_ratio) + "%, shoulder_atten=" +
-      std::to_string(100.0 * shoulder_atten_ratio) + "%), clipped " +
+      std::to_string(100.0 * shoulder_atten_ratio) + "%, blur_atten=" +
+      std::to_string(blur_attenuated) + "), clipped " +
       std::to_string(photo_clipped_pixels) + " px (" + std::to_string(photo_clipped_images) +
       " images, capped " + std::to_string(photo_clip_capped_images) + ") in " +
       std::to_string(context.photo_seconds) + " s");

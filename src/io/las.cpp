@@ -41,14 +41,27 @@ struct Aggregate {
   uint64_t key, count;
   int64_t xyz[3];
   uint64_t rgb[3];
+  int32_t min_raw[3], max_raw[3];
+  uint16_t min_lum, max_lum, pad0, pad1;
 };
-static_assert(sizeof(Aggregate) == 64);
+static_assert(sizeof(Aggregate) == 96);
+struct ScoredVertex {
+  uint8_t vertex[27];
+  uint8_t level;
+  uint16_t score_q;
+  uint16_t pad;
+};
+static_assert(sizeof(ScoredVertex) == 32);
 void Add(Aggregate& a, const Aggregate& b) {
   a.count += b.count;
   for (int j = 0; j < 3; ++j) {
     a.xyz[j] += b.xyz[j];
     a.rgb[j] += b.rgb[j];
+    a.min_raw[j] = std::min(a.min_raw[j], b.min_raw[j]);
+    a.max_raw[j] = std::max(a.max_raw[j], b.max_raw[j]);
   }
+  a.min_lum = std::min(a.min_lum, b.min_lum);
+  a.max_lum = std::max(a.max_lum, b.max_lum);
 }
 std::vector<Aggregate> Reduce(std::vector<Aggregate> records) {
   std::sort(records.begin(), records.end(),
@@ -64,10 +77,27 @@ std::vector<Aggregate> Reduce(std::vector<Aggregate> records) {
   return records;
 }
 unsigned Bucket(uint64_t key) {
+  key >>= 3;
   key ^= key >> 33;
   key *= 0xff51afd7ed558ccdULL;
   key ^= key >> 33;
   return unsigned(key & 127);
+}
+uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, double cell_size,
+                                 const double z_scale[3], bool has_rgb, double color_scale) {
+  constexpr double kTierWeights[4] = {1.00, 0.72, 0.42, 0.22};
+  const double tier_w = kTierWeights[std::min<uint8_t>(level, 3)];
+  double dz_world = 0.0;
+  for (int j = 0; j < 3; ++j)
+    dz_world += z_scale[j] * double(int64_t(v.max_raw[j]) - int64_t(v.min_raw[j]));
+  const double geom_boost = std::clamp(dz_world / std::max(1e-4, 0.65 * cell_size), 0.0, 1.0);
+  const double color_boost =
+      has_rgb ? std::clamp((double(v.max_lum - v.min_lum) * color_scale / 255.0 - 0.05) / 0.30,
+                           0.0, 1.0)
+              : 0.0;
+  const double detail = 1.0 + 0.85 * geom_boost + 0.65 * color_boost;
+  const double score = tier_w * detail;
+  return uint16_t(std::clamp(std::lround(score / 2.5 * 65535.0), 1L, 65535L));
 }
 std::string Header(uint64_t count) {
   return "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(count) +
@@ -92,7 +122,7 @@ void MergeBucket(const fs::path& bucket, const fs::path& workspace,
                  const std::function<void(const Aggregate&)>& emit) {
   // Sorting is capped at 128 MiB, even if one disk partition becomes very
   // large.
-  constexpr size_t limit = 2 * 1024 * 1024;
+  constexpr size_t limit = 1500000;
   std::ifstream input(bucket, std::ios::binary);
   auto remaining = fs::file_size(bucket);
   if (remaining % sizeof(Aggregate))
@@ -397,7 +427,8 @@ std::vector<Eigen::Vector2d> ConvexHull2D(std::vector<Eigen::Vector2d> pts) {
 }
 
 Json ComputeRoiCropBox(const std::vector<Eigen::Vector3d>& samples,
-                       const std::vector<Eigen::Vector3d>& cam_centers) {
+                       const std::vector<Eigen::Vector3d>& cam_centers,
+                       RoiCropBox* out_box = nullptr) {
   if (samples.empty() && cam_centers.empty())
     return nullptr;
   constexpr double PadXY = 6.0;
@@ -560,8 +591,17 @@ Json ComputeRoiCropBox(const std::vector<Eigen::Vector3d>& samples,
   for (const auto& cam : cam_centers)
     cams_inside += contains(cam) ? 1 : 0;
 
-  return {{"min", {cx - hx, cy - hy, zc - hz}},
-          {"max", {cx + hx, cy + hy, zc + hz}},
+  const Eigen::Vector3d box_min(cx - hx, cy - hy, zc - hz);
+  const Eigen::Vector3d box_max(cx + hx, cy + hy, zc + hz);
+  if (out_box) {
+    out_box->min = box_min;
+    out_box->max = box_max;
+    out_box->yaw_rad = yaw_deg * Pi / 180.0;
+    out_box->valid = true;
+  }
+
+  return {{"min", {box_min.x(), box_min.y(), box_min.z()}},
+          {"max", {box_max.x(), box_max.y(), box_max.z()}},
           {"rotation_deg", {0.0, 0.0, yaw_deg}},
           {"points_inside_ratio", samples.empty() ? 1.0 : double(pts_inside) / double(samples.size())},
           {"cameras_inside", cams_inside},
@@ -571,7 +611,8 @@ Json ComputeRoiCropBox(const std::vector<Eigen::Vector3d>& samples,
 Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& output, double voxel,
                   const Reconstruction* model, const Reconstruction* visual_model,
                   const std::function<fs::path(uint32_t)>& static_mask_path,
-                  const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver) {
+                  const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver,
+                  const std::function<void(const RoiCropBox&)>& on_roi_ready) {
   if (!std::isfinite(voxel) || voxel <= 0 || fs::absolute(las) == fs::absolute(output))
     throw std::runtime_error("Invalid PLY voxel size or output");
   if (fs::exists(output))
@@ -588,7 +629,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   if (fs::exists(workspace))
     throw std::runtime_error("Unfinished LAS initialization exists: " + workspace.u8string());
   fs::create_directories(workspace);
-  constexpr uint64_t MaxLinearGrid = (uint64_t(1) << 60) - 1;
+  constexpr uint64_t MaxLinearGrid = (uint64_t(1) << 57) - 1;
   std::array<int64_t, 3> lower, shape;
   uint64_t grid = 1;
   for (int j = 0; j < 3; ++j) {
@@ -936,19 +977,36 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           }
         }
       }
-      uint64_t linear_key = 0;
+      std::array<int64_t, 3> pcell{};
       for (int j = 0; j < 3; ++j) {
-        const int64_t cell = int64_t(std::floor(xyz[j] / voxel)) - lower[j];
-        if (cell < 0 || cell >= shape[j])
+        pcell[j] = int64_t(std::floor(xyz[j] / voxel)) - lower[j];
+        if (pcell[j] < 0 || pcell[j] >= shape[j])
           throw std::runtime_error("LAS coordinates exceed declared bounds");
-        linear_key = linear_key * uint64_t(shape[j]) + (uint64_t(cell) >> level);
+      }
+      uint64_t linear_key = 0;
+      uint64_t sub = 0;
+      if (model && level == 0) {
+        const double fine_voxel = 0.5 * voxel;
+        for (int j = 0; j < 3; ++j) {
+          linear_key = linear_key * uint64_t(shape[j]) + uint64_t(pcell[j]);
+          const int64_t fcell = int64_t(std::floor(xyz[j] / fine_voxel));
+          const int64_t p_world_cell = pcell[j] + lower[j];
+          const int s = int(std::clamp<int64_t>(fcell - 2 * p_world_cell, 0, 1));
+          sub = (sub << 1) | uint64_t(s);
+        }
+      } else {
+        for (int j = 0; j < 3; ++j)
+          linear_key = linear_key * uint64_t(shape[j]) + (uint64_t(pcell[j]) >> level);
       }
       Aggregate a{};
-      a.key = (uint64_t(level) << 60) | linear_key;
+      a.key = (uint64_t(level) << 60) | (linear_key << 3) | sub;
       a.count = 1;
+      a.min_lum = a.max_lum =
+          uint16_t((77ULL * p.rgb[0] + 150ULL * p.rgb[1] + 29ULL * p.rgb[2]) >> 8);
       for (int j = 0; j < 3; ++j) {
         a.xyz[j] = p.raw[j];
         a.rgb[j] = p.rgb[j];
+        a.min_raw[j] = a.max_raw[j] = p.raw[j];
         rgb_max = std::max<uint64_t>(rgb_max, p.rgb[j]);
       }
       values.push_back(a);
@@ -977,13 +1035,26 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     throw std::runtime_error("No usable LAS records for initialization");
   const bool rgb = h.format == 2 || h.format == 3;
   const double color_scale = rgb && rgb_max > 255 ? 255. / 65535. : 1.;
+  double z_scale[3]{0.0, 0.0, h.scale[2]};
+  if (h.converted) {
+    const Eigen::Matrix3d r_frame = h.frame.rotation.toRotationMatrix();
+    for (int j = 0; j < 3; ++j)
+      z_scale[j] = std::abs(r_frame(2, j)) * h.frame.scale * h.scale[j];
+  }
   Eigen::Vector3d minimum = Eigen::Vector3d::Constant(INFINITY),
                   maximum = Eigen::Vector3d::Constant(-INFINITY);
   const auto payload = workspace / "vertices.bin";
-  std::ofstream destination(payload, std::ios::binary);
-  for (unsigned i = 0; i < 128; ++i)
-    MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
-      std::array<uint8_t, 27> vertex{};
+  const auto fine_l0_path = workspace / "fine_l0.bin";
+  const auto coarse_l0_path = workspace / "coarse_l0.bin";
+  const auto coarse_rest_path = workspace / "coarse_rest.bin";
+  uint64_t fine_l0_count = 0, coarse_l0_count = 0, coarse_rest_count = 0;
+  std::array<uint64_t, 1024> fine_hist{}, coarse_hist{};
+  if (model) {
+    std::ofstream fine_l0_out(fine_l0_path, std::ios::binary);
+    std::ofstream coarse_l0_out(coarse_l0_path, std::ios::binary);
+    std::ofstream coarse_rest_out(coarse_rest_path, std::ios::binary);
+    auto make_scored = [&](const Aggregate& v, uint8_t lvl, double cell_size) -> ScoredVertex {
+      ScoredVertex sv{};
       Eigen::Vector3d mean;
       for (int j = 0; j < 3; ++j)
         mean[j] = double(v.xyz[j]) / v.count * h.scale[j] + h.origin[j];
@@ -991,21 +1062,91 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         mean = h.frame.Apply(mean);
       for (int j = 0; j < 3; ++j) {
         const float xyz = float(mean[j]);
-        std::memcpy(vertex.data() + j * 4, &xyz, 4);
-        minimum[j] = std::min(minimum[j], double(xyz));
-        maximum[j] = std::max(maximum[j], double(xyz));
-        vertex[24 + j] =
+        std::memcpy(sv.vertex + j * 4, &xyz, 4);
+        sv.vertex[24 + j] =
             uint8_t(std::clamp(std::nearbyint(double(v.rgb[j]) / v.count * color_scale), 0., 255.));
       }
-      destination.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
-      ++vertices;
-    });
-  destination.close();
-  if (!destination)
-    throw std::runtime_error("Incomplete PLY vertex write");
+      sv.level = lvl;
+      sv.score_q = ComputeImportanceScoreQ(v, lvl, cell_size, z_scale, rgb, color_scale);
+      return sv;
+    };
+    for (unsigned i = 0; i < 128; ++i) {
+      bool has_parent = false;
+      uint64_t cur_parent = 0;
+      Aggregate parent_agg{};
+      auto flush_parent = [&]() {
+        if (!has_parent)
+          return;
+        const auto sv = make_scored(parent_agg, 0, voxel);
+        coarse_l0_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
+        ++coarse_l0_count;
+        ++coarse_hist[sv.score_q >> 6];
+        has_parent = false;
+      };
+      MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
+        const uint8_t lvl = uint8_t(v.key >> 60);
+        if (lvl == 0) {
+          const uint64_t pkey = v.key >> 3;
+          if (!has_parent || pkey != cur_parent) {
+            flush_parent();
+            cur_parent = pkey;
+            parent_agg = v;
+            has_parent = true;
+          } else {
+            Add(parent_agg, v);
+          }
+          const auto sv = make_scored(v, 0, 0.5 * voxel);
+          fine_l0_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
+          ++fine_l0_count;
+          ++fine_hist[sv.score_q >> 6];
+        } else {
+          flush_parent();
+          const double cell_size = voxel * double(1ULL << lvl);
+          const auto sv = make_scored(v, lvl, cell_size);
+          coarse_rest_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
+          ++coarse_rest_count;
+          const size_t bin = sv.score_q >> 6;
+          ++fine_hist[bin];
+          ++coarse_hist[bin];
+        }
+      });
+      flush_parent();
+    }
+    fine_l0_out.close();
+    coarse_l0_out.close();
+    coarse_rest_out.close();
+    if (!fine_l0_out || !coarse_l0_out || !coarse_rest_out)
+      throw std::runtime_error("Incomplete scored PLY vertex write");
+    vertices = coarse_l0_count + coarse_rest_count;
+  } else {
+    std::ofstream destination(payload, std::ios::binary);
+    for (unsigned i = 0; i < 128; ++i)
+      MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
+        std::array<uint8_t, 27> vertex{};
+        Eigen::Vector3d mean;
+        for (int j = 0; j < 3; ++j)
+          mean[j] = double(v.xyz[j]) / v.count * h.scale[j] + h.origin[j];
+        if (h.converted)
+          mean = h.frame.Apply(mean);
+        for (int j = 0; j < 3; ++j) {
+          const float xyz = float(mean[j]);
+          std::memcpy(vertex.data() + j * 4, &xyz, 4);
+          minimum[j] = std::min(minimum[j], double(xyz));
+          maximum[j] = std::max(maximum[j], double(xyz));
+          vertex[24 + j] = uint8_t(
+              std::clamp(std::nearbyint(double(v.rgb[j]) / v.count * color_scale), 0., 255.));
+        }
+        destination.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
+        ++vertices;
+      });
+    destination.close();
+    if (!destination)
+      throw std::runtime_error("Incomplete PLY vertex write");
+  }
   if (source != FileMetadata(las))
     throw std::runtime_error("LAS changed during initialization");
-  const uint64_t voxel_vertices = vertices;
+  const uint64_t ref_voxel_vertices = vertices;
+  const uint64_t fine_voxel_vertices = fine_l0_count + coarse_rest_count;
   std::vector<VisualCandidate> visual_out;
   if (!visual_cands.empty()) {
     std::vector<VisualCandidate> uncovered;
@@ -1036,13 +1177,25 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   const uint64_t visual_vertices = visual_out.size();
   uint64_t effective_max_points = MaxPlyPoints;
   if (model && cap_resolver) {
-    const uint64_t resolved_cap = cap_resolver(voxel_vertices);
+    const uint64_t resolved_cap = cap_resolver(ref_voxel_vertices);
     effective_max_points = std::clamp<uint64_t>(resolved_cap, 100000ULL, MaxPlyPoints);
   }
   const uint64_t las_cap =
       effective_max_points > visual_vertices ? (effective_max_points - visual_vertices) : 0ULL;
+  const bool use_fine_near = model && (ref_voxel_vertices < las_cap);
+  const uint64_t selected_total =
+      model ? (use_fine_near ? fine_voxel_vertices : ref_voxel_vertices) : ref_voxel_vertices;
   const uint64_t las_vertices =
-      (model && voxel_vertices > las_cap) ? las_cap : voxel_vertices;
+      (model && selected_total > las_cap) ? las_cap : selected_total;
+  const double effective_near_voxel = use_fine_near ? 0.5 * voxel : voxel;
+  const char* subsampling_mode = "all";
+  if (model) {
+    if (use_fine_near)
+      subsampling_mode =
+          (selected_total > las_cap) ? "adaptive_near_fine_importance" : "adaptive_near_fine";
+    else
+      subsampling_mode = (selected_total > las_cap) ? "importance_tiered" : "all";
+  }
   const uint64_t total_vertices = las_vertices + visual_vertices;
   const auto pending = workspace / "points3D.ply";
   std::ofstream final(pending, std::ios::binary);
@@ -1057,44 +1210,107 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       roi_samples.emplace_back(x, y, z);
     ++roi_emitted;
   };
-  if (model && voxel_vertices > las_cap) {
-    std::ifstream data(payload, std::ios::binary);
+  std::array<uint64_t, 4> tier_points{};
+  if (model) {
     minimum = Eigen::Vector3d::Constant(INFINITY);
     maximum = Eigen::Vector3d::Constant(-INFINITY);
-    uint64_t acc = 0, emitted = 0;
-    std::array<uint8_t, 27> vertex{};
-    for (uint64_t i = 0; i < voxel_vertices; ++i) {
-      if (!data.read(reinterpret_cast<char*>(vertex.data()), vertex.size()))
-        throw std::runtime_error("Truncated PLY vertex cache");
-      acc += las_cap;
-      if (acc >= voxel_vertices) {
-        acc -= voxel_vertices;
-        float xyz[3];
-        std::memcpy(xyz, vertex.data(), sizeof(xyz));
-        for (int j = 0; j < 3; ++j) {
-          minimum[j] = std::min(minimum[j], double(xyz[j]));
-          maximum[j] = std::max(maximum[j], double(xyz[j]));
+    const auto& selected_hist = use_fine_near ? fine_hist : coarse_hist;
+    const bool subsample = selected_total > las_cap;
+    std::array<uint64_t, 1024> target{};
+    if (subsample && las_cap > 0) {
+      std::array<double, 1024> weight{};
+      for (size_t b = 0; b < 1024; ++b)
+        weight[b] = std::max(0.08, (double(b) + 0.5) / 1024.0);
+      double lo = 0.0, hi = 64.0;
+      for (int it = 0; it < 60; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        double est = 0.0;
+        for (size_t b = 0; b < 1024; ++b)
+          if (selected_hist[b] > 0)
+            est += double(selected_hist[b]) * std::min(1.0, mid * weight[b]);
+        if (est < double(las_cap))
+          lo = mid;
+        else
+          hi = mid;
+      }
+      const double alpha = 0.5 * (lo + hi);
+      std::vector<std::pair<double, size_t>> frac;
+      frac.reserve(1024);
+      uint64_t assigned = 0;
+      for (size_t b = 0; b < 1024; ++b) {
+        if (selected_hist[b] == 0)
+          continue;
+        const double exact = double(selected_hist[b]) * std::min(1.0, alpha * weight[b]);
+        const uint64_t base = std::min(selected_hist[b], uint64_t(std::floor(exact)));
+        target[b] = base;
+        assigned += base;
+        if (base < selected_hist[b])
+          frac.emplace_back(exact - double(base), b);
+      }
+      std::sort(frac.begin(), frac.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first; });
+      for (size_t k = 0; k < frac.size() && assigned < las_cap; ++k) {
+        const size_t b = frac[k].second;
+        if (target[b] < selected_hist[b]) {
+          ++target[b];
+          ++assigned;
         }
-        record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
-        final.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
-        ++emitted;
+      }
+      for (size_t b = 0; b < 1024 && assigned < las_cap; ++b) {
+        const uint64_t add = std::min(selected_hist[b] - target[b], las_cap - assigned);
+        target[b] += add;
+        assigned += add;
+      }
+      for (size_t b = 1024; b > 0 && assigned > las_cap; --b) {
+        const size_t idx = b - 1;
+        const uint64_t sub_cnt = std::min(target[idx], assigned - las_cap);
+        target[idx] -= sub_cnt;
+        assigned -= sub_cnt;
       }
     }
-    data.close();
-    if (emitted != las_cap)
-      throw std::runtime_error("Unexpected PLY subsample count");
-  } else if (model) {
-    std::ifstream data(payload, std::ios::binary);
-    std::array<uint8_t, 27> vertex{};
-    for (uint64_t i = 0; i < voxel_vertices; ++i) {
-      if (!data.read(reinterpret_cast<char*>(vertex.data()), vertex.size()))
-        throw std::runtime_error("Truncated PLY vertex cache");
-      float xyz[3];
-      std::memcpy(xyz, vertex.data(), sizeof(xyz));
-      record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
-      final.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
+    std::array<uint64_t, 1024> acc{};
+    uint64_t emitted = 0;
+    const std::array<fs::path, 2> files = {use_fine_near ? fine_l0_path : coarse_l0_path,
+                                           coarse_rest_path};
+    std::vector<ScoredVertex> buf(131072);
+    if (las_vertices > 0) {
+      for (const auto& fpath : files) {
+        const uint64_t bytes = fs::file_size(fpath);
+        if (bytes % sizeof(ScoredVertex) != 0)
+          throw std::runtime_error("Truncated scored PLY vertex cache");
+        uint64_t remaining = bytes / sizeof(ScoredVertex);
+        std::ifstream in(fpath, std::ios::binary);
+        while (remaining > 0) {
+          const size_t chunk_n = size_t(std::min<uint64_t>(remaining, buf.size()));
+          if (!in.read(reinterpret_cast<char*>(buf.data()),
+                       std::streamsize(chunk_n * sizeof(ScoredVertex))))
+            throw std::runtime_error("Cannot read scored PLY vertex cache");
+          remaining -= chunk_n;
+          for (size_t k = 0; k < chunk_n; ++k) {
+            const auto& sv = buf[k];
+            if (subsample) {
+              const size_t b = sv.score_q >> 6;
+              acc[b] += target[b];
+              if (acc[b] < selected_hist[b])
+                continue;
+              acc[b] -= selected_hist[b];
+            }
+            float xyz[3];
+            std::memcpy(xyz, sv.vertex, sizeof(xyz));
+            for (int j = 0; j < 3; ++j) {
+              minimum[j] = std::min(minimum[j], double(xyz[j]));
+              maximum[j] = std::max(maximum[j], double(xyz[j]));
+            }
+            record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
+            final.write(reinterpret_cast<const char*>(sv.vertex), 27);
+            ++tier_points[std::min<uint8_t>(sv.level, 3)];
+            ++emitted;
+          }
+        }
+      }
     }
-    data.close();
+    if (emitted != las_vertices)
+      throw std::runtime_error("Unexpected PLY subsample count");
   } else {
     std::ifstream data(payload, std::ios::binary);
     final << data.rdbuf();
@@ -1135,11 +1351,12 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                  {"sampling",
                   model ? (visual_model
                                ? "registered camera frustums (<=50 m) distance-tiered voxels "
-                                 "(1x/2x/4x/8x at 10/20/40/50 m) plus static multi-view visual "
-                                 "anchors beyond LAS cover (>0.25 m, <=60 m), capped at " +
+                                 "(adaptive near 0.5x/1x, 2x/4x/8x at 10/20/40/50 m) plus static "
+                                 "multi-view visual anchors beyond LAS cover (>0.25 m, <=60 m), "
+                                 "capped at " +
                                      std::to_string(effective_max_points)
                                : "registered camera frustums (<=50 m), distance-tiered voxels "
-                                 "(1x/2x/4x/8x at 10/20/40/50 m), capped at " +
+                                 "(adaptive near 0.5x/1x, 2x/4x/8x at 10/20/40/50 m), capped at " +
                                      std::to_string(effective_max_points))
                         : "all non-withheld, non-class-7 LAS records; one centroid per voxel"},
                  {"color", "voxel mean of LAS RGB; auto-detect 8/16-bit range; gray if absent"},
@@ -1152,16 +1369,23 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                  {"ply_size_bytes", fs::file_size(output)}};
   if (model) {
     result["culled_out_of_view"] = culled;
-    result["voxel_points_before_cap"] = voxel_vertices;
+    result["voxel_points_before_cap"] = ref_voxel_vertices;
+    result["near_voxel_size_m"] = effective_near_voxel;
+    result["fine_voxel_points"] = fine_voxel_vertices;
+    result["subsampling_mode"] = subsampling_mode;
+    result["tier_points"] = {tier_points[0], tier_points[1], tier_points[2], tier_points[3]};
     result["max_range_m"] = MaxPlyRange;
     result["max_points"] = effective_max_points;
     std::vector<Eigen::Vector3d> cam_centers;
     for (const auto& img : model->images)
       if (img.registered)
         cam_centers.push_back(img.pose.Center());
-    Json roi = ComputeRoiCropBox(roi_samples, cam_centers);
+    RoiCropBox roi_box;
+    Json roi = ComputeRoiCropBox(roi_samples, cam_centers, &roi_box);
     if (!roi.is_null())
       result["roi_cropbox"] = std::move(roi);
+    if (on_roi_ready)
+      on_roi_ready(roi_box);
   }
   if (visual_model) {
     result["max_visual_supplement_points"] = MaxVisualSupplementPoints;
