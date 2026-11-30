@@ -377,6 +377,37 @@ def pin_non_fmha_attention_logits(network):
                 layer.set_output_type(output, trt.float32)
 
 
+def pin_geometry_normalization(network):
+    """Keep the final MoGe normal normalization in FP32 for unit-length output."""
+    producers = {}
+    for index in range(network.num_layers):
+        layer = network.get_layer(index)
+        for i in range(layer.num_outputs):
+            producers[layer.get_output(i).name] = layer
+
+    normalization = producers['normal']
+    if normalization.type == trt.LayerType.CAST:
+        normalization = producers[normalization.get_input(0).name]
+    if normalization.type != trt.LayerType.ELEMENTWISE or not normalization.name.startswith('/model/Div'):
+        raise RuntimeError('MoGe normal output is missing the final normalization division')
+
+    raw_normal = normalization.get_input(0).name
+    pending = [normalization.get_output(0)]
+    visited = {raw_normal}
+    while pending:
+        tensor = pending.pop()
+        if tensor is None or tensor.name in visited or tensor.dtype != trt.float32:
+            continue
+        visited.add(tensor.name)
+        layer = producers[tensor.name]
+        if layer.type == trt.LayerType.CONSTANT:
+            continue
+        if layer.type in (trt.LayerType.ELEMENTWISE, trt.LayerType.REDUCE, trt.LayerType.UNARY):
+            layer.precision = trt.float32
+            layer.set_output_type(0, trt.float32)
+        pending.extend(layer.get_input(i) for i in range(layer.num_inputs))
+
+
 def build_engine(path, name, shapes, matcher_precision, geometry_precision, hardware):
     if path.is_file():
         print(f'Reuse engine: {name}', flush=True)
@@ -418,6 +449,9 @@ def build_engine(path, name, shapes, matcher_precision, geometry_precision, hard
     if name == 'grounding':
         config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
         pin_non_fmha_attention_logits(network)
+    if name == 'geometry' and geometry_precision == 'fp16':
+        config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+        pin_geometry_normalization(network)
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if hardware == 'ampere_plus':
         config.hardware_compatibility_level = trt.HardwareCompatibilityLevel.AMPERE_PLUS
