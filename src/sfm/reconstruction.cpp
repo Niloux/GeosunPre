@@ -1194,13 +1194,16 @@ void ColorPoints(Reconstruction& m, const FeatureColors& colors) {
 }
 struct FeatureCompaction {
   std::vector<std::vector<Eigen::Vector2d>> original_pixels;
-  std::vector<std::vector<uint32_t>> new_to_old;
+  FeatureColors original_colors;
+  std::vector<std::vector<uint32_t>> new_to_old, old_to_new;
   size_t features_before = 0, features_after = 0;
 
   void Compact(Reconstruction& model, std::vector<Pair>& pairs, FeatureColors& colors) {
     const size_t n_images = model.images.size();
     original_pixels.resize(n_images);
+    original_colors = colors;
     new_to_old.resize(n_images);
+    old_to_new.assign(n_images, {});
     std::vector<std::vector<uint8_t>> used(n_images);
     features_before = 0;
     for (size_t img = 0; img < n_images; ++img) {
@@ -1220,7 +1223,6 @@ struct FeatureCompaction {
       for (const auto& obs : point.track)
         used[obs.image][obs.feature] = 1;
 
-    std::vector<std::vector<uint32_t>> old_to_new(n_images);
     features_after = 0;
     for (size_t img = 0; img < n_images; ++img) {
       auto& im = model.images[img];
@@ -1254,6 +1256,27 @@ struct FeatureCompaction {
     for (auto& point : model.points)
       for (auto& obs : point.track)
         obs.feature = old_to_new[obs.image][obs.feature];
+  }
+
+  // Lazily restores an original feature evicted during initial compaction so geometry-guided
+  // matching can attach observations across the full detected feature set.
+  uint32_t EnsureFeature(Reconstruction& model, FeatureColors& colors,
+                         std::vector<std::vector<uint32_t>>& lookup, uint32_t img,
+                         uint32_t old_feat, size_t* restored_count = nullptr) {
+    const uint32_t existing = old_to_new[img][old_feat];
+    if (existing != UINT32_MAX)
+      return existing;
+    const uint32_t new_id = uint32_t(new_to_old[img].size());
+    old_to_new[img][old_feat] = new_id;
+    new_to_old[img].push_back(old_feat);
+    model.images[img].pixels.push_back(original_pixels[img][old_feat]);
+    model.images[img].points.push_back(NoPoint);
+    colors[img].push_back(original_colors[img][old_feat]);
+    if (img < lookup.size())
+      lookup[img].push_back(UINT32_MAX);
+    if (restored_count)
+      ++(*restored_count);
+    return new_id;
   }
 
   void ExpandInPlace(Reconstruction& model) const {
@@ -1983,6 +2006,545 @@ std::set<uint64_t> CalibrationTracks(const Scene& scene, const Reconstruction& m
   }
   return selected;
 }
+struct ImageFeatures {
+  static constexpr int CellSize = 16;
+  std::vector<Eigen::Vector2d> pixels;
+  std::vector<float> descriptors;
+  int grid_w = 1, grid_h = 1;
+  std::vector<std::vector<uint32_t>> cells;
+
+  const float* Descriptor(uint32_t old_feat) const {
+    return descriptors.data() + size_t(old_feat) * 256;
+  }
+
+  static ImageFeatures Load(const fs::path& work, const Camera& cam, uint32_t id) {
+    FeatureSet fs = ReadFeatures(FeaturePath(work, id));
+    ImageFeatures entry;
+    entry.grid_w = std::max(1, (cam.width + CellSize - 1) / CellSize);
+    entry.grid_h = std::max(1, (cam.height + CellSize - 1) / CellSize);
+    entry.cells.resize(size_t(entry.grid_w) * size_t(entry.grid_h));
+    const size_t n = fs.pixels.size();
+    entry.pixels.resize(n);
+    entry.descriptors = std::move(fs.descriptors);
+    for (size_t k = 0; k < n; ++k) {
+      const double px = fs.pixels[k][0], py = fs.pixels[k][1];
+      entry.pixels[k] = {px, py};
+      const int cx = std::clamp(int(px) / CellSize, 0, entry.grid_w - 1);
+      const int cy = std::clamp(int(py) / CellSize, 0, entry.grid_h - 1);
+      entry.cells[size_t(cy) * size_t(entry.grid_w) + size_t(cx)].push_back(uint32_t(k));
+      float* d = entry.descriptors.data() + k * 256;
+      float sq = 0.f;
+      for (int j = 0; j < 256; ++j)
+        sq += d[j] * d[j];
+      if (sq > 1e-12f) {
+        const float inv = 1.f / std::sqrt(sq);
+        for (int j = 0; j < 256; ++j)
+          d[j] *= inv;
+      }
+    }
+    return entry;
+  }
+};
+
+// Single-pass linear accumulator that builds quantized int16 mean descriptors per 3D point,
+// avoiding any random disk I/O or LRU cache thrashing during guided 2D-3D matching.
+class PointDescriptors {
+  std::vector<int16_t> data_;
+  std::vector<uint8_t> valid_;
+
+ public:
+  PointDescriptors(const fs::path& work, const Reconstruction& m,
+                   const FeatureCompaction& compaction) {
+    const size_t n_pts = m.points.size();
+    valid_.assign(n_pts, 0);
+    if (!n_pts)
+      return;
+    std::vector<float> sum_descs(n_pts * 256, 0.f);
+    for (uint32_t img = 0; img < uint32_t(m.images.size()); ++img) {
+      if (!m.images[img].registered)
+        continue;
+      const auto& pt_refs = m.images[img].points;
+      const bool any_point = std::any_of(pt_refs.begin(), pt_refs.end(), [&](uint64_t pid) {
+        return pid != NoPoint && pid < n_pts && !m.points[pid].track.empty();
+      });
+      if (!any_point)
+        continue;
+      FeatureSet fs = ReadFeatures(FeaturePath(work, img));
+      for (size_t cf = 0; cf < pt_refs.size(); ++cf) {
+        const uint64_t pid = pt_refs[cf];
+        if (pid == NoPoint || pid >= n_pts || m.points[pid].track.empty())
+          continue;
+        const uint32_t old_f = compaction.new_to_old[img][cf];
+        const float* src = fs.descriptors.data() + size_t(old_f) * 256;
+        float sq = 0.f;
+        for (int j = 0; j < 256; ++j)
+          sq += src[j] * src[j];
+        if (sq <= 1e-12f)
+          continue;
+        const float inv = 1.f / std::sqrt(sq);
+        float* dst = sum_descs.data() + size_t(pid) * 256;
+        for (int j = 0; j < 256; ++j)
+          dst[j] += src[j] * inv;
+        valid_[pid] = 1;
+      }
+    }
+    data_.assign(n_pts * 256, 0);
+    for (size_t pid = 0; pid < n_pts; ++pid) {
+      if (!valid_[pid])
+        continue;
+      const float* src = sum_descs.data() + pid * 256;
+      float sq = 0.f;
+      for (int j = 0; j < 256; ++j)
+        sq += src[j] * src[j];
+      if (sq <= 1e-12f) {
+        valid_[pid] = 0;
+        continue;
+      }
+      const float scale = 32767.f / std::sqrt(sq);
+      int16_t* dst = data_.data() + pid * 256;
+      for (int j = 0; j < 256; ++j) {
+        const long q = std::lround(src[j] * scale);
+        dst[j] = int16_t(std::clamp(q, -32767L, 32767L));
+      }
+    }
+  }
+
+  float Cosine(uint64_t pid, const float* unit_desc) const {
+    if (pid >= valid_.size() || !valid_[pid])
+      return -1.f;
+    const int16_t* q = data_.data() + size_t(pid) * 256;
+    float dot = 0.f;
+    for (int i = 0; i < 256; ++i)
+      dot += float(q[i]) * unit_desc[i];
+    return dot * (1.f / 32767.f);
+  }
+};
+
+struct GuidedMatch {
+  uint32_t old_feat = 0;
+  uint64_t pid = NoPoint;
+  float cos = -1.f;
+  double err = 0.;
+};
+
+struct GuidedMatchConfig {
+  double search_px = 4.5;
+  double min_parallax_cos = std::cos(1.5 * Pi / 180.0);
+  float min_cos = 0.78f;
+  float margin_cos = 0.04f;
+  float high_cos = 0.90f;
+  double high_err = 2.0;
+  bool require_parallax = true;
+  bool skip_assigned = true;
+};
+
+// Shared geometry-guided 2D-3D projection and descriptor matcher over the uncompacted feature set.
+std::vector<GuidedMatch> FindGuidedMatches(
+    const fs::path& work, const Reconstruction& model, const FeatureCompaction& compaction,
+    const PointDescriptors& pt_descs, const std::vector<Eigen::Vector3d>& centers,
+    const std::vector<uint64_t>& candidate_pids, uint32_t u, const Pose& pose_u,
+    const GuidedMatchConfig& cfg) {
+  std::vector<GuidedMatch> proposals;
+  const auto& cam = model.cameras[model.images[u].camera];
+  const double radius_sq = cam.Radius() * cam.Radius();
+  const Eigen::Vector3d center_u = pose_u.Center();
+  const ImageFeatures fd_u = ImageFeatures::Load(work, cam, u);
+  const int cell_rad = int(std::ceil(cfg.search_px / ImageFeatures::CellSize));
+  const double max_err_sq = cfg.search_px * cfg.search_px;
+
+  std::vector<std::pair<uint32_t, double>> spatial_hits;
+  for (const uint64_t pid : candidate_pids) {
+    const auto& pt = model.points[pid];
+    if (pt.track.empty())
+      continue;
+    const Eigen::Vector3d diff_u = pt.xyz - center_u;
+    const double dist = diff_u.norm();
+    if (dist < 0.15 || dist > 60.0)
+      continue;
+    const Eigen::Vector3d v = pose_u.Apply(pt.xyz);
+    if (v.z() <= 0.15)
+      continue;
+    const Eigen::Vector2d px_pred = cam.Project(v);
+    if (px_pred.x() < 0. || px_pred.y() < 0. || px_pred.x() >= cam.width ||
+        px_pred.y() >= cam.height)
+      continue;
+    const double dx_r = (px_pred.x() - cam.params[2]) / cam.params[0];
+    const double dy_r = (px_pred.y() - cam.params[3]) / cam.params[1];
+    if (dx_r * dx_r + dy_r * dy_r > radius_sq)
+      continue;
+
+    if (cfg.require_parallax) {
+      const Eigen::Vector3d dir_u = diff_u / dist;
+      bool parallax_ok = false;
+      for (const auto& o : pt.track) {
+        const Eigen::Vector3d d_o = pt.xyz - centers[o.image];
+        const double d_len = d_o.norm();
+        if (d_len > 1e-6 && dir_u.dot(d_o / d_len) <= cfg.min_parallax_cos) {
+          parallax_ok = true;
+          break;
+        }
+      }
+      if (!parallax_ok)
+        continue;
+    }
+
+    const int cx = int(px_pred.x()) / ImageFeatures::CellSize;
+    const int cy = int(px_pred.y()) / ImageFeatures::CellSize;
+    spatial_hits.clear();
+    for (int dy = -cell_rad; dy <= cell_rad; ++dy) {
+      const int gy = cy + dy;
+      if (gy < 0 || gy >= fd_u.grid_h)
+        continue;
+      for (int dx = -cell_rad; dx <= cell_rad; ++dx) {
+        const int gx = cx + dx;
+        if (gx < 0 || gx >= fd_u.grid_w)
+          continue;
+        for (const uint32_t old_fu :
+             fd_u.cells[size_t(gy) * size_t(fd_u.grid_w) + size_t(gx)]) {
+          if (cfg.skip_assigned) {
+            const uint32_t cf = compaction.old_to_new[u][old_fu];
+            if (cf != UINT32_MAX && model.images[u].points[cf] != NoPoint)
+              continue;
+          }
+          const double err_sq = (fd_u.pixels[old_fu] - px_pred).squaredNorm();
+          if (err_sq <= max_err_sq)
+            spatial_hits.emplace_back(old_fu, err_sq);
+        }
+      }
+    }
+    if (spatial_hits.empty())
+      continue;
+
+    float best_cos = -1.f, second_cos = -1.f;
+    uint32_t best_fu = UINT32_MAX;
+    double best_err = cfg.search_px + 1.0;
+    for (const auto& [old_fu, err_sq] : spatial_hits) {
+      const float c = pt_descs.Cosine(pid, fd_u.Descriptor(old_fu));
+      if (c > best_cos) {
+        second_cos = best_cos;
+        best_cos = c;
+        best_fu = old_fu;
+        best_err = std::sqrt(err_sq);
+      } else if (c > second_cos) {
+        second_cos = c;
+      }
+    }
+    if (best_fu == UINT32_MAX || best_cos < cfg.min_cos)
+      continue;
+    if (second_cos >= best_cos - cfg.margin_cos &&
+        !(best_cos >= cfg.high_cos && best_err <= cfg.high_err))
+      continue;
+    proposals.push_back({best_fu, pid, best_cos, best_err});
+  }
+  return proposals;
+}
+
+std::vector<Eigen::Vector3d> RegisteredCenters(const Reconstruction& model) {
+  std::vector<Eigen::Vector3d> centers(model.images.size(), Eigen::Vector3d::Zero());
+  for (size_t id = 0; id < model.images.size(); ++id)
+    if (model.images[id].registered)
+      centers[id] = model.images[id].pose.Center();
+  return centers;
+}
+
+// Rescues both-lens stalled exposures via IMU orientation + navigation position priors and
+// wide-window 2D-3D guided matching over the full uncompacted feature set.
+size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstruction& m,
+                             const std::vector<Pair>& pairs,
+                             const std::vector<std::vector<size_t>>& adjacency,
+                             const std::vector<Eigen::Vector3d>& positions,
+                             const ImuPriorContext& imu, FeatureCompaction& compaction,
+                             FeatureColors& colors, Tracks& graph, std::vector<uint64_t>& points,
+                             std::set<uint32_t>& recent, size_t& attempted_images) {
+  if (!imu.available)
+    return 0;
+  const uint32_t n = uint32_t(m.images.size());
+  std::vector<uint32_t> targets;
+  for (uint32_t id = 0; id < n; ++id) {
+    if (m.images[id].registered)
+      continue;
+    const uint32_t cam_id = scene.images[id].camera;
+    if (!imu.verified[cam_id] || imu.source[cam_id] != "navigation")
+      continue;
+    if (compaction.original_pixels[id].size() < 32)
+      continue;
+    targets.push_back(id);
+  }
+  if (targets.empty())
+    return 0;
+
+  const PointDescriptors pt_descs(work, m, compaction);
+  const auto centers = RegisteredCenters(m);
+  GuidedMatchConfig cfg;
+  cfg.search_px = 24.0;
+  cfg.min_cos = 0.76f;
+  cfg.margin_cos = 0.04f;
+  cfg.high_cos = 0.88f;
+  cfg.high_err = 4.0;
+  cfg.require_parallax = true;
+  cfg.skip_assigned = false;
+
+  size_t registered_now = 0;
+  std::vector<uint8_t> pid_seen(m.points.size(), 0);
+  std::vector<uint64_t> candidate_pids;
+
+  for (const uint32_t id : targets) {
+    const uint32_t cam_id = scene.images[id].camera;
+    ++attempted_images;
+
+    const Eigen::Matrix3d R_pred =
+        imu.boresight[cam_id] * imu.body_rotation[id].conjugate().toRotationMatrix();
+    const Eigen::Vector3d& C_pred = positions[id];
+    Pose P_pred;
+    P_pred.Set(Eigen::Quaterniond(R_pred), -(R_pred * C_pred));
+    const double t_id = ExposureTime(scene.images[id]);
+
+    candidate_pids.clear();
+    for (uint32_t v = 0; v < n; ++v) {
+      if (!m.images[v].registered)
+        continue;
+      if ((centers[v] - C_pred).squaredNorm() > 144.0 &&
+          std::abs(ExposureTime(scene.images[v]) - t_id) > 12.0)
+        continue;
+      for (const uint64_t pid : m.images[v].points) {
+        if (pid == NoPoint || pid >= m.points.size() || pid_seen[pid] ||
+            m.points[pid].track.empty())
+          continue;
+        pid_seen[pid] = 1;
+        candidate_pids.push_back(pid);
+      }
+    }
+    for (const uint64_t pid : candidate_pids)
+      pid_seen[pid] = 0;
+    if (candidate_pids.empty())
+      continue;
+
+    auto proposals =
+        FindGuidedMatches(work, m, compaction, pt_descs, centers, candidate_pids, id, P_pred, cfg);
+    std::sort(proposals.begin(), proposals.end(), [](const GuidedMatch& a, const GuidedMatch& b) {
+      if (a.cos != b.cos)
+        return a.cos > b.cos;
+      if (a.err != b.err)
+        return a.err < b.err;
+      if (a.pid != b.pid)
+        return a.pid < b.pid;
+      return a.old_feat < b.old_feat;
+    });
+
+    std::vector<cv::Point3d> arch_xyz;
+    std::vector<cv::Point2d> arch_xy;
+    std::vector<uint32_t> arch_feat;
+    std::vector<uint64_t> arch_pid;
+    Correspondences(m, pairs, adjacency[id], id, &arch_xyz, &arch_xy, &arch_feat, &arch_pid);
+
+    std::set<uint32_t> used_old_feat;
+    std::set<uint64_t> used_pid;
+    std::vector<cv::Point3d> xyz;
+    std::vector<uint32_t> old_features;
+    std::vector<uint64_t> identities;
+
+    for (size_t i = 0; i < arch_feat.size(); ++i) {
+      const uint32_t old_f = compaction.new_to_old[id][arch_feat[i]];
+      if (used_old_feat.insert(old_f).second && used_pid.insert(arch_pid[i]).second) {
+        xyz.push_back(arch_xyz[i]);
+        old_features.push_back(old_f);
+        identities.push_back(arch_pid[i]);
+      }
+    }
+    for (const auto& gm : proposals) {
+      if (!used_old_feat.insert(gm.old_feat).second)
+        continue;
+      if (!used_pid.insert(gm.pid).second) {
+        used_old_feat.erase(gm.old_feat);
+        continue;
+      }
+      const auto& p = m.points[gm.pid].xyz;
+      xyz.emplace_back(p.x(), p.y(), p.z());
+      old_features.push_back(gm.old_feat);
+      identities.push_back(gm.pid);
+    }
+
+    const auto& cam = m.cameras[cam_id];
+    ModelImage trial_image;
+    trial_image.camera = cam_id;
+    trial_image.pixels = compaction.original_pixels[id];
+    Pose known_pose;
+    if (!SolvePnPKnownRotation(cam, trial_image, xyz, old_features, R_pred, &positions[id], id,
+                               known_pose))
+      continue;
+
+    auto& image = m.images[id];
+    image.pose = known_pose;
+    image.registered = true;
+    recent.insert(id);
+    size_t attached = 0;
+    for (size_t i = 0; i < xyz.size(); ++i) {
+      const auto v = known_pose.Apply(m.points[identities[i]].xyz);
+      if (v.z() > 0 && (cam.Project(v) - trial_image.pixels[old_features[i]]).norm() <= 6.0) {
+        const uint32_t cf =
+            compaction.EnsureFeature(m, colors, graph.lookup, id, old_features[i]);
+        m.points[identities[i]].track.push_back({id, cf});
+        image.points[cf] = identities[i];
+        ++attached;
+      }
+    }
+    std::set<uint32_t> touched;
+    for (uint32_t track : graph.lookup[id])
+      if (track != UINT32_MAX)
+        touched.insert(track);
+    for (uint32_t track : touched)
+      AddPoint(m, graph.tracks[track], points[track]);
+    ++registered_now;
+    Log("Guided rescue registered " + scene.images[id].name + " (" + std::to_string(attached) +
+        " obs)");
+  }
+  return registered_now;
+}
+
+Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vector<Pair>& pairs,
+                         const std::vector<std::vector<size_t>>& adjacency,
+                         FeatureCompaction& compaction, FeatureColors& colors, Tracks& graph) {
+  const auto started = Clock::now();
+  Log("Guided densify: building point descriptors...");
+  const PointDescriptors pt_descs(work, m, compaction);
+  const uint32_t n = uint32_t(m.images.size());
+  const auto centers = RegisteredCenters(m);
+
+  GuidedMatchConfig cfg;
+  cfg.search_px = 4.5;
+  cfg.min_cos = 0.78f;
+  cfg.margin_cos = 0.04f;
+  cfg.high_cos = 0.90f;
+  cfg.high_err = 2.0;
+  cfg.require_parallax = true;
+  cfg.skip_assigned = true;
+
+  std::vector<uint8_t> pid_seen(m.points.size(), 0);
+  std::vector<uint64_t> candidate_pids;
+  std::set<uint64_t> touched_points;
+  size_t added_observations = 0;
+  size_t restored_features = 0;
+
+  for (uint32_t u = 0; u < n; ++u) {
+    if (!m.images[u].registered)
+      continue;
+    std::vector<uint32_t> neighbors;
+    for (const size_t pidx : adjacency[u]) {
+      const uint32_t nbr = pairs[pidx].a == u ? pairs[pidx].b : pairs[pidx].a;
+      if (m.images[nbr].registered)
+        neighbors.push_back(nbr);
+    }
+    std::vector<std::pair<double, uint32_t>> near_spatial;
+    for (uint32_t v = 0; v < n; ++v) {
+      if (v == u || !m.images[v].registered)
+        continue;
+      const double d2 = (centers[v] - centers[u]).squaredNorm();
+      if (d2 <= 64.0)
+        near_spatial.emplace_back(d2, v);
+    }
+    std::sort(near_spatial.begin(), near_spatial.end());
+    for (size_t i = 0; i < std::min<size_t>(16, near_spatial.size()); ++i)
+      neighbors.push_back(near_spatial[i].second);
+    std::sort(neighbors.begin(), neighbors.end());
+    neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+
+    candidate_pids.clear();
+    for (const uint32_t v : neighbors) {
+      for (const uint64_t pid : m.images[v].points) {
+        if (pid == NoPoint || pid >= m.points.size() || pid_seen[pid])
+          continue;
+        pid_seen[pid] = 1;
+        const auto& pt = m.points[pid];
+        if (pt.track.size() < 2)
+          continue;
+        bool in_u = false;
+        for (const auto& o : pt.track)
+          if (o.image == u) {
+            in_u = true;
+            break;
+          }
+        if (!in_u)
+          candidate_pids.push_back(pid);
+      }
+    }
+    for (const uint32_t v : neighbors)
+      for (const uint64_t pid : m.images[v].points)
+        if (pid != NoPoint && pid < pid_seen.size())
+          pid_seen[pid] = 0;
+    if (candidate_pids.empty())
+      continue;
+
+    auto proposals = FindGuidedMatches(work, m, compaction, pt_descs, centers, candidate_pids, u,
+                                       m.images[u].pose, cfg);
+    std::sort(proposals.begin(), proposals.end(), [](const GuidedMatch& a, const GuidedMatch& b) {
+      if (a.cos != b.cos)
+        return a.cos > b.cos;
+      if (a.err != b.err)
+        return a.err < b.err;
+      if (a.pid != b.pid)
+        return a.pid < b.pid;
+      return a.old_feat < b.old_feat;
+    });
+
+    std::set<uint32_t> used_old_feat;
+    std::set<uint64_t> used_pid;
+    for (const auto& gm : proposals) {
+      if (!used_old_feat.insert(gm.old_feat).second)
+        continue;
+      if (!used_pid.insert(gm.pid).second)
+        continue;
+      auto& pt = m.points[gm.pid];
+      bool already_in_u = false;
+      for (const auto& o : pt.track)
+        if (o.image == u) {
+          already_in_u = true;
+          break;
+        }
+      if (already_in_u)
+        continue;
+
+      const uint32_t prev_new = compaction.old_to_new[u][gm.old_feat];
+      if (prev_new != UINT32_MAX && m.images[u].points[prev_new] != NoPoint)
+        continue;
+      const uint32_t cf =
+          compaction.EnsureFeature(m, colors, graph.lookup, u, gm.old_feat, &restored_features);
+
+      Eigen::Vector3d candidate_xyz = pt.xyz;
+      pt.track.push_back({u, cf});
+      RefinePoint(m, pt.track, candidate_xyz);
+      bool all_ok = candidate_xyz.allFinite();
+      if (all_ok) {
+        for (const auto& o : pt.track) {
+          const auto& img_o = m.images[o.image];
+          const auto v = img_o.pose.Apply(candidate_xyz);
+          if (v.z() <= 1e-4 ||
+              (m.cameras[img_o.camera].Project(v) - img_o.pixels[o.feature]).norm() > 4.0) {
+            all_ok = false;
+            break;
+          }
+        }
+      }
+      if (all_ok) {
+        pt.xyz = candidate_xyz;
+        m.images[u].points[cf] = gm.pid;
+        touched_points.insert(gm.pid);
+        ++added_observations;
+      } else {
+        pt.track.pop_back();
+      }
+    }
+  }
+  m.Filter();
+  Log("Guided densify: +" + std::to_string(added_observations) + " obs on " +
+      std::to_string(touched_points.size()) + " pts (restored " +
+      std::to_string(restored_features) + " features, " +
+      std::to_string(Seconds(started)) + " s)");
+  return {{"added_observations", added_observations},
+          {"touched_points", touched_points.size()},
+          {"restored_features", restored_features},
+          {"seconds", Seconds(started)}};
+}
+
 Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers, Json& report,
                            bool stable_calibration, bool allow_partial, int ba_workers) {
   if (!ba_workers)
@@ -2036,6 +2598,8 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       std::to_string(compaction.features_after));
   Tracks graph(m, pairs);
   std::vector<uint64_t> points(graph.tracks.size(), NoPoint);
+  size_t guided_rounds = 0, guided_attempted = 0, guided_registered = 0;
+  double guided_rescue_seconds = 0.;
   std::vector<std::vector<size_t>> adjacency(m.images.size());
   for (size_t i = 0; i < pairs.size(); ++i)
     if (!pairs[i].inliers.empty()) {
@@ -2114,8 +2678,11 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           local_ids.insert(nb.a == end_id ? nb.b : nb.a);
         }
       Eigen::Vector3d mean = Eigen::Vector3d::Zero();
-      for (const uint32_t id : local_ids)
+      std::array<size_t, 2> local_cam{};
+      for (const uint32_t id : local_ids) {
         mean += positions[id];
+        ++local_cam[scene.images[id].camera];
+      }
       mean /= double(local_ids.size());
       Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
       for (const uint32_t id : local_ids) {
@@ -2131,8 +2698,14 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         tier = 2;
       else if (imu_ok && local_ids.size() >= 4)
         tier = 1;
-      const double spread_weight = std::clamp(transverse_m / 0.5, 0.5, 2.0);
-      const double score = double(p.inliers.size()) * std::min(p.angle, 8.) * spread_weight;
+      const bool cross_lens = scene.images[p.a].camera != scene.images[p.b].camera;
+      const double angle_weight = std::min(p.angle, 20.0);
+      const double spread_weight = std::clamp(transverse_m / 0.5, 0.5, 3.0);
+      const double hub_weight = std::sqrt(double(std::min<size_t>(local_ids.size(), 32)));
+      const double lens_weight =
+          cross_lens ? 1.5 : ((local_cam[0] >= 2 && local_cam[1] >= 2) ? 1.15 : 1.0);
+      const double score =
+          double(p.inliers.size()) * angle_weight * spread_weight * hub_weight * lens_weight;
       if (!best_seed.pair || tier > best_seed.tier ||
           (tier == best_seed.tier && score > best_seed.score))
         best_seed = {&p, tier, score, baseline_m, local_ids.size(), transverse_m, imu_error_deg};
@@ -2180,6 +2753,20 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       ++resumed_counts[image.camera];
   bool calibrated =
       resumed && m.Registered() >= 32 && resumed_counts[0] >= 8 && resumed_counts[1] >= 8;
+  bool principal_calibrated =
+      resumed && m.Registered() >= 96 && resumed_counts[0] >= 32 && resumed_counts[1] >= 32;
+  auto lens_counts = [&] {
+    std::array<size_t, 2> counts{};
+    for (const auto& image : m.images)
+      if (image.registered)
+        ++counts[image.camera];
+    return counts;
+  };
+  auto growth_stage = [&]() -> std::string {
+    if (principal_calibrated)
+      return "principal";
+    return calibrated ? "radial" : "fixed";
+  };
   // Move the visual model into the navigation frame as soon as the 7-DOF transform is well
   // constrained: either from >= 8 images spanning >= 0.3 m transversely, or (even on collinear
   // corridors / seeds) via 4-DOF scale+translation anchored to verified hand-eye IMU orientations.
@@ -2333,14 +2920,99 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
                         {"unregistered", omitted}};
     if (!replaced_refs.is_null())
       navigation_frame["replaced_reference_images"] = replaced_refs;
-    optimization.push_back(ba(calibrated ? "radial" : "fixed", 100, {}, {}, 5e-4));
+    optimization.push_back(ba(growth_stage(), 100, {}, {}, 5e-4));
     filter();
     last_global = m.Registered();
     Log("Navigation frame (" + std::string(imu_anchored ? "imu_anchored" : "similarity") +
         ") at " + std::to_string(m.Registered()) + " registered images");
     return true;
   };
+  bool similarity_realigned = false;
+  size_t nav_realignments = 0;
+  auto realign_to_navigation = [&]() -> bool {
+    if (nav.empty())
+      return false;
+    std::vector<uint32_t> ids;
+    std::vector<Eigen::Vector3d> centers, targets;
+    Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+    for (uint32_t id = 0; id < m.images.size(); ++id)
+      if (m.images[id].registered) {
+        ids.push_back(id);
+        centers.push_back(m.images[id].pose.Center());
+        targets.push_back(positions[id]);
+        mean += positions[id];
+      }
+    if (ids.size() < 8)
+      return false;
+    mean /= double(ids.size());
+    Eigen::Matrix3d spread = Eigen::Matrix3d::Zero();
+    for (const auto& p : targets)
+      spread += (p - mean) * (p - mean).transpose();
+    if (Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(spread / double(ids.size()))
+            .eigenvalues()[1] < .3 * .3)
+      return false;
+
+    std::vector<double> before_err(ids.size());
+    for (size_t k = 0; k < ids.size(); ++k)
+      before_err[k] = (centers[k] - targets[k]).norm();
+    std::sort(before_err.begin(), before_err.end());
+    const double before_med = before_err[ids.size() / 2];
+    const double before_p90 = before_err[std::min(ids.size() - 1, size_t(ids.size() * 0.9))];
+
+    Similarity fit;
+    try {
+      fit = RobustSimilarity(centers, targets, 1.0);
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+    std::vector<Eigen::Vector3d> inlier_c, inlier_t;
+    for (size_t k = 0; k < ids.size(); ++k)
+      if ((fit.Apply(centers[k]) - targets[k]).norm() <= 0.5) {
+        inlier_c.push_back(centers[k]);
+        inlier_t.push_back(targets[k]);
+      }
+    if (inlier_c.size() >= 8 && inlier_c.size() * 10 >= ids.size() * 8) {
+      try {
+        fit = FitSimilarity(inlier_c, inlier_t);
+      } catch (const std::runtime_error&) {
+        return false;
+      }
+    }
+    const double rot_deg = RotationAngleDeg(fit.rotation.toRotationMatrix());
+    if (fit.scale < 0.90 || fit.scale > 1.10 || rot_deg > 5.0)
+      return false;
+
+    std::vector<double> after_err(ids.size());
+    size_t after_inliers = 0;
+    for (size_t k = 0; k < ids.size(); ++k) {
+      after_err[k] = (fit.Apply(centers[k]) - targets[k]).norm();
+      if (after_err[k] <= 1.0)
+        ++after_inliers;
+    }
+    if (after_inliers < 8 || after_inliers * 10 < ids.size() * 8)
+      return false;
+    std::sort(after_err.begin(), after_err.end());
+    const double after_med = after_err[ids.size() / 2];
+    const double after_p90 = after_err[std::min(ids.size() - 1, size_t(ids.size() * 0.9))];
+    if (!(after_p90 < before_p90 - 0.005 || after_med < before_med - 0.002) ||
+        after_p90 > before_p90 + 1e-4)
+      return false;
+
+    m.Apply(fit);
+    imu.RefreshFromNavigationModel(m);
+    rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
+    similarity_realigned = true;
+    ++nav_realignments;
+    navigation_frame["realignments"] = nav_realignments;
+    Log("Navigation realign: p90 " + std::to_string(before_p90) + " -> " +
+        std::to_string(after_p90) + " m (med " + std::to_string(before_med) + " -> " +
+        std::to_string(after_med) + " m, scale " + std::to_string(fit.scale) + ", rot " +
+        std::to_string(rot_deg) + " deg)");
+    return true;
+  };
   to_navigation();
+  if (navigation_frame.value("method", "") == "similarity")
+    similarity_realigned = true;
   for (;;) {
     bool stalled = false;
     while (m.Registered() < m.images.size()) {
@@ -2392,6 +3064,9 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         optimization.push_back(ba("fixed", 30, local, {}, 1e-3));
         filter();
         recent.clear();
+        if (!nav.empty() && !similarity_realigned &&
+            navigation_frame.value("method", "") == "imu_anchored")
+          realign_to_navigation();
         if (!nav.empty() && imu.available &&
             (imu.source[0] != "navigation" || imu.source[1] != "navigation")) {
           const auto prev_source = imu.source;
@@ -2401,11 +3076,9 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         }
       }
       if (registered >= 32 && !calibrated) {
-        std::array<size_t, 2> counts{};
-        for (const auto& image : m.images)
-          if (image.registered)
-            ++counts[image.camera];
+        const auto counts = lens_counts();
         if (counts[0] >= 8 && counts[1] >= 8) {
+          realign_to_navigation();
           optimization.push_back(ba("focal", 100, {}, {}, 5e-4));
           filter();
           completion.push_back(CompleteTracks(m, graph, points));
@@ -2416,7 +3089,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           last_global = registered;
         }
       } else if (registered >= std::max(last_global + 40, size_t(last_global * 1.35))) {
-        optimization.push_back(ba(calibrated ? "radial" : "fixed", 100, {}, {}, 5e-4));
+        const auto counts = lens_counts();
+        if (!nav.empty() && calibrated && !principal_calibrated && counts[0] >= 32 &&
+            counts[1] >= 32)
+          principal_calibrated = true;
+        realign_to_navigation();
+        optimization.push_back(ba(growth_stage(), 100, {}, {}, 5e-4));
         filter();
         completion.push_back(CompleteTracks(m, graph, points));
         last_global = registered;
@@ -2429,7 +3107,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     }
     if (!added) {
       if (m.Registered() > last_global) {
-        optimization.push_back(ba("radial", 150, {}, {}, 5e-4));
+        const auto counts = lens_counts();
+        if (!nav.empty() && calibrated && !principal_calibrated && counts[0] >= 32 &&
+            counts[1] >= 32)
+          principal_calibrated = true;
+        realign_to_navigation();
+        optimization.push_back(ba(growth_stage(), 150, {}, {}, 5e-4));
         filter();
         completion.push_back(CompleteTracks(m, graph, points));
         last_global = m.Registered();
@@ -2437,6 +3120,30 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       }
       if (nav.empty() && to_navigation(true))
         continue;
+      const auto counts = lens_counts();
+      if (!nav.empty() && calibrated && !principal_calibrated && counts[0] >= 16 &&
+          counts[1] >= 16) {
+        principal_calibrated = true;
+        realign_to_navigation();
+        optimization.push_back(ba("principal", 150, {}, {}, 1e-4));
+        filter();
+        completion.push_back(CompleteTracks(m, graph, points));
+        realign_to_navigation();
+        continue;
+      }
+      if (!nav.empty() && guided_rounds < 3) {
+        realign_to_navigation();
+        const auto gr_started = Clock::now();
+        ++guided_rounds;
+        const size_t n_rescued = GuidedRegisterStalled(
+            work, scene, m, pairs, adjacency, positions, imu, compaction, colors, graph, points,
+            recent, guided_attempted);
+        guided_rescue_seconds += Seconds(gr_started);
+        if (n_rescued > 0) {
+          guided_registered += n_rescued;
+          continue;
+        }
+      }
       Json missing = Json::array();
       for (uint32_t id = 0; id < m.images.size(); ++id)
         if (!m.images[id].registered)
@@ -2460,6 +3167,8 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       continue;
     break;
   }
+  const Json guided_densify_report =
+      GuidedDensifyTracks(work, m, pairs, adjacency, compaction, colors, graph);
   // Growth has already refined focal length and distortion. Calibrate the
   // registered image set once, hold intrinsics while incorporating new tracks,
   // then check the calibration support again and refine cameras and points with
@@ -2559,6 +3268,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
               {"checkpoint_seconds", checkpoint_seconds},
               {"color_seconds", color_seconds}}},
             {"completion", completion},
+            {"guided_rescue",
+             {{"rounds", guided_rounds},
+              {"attempted_images", guided_attempted},
+              {"registered_images", guided_registered},
+              {"seconds", guided_rescue_seconds}}},
+            {"guided_densify", guided_densify_report},
             {"unassigned_completion", unassigned_completion},
             {"pre_calibration_completion", calibration_completion},
             {"seed", seed_report},

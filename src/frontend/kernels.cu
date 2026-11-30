@@ -17,7 +17,8 @@ struct ExpShift {
   const float* highest;
   __device__ double operator()(float value) const { return exp(double(value) - *highest); }
 };
-__global__ void Candidates(const float* logits, Peak* peaks, uint32_t* count, int w, int h) {
+__global__ void Candidates(const float* logits, const uint8_t* valid_mask, Peak* peaks,
+                           uint32_t* count, int w, int h) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= w * h)
     return;
@@ -30,7 +31,7 @@ __global__ void Candidates(const float* logits, Peak* peaks, uint32_t* count, in
       if (xx >= 0 && yy >= 0 && xx < w && yy < h && logits[yy * w + xx] > value)
         maximum = false;
     }
-  if (maximum && isfinite(value))
+  if (maximum && isfinite(value) && (!valid_mask || valid_mask[i] != 0))
     peaks[atomicAdd(count, 1u)] = {uint32_t(i), value};
 }
 __global__ void Subpixel(const float* logits, const Peak* peaks, float* output, int count, int w,
@@ -63,7 +64,7 @@ __global__ void Subpixel(const float* logits, const Peak* peaks, float* output, 
 }
 }  // namespace
 struct KeypointDetector::Implementation {
-  std::unique_ptr<DeviceBuffer> source, peaks, counter, highest, total, workspace, output;
+  std::unique_ptr<DeviceBuffer> source, mask_buf, peaks, counter, highest, total, workspace, output;
   void Ensure(std::unique_ptr<DeviceBuffer>& buf, size_t bytes) {
     if (!buf || buf->bytes < bytes)
       buf = std::make_unique<DeviceBuffer>(bytes);
@@ -72,7 +73,8 @@ struct KeypointDetector::Implementation {
 KeypointDetector::KeypointDetector() : impl_(std::make_unique<Implementation>()) {}
 KeypointDetector::~KeypointDetector() = default;
 std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits, int w, int h,
-                                                           size_t maximum, cudaStream_t stream) {
+                                                           size_t maximum, cudaStream_t stream,
+                                                           const uint8_t* valid_mask) {
   if (logits.Count() != size_t(w) * h)
     throw std::runtime_error("Unexpected detector output dimensions");
   const size_t size = size_t(w) * h;
@@ -81,6 +83,12 @@ std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits,
     d.Ensure(d.source, size * sizeof(float));
     CudaCheck(cudaMemcpyAsync(d.source->data, logits.Floats(), size * sizeof(float),
                               cudaMemcpyHostToDevice, stream));
+  }
+  const uint8_t* mask_dev = nullptr;
+  if (valid_mask) {
+    d.Ensure(d.mask_buf, size);
+    CudaCheck(cudaMemcpyAsync(d.mask_buf->data, valid_mask, size, cudaMemcpyHostToDevice, stream));
+    mask_dev = static_cast<const uint8_t*>(d.mask_buf->data);
   }
   const auto* data = static_cast<const float*>(logits.device ? logits.device->data : d.source->data);
   d.Ensure(d.peaks, size * sizeof(Peak));
@@ -100,7 +108,7 @@ std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits,
   CudaCheck(cub::DeviceReduce::Sum(d.workspace->data, sum_bytes, exponent,
                                    static_cast<double*>(d.total->data), int(size), stream));
   CudaCheck(cudaMemsetAsync(d.counter->data, 0, sizeof(uint32_t), stream));
-  Candidates<<<(w * h + 255) / 256, 256, 0, stream>>>(data, static_cast<Peak*>(d.peaks->data),
+  Candidates<<<(w * h + 255) / 256, 256, 0, stream>>>(data, mask_dev, static_cast<Peak*>(d.peaks->data),
                                                       static_cast<uint32_t*>(d.counter->data), w, h);
   CudaCheck(cudaGetLastError());
   uint32_t count;

@@ -151,8 +151,15 @@ class ImageReader {
           const cv::Mat source = scaled_roi.empty() ? image.rgb : image.rgb(scaled_roi);
           cv::resize(source, image.grounding, {grounding, grounding}, 0, 0, cv::INTER_AREA);
           image.rgb.release();
-        } else
+        } else {
           image.mask = ReadImage(MaskPath(work, record.id), cv::IMREAD_GRAYSCALE);
+          if (!roi.empty()) {
+            if (image.rgb.cols != image.mask.cols || image.rgb.rows != image.mask.rows)
+              throw std::runtime_error("Mask size differs from photo: " + record.name);
+            image.rgb = image.rgb(roi).clone();
+            image.mask = image.mask(roi).clone();
+          }
+        }
         image.preprocess = Seconds(started);
         return image;
       }));
@@ -260,15 +267,15 @@ class WriterPool {
       std::rethrow_exception(error_);
   }
 };
-std::vector<size_t> Select(const std::vector<std::array<float, 3>>& points, const Camera& camera) {
+std::vector<size_t> Select(const std::vector<std::array<float, 3>>& points, const cv::Rect& roi) {
   std::vector<size_t> order(points.size());
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(),
                    [&](size_t a, size_t b) { return points[a][2] > points[b][2]; });
   std::array<std::vector<size_t>, 64> cells;
   for (size_t i : order) {
-    const int x = std::clamp(int(points[i][0] / camera.width * 8), 0, 7),
-              y = std::clamp(int(points[i][1] / camera.height * 8), 0, 7);
+    const int x = std::clamp(int((points[i][0] - roi.x) / roi.width * 8), 0, 7),
+              y = std::clamp(int((points[i][1] - roi.y) / roi.height * 8), 0, 7);
     cells[y * 8 + x].push_back(i);
   }
   size_t occupied = 0;
@@ -528,17 +535,12 @@ int GroundingSize(const Json& manifest) {
         "run.ps1 prepare-models");
   return manifest.at("grounding_size");
 }
-// Square ROI centered on the principal point that keeps full circular fisheye context while
-// stripping 4:3 pillarbox borders so SAM3 runs at 1:1 aspect ratio without horizontal squashing.
-cv::Rect GroundingRoi(const Camera& camera, const cv::Mat& domain) {
-  const cv::Rect box = cv::boundingRect(domain);
+// Square ROI centered on the principal point enclosing box within [0, width) x [0, height).
+cv::Rect CenterSquareRoi(const Camera& camera, const cv::Rect& box, int target_side) {
   if (box.empty())
     return {0, 0, camera.width, camera.height};
-  const int need = std::max(box.width, box.height);
-  const int side = std::min(std::max(std::min(camera.width, camera.height), need),
-                            std::max(camera.width, camera.height));
-  const int rw = std::min(camera.width, side);
-  const int rh = std::min(camera.height, side);
+  const int rw = std::min(camera.width, target_side);
+  const int rh = std::min(camera.height, target_side);
   int x0 = std::clamp(int(std::lround(camera.params[2] - 0.5 * rw)), 0, camera.width - rw);
   int y0 = std::clamp(int(std::lround(camera.params[3] - 0.5 * rh)), 0, camera.height - rh);
   const int x_lo = std::max(0, box.x + box.width - rw), x_hi = std::min(box.x, camera.width - rw);
@@ -548,6 +550,32 @@ cv::Rect GroundingRoi(const Camera& camera, const cv::Mat& domain) {
   if (y_lo <= y_hi)
     y0 = std::clamp(y0, y_lo, y_hi);
   return {x0, y0, rw, rh};
+}
+// Square ROI centered on the principal point that keeps full circular fisheye context while
+// stripping 4:3 pillarbox borders so SAM3 runs at 1:1 aspect ratio without horizontal squashing.
+cv::Rect GroundingRoi(const Camera& camera, const cv::Mat& domain) {
+  const cv::Rect box = cv::boundingRect(domain);
+  if (box.empty())
+    return {0, 0, camera.width, camera.height};
+  const int need = std::max(box.width, box.height);
+  const int side = std::min(std::max(std::min(camera.width, camera.height), need),
+                            std::max(camera.width, camera.height));
+  return CenterSquareRoi(camera, box, side);
+}
+// Tight 1:1 principal-point-centered square ROI over the active domain + 16 px context border,
+// eliminating 38-45% dead fisheye vignette corners and 4:3 aspect squashing for DaD/DeDoDe/LoMa.
+cv::Rect FeatureRoi(const Camera& camera, const cv::Mat& domain) {
+  const cv::Rect box = cv::boundingRect(domain);
+  if (box.empty())
+    return {0, 0, camera.width, camera.height};
+  constexpr int kPad = 16;
+  const int x0 = std::max(0, box.x - kPad), y0 = std::max(0, box.y - kPad);
+  const int x1 = std::min(camera.width, box.x + box.width + kPad);
+  const int y1 = std::min(camera.height, box.y + box.height + kPad);
+  const cv::Rect padded_box(x0, y0, x1 - x0, y1 - y0);
+  const int need = std::max(padded_box.width, padded_box.height);
+  const int side = std::min(need, std::max(camera.width, camera.height));
+  return CenterSquareRoi(camera, padded_box, side);
 }
 struct GroundingResult {
   cv::Mat transient, sky;
@@ -1037,16 +1065,27 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     } else
       pending.push_back(record);
   }
+  const std::array<cv::Rect, 2> rois{FeatureRoi(scene.cameras[0], scene.cameras[0].Mask()),
+                                     FeatureRoi(scene.cameras[1], scene.cameras[1].Mask())};
+  auto feature_report = [&](Models* used_models) {
+    auto report = timing.Report(started, used_models);
+    Json roi_json = Json::array();
+    for (const auto& roi : rois)
+      roi_json.push_back({roi.x, roi.y, roi.width, roi.height});
+    report["feature_rois"] = std::move(roi_json);
+    return report;
+  };
   if (pending.empty())
-    return timing.Report(started);
+    return feature_report(nullptr);
   Models models(root);
   ImagePreprocessor pixels(models.Stream());
   KeypointDetector keypoint_detector;
-  ImageReader reader(pending, work);
+  ImageReader reader(pending, work, 0, rois);
   WriterPool writer;
   for (const auto& record : pending) {
     const auto& camera = scene.cameras[record.camera];
-    const auto size = models.DetectorSize(camera.width, camera.height);
+    const cv::Rect& roi = rois[record.camera];
+    const auto size = models.DetectorSize(roi.width, roi.height);
     const int width = size[0], height = size[1];
     auto phase = Clock::now();
     auto image = reader.Next();
@@ -1054,32 +1093,43 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
+    cv::Mat det_mask;
+    cv::resize(image.mask == 255, det_mask, {width, height}, 0, 0, cv::INTER_AREA);
+    det_mask = det_mask > 0;
+    if (!det_mask.isContinuous())
+      det_mask = det_mask.clone();
     pixels.Upload(image.rgb);
     const auto detected = models.Predict("detector", {pixels.Normalize(width, height)}, true)[0];
-    const auto raw = keypoint_detector.Detect(detected, width, height, 12288, models.Stream());
+    const auto raw =
+        keypoint_detector.Detect(detected, width, height, 12288, models.Stream(), det_mask.data);
     timing.gpu_pipeline += Seconds(phase);
     phase = Clock::now();
     std::vector<std::array<float, 3>> candidates;
     const double radius = camera.Radius();
     for (const auto& point : raw) {
-      const float x = (point[0] + 1) * camera.width / 2, y = (point[1] + 1) * camera.height / 2;
+      const float x = roi.x + (point[0] + 1) * .5f * roi.width,
+                  y = roi.y + (point[1] + 1) * .5f * roi.height;
+      const int rx = int(x) - roi.x, ry = int(y) - roi.y;
       const double dx = (x - camera.params[2]) / camera.params[0],
                    dy = (y - camera.params[3]) / camera.params[1];
-      if (x >= 0 && y >= 0 && x < camera.width && y < camera.height &&
-          dx * dx + dy * dy <= radius * radius && image.mask.at<uint8_t>(int(y), int(x)) == 255)
+      if (rx >= 0 && ry >= 0 && rx < roi.width && ry < roi.height && x >= 0 && y >= 0 &&
+          x < camera.width && y < camera.height && dx * dx + dy * dy <= radius * radius &&
+          image.mask.at<uint8_t>(ry, rx) == 255)
         candidates.push_back({x, y, point[2]});
     }
-    const auto selected = Select(candidates, camera);
+    const auto selected = Select(candidates, roi);
     if (selected.size() < 32)
       throw std::runtime_error("Too few static features: " + record.name);
     FeatureSet f;
     f.image = record.id;
     for (size_t i : selected) {
       const auto& p = candidates[i];
+      const int rx = int(p[0]) - roi.x, ry = int(p[1]) - roi.y;
       f.pixels.push_back({p[0], p[1]});
-      f.normalized.push_back({2 * p[0] / camera.width - 1, 2 * p[1] / camera.height - 1});
+      f.normalized.push_back(
+          {2 * (p[0] - roi.x) / roi.width - 1, 2 * (p[1] - roi.y) / roi.height - 1});
       f.scores.push_back(p[2]);
-      const auto color = image.rgb.at<cv::Vec3b>(int(p[1]), int(p[0]));
+      const auto color = image.rgb.at<cv::Vec3b>(ry, rx);
       f.colors.push_back({color[0], color[1], color[2]});
     }
     timing.postprocess += Seconds(phase);
@@ -1112,7 +1162,7 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
   }
   writer.Finish();
   timing.write = writer.seconds;
-  return timing.Report(started, &models);
+  return feature_report(&models);
 }
 namespace {
 // Pairs to match: the cached ones, per-lens near exposures, closest cross-lens exposures,

@@ -691,3 +691,59 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   2. `展厅` 室内回归确认：**深度精度继续明显改善（`AbsRel -8.0%`）、初始点云重着色覆盖与均值 `PSNR`/`SSIM`/`Eval Diffuse` 保持正向提升、峰值显存降低 `92 MiB`**，室内高反 + 运动模糊场景无回归阻塞。
 
 
+
+## 2026-12-01 Batch 2：鱼眼 ROI + GPU 掩码检测 + SfM 几何引导与增长期主点标定 + LoMa-R 受控 A/B
+
+- **目标与范围**：在保持 `models/` 只读、主线 `LoMa-B` 与外部交付契约不变的前提下，从特征有效采样密度、SfM 几何轨迹覆盖与长轨迹重投影精度三条路径提升基础重建质量；同时通过受控实验评估 `LoMa-R` 是否值得替换 `LoMa-B`。
+- **代码与文档改动**：
+  1. **主点居中方形鱼眼 ROI 与 GPU 掩码峰值过滤**（`src/frontend/frontend.cpp`、`src/frontend/inference.h`、`src/frontend/kernels.cu`）：抽出共享 `CenterSquareRoi` 并新增 `FeatureRoi`（围绕 `boundingRect(domain)` 外扩 `16 px` 后按主点居中裁为 `1:1` 方形：`展厅` `[739,244,2536,2536] / [745,260,2531,2531]`、`电力` `[443,385,2806,2806] / [350,403,2800,2800]`），消除 `38%–45%` 无效鱼眼暗角及 `展厅` 4:3 压缩；`KeypointDetector::Detect` 新增可选 `valid_mask`，在 3×3 NMS 上过滤掉静态掩码外峰值，保持 12288 配额集中于静态有效区域；`Select(candidates, roi)` 在 ROI 8×8 网格均匀选点，对 DeDoDe/LoMa 输出 ROI 归一化坐标，同时保留全图坐标 `pixels` 与 `features_profile.json` 的 `feature_rois`。
+  2. **SfM 几何引导匹配、导航相似重对齐与增长期主点解锁**（`src/sfm/reconstruction.cpp`）：
+     - 将 `FeatureCompaction` 扩展为支持 `EnsureFeature(...)` 按需无损还原被压缩特征索引，避免破坏已有 `graph.tracks` 与 `ExpandInPlace`。
+     - 新增单遍线性 `PointDescriptors`（每活跃三维点存 `int16_t[256]` 量化均值描述子，取代早期 64 槽 LRU 磁盘缓存抖动挂死方案）及 16 px 空间网格 `ImageFeatures`、共享 `FindGuidedMatches`；在此基础上新增停滞期 `GuidedRegisterStalled`（至多 3 轮、`24 px`、`cos >= 0.76`）与终局标定前 `GuidedDensifyTracks`（并入 `8 m` 内至多 16 个近邻、`4.5 px`、`cos >= 0.78`、`>= 1.5°` 视差，逐点 `RefinePoint` 后校验全轨迹 `<= 4.0 px`）。
+     - 新增 `realign_to_navigation`（`1.0 m` RANSAC + `0.5 m` 相似精调，严格检验 `p90` 降 `>= 5 mm` 或 `med` 降 `>= 2 mm` 且不恶化 `p90`），并更新 Tier 2 种子评分（`min(angle, 20) * clamp(transverse_m / 0.5, 0.5, 3.0) * sqrt(min(neighbors, 32)) * lens_weight`，异镜头 `1.5`）及增长期双镜头各满 32 帧（停滞各满 16 帧）自动解锁 `"principal"` 主点 BA。
+  3. **文档同步**：更新 [docs/reconstruction.md](reconstruction.md)、[docs/cache.md](cache.md)，并新建后续路线图 [docs/optimization-plan.md](optimization-plan.md)。
+
+- **关键根因诊断与工程教训**：
+  1. **LRU 磁盘缓存抖动**：初版 `GuidedDensifyTracks` 的 64 槽 LRU 描述子缓存在室内大厅（8 m 内包含 150–250 近邻）反复换出引发随机读盘挂死（>22 min）；改为单遍线性构建 `PointDescriptors` + `<= 16` 空间近邻 + 16 px 网格预筛后，耗时降至 **`6.67–7.19 s`**。
+  2. **`电力` 先验主点偏差 `14 px` + Tier 2 种子饱和**：`电力` 出厂先验 `cam1 cx` 偏差 `14.0 px`（`1750.44` vs `1764.46`），此前增量期锁死主点跑 `"focal"`/`"radial"` BA 导致东侧悬臂环路在 `incremental.bin` 中垂向弯曲 `-0.85 m` 越过 `NavigationGate = 0.25 m`；加之原 `min(angle, 8) * clamp(transverse_m/0.5, 0.5, 2.0)` 饱和选中边界单镜头对 `676+678`（且曾试探停滞 `"radial" 1e-5 BA` 导致 `电力-b2-lomab3` 回退至 `592/740` 并被 `shutter` 拒收）。删除停滞 `"radial" 1e-5 BA`、引入跨镜头枢纽种子加权与增长期 `"principal"` 解锁后，`电力-b2-lomab4` 直接推至 **`737/740 -> 740/740`（100% 完整注册）**。
+
+- **双场景三方对照（Batch 1 基线 vs Batch 2 Stage 1 `LoMa-B` vs `LoMa-R`，全部通过 `run.ps1 check`）**：
+
+  1. **`展厅`（588 幅同步双鱼眼，`D:\Data\展厅`）**
+
+| 指标 | `展厅-b1` | `展厅-b2-lomab2` (**LoMa-B，主线**) | `展厅-b2-lomar` (LoMa-R 对照) |
+| --- | ---: | ---: | ---: |
+| 原始匹配数（耗时） | 5,061,930 (49.1 s) | 4,996,898 (48.9 s) | **5,326,571** (+6.6%, 50.7 s) |
+| `verified_pairs` / `tracks` | 7,869 / 182,771 | 8,003 / **185,622** | **8,230** / 183,330 |
+| `imu_prior` rejected / overruled / rescued | 95 / 581 / 14 | 108 / **495** / 21 | 134 (+24.1% vs B) / 543 / 22 |
+| SfM 注册 -> 最终注册 (`rig_rescue`) | 586 -> 588 (+2) | **588 -> 588 (+0)** | 586 -> 588 (+2) |
+| `guided_densify` | — | +12,133 obs / 8,002 pts (6.7 s) | **+15,468 obs / 9,928 pts** (7.0 s) |
+| 耗时 `sfm / align / shutter / cleanup` (s) | 97.0 / 21.6 / 79.1 / 6.1 | 103.5 / 21.9 / **58.8** / 6.3 | 120.4 / 23.5 / 89.4 / 6.8 |
+| `shutter.used` / `readout_s` / `cleanup.used` | True `[0.02404, 0.02323]` / True | True `[0.02467, 0.02390]` / True | True `[0.02437, 0.02340]` / True |
+| `navigation_error_m` (med / p90) | 0.0209 / 0.0358 | **0.0206 / 0.0337** | 0.0210 / 0.0346 |
+| `align nearest_distance` (med / p90 / n) | 0.0140 / 0.0480 (40,684) | **0.0140 / 0.0472 (42,829)** | 0.0140 / 0.0500 (41,697) |
+| `point_to_plane_m` (med / p90 / n) | 0.0057 / 0.0168 (32,979) | 0.0056 / 0.0162 (**34,560**) | **0.0054 / 0.0161** (33,564) |
+| `reprojection_px` (med / p90 / obs) | 0.8950 / 2.0707 (751,147) | **0.8240 / 1.9787 (770,319)** | 0.8339 / 1.9877 (762,423) |
+
+  2. **`电力`（740 幅长距离室外，主点先验偏差 14 px，`D:\Data\电力`）**
+
+| 指标 | `电力-b1` | `电力-b2-lomab4` (**LoMa-B，主线**) | `电力-b2-lomar` (LoMa-R 对照) |
+| --- | ---: | ---: | ---: |
+| 原始匹配数（耗时） | 3,055,729 (38.4 s) | 3,103,739 (40.2 s) | **3,526,864** (+13.6%, 40.0 s) |
+| `verified_pairs` / `tracks` | 4,820 / 240,907 | 4,937 / 253,809 | **5,287 / 263,046** |
+| `imu_prior` rejected / overruled / rescued | 236 / 418 / 25 | 249 / 425 / 28 | 332 (+33.3% vs B) / 526 / 42 |
+| SfM 注册 -> 最终注册 (`rig_rescue`) | 696 -> 721 (+25) | **737 -> 740 (+3, 100%)** | 719 -> 737 (+18) |
+| `guided_densify` | — | +4,262 obs / 3,058 pts (6.8 s) | **+6,048 obs / 4,310 pts** (7.2 s) |
+| 耗时 `sfm / align / shutter / cleanup` (s) | 188.0 / 25.3 / 63.1 / 18.0 | 134.5 / 21.7 / 51.4 / **12.0** | **131.2 / 19.2 / 46.5** / 12.7 |
+| `shutter.used` / `readout_s` / `cleanup.used` | True `[0.03166, -0.03197]` / False | True `[0.03545, -0.03496]` / **True** | True `[0.03522, -0.03471]` / **True** |
+| `navigation_error_m` (med / p90) | **0.0616** / 0.0886 | 0.0647 / 0.0878 | 0.0644 / **0.0860** |
+| `align nearest_distance` (med / p90 / n) | 0.0733 / 0.1736 (12,880) | **0.0673 / 0.1570 (15,245)** | 0.0678 / 0.1619 (14,928) |
+| `point_to_plane_m` (med / p90 / n) | 0.0279 / 0.0850 (5,763) | 0.0105 / 0.0654 (**7,410**) | **0.0100 / 0.0636** (7,402) |
+| `reprojection_px` (med / p90 / obs) | 0.7468 / 2.0614 (655,071) | **0.5137 / 1.4922** (347,073) | 0.5218 / 1.5142 (**361,503**) |
+
+- **`LoMa-R` 权重检查与主线取舍结论**：
+  - `loma_R.pth`（`757,905,869` bytes，SHA256 `ade1379fb52143da65c36730f24b69eaa49618bb277890c6d2a0fb1630d33d67`）与 `loma_B.pt` 键集完全一致：`_detector` 完全相同（`max_diff = 0`），`_descriptor` 有 `322` 个非计数值权重/BN 张量不同（非仅 matcher 差异），matcher `posenc/transformers/log_assignment` 均变化；在隔离模型包 `models-lomar.build` 中重编 FP16 `descriptor` + `matcher` 引擎后通过 `compare_reference`、`verify` 与 `check-models`（`identity_matches=3072`）。
+  - **否决 `LoMa-R`、坚持 `LoMa-B` 为唯一主线**：`LoMa-R` 的旋转不变性虽带来 `+6.6%–13.6%` 原始匹配数与 `0.2–0.5 mm` 点到面微弱优势，但在固定竖直双鱼眼 rig 与重复纹理路段下同步将 IMU 拒收配对数推高 **`+24.1%`–`+33.3%`**，最终两场景的**注册完整性**（`展厅` SfM `586` vs **`588`**、`电力` 最终 `737` vs **`740`**）与**重投影精度**（`+0.01 px`）均不如 `LoMa-B`，且换模型需升级模型包，得不偿失。因此不修改 `models/` 与 `tools/models/`，全部保留 `LoMa-B`。
+- **未验证项（显式记录）**：
+  1. `小场景` Batch 2 完整流程回归尚未运行。
+  2. Batch 2 输出（`work/电力-b2-lomab4`、`work/展厅-b2-lomab2`）的下游定制 LichtFeld-Studio 3DGS 实训 A/B 尚未运行（已转入后续计划）。

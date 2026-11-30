@@ -47,7 +47,8 @@ class KeypointDetector {
   KeypointDetector(const KeypointDetector&) = delete;
   KeypointDetector& operator=(const KeypointDetector&) = delete;
   std::vector<std::array<float, 3>> Detect(const Tensor& logits, int width, int height,
-                                           size_t maximum, cudaStream_t stream = nullptr);
+                                           size_t maximum, cudaStream_t stream = nullptr,
+                                           const uint8_t* valid_mask = nullptr);
 };
 std::vector<std::array<float, 3>> DetectKeypoints(const Tensor& logits, int width, int height,
                                                   size_t maximum, cudaStream_t stream = nullptr);
