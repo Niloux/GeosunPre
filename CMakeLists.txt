@@ -1,7 +1,4 @@
 cmake_minimum_required(VERSION 3.24)
-if(NOT CMAKE_HOST_WIN32)
-  message(FATAL_ERROR "GeosunPre supports native Windows builds only.")
-endif()
 # Match ampere_plus engines: SASS for Ampere/Ada/Blackwell, compute_80 PTX for other GPUs >= 8.0.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;120-real" CACHE STRING "Target CUDA architectures")
@@ -11,19 +8,24 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
 include(dependencies/dependencies.cmake)
 find_package(CUDAToolkit REQUIRED)
 set(GEOSUN_CORE_SOURCES
-  src/app/pipeline.cpp src/app/runtime.cpp
+  src/core/runtime.cpp src/core/image.cpp
+  src/gpu/device_cuda.cpp src/gpu/inference_trt.cpp src/gpu/keypoints_cuda.cu
+  src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
+  src/app/pipeline.cpp
   src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp
   src/io/trainer_config.cpp
   src/geometry/camera.cpp src/geometry/model.cpp src/geometry/monocular.cpp
-  src/geometry/photometric.cpp src/geometry/supervision.cpp
-  src/geometry/supervision_kernels.cu src/geometry/static_masks.cpp
-  src/frontend/inference.cpp src/frontend/kernels.cu src/frontend/preprocessing.cu src/frontend/frontend.cpp
-  src/sfm/reconstruction.cpp src/sfm/optimization.cpp src/sfm/structure.cpp
-  src/sfm/shutter.cpp
+  src/geometry/photometric.cpp src/geometry/supervision.cpp src/geometry/static_masks.cpp
+  src/frontend/frontend.cpp
+  src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/reconstruction.cpp
+  src/sfm/optimization.cpp src/sfm/structure.cpp
+  src/sfm/rig_rescue.cpp src/sfm/shutter.cpp
   src/alignment/alignment.cpp)
 # Keep changing build metadata out of the application's compile definitions.
 file(GLOB_RECURSE GEOSUN_BUILD_INPUTS CONFIGURE_DEPENDS
@@ -78,26 +80,44 @@ target_include_directories(geosunpre_core SYSTEM PUBLIC ${opencv_BINARY_DIR} ${C
   ${opencv_SOURCE_DIR}/3rdparty/libjpeg-turbo/src ${opencv_BINARY_DIR}/3rdparty/libjpeg-turbo)
 target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
   nanoflann::nanoflann opencv_core opencv_imgproc opencv_imgcodecs opencv_calib3d CUDA::cudart
-  libjpeg-turbo psapi)
-target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+  libjpeg-turbo $<$<PLATFORM_ID:Windows>:psapi> $<$<PLATFORM_ID:Linux>:dl>)
+if(WIN32)
+  target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+if(MSVC)
+  target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+else()
+  target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+endif()
 
 add_executable(geosunpre src/app/main.cpp)
 target_link_libraries(geosunpre PRIVATE geosunpre_core)
-target_compile_options(geosunpre PRIVATE /utf-8 /W4)
+if(MSVC)
+  target_compile_options(geosunpre PRIVATE /utf-8 /W4)
+else()
+  target_compile_options(geosunpre PRIVATE -Wall -Wextra)
+endif()
 set_target_properties(geosunpre PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-add_executable(geosun bundle/main.cpp)
-target_compile_definitions(geosun PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(geosun PRIVATE /utf-8 /W4)
-set_target_properties(geosun PROPERTIES
-  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(WIN32)
+  add_executable(geosun bundle/main.cpp)
+  target_compile_definitions(geosun PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(MSVC)
+    target_compile_options(geosun PRIVATE /utf-8 /W4)
+  endif()
+  set_target_properties(geosun PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
 
 enable_testing()
 add_executable(geosunpre_tests tests/unit_tests.cpp)
 target_link_libraries(geosunpre_tests PRIVATE geosunpre_core)
-target_compile_options(geosunpre_tests PRIVATE /utf-8 /W4)
+if(MSVC)
+  target_compile_options(geosunpre_tests PRIVATE /utf-8 /W4)
+else()
+  target_compile_options(geosunpre_tests PRIVATE -Wall -Wextra)
+endif()
 set_target_properties(geosunpre_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 

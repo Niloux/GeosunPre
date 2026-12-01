@@ -1,7 +1,7 @@
-#include "frontend/preprocessing.h"
-#include "io/scene.h"
-#include <cstring>
+#include "gpu/preprocessing.h"
+#include "gpu/device_cuda.h"
 #include <algorithm>
+#include <cstring>
 
 namespace geosun {
 namespace {
@@ -108,22 +108,22 @@ struct ImagePreprocessor::Implementation {
     cudaEventDestroy(copied);
   }
 };
-ImagePreprocessor::ImagePreprocessor(cudaStream_t stream)
-    : impl_(std::make_unique<Implementation>(stream)) {}
+ImagePreprocessor::ImagePreprocessor(StreamHandle stream)
+    : impl_(std::make_unique<Implementation>(ToCudaStream(stream))) {}
 ImagePreprocessor::~ImagePreprocessor() = default;
-void ImagePreprocessor::Upload(const cv::Mat& rgb) {
-  if (rgb.type() != CV_8UC3 || !rgb.isContinuous())
+void ImagePreprocessor::Upload(ImageView rgb) {
+  if (rgb.Empty() || rgb.type != PixelType::U8 || rgb.channels != 3)
     throw std::runtime_error("Expected contiguous RGB8 image");
   auto& p = *impl_;
   CudaCheck(cudaEventSynchronize(p.copied));
-  const size_t bytes = rgb.total() * 3;
+  const size_t bytes = rgb.ByteSize();
   p.host.Reserve(bytes);
   Reserve(p.source, bytes);
   std::memcpy(p.host.data, rgb.data, bytes);
   CudaCheck(cudaMemcpyAsync(p.source->data, p.host.data, bytes, cudaMemcpyHostToDevice, p.stream));
   CudaCheck(cudaEventRecord(p.copied, p.stream));
-  p.width = rgb.cols;
-  p.height = rgb.rows;
+  p.width = rgb.width;
+  p.height = rgb.height;
 }
 Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<float, 3>& mean,
                                     const std::array<float, 3>& deviation) {

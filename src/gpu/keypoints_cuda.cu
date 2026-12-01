@@ -1,11 +1,12 @@
-#include "frontend/inference.h"
+#include "gpu/inference.h"
+#include "gpu/device_cuda.h"
 #include <algorithm>
-#include <numeric>
 #include <cmath>
-#include <limits>
-#include <math_constants.h>
 #include <cub/device/device_reduce.cuh>
 #include <cub/iterator/transform_input_iterator.cuh>
+#include <limits>
+#include <math_constants.h>
+#include <numeric>
 
 namespace geosun {
 namespace {
@@ -73,10 +74,11 @@ struct KeypointDetector::Implementation {
 KeypointDetector::KeypointDetector() : impl_(std::make_unique<Implementation>()) {}
 KeypointDetector::~KeypointDetector() = default;
 std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits, int w, int h,
-                                                           size_t maximum, cudaStream_t stream,
+                                                           size_t maximum, StreamHandle stream_handle,
                                                            const uint8_t* valid_mask) {
   if (logits.Count() != size_t(w) * h)
     throw std::runtime_error("Unexpected detector output dimensions");
+  const cudaStream_t stream = ToCudaStream(stream_handle);
   const size_t size = size_t(w) * h;
   auto& d = *impl_;
   if (!logits.device) {
@@ -147,7 +149,7 @@ std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits,
   return out;
 }
 std::vector<std::array<float, 3>> DetectKeypoints(const Tensor& logits, int w, int h,
-                                                  size_t maximum, cudaStream_t stream) {
+                                                  size_t maximum, StreamHandle stream) {
   KeypointDetector detector;
   return detector.Detect(logits, w, h, maximum, stream);
 }

@@ -2,10 +2,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <future>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -14,6 +16,7 @@ namespace fs = std::filesystem;
 namespace geosun {
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+
 fs::path ExecutablePath();
 fs::path DefaultModels();
 Json BuildInfo();
@@ -27,7 +30,47 @@ void PublishDirectory(const fs::path& pending, const fs::path& target);
 void RemoveAll(const fs::path& path);
 // Keeps a .pending directory left by an interrupted run under a timestamped name.
 void ArchiveInterrupted(const fs::path& pending);
+bool PathContains(const fs::path& parent, const fs::path& child);
+fs::path PlatformLibraryPath(const fs::path& dir, const char* windows_name, const char* posix_name);
 void Log(const std::string& message);
+
+// IEC 61966-2-1 sRGB to linear transfer for normalized [0, 1] channel values.
+inline float SrgbToLin(float c) {
+  const float x = std::clamp(c, 0.0f, 1.0f);
+  return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+}
+
+// Cross-platform RAII loader for dynamically loaded runtime libraries (e.g. TensorRT).
+class DynamicLibrary {
+  void* handle_ = nullptr;
+
+ public:
+  DynamicLibrary() = default;
+  explicit DynamicLibrary(const fs::path& path);
+  ~DynamicLibrary();
+  DynamicLibrary(const DynamicLibrary&) = delete;
+  DynamicLibrary& operator=(const DynamicLibrary&) = delete;
+  DynamicLibrary(DynamicLibrary&& other) noexcept : handle_(other.handle_) {
+    other.handle_ = nullptr;
+  }
+  DynamicLibrary& operator=(DynamicLibrary&& other) noexcept;
+
+  explicit operator bool() const { return handle_ != nullptr; }
+  void* Symbol(const char* name) const;
+};
+
+// Cross-platform advisory/exclusive directory lock via <work>/.lock.
+class WorkLock {
+  struct Implementation;
+  std::unique_ptr<Implementation> impl_;
+
+ public:
+  explicit WorkLock(const fs::path& work);
+  ~WorkLock();
+  WorkLock(const WorkLock&) = delete;
+  WorkLock& operator=(const WorkLock&) = delete;
+};
+
 // Calls function(i) for every i < count on workers threads, handing out chunk indices at a time.
 // A worker exception is rethrown once every worker has finished.
 template <class Function>
@@ -47,6 +90,7 @@ void ParallelFor(size_t count, int workers, size_t chunk, Function function) {
   for (auto& job : jobs)
     job.get();
 }
+
 struct Arguments {
   std::string command;
   std::map<std::string, std::string> values;
@@ -59,6 +103,7 @@ struct Arguments {
   double Number(const std::string& name, double fallback) const;
   void Validate(const std::vector<std::string>& options) const;
 };
+
 #ifdef _WIN32
 std::vector<std::string> Utf8Arguments(int argc, wchar_t** argv);
 #else

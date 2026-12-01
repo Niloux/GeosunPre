@@ -1,10 +1,14 @@
-#include "app/runtime.h"
+#include "core/image.h"
+#include "core/image_cv.h"
+#include "core/runtime.h"
+#include "gpu/device.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
 #include "io/trainer_config.h"
 #include "sfm/optimization.h"
 #include "sfm/shutter.h"
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -360,6 +364,106 @@ void TestShutterMotionJsonRoundtrip() {
   Require(threw, "MotionFromJson must reject out-of-bounds readout_s");
 }
 
+void TestCoreImageCreateViewAndCvRoundtrip() {
+  Image img = Image::Create(5, 4, 3, PixelType::U8, true);
+  Require(!img.Empty(), "Image::Create should produce non-empty image");
+  Require(img.RowBytes() == 15, "RowBytes mismatch");
+  Require(img.ByteSize() == 60, "ByteSize mismatch");
+  for (int y = 0; y < img.height; ++y)
+    for (int x = 0; x < img.width; ++x)
+      for (int c = 0; c < img.channels; ++c)
+        img.At<uint8_t>(y, x, c) = uint8_t((y * 17 + x * 7 + c * 3) & 0xFF);
+
+  const ImageView view = img;
+  Require(!view.Empty() && view.ByteSize() == 60, "ImageView metadata mismatch");
+  Require(view.Row<uint8_t>(2)[3 * 3 + 1] == img.At<uint8_t>(2, 3, 1),
+          "ImageView::Row content mismatch");
+
+  const cv::Mat mat = AsCvMatConst(img);
+  Require(mat.rows == 4 && mat.cols == 5 && mat.channels() == 3, "AsCvMatConst shape mismatch");
+  const ImageView cv_view = ViewCvMat(mat);
+  Require(cv_view.data == mat.data && cv_view.width == 5 && cv_view.height == 4,
+          "ViewCvMat pointer/shape mismatch");
+
+  const cv::Mat owned = ToCvMat(img);
+  const Image roundtrip = FromCvMat(owned);
+  Require(roundtrip.bytes == img.bytes, "FromCvMat(ToCvMat(img)) must match bytes exactly");
+
+  const int prev_threads = cv::getNumThreads();
+  {
+    OpenCvThreadsGuard guard(1);
+    Require(cv::getNumThreads() == 1 || prev_threads == 0, "OpenCvThreadsGuard did not apply");
+  }
+  Require(cv::getNumThreads() == prev_threads, "OpenCvThreadsGuard must restore thread count");
+}
+
+void TestCorePlatformPathContainsAndSrgbToLin() {
+  Require(PathContains("a/b", "a/b"), "PathContains identical path failed");
+  Require(PathContains("a/b", "a/b/c/file.txt"), "PathContains child path failed");
+  Require(!PathContains("a/b", "a/bc/file.txt"), "PathContains prefix trap failed");
+
+  RequireNearScalar(SrgbToLin(-0.1f), 0.0, 1e-7, "SrgbToLin clamp low");
+  RequireNearScalar(SrgbToLin(1.2f), 1.0, 1e-7, "SrgbToLin clamp high");
+  RequireNearScalar(SrgbToLin(0.04045f), 0.04045 / 12.92, 1e-6, "SrgbToLin hinge value");
+  RequireNearScalar(SrgbToLin(0.5f), std::pow((0.5 + 0.055) / 1.055, 2.4), 1e-6,
+                    "SrgbToLin gamma branch");
+
+  const fs::path lib = PlatformLibraryPath("rt_dir", "nvinfer_10.dll", "libnvinfer.so.10");
+#ifdef _WIN32
+  Require(lib.filename() == "nvinfer_10.dll", "PlatformLibraryPath Windows mismatch");
+#else
+  Require(lib.filename() == "libnvinfer.so.10", "PlatformLibraryPath POSIX mismatch");
+#endif
+}
+
+void TestGpuDeviceBufferStreamCopyRoundtrip() {
+  const Json info = GpuInfo();
+  Require(info.contains("name") && !info.at("name").get<std::string>().empty(),
+          "GpuInfo must report device name");
+  const DeviceMemoryInfo mem = QueryDeviceMemory();
+  Require(mem.total_bytes > 0 && mem.free_bytes <= mem.total_bytes,
+          "QueryDeviceMemory returned invalid memory bounds");
+
+  constexpr size_t kCount = 256;
+  constexpr size_t kBytes = kCount * sizeof(uint32_t);
+  HostBuffer h_in(kBytes);
+  HostBuffer h_out(kBytes);
+  DeviceBuffer d_a(kBytes);
+  DeviceBuffer d_b(kBytes);
+  auto* in_ptr = static_cast<uint32_t*>(h_in.data);
+  auto* out_ptr = static_cast<uint32_t*>(h_out.data);
+  for (size_t i = 0; i < kCount; ++i) {
+    in_ptr[i] = uint32_t(i * 2654435761u ^ 0xA5A5A5A5u);
+    out_ptr[i] = 0u;
+  }
+
+  ComputeStream stream;
+  ComputeEvent done;
+  MemsetDeviceAsync(d_b.data, 0, kBytes, stream.Handle());
+  CopyH2DAsync(d_a.data, h_in.data, kBytes, stream.Handle());
+  CopyD2DAsync(d_b.data, d_a.data, kBytes, stream.Handle());
+  CopyD2HAsync(h_out.data, d_b.data, kBytes, stream.Handle());
+  done.Record(stream.Handle());
+  done.Synchronize();
+
+  for (size_t i = 0; i < kCount; ++i)
+    Require(out_ptr[i] == in_ptr[i], "GPU async H2D/D2D/D2H roundtrip mismatch");
+}
+
+void TestCameraMaskPureCoreImageOutput() {
+  Camera cam;
+  cam.label = "kb8_test";
+  cam.width = 640;
+  cam.height = 480;
+  cam.params = {300.0, 300.0, 320.0, 240.0, 0.0, 0.0, 0.0, 0.0};
+  const Image mask = cam.Mask(90.0);
+  Require(mask.width == 640 && mask.height == 480 && mask.channels == 1 &&
+              mask.type == PixelType::U8,
+          "Camera::Mask should return 640x480 U8 1-channel Image");
+  Require(mask.At<uint8_t>(240, 320) == 255, "Camera::Mask center pixel must be valid (255)");
+  Require(mask.At<uint8_t>(0, 0) == 0, "Camera::Mask corner pixel beyond 90 deg FOV must be 0");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -376,6 +480,10 @@ int main() {
       {"RigExtrinsic_SyncAndAsyncWithOutliers", geosun::TestRigExtrinsicSyncAndAsyncWithOutliers},
       {"AdaptiveTrainerConfig_ScalingAndVramCap", geosun::TestAdaptiveTrainerConfigScalingAndVramCap},
       {"ShutterMotion_JsonRoundtrip", geosun::TestShutterMotionJsonRoundtrip},
+      {"CoreImage_CreateViewAndCvRoundtrip", geosun::TestCoreImageCreateViewAndCvRoundtrip},
+      {"CorePlatform_PathContainsAndSrgbToLin", geosun::TestCorePlatformPathContainsAndSrgbToLin},
+      {"GpuDevice_BufferStreamCopyRoundtrip", geosun::TestGpuDeviceBufferStreamCopyRoundtrip},
+      {"CameraMask_PureCoreImageOutput", geosun::TestCameraMaskPureCoreImageOutput},
   };
   for (const auto& c : cases) {
     try {

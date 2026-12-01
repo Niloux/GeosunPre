@@ -3,7 +3,6 @@
 #include "io/scene.h"
 #include "geometry/model.h"
 
-#include <opencv2/imgcodecs.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -741,19 +740,20 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         if (by_image[id].empty())
           continue;
         const auto& cam = visual_model->cameras[visual_model->images[id].camera];
-        const cv::Mat mask = ReadImage(static_mask_path(id), cv::IMREAD_GRAYSCALE);
-        if (mask.type() != CV_8UC1 || mask.cols != cam.width || mask.rows != cam.height)
+        const Image mask = ReadImage(static_mask_path(id), ImageReadMode::Gray);
+        if (mask.type != PixelType::U8 || mask.channels != 1 || mask.width != cam.width ||
+            mask.height != cam.height)
           throw std::runtime_error("Static mask dimensions differ during PLY export");
         for (const auto& [gi, px] : by_image[id]) {
           const int ix = int(std::floor(px.x())), iy = int(std::floor(px.y()));
-          if (ix < 0 || iy < 0 || ix >= mask.cols || iy >= mask.rows ||
-              mask.at<uint8_t>(iy, ix) == 0) {
+          if (ix < 0 || iy < 0 || ix >= mask.width || iy >= mask.height ||
+              mask.At<uint8_t>(iy, ix) == 0) {
             ++zero_center_hits[gi];
             continue;
           }
-          bool all_static = ix >= 2 && iy >= 2 && ix + 2 < mask.cols && iy + 2 < mask.rows;
+          bool all_static = ix >= 2 && iy >= 2 && ix + 2 < mask.width && iy + 2 < mask.height;
           for (int dy = -2; dy <= 2 && all_static; ++dy) {
-            const uint8_t* row = mask.ptr<uint8_t>(iy + dy);
+            const uint8_t* row = mask.Row<uint8_t>(iy + dy);
             for (int dx = -2; dx <= 2; ++dx)
               if (row[ix + dx] != 255) {
                 all_static = false;

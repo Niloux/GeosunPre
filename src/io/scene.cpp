@@ -1,4 +1,5 @@
 #include "io/scene.h"
+#include "core/image_cv.h"
 #include "geometry/model.h"
 #include <opencv2/imgcodecs.hpp>
 #include <fstream>
@@ -10,13 +11,20 @@
 #include <Eigen/Eigenvalues>
 namespace geosun {
 namespace {
-double Cubic(double x) {
-  x = std::abs(x);
-  if (x < 1)
-    return ((1.5 * x - 2.5) * x) * x + 1;
-  if (x < 2)
-    return (((-.5 * x + 2.5) * x - 4) * x) + 2;
-  return 0;
+int ToCvImreadMode(ImageReadMode mode) {
+  switch (mode) {
+    case ImageReadMode::Gray:
+      return cv::IMREAD_GRAYSCALE;
+    case ImageReadMode::Color:
+      return cv::IMREAD_COLOR;
+    case ImageReadMode::ColorHalf:
+      return cv::IMREAD_REDUCED_COLOR_2;
+    case ImageReadMode::ColorQuarter:
+      return cv::IMREAD_REDUCED_COLOR_4;
+    case ImageReadMode::Unchanged:
+      return cv::IMREAD_UNCHANGED;
+  }
+  throw std::runtime_error("Unsupported ImageReadMode");
 }
 struct ImageMetadata {
   int width = 0, height = 0, orientation = 1;
@@ -119,7 +127,7 @@ Json ImageHeader(const fs::path& path) {
           {"height", image.height},
           {"orientation", image.orientation}};
 }
-cv::Mat ReadImage(const fs::path& path, int mode) {
+Image ReadImage(const fs::path& path, ImageReadMode mode) {
   std::ifstream stream(path, std::ios::binary);
   if (!stream)
     throw std::runtime_error("Cannot read image: " + path.u8string());
@@ -127,12 +135,16 @@ cv::Mat ReadImage(const fs::path& path, int mode) {
   stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
   if (!stream)
     throw std::runtime_error("Truncated image: " + path.u8string());
-  auto image = cv::imdecode(bytes, mode);
+  auto image = cv::imdecode(bytes, ToCvImreadMode(mode));
   if (image.empty())
     throw std::runtime_error("Cannot decode image: " + path.u8string());
-  return image;
+  return FromCvMat(image);
 }
-void WriteImage(const fs::path& path, const cv::Mat& image, int png_compression) {
+void WriteImage(const fs::path& path, ImageView image, int png_compression) {
+  if (image.Empty())
+    throw std::runtime_error("Cannot write empty image: " + path.u8string());
+  const cv::Mat mat(image.height, image.width, ToCvType(image.type, image.channels),
+                    const_cast<void*>(image.data));
   std::vector<uint8_t> bytes;
   std::vector<int> params;
   const auto ext = path.extension().u8string();
@@ -140,7 +152,7 @@ void WriteImage(const fs::path& path, const cv::Mat& image, int png_compression)
     params.push_back(cv::IMWRITE_PNG_COMPRESSION);
     params.push_back(png_compression);
   }
-  if (!cv::imencode(ext, image, bytes, params))
+  if (!cv::imencode(ext, mat, bytes, params))
     throw std::runtime_error("Cannot encode image");
   fs::create_directories(path.parent_path());
   std::ofstream stream(path, std::ios::binary);
@@ -148,29 +160,6 @@ void WriteImage(const fs::path& path, const cv::Mat& image, int png_compression)
   stream.close();
   if (!stream)
     throw std::runtime_error("Cannot write image: " + path.u8string());
-}
-std::vector<ResizeCoefficients> ResizeWeights(int input, int output) {
-  const double scale = double(input) / output, filter_scale = std::max(1., scale),
-               support = 2 * filter_scale;
-  std::vector<ResizeCoefficients> coefficients;
-  for (int i = 0; i < output; ++i) {
-    const double center = (i + .5) * scale;
-    const int lo = std::max(0, int(center - support + .5));
-    const int hi = std::min(input, int(center + support + .5));
-    std::vector<double> raw;
-    double sum = 0;
-    for (int j = lo; j < hi; ++j) {
-      raw.push_back(Cubic((j - center + .5) / filter_scale));
-      sum += raw.back();
-    }
-    ResizeCoefficients row{lo, {}};
-    for (double weight : raw) {
-      weight = weight / sum * (1 << 22);
-      row.values.push_back(int32_t(weight < 0 ? weight - .5 : weight + .5));
-    }
-    coefficients.push_back(std::move(row));
-  }
-  return coefficients;
 }
 
 Json Scene::ToJson() const {

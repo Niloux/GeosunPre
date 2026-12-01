@@ -28,13 +28,9 @@ struct Scene : SceneInputs {
   static Scene FromJson(const Json& value);
 };
 Scene ReadScene(const SceneInputs& inputs);
-cv::Mat ReadImage(const fs::path& path, int mode);
-void WriteImage(const fs::path& path, const cv::Mat& image, int png_compression = -1);
-struct ResizeCoefficients {
-  int start;
-  std::vector<int32_t> values;
-};
-std::vector<ResizeCoefficients> ResizeWeights(int input, int output);
+inline double ExposureTime(const Exposure& e) { return e.week * 604800. + e.seconds; }
+Image ReadImage(const fs::path& path, ImageReadMode mode);
+void WriteImage(const fs::path& path, ImageView image, int png_compression = -1);
 Json ImageHeader(const fs::path& path);
 std::vector<Eigen::Vector3d> NavigationPositions(const Scene& scene);
 // The scene LAS header in the navigation frame: a LAS in ECEF is converted to it.

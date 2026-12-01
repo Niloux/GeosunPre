@@ -1,6 +1,7 @@
 #include "frontend/frontend.h"
-#include "frontend/inference.h"
-#include "frontend/preprocessing.h"
+#include "core/image_cv.h"
+#include "gpu/inference.h"
+#include "gpu/preprocessing.h"
 #include "io/cache.h"
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -131,7 +132,8 @@ class ImageReader {
         const cv::Rect& roi = grounding_rois[record.camera];
         const bool use_half =
             grounding > 0 && roi.width >= 2 * grounding && roi.height >= 2 * grounding;
-        image.rgb = ReadImage(record.source, use_half ? cv::IMREAD_REDUCED_COLOR_2 : cv::IMREAD_COLOR);
+        image.rgb = ToCvMat(ReadImage(
+            record.source, use_half ? ImageReadMode::ColorHalf : ImageReadMode::Color));
         image.decode = Seconds(started);
         started = Clock::now();
         cv::cvtColor(image.rgb, image.rgb, cv::COLOR_BGR2RGB);
@@ -152,7 +154,7 @@ class ImageReader {
           cv::resize(source, image.grounding, {grounding, grounding}, 0, 0, cv::INTER_AREA);
           image.rgb.release();
         } else {
-          image.mask = ReadImage(MaskPath(work, record.id), cv::IMREAD_GRAYSCALE);
+          image.mask = ToCvMat(ReadImage(MaskPath(work, record.id), ImageReadMode::Gray));
           if (!roi.empty()) {
             if (image.rgb.cols != image.mask.cols || image.rgb.rows != image.mask.rows)
               throw std::runtime_error("Mask size differs from photo: " + record.name);
@@ -313,7 +315,7 @@ class FeatureCache {
   std::map<uint32_t, Entry> entries;
   std::vector<std::shared_ptr<DeviceBuffer>> free_keypoints, free_descriptors, free_masks;
   HostBuffer pinned;
-  cudaStream_t upload_stream = nullptr;
+  ComputeStream upload_stream;
   struct Loaded {
     FeatureSet value;
     double seconds;
@@ -322,17 +324,12 @@ class FeatureCache {
 
  public:
   explicit FeatureCache(fs::path path)
-      : work(std::move(path)), pinned(kKeypointsBytes + kDescriptorsBytes + kMaskBytes) {
-    CudaCheck(cudaStreamCreateWithFlags(&upload_stream, cudaStreamNonBlocking));
-  }
+      : work(std::move(path)), pinned(kKeypointsBytes + kDescriptorsBytes + kMaskBytes) {}
   ~FeatureCache() {
     for (auto& job : pending)
       if (job.second.valid())
         job.second.wait();
-    if (upload_stream) {
-      cudaStreamSynchronize(upload_stream);
-      cudaStreamDestroy(upload_stream);
-    }
+    upload_stream.Synchronize();
   }
   double read_seconds = 0, wait_seconds = 0, upload_seconds = 0;
   void Prefetch(uint32_t id) {
@@ -405,13 +402,10 @@ class FeatureCache {
     std::fill_n(mask_host, n, 1.f);
     if (n < kCapacity)
       std::fill_n(mask_host + n, kCapacity - n, 0.f);
-    CudaCheck(cudaMemcpyAsync(kp_dev->data, kp_host, kKeypointsBytes, cudaMemcpyHostToDevice,
-                              upload_stream));
-    CudaCheck(cudaMemcpyAsync(desc_dev->data, desc_host, kDescriptorsBytes, cudaMemcpyHostToDevice,
-                              upload_stream));
-    CudaCheck(cudaMemcpyAsync(mask_dev->data, mask_host, kMaskBytes, cudaMemcpyHostToDevice,
-                              upload_stream));
-    CudaCheck(cudaStreamSynchronize(upload_stream));
+    CopyH2DAsync(kp_dev->data, kp_host, kKeypointsBytes, upload_stream.Handle());
+    CopyH2DAsync(desc_dev->data, desc_host, kDescriptorsBytes, upload_stream.Handle());
+    CopyH2DAsync(mask_dev->data, mask_host, kMaskBytes, upload_stream.Handle());
+    upload_stream.Synchronize();
     entry.keypoints.shape = {1, int64_t(kCapacity), 2};
     entry.keypoints.type = 0;
     entry.keypoints.device = std::move(kp_dev);
@@ -762,7 +756,7 @@ cv::Mat ComposeFullMask(const GroundingResult& coarse, const cv::Mat& domain, co
 }
 }  // namespace
 Json CheckModels(const fs::path& root, const fs::path& image) {
-  auto rgb = ReadImage(image, cv::IMREAD_COLOR);
+  auto rgb = ToCvMat(ReadImage(image, ImageReadMode::Color));
   cv::cvtColor(rgb, rgb, cv::COLOR_BGR2RGB);
   const auto manifest = ReadJson(root / "manifest.json");
   auto check = [](const Tensor& tensor, const std::vector<int64_t>& shape) {
@@ -781,7 +775,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
     const auto size = models.DetectorSize(rgb.cols, rgb.rows);
     report["detector_size"] = size;
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(rgb);
+    pixels.Upload(ViewCvMat(rgb));
     const auto logits = models.Predict("detector", {pixels.Normalize(size[0], size[1])})[0];
     check(logits, {1, 1, size[1], size[0]});
     for (const auto& point : DetectKeypoints(logits, size[0], size[1], 3072, models.Stream())) {
@@ -796,7 +790,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   {
     Models models(root);
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(rgb);
+    pixels.Upload(ViewCvMat(rgb));
     descriptors = models.Predict(
         "descriptor", {pixels.Normalize(784, 784),
                        Tensor::Float({1, count, 2}, keypoints.data(), keypoints.size())})[0];
@@ -834,11 +828,9 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
         dst.shape = std::move(shape);
         dst.type = src.type;
         dst.device = std::make_shared<DeviceBuffer>(2 * per_bytes);
-        CudaCheck(cudaMemcpyAsync(dst.device->data, src.device->data, per_bytes,
-                                  cudaMemcpyDeviceToDevice, models.Stream()));
-        CudaCheck(cudaMemcpyAsync(static_cast<uint8_t*>(dst.device->data) + per_bytes,
-                                  src.device->data, per_bytes, cudaMemcpyDeviceToDevice,
-                                  models.Stream()));
+        CopyD2DAsync(dst.device->data, src.device->data, per_bytes, models.Stream());
+        CopyD2DAsync(static_cast<uint8_t*>(dst.device->data) + per_bytes, src.device->data,
+                     per_bytes, models.Stream());
         return dst;
       };
       const auto bk = stack_buf(k, 3072 * 2 * sizeof(float), {2, 3072, 2});
@@ -862,7 +854,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   {
     Models models(root);
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(rgb);
+    pixels.Upload(ViewCvMat(rgb));
     const int64_t size = manifest.at("geometry_size");
     const auto face_in = pixels.Normalize(int(size), int(size));
     const auto outputs = models.Predict("geometry", {face_in});
@@ -892,11 +884,9 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
       Tensor b_in;
       b_in.shape = {2, 3, size, size};
       b_in.device = std::make_shared<DeviceBuffer>(2 * face_bytes);
-      CudaCheck(cudaMemcpyAsync(b_in.device->data, face_in.device->data, face_bytes,
-                                cudaMemcpyDeviceToDevice, models.Stream()));
-      CudaCheck(cudaMemcpyAsync(static_cast<uint8_t*>(b_in.device->data) + face_bytes,
-                                face_in.device->data, face_bytes, cudaMemcpyDeviceToDevice,
-                                models.Stream()));
+      CopyD2DAsync(b_in.device->data, face_in.device->data, face_bytes, models.Stream());
+      CopyD2DAsync(static_cast<uint8_t*>(b_in.device->data) + face_bytes, face_in.device->data,
+                   face_bytes, models.Stream());
       const auto bout = models.Predict("geometry", {b_in});
       if (bout.size() != 4)
         throw std::runtime_error("Model verification: invalid batched geometry outputs");
@@ -916,7 +906,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   {
     Models models(root);
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(rgb);
+    pixels.Upload(ViewCvMat(rgb));
     const int64_t size = manifest.at("grounding_size"),
                   prompts = int64_t(manifest.at("grounding_prompts").size()),
                   k = manifest.at("grounding_top_k"), cells = manifest.at("grounding_mask_size");
@@ -967,7 +957,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   // SAM3 decides the sky, people and the shadows next to them; the rest of the domain is static.
   const int grounding_size = GroundingSize(models.Manifest());
   const int mask_size = models.Manifest().at("grounding_mask_size");
-  const std::array<cv::Mat, 2> domains{scene.cameras[0].Mask(), scene.cameras[1].Mask()};
+  const std::array<cv::Mat, 2> domains{ToCvMat(scene.cameras[0].Mask()),
+                                     ToCvMat(scene.cameras[1].Mask())};
   const std::array<cv::Rect, 2> rois{GroundingRoi(scene.cameras[0], domains[0]),
                                      GroundingRoi(scene.cameras[1], domains[1])};
   const cv::Mat rim_kernel =
@@ -994,7 +985,7 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    pixels.Upload(image.grounding);
+    pixels.Upload(ViewCvMat(image.grounding));
     const auto outputs = models.Predict(
         "grounding",
         {pixels.Normalize(grounding_size, grounding_size, {.5f, .5f, .5f}, {.5f, .5f, .5f})});
@@ -1009,7 +1000,7 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     writer.Submit([path, coarse = std::move(coarse), domain, roi] {
       const cv::Mat mask = ComposeFullMask(coarse, *domain, roi);
       const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
-      WriteImage(temporary, mask, 1);
+      WriteImage(temporary, ViewCvMat(mask), 1);
       PublishFile(temporary, path);
     });
     ++timing.computed;
@@ -1065,8 +1056,8 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     } else
       pending.push_back(record);
   }
-  const std::array<cv::Rect, 2> rois{FeatureRoi(scene.cameras[0], scene.cameras[0].Mask()),
-                                     FeatureRoi(scene.cameras[1], scene.cameras[1].Mask())};
+  const std::array<cv::Rect, 2> rois{FeatureRoi(scene.cameras[0], ToCvMat(scene.cameras[0].Mask())),
+                                     FeatureRoi(scene.cameras[1], ToCvMat(scene.cameras[1].Mask()))};
   auto feature_report = [&](Models* used_models) {
     auto report = timing.Report(started, used_models);
     Json roi_json = Json::array();
@@ -1098,7 +1089,7 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     det_mask = det_mask > 0;
     if (!det_mask.isContinuous())
       det_mask = det_mask.clone();
-    pixels.Upload(image.rgb);
+    pixels.Upload(ViewCvMat(image.rgb));
     const auto detected = models.Predict("detector", {pixels.Normalize(width, height)}, true)[0];
     const auto raw =
         keypoint_detector.Detect(detected, width, height, 12288, models.Stream(), det_mask.data);
@@ -1338,9 +1329,8 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
     ArchiveWriterQueue writer(archive_path);
     int max_batch = models.MaxBatch("matcher");
     if (max_batch > 4) {
-      size_t free_bytes = 0, total_bytes = 0;
-      CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
-      if (free_bytes < size_t(5) * 1024 * 1024 * 1024)
+      const auto mem = QueryDeviceMemory();
+      if (mem.free_bytes < size_t(5) * 1024 * 1024 * 1024)
         max_batch = 4;
     }
     max_batch = std::max(1, max_batch);
@@ -1400,8 +1390,7 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
           nb_list[bi] = fb.value.pixels.size();
           auto copy_slot = [&](const std::shared_ptr<DeviceBuffer>& dst,
                                const std::shared_ptr<DeviceBuffer>& src, size_t bytes) {
-            CudaCheck(cudaMemcpyAsync(static_cast<uint8_t*>(dst->data) + bi * bytes, src->data,
-                                      bytes, cudaMemcpyDeviceToDevice, stream));
+            CopyD2DAsync(static_cast<uint8_t*>(dst->data) + bi * bytes, src->data, bytes, stream);
           };
           copy_slot(batch_bufs[0], fa.keypoints.device, kKpBytes);
           copy_slot(batch_bufs[1], fb.keypoints.device, kKpBytes);

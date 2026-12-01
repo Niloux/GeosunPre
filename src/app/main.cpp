@@ -1,9 +1,9 @@
 #include "app/pipeline.h"
-#include "app/build_info.h"
+#include "core/build_info.h"
 #include "io/colmap.h"
 #include "io/las.h"
 #include "io/trainer_config.h"
-#include "frontend/inference.h"
+#include "gpu/inference.h"
 #include "frontend/frontend.h"
 #include <opencv2/core.hpp>
 #include <iostream>
@@ -117,4 +117,8 @@ int Main(const std::vector<std::string>& argv) {
   }
 }
 }  // namespace geosun
+#ifdef _WIN32
 int wmain(int argc, wchar_t** argv) { return geosun::Main(geosun::Utf8Arguments(argc, argv)); }
+#else
+int main(int argc, char** argv) { return geosun::Main(geosun::Utf8Arguments(argc, argv)); }
+#endif

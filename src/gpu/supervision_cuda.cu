@@ -1,6 +1,6 @@
 #define EIGEN_NO_CUDA
-#include "geometry/supervision_kernels.h"
-#include "frontend/inference.h"
+#include "gpu/supervision_kernels.h"
+#include "gpu/device_cuda.h"
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
@@ -9,6 +9,10 @@
 #include <math_constants.h>
 
 namespace geosun::supervision_gpu {
+static_assert(sizeof(Vec3i) == sizeof(int3) && alignof(Vec3i) == alignof(int3));
+static_assert(sizeof(Vec3f) == sizeof(float3) && alignof(Vec3f) == alignof(float3));
+static_assert(sizeof(Vec4f) == sizeof(float4) && alignof(Vec4f) == alignof(float4));
+static_assert(sizeof(Vec3d) == sizeof(double3) && alignof(Vec3d) == alignof(double3));
 namespace {
 // The world normal is octahedral-coded as two 16-bit values in 1..65535; 0 means no normal.
 __device__ unsigned EncodeNormal(float x, float y, float z) {
@@ -335,7 +339,7 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const floa
   float best[Neighbours];
   unsigned nearest[Neighbours];
   const int found = Nearest(grid, p, best, nearest);
-  Surfel out{raw[index], 0, 0};
+  Surfel out{{raw[index].x, raw[index].y, raw[index].z}, 0, 0};
   rms[index] = -1;
   const float spacing = spacings[s];
   if (found < MinNeighbours) {
@@ -431,9 +435,10 @@ void Cub(std::unique_ptr<DeviceBuffer>& temporary, Run run) {
 }  // namespace
 
 // Surfels of the slab's first own points; the rest of points is the halo.
-std::vector<Surfel> SlabSurfels(const std::vector<int3>& points, size_t own, int3 origin,
-                                float3 scale, cudaStream_t stream,
+std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Vec3i origin,
+                                Vec3f scale, StreamHandle stream_handle,
                                 SurfelStats& stats) {
+  const cudaStream_t stream = ToCudaStream(stream_handle);
   const int count = int(points.size()), blocks = (count + 255) / 256;
   DeviceBuffer raw(count * sizeof(int3)), xyz(count * sizeof(float3)),
       sorted(count * sizeof(float3)), keys(count * 8), keys_out(count * 8), order(count * 4),
@@ -442,8 +447,8 @@ std::vector<Surfel> SlabSurfels(const std::vector<int3>& points, size_t own, int
   std::unique_ptr<DeviceBuffer> temporary;
   CudaCheck(cudaMemcpyAsync(raw.data, points.data(), raw.bytes, cudaMemcpyHostToDevice, stream));
   CellKeys<<<blocks, 256, 0, stream>>>(
-      static_cast<const int3*>(raw.data), count, origin,
-      scale,
+      static_cast<const int3*>(raw.data), count, make_int3(origin.x, origin.y, origin.z),
+      make_float3(scale.x, scale.y, scale.z),
       static_cast<float3*>(xyz.data), static_cast<unsigned long long*>(keys.data),
       static_cast<unsigned*>(order.data));
   CudaCheck(cudaGetLastError());
@@ -510,25 +515,28 @@ std::vector<Surfel> SlabSurfels(const std::vector<int3>& points, size_t own, int
 }
 
 void ProjectNearest(const Surfel* points, size_t count, size_t images, const Projection* cameras,
-                    const float3* rays, float* nearest, int width, int height,
-                    cudaStream_t stream) {
+                    const Vec3f* rays, float* nearest, int width, int height,
+                    StreamHandle stream_handle) {
   if (!count || !images)
     return;
+  const cudaStream_t stream = ToCudaStream(stream_handle);
   const dim3 grid(unsigned((count + 255) / 256), unsigned(images));
-  ProjectNearestSurfels<false><<<grid, 256, 0, stream>>>(points, int(count), cameras, rays, nearest,
-                                                         nullptr, width, height);
+  ProjectNearestSurfels<false><<<grid, 256, 0, stream>>>(
+      points, int(count), cameras, reinterpret_cast<const float3*>(rays), nearest, nullptr, width,
+      height);
   CudaCheck(cudaGetLastError());
 }
 
 void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images,
-                               const Projection* cameras, const float3* rays, uint64_t* packed,
-                               int width, int height, cudaStream_t stream) {
+                               const Projection* cameras, const Vec3f* rays, uint64_t* packed,
+                               int width, int height, StreamHandle stream_handle) {
   if (!count || !images)
     return;
+  const cudaStream_t stream = ToCudaStream(stream_handle);
   const dim3 grid(unsigned((count + 255) / 256), unsigned(images));
   ProjectNearestSurfels<true><<<grid, 256, 0, stream>>>(
-      points, int(count), cameras, rays, nullptr, reinterpret_cast<unsigned long long*>(packed),
-      width, height);
+      points, int(count), cameras, reinterpret_cast<const float3*>(rays), nullptr,
+      reinterpret_cast<unsigned long long*>(packed), width, height);
   CudaCheck(cudaGetLastError());
 }
 
@@ -538,10 +546,10 @@ __global__ void ClearEmptyNearest(float* depths, size_t count) {
     depths[i] = 0;
 }
 
-void ResolveNearest(float* depths, size_t count, cudaStream_t stream) {
+void ResolveNearest(float* depths, size_t count, StreamHandle stream) {
   if (!count)
     return;
-  ClearEmptyNearest<<<unsigned((count + 255) / 256), 256, 0, stream>>>(depths, count);
+  ClearEmptyNearest<<<unsigned((count + 255) / 256), 256, 0, ToCudaStream(stream)>>>(depths, count);
   CudaCheck(cudaGetLastError());
 }
 
@@ -563,10 +571,10 @@ __global__ void ResolveNearestWithNormalsKernel(const unsigned long long* packed
 }
 
 void ResolveNearestWithNormals(const uint64_t* packed, uint16_t* depth_mm, uint32_t* normals,
-                               size_t count, cudaStream_t stream) {
+                               size_t count, StreamHandle stream) {
   if (!count)
     return;
-  ResolveNearestWithNormalsKernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
+  ResolveNearestWithNormalsKernel<<<unsigned((count + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
       reinterpret_cast<const unsigned long long*>(packed), depth_mm, normals, count);
   CudaCheck(cudaGetLastError());
 }
@@ -900,32 +908,35 @@ __global__ void BuildMogeFaceEstimatesKernel(const float* points, const float* n
 
 void SampleMogeFaces(const uint8_t* prefiltered, int pre_w, int pre_h, const double* source_params,
                      int src_w, int src_h, double source_radius, double sx, double sy,
-                     const double* to_camera, double3 omega, int rolling, int axis, int faces,
+                     const double* to_camera, Vec3d omega, int rolling, int axis, int faces,
                      int face_size, double focal, float* out_chw, uint8_t* out_face_valid,
-                     cudaStream_t stream) {
+                     StreamHandle stream_handle) {
   if (faces <= 0)
     return;
   const dim3 grid(unsigned((size_t(face_size) * face_size + 255) / 256), unsigned(faces));
-  SampleMogeFacesKernel<<<grid, 256, 0, stream>>>(
+  SampleMogeFacesKernel<<<grid, 256, 0, ToCudaStream(stream_handle)>>>(
       prefiltered, pre_w, pre_h, source_params, src_w, src_h, source_radius, sx, sy, to_camera,
-      omega, rolling, axis, face_size, focal, out_chw, out_face_valid);
+      make_double3(omega.x, omega.y, omega.z), rolling, axis, face_size, focal, out_chw,
+      out_face_valid);
   CudaCheck(cudaGetLastError());
 }
 
 void SampleMogeShiftGrid(const float* points, const float* mask, const uint8_t* face_valid,
-                         int faces, int size, float4* samples, cudaStream_t stream) {
+                         int faces, int size, Vec4f* samples, StreamHandle stream_handle) {
   if (faces <= 0)
     return;
   const dim3 grid(unsigned((64 * 64 + 255) / 256), unsigned(faces));
-  SampleMogeShiftGridKernel<<<grid, 256, 0, stream>>>(points, mask, face_valid, size, samples);
+  SampleMogeShiftGridKernel<<<grid, 256, 0, ToCudaStream(stream_handle)>>>(
+      points, mask, face_valid, size, reinterpret_cast<float4*>(samples));
   CudaCheck(cudaGetLastError());
 }
 
-void SolveMogeShifts(const float4* samples, int faces, int size, double* shifts, uint8_t* shift_ok,
-                     cudaStream_t stream) {
+void SolveMogeShifts(const Vec4f* samples, int faces, int size, double* shifts, uint8_t* shift_ok,
+                     StreamHandle stream_handle) {
   if (faces <= 0)
     return;
-  SolveMogeShiftsKernel<<<unsigned(faces), 256, 0, stream>>>(samples, size, shifts, shift_ok);
+  SolveMogeShiftsKernel<<<unsigned(faces), 256, 0, ToCudaStream(stream_handle)>>>(
+      reinterpret_cast<const float4*>(samples), size, shifts, shift_ok);
   CudaCheck(cudaGetLastError());
 }
 
@@ -934,11 +945,11 @@ void BuildMogeFaceEstimates(const float* points, const float* normals, const flo
                             const uint8_t* shift_ok, const float* metric_scales,
                             const double* to_camera, int faces, int size, double focal,
                             float* out_distance, float* out_normal, uint32_t* valid_counts,
-                            cudaStream_t stream) {
+                            StreamHandle stream_handle) {
   if (faces <= 0)
     return;
   const dim3 grid(unsigned((size_t(size) * size + 255) / 256), unsigned(faces));
-  BuildMogeFaceEstimatesKernel<<<grid, 256, 0, stream>>>(
+  BuildMogeFaceEstimatesKernel<<<grid, 256, 0, ToCudaStream(stream_handle)>>>(
       points, normals, mask, face_valid, shifts, shift_ok, metric_scales, to_camera, size, focal,
       out_distance, out_normal, valid_counts);
   CudaCheck(cudaGetLastError());

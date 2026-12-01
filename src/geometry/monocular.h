@@ -1,5 +1,5 @@
 #pragma once
-#include "frontend/inference.h"
+#include "gpu/inference.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
 
@@ -26,8 +26,8 @@ struct MonocularLens {
   // Up to MaxSamples faces per grid pixel by descending weight; count 0 outside the domain.
   std::vector<std::array<FaceSample, MaxSamples>> samples;
   std::vector<uint8_t> counts;
-  cv::Mat rays;  // CV_32FC3 unit grid ray per pixel, zero outside the valid domain
-  cv::Mat Prefilter(const cv::Mat& rgb) const;
+  Image rays;  // PixelType::F32, 3 channels: unit grid ray per pixel, zero outside valid domain
+  Image Prefilter(ImageView rgb) const;
   int SamplesAtRay(const Eigen::Vector3d& ray_ref,
                    std::array<FaceSample, MaxSamples>& out) const;
   Json ToJson() const;
@@ -40,8 +40,8 @@ constexpr double FaceHalfDegrees = 45;
 MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int size,
                                 double half_degrees);
 struct FaceEstimate {
-  cv::Mat distance;  // CV_32F distance along the lens ray in MoGe's metric scale, 0 where invalid
-  cv::Mat normal;    // CV_32FC3 unit normal in the lens camera frame, facing the camera
+  Image distance;  // PixelType::F32, 1ch: distance along lens ray in MoGe metric scale, 0 invalid
+  Image normal;    // PixelType::F32, 3ch: unit normal in lens camera frame, facing camera
   double shift = 0, metric_scale = 0;
   size_t valid = 0;
   Json ToJson() const;
@@ -58,15 +58,15 @@ class MonocularEstimator {
   int FaceSize() const { return size_; }
   // prefiltered is the RGB8 photo produced by lens.Prefilter(rgb); GPU resampling rotates faces
   // along omega when rolling is true.
-  std::vector<FaceEstimate> Estimate(const MonocularLens& lens, const cv::Mat& prefiltered,
+  std::vector<FaceEstimate> Estimate(const MonocularLens& lens, ImageView prefiltered,
                                      const Eigen::Vector3d& omega = Eigen::Vector3d::Zero(),
                                      int axis = 1, bool rolling = false);
 };
 struct MogeSsiResult {
-  cv::Mat depth_u16;   // CV_16UC1: 0 invalid; valid ray distances mapped [min_d, max_d] -> [0.02, 1.0]*65535
-  cv::Mat normal_rgb;  // CV_8UC3 (OpenCV BGR -> PNG RGB): round(127.5*(n+1)), (0,0,0) invalid
-  cv::Mat moge_invalid;  // CV_8UC1 on supervision grid: 255 where MoGe-2 had ray coverage but w_sum == 0
-  cv::Mat metric_depth;  // CV_32FC1 on supervision grid: LAS-aligned metric ray distance (m), 0 invalid
+  Image depth_u16;     // PixelType::U16, 1ch: 0 invalid; [min_d, max_d] -> [0.02, 1.0]*65535
+  Image normal_rgb;    // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
+  Image moge_invalid;  // PixelType::U8, 1ch on supervision grid: 255 where w_sum == 0
+  Image metric_depth;  // PixelType::F32, 1ch on supervision grid: LAS-aligned metric depth (m)
   double min_distance = 0.0;
   double max_distance = 0.0;
   std::vector<double> face_scales;
@@ -79,9 +79,9 @@ struct MogeSsiResult {
 // nonzero), masks by allowed, and encodes SSI 16-bit depth + 8-bit OpenCV camera normal maps.
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
-                                const cv::Mat& allowed,
+                                ImageView allowed,
                                 const Eigen::Vector3d* omega,
                                 int axis,
-                                const cv::Mat* las_depth = nullptr,
+                                const Image* las_depth = nullptr,
                                 const std::vector<uint32_t>* las_normal_codes = nullptr);
 }  // namespace geosun

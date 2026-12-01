@@ -1,5 +1,5 @@
 #pragma once
-#include <cuda_runtime.h>
+#include "gpu/device.h"
 #include <cstdint>
 #include <vector>
 
@@ -17,7 +17,7 @@ constexpr int MaxSplat = 8;
 // raw holds the LAS integer coordinates; normal is the world-frame code (0: none) and radius
 // the tangent footprint disk radius in metres (0: centre pixel only).
 struct Surfel {
-  int3 raw;
+  Vec3i raw;
   unsigned normal;
   float radius;
 };
@@ -36,29 +36,29 @@ struct SurfelStats {
 };
 
 // Surfels of the slab's first own points; the rest of points is the halo.
-std::vector<Surfel> SlabSurfels(const std::vector<int3>& points, size_t own, int3 origin,
-                                float3 scale, cudaStream_t stream, SurfelStats& stats);
+std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Vec3i origin,
+                                Vec3f scale, StreamHandle stream, SurfelStats& stats);
 void ProjectNearest(const Surfel* points, size_t count, size_t images, const Projection* cameras,
-                    const float3* rays, float* nearest, int width, int height, cudaStream_t stream);
-void ResolveNearest(float* depths, size_t count, cudaStream_t stream);
+                    const Vec3f* rays, float* nearest, int width, int height, StreamHandle stream);
+void ResolveNearest(float* depths, size_t count, StreamHandle stream);
 void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images,
-                               const Projection* cameras, const float3* rays, uint64_t* packed,
-                               int width, int height, cudaStream_t stream);
+                               const Projection* cameras, const Vec3f* rays, uint64_t* packed,
+                               int width, int height, StreamHandle stream);
 void ResolveNearestWithNormals(const uint64_t* packed, uint16_t* depth_mm, uint32_t* normals,
-                               size_t count, cudaStream_t stream);
+                               size_t count, StreamHandle stream);
 void SampleMogeFaces(const uint8_t* prefiltered, int pre_w, int pre_h, const double* source_params,
                      int src_w, int src_h, double source_radius, double sx, double sy,
-                     const double* to_camera, double3 omega, int rolling, int axis, int faces,
+                     const double* to_camera, Vec3d omega, int rolling, int axis, int faces,
                      int face_size, double focal, float* out_chw, uint8_t* out_face_valid,
-                     cudaStream_t stream);
+                     StreamHandle stream);
 void SampleMogeShiftGrid(const float* points, const float* mask, const uint8_t* face_valid,
-                         int faces, int size, float4* samples, cudaStream_t stream);
-void SolveMogeShifts(const float4* samples, int faces, int size, double* shifts, uint8_t* shift_ok,
-                     cudaStream_t stream);
+                         int faces, int size, Vec4f* samples, StreamHandle stream);
+void SolveMogeShifts(const Vec4f* samples, int faces, int size, double* shifts, uint8_t* shift_ok,
+                     StreamHandle stream);
 void BuildMogeFaceEstimates(const float* points, const float* normals, const float* mask,
                             const uint8_t* face_valid, const double* shifts,
                             const uint8_t* shift_ok, const float* metric_scales,
                             const double* to_camera, int faces, int size, double focal,
                             float* out_distance, float* out_normal, uint32_t* valid_counts,
-                            cudaStream_t stream);
+                            StreamHandle stream);
 }  // namespace geosun::supervision_gpu

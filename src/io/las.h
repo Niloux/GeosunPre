@@ -2,7 +2,7 @@
 #include <Eigen/Core>
 #include <functional>
 
-#include "app/runtime.h"
+#include "core/runtime.h"
 #include "geometry/camera.h"
 namespace geosun {
 struct Reconstruction;

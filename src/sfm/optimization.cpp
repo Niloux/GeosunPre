@@ -1,9 +1,9 @@
 #include "sfm/optimization.h"
+#include "gpu/device.h"
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
 #include <ceres/product_manifold.h>
 #include <Eigen/Eigenvalues>
-#include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
 
@@ -828,9 +828,9 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
                  used_cameras.size() * (shutter ? 9 : 8) + (rig_frames ? 6 : 0);
     // Mixed-precision CUDA Cholesky holds ~12 B/entry on GPU (FP64 + FP32 lhs plus workspace).
     const size_t dense_bytes = size_t(12) * schur_cols * schur_cols;
-    size_t free_bytes = 0, total_bytes = 0;
-    if (schur_cols <= 12000 && cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
-        free_bytes >= 2 * dense_bytes + (size_t(512) << 20))
+    DeviceMemoryInfo mem;
+    if (schur_cols <= 12000 && TryQueryDeviceMemory(mem) &&
+        mem.free_bytes >= 2 * dense_bytes + (size_t(512) << 20))
       use_cuda_dense = true;
   }
   const bool iterative = global_large && !use_cuda_dense;

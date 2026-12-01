@@ -1,38 +1,14 @@
-#include "frontend/inference.h"
+#include "gpu/inference.h"
+#include "gpu/device_cuda.h"
 #include <NvInferRuntime.h>
 #include <NvInferVersion.h>
-#include <fstream>
-#include <cstring>
-#include <iostream>
-#include <deque>
 #include <algorithm>
-#ifdef _WIN32
-#include <Windows.h>
-#else
-#include <dlfcn.h>
-#endif
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
 
 namespace geosun {
-void CudaCheck(cudaError_t e) {
-  if (e != cudaSuccess)
-    throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(e));
-}
-DeviceBuffer::DeviceBuffer(size_t n) : bytes(n) {
-  if (n)
-    CudaCheck(cudaMalloc(&data, n));
-}
-DeviceBuffer::~DeviceBuffer() {
-  if (data)
-    cudaFree(data);
-}
-HostBuffer::HostBuffer(size_t n) : bytes(n) {
-  if (n)
-    CudaCheck(cudaHostAlloc(&data, n, cudaHostAllocDefault));
-}
-HostBuffer::~HostBuffer() {
-  if (data)
-    cudaFreeHost(data);
-}
 size_t Tensor::Count() const {
   size_t n = 1;
   for (auto d : shape) {
@@ -75,9 +51,9 @@ Tensor Tensor::Upload(std::vector<int64_t> dims, const float* data, size_t count
     throw std::runtime_error("Tensor data exceeds shape");
   t.device = std::make_shared<DeviceBuffer>(t.Count() * sizeof(float));
   if (count < t.Count())
-    CudaCheck(cudaMemset(t.device->data, 0, t.device->bytes));
+    MemsetDevice(t.device->data, 0, t.device->bytes);
   if (count)
-    CudaCheck(cudaMemcpy(t.device->data, data, count * sizeof(float), cudaMemcpyHostToDevice));
+    CopyH2D(t.device->data, data, count * sizeof(float));
   return t;
 }
 namespace {
@@ -136,11 +112,7 @@ struct Models::Implementation {
   fs::path root;
   Json manifest;
   Logger logger;
-#ifdef _WIN32
-  HMODULE library = nullptr;
-#else
-  void* library = nullptr;
-#endif
+  DynamicLibrary library;
   std::unique_ptr<nvinfer1::IRuntime> runtime;
   std::map<std::string, Engine> engines;
   cudaStream_t stream = nullptr;
@@ -195,13 +167,6 @@ struct Models::Implementation {
     runtime.reset();
     if (stream)
       cudaStreamDestroy(stream);
-#ifdef _WIN32
-    if (library)
-      FreeLibrary(library);
-#else
-    if (library)
-      dlclose(library);
-#endif
   }
 };
 Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>()) {
@@ -222,20 +187,10 @@ Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>())
   }
   CudaCheck(cudaStreamCreate(&impl_->stream));
   using Create = void* (*)(void*, int32_t);
-  Create create = nullptr;
-#ifdef _WIN32
-  const auto library = root / "runtime/nvinfer_10.dll";
-  impl_->library =
-      LoadLibraryExW(library.c_str(), nullptr,
-                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-  if (impl_->library)
-    create =
-        reinterpret_cast<Create>(GetProcAddress(impl_->library, "createInferRuntime_INTERNAL"));
-#else
-  impl_->library = dlopen((root / "runtime/libnvinfer.so.10").c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (impl_->library)
-    create = reinterpret_cast<Create>(dlsym(impl_->library, "createInferRuntime_INTERNAL"));
-#endif
+  const auto library_path =
+      PlatformLibraryPath(root / "runtime", "nvinfer_10.dll", "libnvinfer.so.10");
+  impl_->library = DynamicLibrary(library_path);
+  const auto create = reinterpret_cast<Create>(impl_->library.Symbol("createInferRuntime_INTERNAL"));
   if (!create)
     throw std::runtime_error("Cannot load TensorRT runtime from " + (root / "runtime").u8string());
   impl_->runtime.reset(
@@ -258,7 +213,7 @@ std::array<int, 2> Models::DetectorSize(int width, int height) const {
                                std::to_string(size[0]) + "x" + std::to_string(size[1]));
   return size;
 }
-cudaStream_t Models::Stream() const { return impl_->stream; }
+StreamHandle Models::Stream() const { return FromCudaStream(impl_->stream); }
 Json Models::Profile() {
   impl_->Collect(true);
   Json result = Json::object();
@@ -351,19 +306,5 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
   ++timing.calls;
   timing.host_seconds += Seconds(started);
   return outputs;
-}
-Json GpuInfo() {
-  int count = 0;
-  CudaCheck(cudaGetDeviceCount(&count));
-  if (count < 1)
-    throw std::runtime_error("No CUDA device");
-  cudaDeviceProp p;
-  CudaCheck(cudaGetDeviceProperties(&p, 0));
-  size_t free, total;
-  CudaCheck(cudaMemGetInfo(&free, &total));
-  return {{"name", p.name},
-          {"compute_capability", {p.major, p.minor}},
-          {"memory_total", total},
-          {"memory_free", free}};
 }
 }  // namespace geosun

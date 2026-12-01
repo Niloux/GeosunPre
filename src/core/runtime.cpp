@@ -1,12 +1,11 @@
-#include "app/runtime.h"
-#include "app/build_info.h"
-#include <iostream>
-#include <mutex>
-
+#include "core/runtime.h"
+#include "core/build_info.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #ifdef _WIN32
@@ -16,8 +15,12 @@
 #include <Windows.h>
 #include <psapi.h>
 #else
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace geosun {
@@ -42,6 +45,114 @@ void MoveFileRetry(const fs::path& temporary, const fs::path& path, const char* 
 }
 #endif
 }  // namespace
+
+DynamicLibrary::DynamicLibrary(const fs::path& path) {
+#ifdef _WIN32
+  handle_ = static_cast<void*>(LoadLibraryExW(
+      path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+#else
+  handle_ = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+DynamicLibrary::~DynamicLibrary() {
+  if (!handle_)
+    return;
+#ifdef _WIN32
+  FreeLibrary(static_cast<HMODULE>(handle_));
+#else
+  dlclose(handle_);
+#endif
+  handle_ = nullptr;
+}
+
+DynamicLibrary& DynamicLibrary::operator=(DynamicLibrary&& other) noexcept {
+  if (this != &other) {
+    if (handle_) {
+#ifdef _WIN32
+      FreeLibrary(static_cast<HMODULE>(handle_));
+#else
+      dlclose(handle_);
+#endif
+    }
+    handle_ = other.handle_;
+    other.handle_ = nullptr;
+  }
+  return *this;
+}
+
+void* DynamicLibrary::Symbol(const char* name) const {
+  if (!handle_)
+    return nullptr;
+#ifdef _WIN32
+  return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle_), name));
+#else
+  return dlsym(handle_, name);
+#endif
+}
+
+struct WorkLock::Implementation {
+#ifdef _WIN32
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  explicit Implementation(const fs::path& work)
+      : handle(CreateFileW((work / ".lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) {
+    if (handle == INVALID_HANDLE_VALUE)
+      throw std::runtime_error("Work directory is in use or cannot be locked");
+  }
+  ~Implementation() {
+    if (handle != INVALID_HANDLE_VALUE)
+      CloseHandle(handle);
+  }
+#else
+  int fd = -1;
+  explicit Implementation(const fs::path& work)
+      : fd(open((work / ".lock").c_str(), O_CREAT | O_RDWR, 0644)) {
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      if (fd >= 0)
+        close(fd);
+      throw std::runtime_error("Work directory is in use or cannot be locked");
+    }
+  }
+  ~Implementation() {
+    if (fd >= 0) {
+      flock(fd, LOCK_UN);
+      close(fd);
+    }
+  }
+#endif
+};
+
+WorkLock::WorkLock(const fs::path& work) : impl_(std::make_unique<Implementation>(work)) {}
+WorkLock::~WorkLock() = default;
+
+bool PathContains(const fs::path& parent, const fs::path& child) {
+  const auto p = fs::weakly_canonical(parent), c = fs::weakly_canonical(child);
+  auto a = p.begin(), b = c.begin();
+  for (; a != p.end() && !a->empty(); ++a, ++b) {
+    if (b == c.end())
+      return false;
+#ifdef _WIN32
+    if (_wcsicmp(a->c_str(), b->c_str()))
+      return false;
+#else
+    if (*a != *b)
+      return false;
+#endif
+  }
+  return true;
+}
+
+fs::path PlatformLibraryPath(const fs::path& dir, const char* windows_name, const char* posix_name) {
+#ifdef _WIN32
+  (void)posix_name;
+  return dir / windows_name;
+#else
+  (void)windows_name;
+  return dir / posix_name;
+#endif
+}
+
 fs::path ExecutablePath() {
 #ifdef _WIN32
   std::wstring path(32768, L'\0');
@@ -54,6 +165,7 @@ fs::path ExecutablePath() {
   return fs::read_symlink("/proc/self/exe");
 #endif
 }
+
 fs::path DefaultModels() {
 #ifdef _WIN32
   std::wstring configured(32768, L'\0');
@@ -72,15 +184,18 @@ fs::path DefaultModels() {
 #endif
   return ExecutablePath().parent_path() / "models";
 }
+
 Json BuildInfo() {
   return {{"version", std::string(BuildVersion)},
           {"revision", std::string(BuildRevision)},
           {"built_utc", std::string(BuildTime)},
           {"executable", ExecutablePath().u8string()}};
 }
+
 double Seconds(Clock::time_point started) {
   return std::chrono::duration<double>(Clock::now() - started).count();
 }
+
 Arguments::Arguments(const std::vector<std::string>& args) {
   if (args.size() < 2) {
     command = "help";
@@ -109,6 +224,7 @@ Arguments::Arguments(const std::vector<std::string>& args) {
     }
   }
 }
+
 std::vector<fs::path> Arguments::Paths(const std::string& name) const {
   std::vector<fs::path> paths;
   const auto it = lists.find(name);
@@ -120,16 +236,19 @@ std::vector<fs::path> Arguments::Paths(const std::string& name) const {
     }
   return paths;
 }
+
 std::string Arguments::Get(const std::string& name, const std::string& fallback) const {
   const auto it = values.find(name);
   return it == values.end() ? fallback : it->second;
 }
+
 fs::path Arguments::Path(const std::string& name) const {
   const auto value = Get(name);
   if (value.empty())
     throw std::invalid_argument("Missing " + name);
   return fs::absolute(fs::u8path(value));
 }
+
 int Arguments::Integer(const std::string& name, int fallback) const {
   const auto value = Get(name);
   if (value.empty())
@@ -140,6 +259,7 @@ int Arguments::Integer(const std::string& name, int fallback) const {
     throw std::invalid_argument("Expected positive integer: " + name);
   return number;
 }
+
 double Arguments::Number(const std::string& name, double fallback) const {
   const auto value = Get(name);
   if (value.empty())
@@ -150,17 +270,20 @@ double Arguments::Number(const std::string& name, double fallback) const {
     throw std::invalid_argument("Expected positive finite number: " + name);
   return number;
 }
+
 void Arguments::Validate(const std::vector<std::string>& options) const {
   for (const auto& [name, value] : values)
     if (std::find(options.begin(), options.end(), name) == options.end())
       throw std::invalid_argument("Unknown option: " + name);
 }
+
 Json ReadJson(const fs::path& path) {
   std::ifstream stream(path);
   if (!stream)
     throw std::runtime_error("Cannot read " + path.u8string());
   return Json::parse(stream);
 }
+
 void WriteJson(const fs::path& path, const Json& value) {
   auto temporary = path;
   temporary += ".writing";
@@ -177,6 +300,7 @@ void WriteJson(const fs::path& path, const Json& value) {
   fs::rename(temporary, path);
 #endif
 }
+
 Json FileMetadata(const fs::path& path) {
 #ifdef _WIN32
   WIN32_FILE_ATTRIBUTE_DATA data;
@@ -195,6 +319,7 @@ Json FileMetadata(const fs::path& path) {
           {"mtime_ns", int64_t(data.st_mtim.tv_sec) * 1000000000 + data.st_mtim.tv_nsec}};
 #endif
 }
+
 Json Resources() {
 #ifdef _WIN32
   FILETIME created, exited, kernel, user;
@@ -219,6 +344,7 @@ Json Resources() {
           {"rss_peak_bytes", usage.ru_maxrss * 1024}};
 #endif
 }
+
 #ifdef _WIN32
 std::vector<std::string> Utf8Arguments(int argc, wchar_t** argv) {
   std::vector<std::string> utf8;
@@ -235,9 +361,6 @@ std::vector<std::string> Utf8Arguments(int argc, wchar_t** argv) {
 std::vector<std::string> Utf8Arguments(int argc, char** argv) { return {argv, argv + argc}; }
 #endif
 
-}  // namespace geosun
-
-namespace geosun {
 void PublishFile(const fs::path& temporary, const fs::path& path) {
 #ifdef _WIN32
   MoveFileRetry(temporary, path, "Cannot publish");
@@ -245,6 +368,7 @@ void PublishFile(const fs::path& temporary, const fs::path& path) {
   fs::rename(temporary, path);
 #endif
 }
+
 void PublishDirectory(const fs::path& pending, const fs::path& target) {
 #ifdef _WIN32
   std::error_code ec;
@@ -261,6 +385,7 @@ void PublishDirectory(const fs::path& pending, const fs::path& target) {
   fs::rename(pending, target);
 #endif
 }
+
 void RemoveAll(const fs::path& path) {
 #ifdef _WIN32
   std::error_code ec;
@@ -278,6 +403,7 @@ void RemoveAll(const fs::path& path) {
   fs::remove_all(path);
 #endif
 }
+
 void ArchiveInterrupted(const fs::path& pending) {
   if (!fs::exists(pending))
     return;
@@ -287,6 +413,7 @@ void ArchiveInterrupted(const fs::path& pending) {
   PublishDirectory(pending, archived);
   Log("Interrupted run kept as " + archived.u8string() + "; delete it when no longer needed");
 }
+
 void Log(const std::string& message) {
   // Concurrent stages log whole lines.
   static std::mutex mutex;

@@ -1,4 +1,5 @@
 #include "geometry/photometric.h"
+#include "core/image_cv.h"
 #include "io/cache.h"
 #include "io/crop.h"
 #include "io/las.h"
@@ -70,11 +71,6 @@ constexpr double kPostClipLinThresh = 0.985;
 constexpr double kPostDarkSatShiftEv = 0.25;
 constexpr int kPostClipMinCompArea = 8;
 
-inline float SrgbToLin(float c) {
-  const float x = std::clamp(c, 0.0f, 1.0f);
-  return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
-}
-
 inline double MedianOf(std::vector<double> v) {
   if (v.empty())
     return 0.0;
@@ -107,13 +103,20 @@ inline bool IsHoldoutBlock(const Eigen::Vector3d& world) {
   return (h % 10ULL) == 0ULL;
 }
 
-inline cv::Vec3f SampleBilinearRgb(const cv::Mat& img, double u, double v) {
+inline cv::Vec3f SampleBilinearRgb(const Image& img, double u, double v) {
   const int x0 = int(std::floor(u)), y0 = int(std::floor(v));
   const float fx = float(u - x0), fy = float(v - y0);
-  const cv::Vec3f* r0 = img.ptr<cv::Vec3f>(y0);
-  const cv::Vec3f* r1 = img.ptr<cv::Vec3f>(y0 + 1);
-  return r0[x0] * ((1.f - fx) * (1.f - fy)) + r0[x0 + 1] * (fx * (1.f - fy)) +
-         r1[x0] * ((1.f - fx) * fy) + r1[x0 + 1] * (fx * fy);
+  const float* r0 = img.Row<float>(y0);
+  const float* r1 = img.Row<float>(y0 + 1);
+  const float* p00 = r0 + 3 * x0;
+  const float* p01 = p00 + 3;
+  const float* p10 = r1 + 3 * x0;
+  const float* p11 = p10 + 3;
+  const float w00 = (1.f - fx) * (1.f - fy), w01 = fx * (1.f - fy), w10 = (1.f - fx) * fy,
+              w11 = fx * fy;
+  return cv::Vec3f(p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11,
+                   p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11,
+                   p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11);
 }
 
 bool ProjectWorldToGridPhoto(const Reconstruction& model, const ShutterMotion* motion,
@@ -230,13 +233,13 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
 
     std::array<std::vector<LasSeed>, 3> bands;
     for (int y = 1; y < grid.height - 1; ++y) {
-      const uint8_t* mp = view.static_mask.ptr<uint8_t>(y);
-      const uint8_t* sp = view.depth_smooth.ptr<uint8_t>(y);
-      const float* gp = view.grad_srgb.ptr<float>(y);
-      const cv::Vec3f* rp = view.rgb_lin.ptr<cv::Vec3f>(y);
-      const float* dp = view.depth.ptr<float>(y);
-      const float* d_prev = view.depth.ptr<float>(y - 1);
-      const float* d_next = view.depth.ptr<float>(y + 1);
+      const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
+      const uint8_t* sp = view.depth_smooth.Row<uint8_t>(y);
+      const float* gp = view.grad_srgb.Row<float>(y);
+      const float* rp = view.rgb_lin.Row<float>(y);
+      const float* dp = view.depth.Row<float>(y);
+      const float* d_prev = view.depth.Row<float>(y - 1);
+      const float* d_next = view.depth.Row<float>(y + 1);
       for (int x = 1; x < grid.width - 1; ++x) {
         if (!mp[x] || !sp[x] || gp[x] >= float(kMaxSeedGrad))
           continue;
@@ -244,7 +247,7 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
         const float rho = grid.rho[gidx];
         if (rho <= 0.f || rho >= float(kMaxProjRho))
           continue;
-        const cv::Vec3f c = rp[x];
+        const float* c = rp + 3 * x;
         if (std::min({c[0], c[1], c[2]}) <= lin_min || std::max({c[0], c[1], c[2]}) >= lin_max)
           continue;
         const float d0 = dp[x], dl = dp[x - 1], dr = dp[x + 1], du = d_prev[x], dd = d_next[x];
@@ -367,12 +370,12 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
       if (rho_j >= float(kMaxProjRho))
         continue;
       const int ui = int(std::lround(u)), vi = int(std::lround(v));
-      if (!view_j.static_mask.at<uint8_t>(vi, ui))
+      if (!view_j.static_mask.At<uint8_t>(vi, ui))
         continue;
-      const float d_j = view_j.depth.at<float>(vi, ui);
+      const float d_j = view_j.depth.At<float>(vi, ui);
       if (d_j <= 0.30f || std::abs(d_proj - double(d_j)) > std::max(0.08, 0.05 * d_proj))
         continue;
-      if (view_j.grad_srgb.at<float>(vi, ui) >= float(kMaxTrackGrad))
+      if (view_j.grad_srgb.At<float>(vi, ui) >= float(kMaxTrackGrad))
         continue;
       const cv::Vec3f c_lin = SampleBilinearRgb(view_j.rgb_lin, u, v);
       if (std::min({c_lin[0], c_lin[1], c_lin[2]}) <= lin_min ||
@@ -457,8 +460,8 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
             v >= double(grid.height) - 2.0)
           continue;
         const int ui = int(std::lround(u)), vi = int(std::lround(v));
-        if (!view.static_mask.at<uint8_t>(vi, ui) ||
-            view.grad_srgb.at<float>(vi, ui) >= float(kMaxTrackGrad))
+        if (!view.static_mask.At<uint8_t>(vi, ui) ||
+            view.grad_srgb.At<float>(vi, ui) >= float(kMaxTrackGrad))
           continue;
         const float rho = grid.rho[size_t(vi) * size_t(grid.width) + size_t(ui)];
         if (rho <= 0.f || rho >= float(kMaxProjRho))
@@ -1357,8 +1360,8 @@ PhotometricCalibration SolvePhotometricCalibration(
 void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint32_t>& written,
                             const std::array<PhotometricCamGrid, 2>& grids,
                             const std::vector<PhotometricViewData>& views,
-                            const std::vector<cv::Mat>& clip_masks,
-                            PhotometricCalibration& cal, std::vector<cv::Mat>& post_clip_masks) {
+                            const std::vector<Image>& clip_masks,
+                            PhotometricCalibration& cal, std::vector<Image>& post_clip_masks) {
   post_clip_masks.assign(model.images.size(), {});
   if (!cal.calibrated)
     return;
@@ -1394,19 +1397,19 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     const uint32_t cid = model.images[id].camera;
     const auto& g = grids[cid];
     const auto& view = views[id];
-    const cv::Mat& clip = clip_masks[id];
-    const bool has_clip = !clip.empty();
+    const Image& clip = clip_masks[id];
+    const bool has_clip = !clip.Empty();
     const auto& wb = cal.wb_gains[id];
 
     lum_vals.clear();
     max_corr_vals.clear();
     size_t static_unmasked = 0, sat_unmasked = 0;
     for (int y = 0; y < g.height; ++y) {
-      const uint8_t* mp = view.static_mask.ptr<uint8_t>(y);
-      const uint8_t* cp = has_clip ? clip.ptr<uint8_t>(y) : nullptr;
-      const float* sr = view.lum_srgb.ptr<float>(y);
-      const float* mr = view.max_srgb.ptr<float>(y);
-      const cv::Vec3f* rp = view.rgb_lin.ptr<cv::Vec3f>(y);
+      const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
+      const uint8_t* cp = has_clip ? clip.Row<uint8_t>(y) : nullptr;
+      const float* sr = view.lum_srgb.Row<float>(y);
+      const float* mr = view.max_srgb.Row<float>(y);
+      const float* rp = view.rgb_lin.Row<float>(y);
       const float* iv0 = inv_vig_maps[cid][0].ptr<float>(y);
       const float* iv1 = inv_vig_maps[cid][1].ptr<float>(y);
       const float* iv2 = inv_vig_maps[cid][2].ptr<float>(y);
@@ -1418,9 +1421,9 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
         if (sr[x] >= 0.94f && mr[x] >= 0.975f) {
           ++sat_unmasked;
         } else {
-          const double mx_c = std::max({double(rp[x][0]) * iv0[x] * wb[0],
-                                        double(rp[x][1]) * iv1[x] * wb[1],
-                                        double(rp[x][2]) * iv2[x] * wb[2]});
+          const double mx_c = std::max({double(rp[3 * x]) * iv0[x] * wb[0],
+                                        double(rp[3 * x + 1]) * iv1[x] * wb[1],
+                                        double(rp[3 * x + 2]) * iv2[x] * wb[2]});
           max_corr_vals.push_back(mx_c);
         }
       }
@@ -1486,11 +1489,11 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     cv::Mat dark_sat_raw = cv::Mat::zeros(g.height, g.width, CV_8UC1);
     uint64_t img_static = 0, img_new_clip = 0;
     for (int y = 0; y < g.height; ++y) {
-      const uint8_t* mp = view.static_mask.ptr<uint8_t>(y);
-      const uint8_t* cp = has_clip ? clip.ptr<uint8_t>(y) : nullptr;
-      const float* sr = view.lum_srgb.ptr<float>(y);
-      const float* mr = view.max_srgb.ptr<float>(y);
-      const cv::Vec3f* rp = view.rgb_lin.ptr<cv::Vec3f>(y);
+      const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
+      const uint8_t* cp = has_clip ? clip.Row<uint8_t>(y) : nullptr;
+      const float* sr = view.lum_srgb.Row<float>(y);
+      const float* mr = view.max_srgb.Row<float>(y);
+      const float* rp = view.rgb_lin.Row<float>(y);
       const float* iv0 = inv_vig_maps[cid][0].ptr<float>(y);
       const float* iv1 = inv_vig_maps[cid][1].ptr<float>(y);
       const float* iv2 = inv_vig_maps[cid][2].ptr<float>(y);
@@ -1503,9 +1506,9 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
         const bool already_clipped = (cp && cp[x] != 0);
         const bool orig_sat = (sr[x] >= 0.94f && mr[x] >= 0.975f);
         if (!orig_sat) {
-          const float r_out = rp[x][0] * iv0[x] * g0;
-          const float g_out = rp[x][1] * iv1[x] * g1;
-          const float b_out = rp[x][2] * iv2[x] * g2;
+          const float r_out = rp[3 * x] * iv0[x] * g0;
+          const float g_out = rp[3 * x + 1] * iv1[x] * g1;
+          const float b_out = rp[3 * x + 2] * iv2[x] * g2;
           const float lum_clamped = 0.2126f * std::min(1.0f, r_out) +
                                     0.7152f * std::min(1.0f, g_out) +
                                     0.0722f * std::min(1.0f, b_out);
@@ -1542,7 +1545,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     const int post_cnt = cv::countNonZero(post_mask);
     if (post_cnt > 0) {
       total_post_mask_px += uint64_t(post_cnt);
-      post_clip_masks[id] = std::move(post_mask);
+      post_clip_masks[id] = FromCvMat(post_mask);
     }
   }
 
@@ -1694,10 +1697,12 @@ void WriteDiffuseViewsArchive(const fs::path& path, const std::array<Photometric
     if (v.camera_id >= 2)
       throw std::runtime_error("Invalid camera id in diffuse views archive");
     const auto& grid = grids[v.camera_id];
-    if (v.depth.cols != grid.width || v.depth.rows != grid.height || v.depth.type() != CV_32FC1 ||
-        v.diffuse_weight.cols != grid.width || v.diffuse_weight.rows != grid.height ||
-        v.diffuse_weight.type() != CV_8UC1 || v.srgb_cal.cols != grid.width ||
-        v.srgb_cal.rows != grid.height || v.srgb_cal.type() != CV_8UC3) {
+    if (v.depth.width != grid.width || v.depth.height != grid.height ||
+        v.depth.type != PixelType::F32 || v.depth.channels != 1 ||
+        v.diffuse_weight.width != grid.width || v.diffuse_weight.height != grid.height ||
+        v.diffuse_weight.type != PixelType::U8 || v.diffuse_weight.channels != 1 ||
+        v.srgb_cal.width != grid.width || v.srgb_cal.height != grid.height ||
+        v.srgb_cal.type != PixelType::U8 || v.srgb_cal.channels != 3) {
       throw std::runtime_error("Diffuse view matrix shape mismatch");
     }
     out.Value(v.image_id);
@@ -1705,11 +1710,11 @@ void WriteDiffuseViewsArchive(const fs::path& path, const std::array<Photometric
     out.Value(int32_t(grid.width));
     out.Value(int32_t(grid.height));
     for (int y = 0; y < grid.height; ++y)
-      out.Bytes(v.depth.ptr<float>(y), size_t(grid.width) * sizeof(float));
+      out.Bytes(v.depth.Row<float>(y), size_t(grid.width) * sizeof(float));
     for (int y = 0; y < grid.height; ++y)
-      out.Bytes(v.diffuse_weight.ptr<uint8_t>(y), size_t(grid.width));
+      out.Bytes(v.diffuse_weight.Row<uint8_t>(y), size_t(grid.width));
     for (int y = 0; y < grid.height; ++y)
-      out.Bytes(v.srgb_cal.ptr<uint8_t>(y), size_t(grid.width) * 3);
+      out.Bytes(v.srgb_cal.Row<uint8_t>(y), size_t(grid.width) * 3);
   }
   out.Commit();
 }

@@ -5,7 +5,7 @@
 #include "io/cache.h"
 #include "io/trainer_config.h"
 #include "frontend/frontend.h"
-#include "frontend/inference.h"
+#include "gpu/inference.h"
 #include "sfm/reconstruction.h"
 #include "sfm/structure.h"
 #include "sfm/shutter.h"
@@ -14,28 +14,11 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
-#include <Windows.h>
 
 namespace geosun {
 // Compiled from configs/default.json.
 extern const char DefaultSettings[];
 namespace {
-bool Contains(const fs::path& parent, const fs::path& child) {
-  const auto p = fs::weakly_canonical(parent), c = fs::weakly_canonical(child);
-  auto a = p.begin(), b = c.begin();
-  for (; a != p.end() && !a->empty(); ++a, ++b) {
-    if (b == c.end())
-      return false;
-#ifdef _WIN32
-    if (_wcsicmp(a->c_str(), b->c_str()))
-      return false;
-#else
-    if (*a != *b)
-      return false;
-#endif
-  }
-  return true;
-}
 fs::path NormalizeDirectory(const fs::path& path) {
   auto normalized = path.lexically_normal();
   if (!normalized.has_filename() && normalized.has_relative_path())
@@ -45,12 +28,12 @@ fs::path NormalizeDirectory(const fs::path& path) {
 // Work and delivery folders stay apart from every source photo directory and input file.
 void ValidateSourcePaths(const SceneInputs& inputs, const fs::path& folder, const char* what) {
   for (const auto& photos : inputs.photos)
-    if (Contains(folder, photos) || Contains(photos, folder))
+    if (PathContains(folder, photos) || PathContains(photos, folder))
       throw std::runtime_error(std::string("Use a separate ") + what +
                                " directory outside the photo directory " + photos.u8string());
   for (const auto& file : {inputs.project, inputs.camera_positions, inputs.navigation, inputs.enh,
                            inputs.las})
-    if (Contains(folder, file))
+    if (PathContains(folder, file))
       throw std::runtime_error(std::string("The ") + what + " directory must not contain input " +
                                file.u8string());
 }
@@ -60,7 +43,7 @@ void ValidateDeliveryPaths(const SceneInputs& inputs, const fs::path& work, cons
   ValidateSourcePaths(inputs, work, "work");
   for (const auto& folder : {output, pending}) {
     ValidateSourcePaths(inputs, folder, "output");
-    if (Contains(work, folder) || Contains(folder, work))
+    if (PathContains(work, folder) || PathContains(folder, work))
       throw std::runtime_error("Output and work directories must be separate");
   }
 }
@@ -89,20 +72,6 @@ std::optional<SceneInputs> ParseInputs(const Arguments& args) {
   inputs.las = args.Path("--las");
   return inputs;
 }
-class Lock {
-  HANDLE handle;
-
- public:
-  explicit Lock(const fs::path& work)
-      : handle(CreateFileW((work / ".lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) {
-    if (handle == INVALID_HANDLE_VALUE)
-      throw std::runtime_error("Work directory is in use or cannot be locked");
-  }
-  Lock(const Lock&) = delete;
-  Lock& operator=(const Lock&) = delete;
-  ~Lock() { CloseHandle(handle); }
-};
 Json Settings(const fs::path& file) {
   Json result = Json::parse(DefaultSettings);
   if (!file.empty()) {
@@ -487,7 +456,7 @@ void Run(const Arguments& args) {
   const auto started = Clock::now();
   {
     fs::create_directories(work);
-    Lock lock(work);
+    WorkLock lock(work);
     WorkState state{state_path, Json::object()};
     if (fs::exists(state.path))
       state.value = ReadJson(state.path);
@@ -584,7 +553,7 @@ void Export(const Arguments& args) {
   const auto work = args.Path("--work");
   if (!fs::is_regular_file(work / "scene.json"))
     throw std::runtime_error("Not a work directory (no scene.json): " + work.u8string());
-  Lock lock(work);
+  WorkLock lock(work);
   const auto state = ReadJson(work / "state.json");
   ResolveSupervisionModels(delivery.supervision, RecordedModels(state));
   if (!state.at("stages").contains("cleanup"))

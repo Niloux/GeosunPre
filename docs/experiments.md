@@ -911,3 +911,30 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 - **未验证项**：
   1. 未针对 `Batch 6` 目标的“原图 7×7 局部亚像素轨迹精化”或 `configs/trainer.json` 漫反射/颜色正则开展实验（按规划留待 Batch 6 / Batch 7 依次验证）。
 
+---
+
+### 架构基础重构（2026-12-01）：跨平台 / Slang 预备与轻依赖单向 DAG 分层
+
+- **改动概要**：
+  1. **Layer 0 `src/core/`**：新建 `build_info.h`、`runtime.{h,cpp}`（`DynamicLibrary`、`WorkLock`、`PathContains`、`PlatformLibraryPath`、`SrgbToLin`，收拢 `_WIN32`/`<Windows.h>`/`<psapi.h>` 并提供 POSIX 分支）与零 OpenCV 的 `image.{h,cpp}`（`PixelType`、`ImageReadMode`、`ImageView`、`Image`、`ResizeWeights`）；提供内部桥接 `image_cv.h`（`ToCvType`、`ViewCvMat`、`FromCvMat`、`AsCvMat`、`AsCvMatConst`、`ToCvMat`、`OpenCvThreadsGuard`）供尚未重写为 Slang/纯 C++ 的 `.cpp` 使用，删除旧 `src/app/runtime.{h,cpp}` 与 `src/app/build_info.h`。
+  2. **Layer 1 `src/gpu/`**：新建不透明 GPU 接缝 `device.h`（`Vec3i`/`Vec3f`/`alignas(16) Vec4f`/`Vec3d`、`ComputeStream`/`ComputeEvent`/`DeviceBuffer`/`HostBuffer`、`Copy*`/`Memset*`/`QueryDeviceMemory`/`GpuInfo`）与 `device_cuda.{h,cpp}`；将推理与内核迁入 `gpu/inference.h`、`gpu/inference_trt.cpp`（复用 `DynamicLibrary` + `PlatformLibraryPath`）、`gpu/keypoints_cuda.cu`、`gpu/preprocessing.h`、`gpu/preprocessing_cuda.cu`、`gpu/supervision_kernels.h`、`gpu/supervision_cuda.cu`（含向量布局 `static_assert`），删除旧 `frontend/{inference.*,kernels.cu,preprocessing.*}` 与 `geometry/supervision_kernels.*`。
+  3. **Layer 2+ 去 OpenCV 头文件与 SfM 拆分**：清除全部公共头文件中对 `opencv2/`/`cv::` 的暴露；`src/sfm/shutter.cpp` 拆为 `shutter_internal.h` + `shutter.cpp`（1,303 行）+ `rig_rescue.cpp`（963 行）；`src/sfm/reconstruction.cpp` 拆为零 OpenCV 的 `sfm_internal.h` + `verification.cpp`（1,151 行）+ `guided.cpp`（608 行，零 OpenCV）+ `reconstruction.cpp`（1,668 行）；`CMakeLists.txt` 改为条件 `if(MSVC)`/`if(WIN32)` 与 `$<$<PLATFORM_ID:Linux>:dl>`；`tests/unit_tests.cpp` 扩充至 11 项（新增 `CoreImage_CreateViewAndCvRoundtrip`、`CorePlatform_PathContainsAndSrgbToLin`、`GpuDevice_BufferStreamCopyRoundtrip`、`CameraMask_PureCoreImageOutput`）。
+
+- **工程与实景零回归验证**：
+  - **7 项红线边界审计**：`opencv2/` 头文件（除 `image_cv.h`）、`cuda_runtime` 头文件（除 `device_cuda.h`）、`src/gpu/` 外直接 CUDA 调用、`inference_trt.cpp` 外 `nvinfer1::`、允许列表外 `_WIN32`/`Windows.h`/`psapi.h`、非 `app/` 引用 `app/`、`io/`/`geometry/` 引用 `frontend/` 全部 **`0` 违规**。
+  - **构建、单测与模型自检**：`.\tools\windows\build.ps1 -Tests` Ninja Release `/W4` **0 错误、0 新增警告**；`geosunpre_tests.exe` **11/11 `[PASS]`**（`1.48 sec`）；`geosunpre check-models --models models` 5 个 TensorRT 引擎加载与推理通过（`identity_matches: 3072`、`geometry_valid_pixels: 306937`、`"passed": true`）。
+  - **`小场景` 端到端比对（`work/小场景-arch` 复用 `work/小场景-b5-shared.work` 前端缓存，运行 `sfm -> align -> shutter -> cleanup -> export -> check`）**：
+
+| 对比维度 | `work/小场景-b5-shared`（重构前定稿） | `work/小场景-arch`（重构后实测） | 差异 / 状态 |
+| --- | --- | --- | --- |
+| `visual.bin` | `296/296`，`171,985` 点 | `296/296`，`171,985` 点 | `dC_max = 0.000039 mm`，`dAng_max = 0.000007°` |
+| `aligned.bin` / `p2p` | `296/296`，`9.4201 / 27.4991 mm` | `296/296`，`9.4201 / 27.4981 mm` | `dC_max = 0.002107 mm`，`dAng_max = 0.000013°` |
+| `shutter.bin` / `readout_s` | `[-0.0409623, +0.0375023] s`，`plane_after 4.4234/15.9505` | `[-0.0409625, +0.0375025] s`，`plane_after 4.4227/15.9503` | `dC_max = 0.010659 mm`，`dAng_max = 0.000131°`（`polish 4.3640/15.3120 mm`） |
+| 交付稀疏点数 / 观测数 | `120,553` / `403,329` | `120,552` / `403,327` | `-1` 阈值边界点（`geosunpre check passed: true`） |
+| 交付重投影 `med / p90` | `0.674342 / 1.708241 px` | `0.674335 / 1.708237 px` | 等价（`-0.000007 px`） |
+| 监督体素 / 图像 | `207,690,048 px` / `296` | `207,665,407 px` / `296` | `-0.012%`（`check passed: true`） |
+
+- **未验证项**：
+  1. 本机仅完成 Windows Ninja + MSVC + CUDA 12.8 构建与运行验证；POSIX/Linux 分支（GCC/Clang 与 `dlopen`/`flock`）尚未在 Linux 环境原生编译验证。
+
+

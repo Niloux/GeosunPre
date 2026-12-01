@@ -108,7 +108,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
 // with no mask, hole filling or occlusion handling.
 void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reconstruction& model,
                       const ShutterMotion* motion, int max_size,
-                      const std::function<void(uint32_t, cv::Mat&&)>& consume);
+                      const std::function<void(uint32_t, Image&&)>& consume);
 void CheckSupervision(const fs::path& output, const Reconstruction& model, const Json& photos,
                       const Json& summary);
 }  // namespace geosun

@@ -1,4 +1,5 @@
 #include "geometry/static_masks.h"
+#include "core/image_cv.h"
 #include "geometry/photometric.h"
 #include "geometry/supervision.h"
 #include <opencv2/core.hpp>
@@ -115,11 +116,6 @@ constexpr int PhotoClipBloomCloseRadius = 4, PhotoClipHighEvDilateRadius = 3;
 constexpr int PhotoClipDilateRadius = 2;
 constexpr double PhotoMaxClipMaskShare = 0.45;
 
-inline float SrgbToLin(float c) {
-  const float x = std::clamp(c, 0.0f, 1.0f);
-  return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
-}
-
 struct Candidate {
   uint32_t image = 0;
   int label = 0, area = 0;
@@ -187,8 +183,8 @@ struct Labelled {
   cv::Mat mask, transient_map, labels, stats, centroids;
   int count = 0;
 };
-void CleanAndDownsampleLasDepth(const cv::Mat& depth_1024, int gw, int gh, cv::Mat& depth_out,
-                                cv::Mat& smooth_out) {
+void CleanAndDownsampleLasDepth(const cv::Mat& depth_1024, int gw, int gh, Image& depth_out_img,
+                                Image& smooth_out_img) {
   const int h1024 = depth_1024.rows, w1024 = depth_1024.cols;
   cv::Mat las_inf(h1024, w1024, CV_32FC1, cv::Scalar(1e9f));
   for (int y = 0; y < h1024; ++y) {
@@ -257,7 +253,7 @@ void CleanAndDownsampleLasDepth(const cv::Mat& depth_1024, int gw, int gh, cv::M
   }
 
   // Conservative 1-pixel hole fill where >= 5 neighbors agree smoothly.
-  depth_out = pooled.clone();
+  cv::Mat depth_out = pooled.clone();
   float nbrs[8];
   for (int y = 1; y < gh - 1; ++y) {
     const float* r_prev = pooled.ptr<float>(y - 1);
@@ -288,7 +284,7 @@ void CleanAndDownsampleLasDepth(const cv::Mat& depth_1024, int gw, int gh, cv::M
   cv::Mat gx_mat, gy_mat;
   cv::Sobel(depth_out, gx_mat, CV_32F, 1, 0, 3);
   cv::Sobel(depth_out, gy_mat, CV_32F, 0, 1, 3);
-  smooth_out = cv::Mat::zeros(gh, gw, CV_8UC1);
+  cv::Mat smooth_out = cv::Mat::zeros(gh, gw, CV_8UC1);
   for (int y = 1; y < gh - 1; ++y) {
     const float* r_prev = depth_out.ptr<float>(y - 1);
     const float* r_cur = depth_out.ptr<float>(y);
@@ -325,6 +321,8 @@ void CleanAndDownsampleLasDepth(const cv::Mat& depth_1024, int gw, int gh, cv::M
         sp[x] = 255;
     }
   }
+  depth_out_img = FromCvMat(depth_out);
+  smooth_out_img = FromCvMat(smooth_out);
 }
 void BuildPhotoView(Context& context, uint32_t id, const cv::Mat& full_mask,
                     const cv::Mat& depth_1024) {
@@ -334,9 +332,9 @@ void BuildPhotoView(Context& context, uint32_t id, const cv::Mat& full_mask,
   PhotoView view;
   CleanAndDownsampleLasDepth(depth_1024, grid.width, grid.height, data.depth, data.depth_smooth);
 
-  cv::Mat bgr = ReadImage(context.scene.images[id].source, cv::IMREAD_REDUCED_COLOR_4);
+  cv::Mat bgr = ToCvMat(ReadImage(context.scene.images[id].source, ImageReadMode::ColorQuarter));
   if (bgr.empty() || bgr.channels() != 3 || bgr.cols < grid.width || bgr.rows < grid.height)
-    bgr = ReadImage(context.scene.images[id].source, cv::IMREAD_COLOR);
+    bgr = ToCvMat(ReadImage(context.scene.images[id].source, ImageReadMode::Color));
   if (bgr.empty() || bgr.channels() != 3)
     throw std::runtime_error("Invalid photo channels for photometric mask: " +
                              context.scene.images[id].name);
@@ -380,24 +378,24 @@ void BuildPhotoView(Context& context, uint32_t id, const cv::Mat& full_mask,
 
   cv::Mat small_bgr, rgb_f;
   cv::resize(bgr, small_bgr, {grid.width, grid.height}, 0, 0, cv::INTER_AREA);
-  data.max_srgb.create(grid.height, grid.width, CV_32FC1);
+  data.max_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
   for (int y = 0; y < grid.height; ++y) {
     const cv::Vec3b* sp = small_bgr.ptr<cv::Vec3b>(y);
-    float* mp = data.max_srgb.ptr<float>(y);
+    float* mp = data.max_srgb.Row<float>(y);
     for (int x = 0; x < grid.width; ++x)
       mp[x] = float(std::max({sp[x][0], sp[x][1], sp[x][2]})) / 255.0f;
   }
   small_bgr.convertTo(rgb_f, CV_32FC3, 1.0 / 255.0);
   cv::GaussianBlur(rgb_f, rgb_f, {3, 3}, 0.7);
 
-  data.lum_srgb.create(grid.height, grid.width, CV_32FC1);
-  data.rgb_lin.create(grid.height, grid.width, CV_32FC3);
+  data.lum_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
+  data.rgb_lin = Image::Create(grid.width, grid.height, 3, PixelType::F32, false);
   view.lum_lin.create(grid.height, grid.width, CV_32FC1);
   for (int y = 0; y < grid.height; ++y) {
     const cv::Vec3f* sp = rgb_f.ptr<cv::Vec3f>(y);
-    float* ps = data.lum_srgb.ptr<float>(y);
+    float* ps = data.lum_srgb.Row<float>(y);
     float* pl = view.lum_lin.ptr<float>(y);
-    cv::Vec3f* rl = data.rgb_lin.ptr<cv::Vec3f>(y);
+    float* rl = data.rgb_lin.Row<float>(y);
     for (int x = 0; x < grid.width; ++x) {
       const float b = std::clamp(sp[x][0], 0.f, 1.f);
       const float g = std::clamp(sp[x][1], 0.f, 1.f);
@@ -405,23 +403,28 @@ void BuildPhotoView(Context& context, uint32_t id, const cv::Mat& full_mask,
       const float bl = SrgbToLin(b), gl = SrgbToLin(g), rl_v = SrgbToLin(r);
       ps[x] = 0.114f * b + 0.587f * g + 0.299f * r;
       pl[x] = 0.0722f * bl + 0.7152f * gl + 0.2126f * rl_v;
-      rl[x] = {rl_v, gl, bl};  // RGB order
+      rl[3 * x] = rl_v;
+      rl[3 * x + 1] = gl;
+      rl[3 * x + 2] = bl;  // RGB order
     }
   }
-  cv::Mat gx, gy;
-  cv::Sobel(data.lum_srgb, gx, CV_32F, 1, 0, 3);
-  cv::Sobel(data.lum_srgb, gy, CV_32F, 0, 1, 3);
-  cv::magnitude(gx, gy, data.grad_srgb);
+  cv::Mat gx, gy, grad_cv;
+  const cv::Mat lum_cv = AsCvMatConst(data.lum_srgb);
+  cv::Sobel(lum_cv, gx, CV_32F, 1, 0, 3);
+  cv::Sobel(lum_cv, gy, CV_32F, 0, 1, 3);
+  cv::magnitude(gx, gy, grad_cv);
+  data.grad_srgb = FromCvMat(grad_cv);
 
   cv::Mat static_resized, sky_resized, person_resized;
+  const cv::Mat grid_domain = AsCvMatConst(grid.domain);
   cv::resize(static_full, static_resized, {grid.width, grid.height}, 0, 0, cv::INTER_AREA);
-  data.static_mask = (static_resized >= 252) & grid.domain;
+  data.static_mask = FromCvMat((static_resized >= 252) & grid_domain);
   cv::resize((full_mask == 128) & full_domain, sky_resized, {grid.width, grid.height}, 0, 0,
              cv::INTER_AREA);
-  view.raw_sky_small = (sky_resized >= 128) & grid.domain;
+  view.raw_sky_small = (sky_resized >= 128) & grid_domain;
   cv::resize((full_mask == 0) & context.domains[cid], person_resized, {grid.width, grid.height}, 0,
              0, cv::INTER_AREA);
-  view.person_small = (person_resized > 0) & grid.domain;
+  view.person_small = (person_resized > 0) & grid_domain;
 
   context.photo_data[id] = std::move(data);
   context.photo_views[id] = std::move(view);
@@ -431,7 +434,7 @@ Labelled Label(const Context& context, uint32_t id, cv::Size grid) {
   const auto& name = context.scene.images[id].name;
   const auto& camera = context.model.cameras[context.model.images[id].camera];
   Labelled out;
-  out.mask = ReadImage(context.source(id), cv::IMREAD_GRAYSCALE);
+  out.mask = ToCvMat(ReadImage(context.source(id), ImageReadMode::Gray));
   if (out.mask.cols != camera.width || out.mask.rows != camera.height)
     throw std::runtime_error("Mask size differs from its camera: " + name);
   const cv::Mat& domain = context.domains[context.model.images[id].camera];
@@ -638,11 +641,6 @@ struct ApplyCounts {
   uint64_t sky_edge_to_static = 0;
   uint64_t photo_clipped = 0;
   int x0 = INT_MAX, y0 = INT_MAX, x1 = 0, y1 = 0;
-};
-struct OpenCvThreadsGuard {
-  int previous = cv::getNumThreads();
-  explicit OpenCvThreadsGuard(int threads) { cv::setNumThreads(threads); }
-  ~OpenCvThreadsGuard() { cv::setNumThreads(previous); }
 };
 
 class BoundedTaskPool {
@@ -1029,7 +1027,7 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
   const cv::Mat sky_core = dist_in(cv::Rect(1, 1, roi.width, roi.height)) > float(r_in);
   if (cv::countNonZero(sky_core) < 64)
     return;
-  const cv::Mat bgr = ReadImage(context.scene.images[id].source, cv::IMREAD_COLOR);
+  const cv::Mat bgr = ToCvMat(ReadImage(context.scene.images[id].source, ImageReadMode::Color));
   if (bgr.cols != camera.width || bgr.rows != camera.height || bgr.channels() != 3)
     throw std::runtime_error("Photo size differs from its camera: " + context.scene.images[id].name);
   cv::Mat las_lock = cv::Mat::zeros(roi.size(), CV_8UC1);
@@ -1261,6 +1259,14 @@ inline float SampleBilinear(const cv::Mat& img, double u, double v) {
   return (1.f - fy) * ((1.f - fx) * r0[x0] + fx * r0[x0 + 1]) +
          fy * ((1.f - fx) * r1[x0] + fx * r1[x0 + 1]);
 }
+inline float SampleBilinear(const Image& img, double u, double v) {
+  const int x0 = int(std::floor(u)), y0 = int(std::floor(v));
+  const float fx = float(u - x0), fy = float(v - y0);
+  const float* r0 = img.Row<float>(y0);
+  const float* r1 = img.Row<float>(y0 + 1);
+  return (1.f - fy) * ((1.f - fx) * r0[x0] + fx * r0[x0 + 1]) +
+         fy * ((1.f - fx) * r1[x0] + fx * r1[x0 + 1]);
+}
 cv::Mat FilterComponents(const cv::Mat& raw, int min_area) {
   cv::Mat labels, stats, centroids;
   const int count = cv::connectedComponentsWithStats(raw, labels, stats, centroids, 8);
@@ -1322,7 +1328,7 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     std::vector<uint32_t> cam_ids;
     for (const uint32_t id : written) {
       if (context.model.images[id].camera == uint32_t(c) &&
-          !context.photo_data[id].lum_srgb.empty())
+          !context.photo_data[id].lum_srgb.Empty())
         cam_ids.push_back(id);
     }
     auto pick_separated = [&](double min_dist_m) {
@@ -1358,7 +1364,8 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     context.rig_selected_frames[c] = selected.size();
 
     const auto& pg = context.photo_grids[c];
-    const int dom_area = cv::countNonZero(pg.domain);
+    const cv::Mat grid_domain = AsCvMatConst(pg.domain);
+    const int dom_area = cv::countNonZero(grid_domain);
     if (dom_area <= 0)
       continue;
 
@@ -1367,7 +1374,7 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     cv::Mat sum_gn = cv::Mat::zeros(pg.height, pg.width, CV_32FC1);
     cv::Mat gx, gy, gn;
     for (const uint32_t id : selected) {
-      const cv::Mat& lum = context.photo_data[id].lum_srgb;
+      const cv::Mat lum = AsCvMatConst(context.photo_data[id].lum_srgb);
       cv::Sobel(lum, gx, CV_32F, 1, 0, 3);
       cv::Sobel(lum, gy, CV_32F, 0, 1, 3);
       cv::magnitude(gx, gy, gn);
@@ -1383,7 +1390,7 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     const cv::Mat g_coh = mean_mag / (gn_mean + RigCohEps);
 
     cv::Mat inner_dom, border_band;
-    cv::erode(pg.domain, inner_dom, cv::getStructuringElement(cv::MORPH_ELLIPSE, {5, 5}),
+    cv::erode(grid_domain, inner_dom, cv::getStructuringElement(cv::MORPH_ELLIPSE, {5, 5}),
               cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
     cv::dilate(inner_dom == 0, border_band,
                cv::getStructuringElement(cv::MORPH_ELLIPSE, {9, 9}));
@@ -1437,7 +1444,7 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
       cv::dilate(rig, rig,
                  cv::getStructuringElement(cv::MORPH_ELLIPSE,
                                            {2 * RigDilateRadius + 1, 2 * RigDilateRadius + 1}));
-      rig &= pg.domain;
+      rig &= grid_domain;
       context.rig_masks[c] = std::move(rig);
       context.rig_mask_share[c] = double(cv::countNonZero(context.rig_masks[c])) / double(dom_area);
     }
@@ -1447,7 +1454,7 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     const uint32_t cid = context.model.images[id].camera;
     if (context.rig_masks[cid].empty())
       continue;
-    context.photo_data[id].static_mask.setTo(0, context.rig_masks[cid]);
+    AsCvMat(context.photo_data[id].static_mask).setTo(0, context.rig_masks[cid]);
     context.photo_views[id].person_small |= context.rig_masks[cid];
   }
 }
@@ -1567,7 +1574,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
   for (const uint32_t id : written) {
     auto& view = context.photo_views[id];
     if (!context.keep_sky && !view.raw_sky_small.empty())
-      context.photo_data[id].static_mask |= view.raw_sky_small;
+      AsCvMat(context.photo_data[id].static_mask) |= view.raw_sky_small;
     view.raw_sky_small.release();
   }
 
@@ -1583,7 +1590,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
   }
 
   // 1) Overexposure clipping and bloom masking (must remain 0 in masks/).
-  std::vector<cv::Mat> clip_masks(context.model.images.size());
+  std::vector<Image> clip_masks(context.model.images.size());
   if (context.photo_cal.calibrated) {
     ParallelFor(written.size(), workers, 1, [&](size_t idx) {
       const uint32_t i = written[idx];
@@ -1648,10 +1655,10 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       std::vector<ClipPx> clip_cands;
       const bool high_ev_frame = (ev_i - context.photo_cal.reference_ev) >= PhotoClipHighEvBoost;
       for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* mp = data_i.static_mask.ptr<uint8_t>(y);
-        const float* sr = data_i.lum_srgb.ptr<float>(y);
-        const float* msr = data_i.max_srgb.ptr<float>(y);
-        const float* dp = data_i.depth.ptr<float>(y);
+        const uint8_t* mp = data_i.static_mask.Row<uint8_t>(y);
+        const float* sr = data_i.lum_srgb.Row<float>(y);
+        const float* msr = data_i.max_srgb.Row<float>(y);
+        const float* dp = data_i.depth.Row<float>(y);
         uint8_t* csoft = clip_soft_map.ptr<uint8_t>(y);
         uint8_t* cseed = clip_seed_raw.ptr<uint8_t>(y);
         for (int x = 0; x < grid_i.width; ++x) {
@@ -1693,9 +1700,9 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             if (!ProjectWorldToPhoto(context, j, clip_cands[k].world, u, v, d_proj, rho_j))
               continue;
             const int ui = int(std::lround(u)), vi = int(std::lround(v));
-            if (!data_j.static_mask.at<uint8_t>(vi, ui))
+            if (!data_j.static_mask.At<uint8_t>(vi, ui))
               continue;
-            const float d_j = data_j.depth.at<float>(vi, ui);
+            const float d_j = data_j.depth.At<float>(vi, ui);
             if (d_j <= 0.30f || std::abs(d_proj - double(d_j)) > std::max(0.15, 0.08 * d_proj))
               continue;
             ++darker_seen[k];
@@ -1722,7 +1729,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
               cv::getStructuringElement(
                   cv::MORPH_ELLIPSE,
                   {2 * PhotoClipBloomCloseRadius + 1, 2 * PhotoClipBloomCloseRadius + 1}));
-          clip_mask &= data_i.static_mask;
+          clip_mask &= AsCvMatConst(data_i.static_mask);
         }
         const int dilate_r = bloom_frame ? PhotoClipHighEvDilateRadius : PhotoClipDilateRadius;
         if (dilate_r > 0) {
@@ -1731,27 +1738,29 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
                                                {2 * dilate_r + 1, 2 * dilate_r + 1}));
         }
       }
-      clip_masks[i] = std::move(clip_mask);
+      clip_masks[i] = FromCvMat(clip_mask);
     });
   }
 
-  std::vector<cv::Mat> post_clip_masks;
+  std::vector<Image> post_clip_masks;
   PlanSafeHomogenization(context.model, written, context.photo_grids, context.photo_data,
                          clip_masks, context.photo_cal, post_clip_masks);
 
   std::vector<cv::Mat> final_clip_masks(context.model.images.size());
   for (const uint32_t i : written) {
     const auto& data_i = context.photo_data[i];
-    cv::Mat clip_mask = std::move(clip_masks[i]);
-    if (!post_clip_masks[i].empty()) {
+    const cv::Mat static_i = AsCvMatConst(data_i.static_mask);
+    cv::Mat clip_mask = ToCvMat(clip_masks[i]);
+    if (!post_clip_masks[i].Empty()) {
+      const cv::Mat post_m = AsCvMatConst(post_clip_masks[i]);
       if (clip_mask.empty())
-        clip_mask = std::move(post_clip_masks[i]);
+        clip_mask = post_m.clone();
       else
-        clip_mask |= post_clip_masks[i];
+        clip_mask |= post_m;
     }
-    const int static_count = cv::countNonZero(data_i.static_mask);
+    const int static_count = cv::countNonZero(static_i);
     if (static_count > 0 && !clip_mask.empty()) {
-      const int clip_count = cv::countNonZero(clip_mask & data_i.static_mask);
+      const int clip_count = cv::countNonZero(clip_mask & static_i);
       if (double(clip_count) > PhotoMaxClipMaskShare * double(static_count)) {
         context.photo_views[i].clip_capped = true;
         clip_mask.release();
@@ -1790,8 +1799,8 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const cv::Mat& clip_m = final_clip_masks[id];
 
       for (int y = 0; y < grid.height; ++y) {
-        const cv::Vec3f* rp = data.rgb_lin.ptr<cv::Vec3f>(y);
-        const uint8_t* sp = data.static_mask.ptr<uint8_t>(y);
+        const float* rp = data.rgb_lin.Row<float>(y);
+        const uint8_t* sp = data.static_mask.Row<uint8_t>(y);
         const uint8_t* cp = clip_m.empty() ? nullptr : clip_m.ptr<uint8_t>(y);
         float* lp = view.lum_lin.ptr<float>(y);
         float* llp = log2_lum.ptr<float>(y);
@@ -1802,9 +1811,9 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           const double vr = EvaluateVignettingGain(vc[0], ord, rho);
           const double vg = EvaluateVignettingGain(vc[1], ord, rho);
           const double vb = EvaluateVignettingGain(vc[2], ord, rho);
-          const float cr = float(double(rp[x][0]) / vr * wb[0] * ev_scale);
-          const float cg = float(double(rp[x][1]) / vg * wb[1] * ev_scale);
-          const float cb = float(double(rp[x][2]) / vb * wb[2] * ev_scale);
+          const float cr = float(double(rp[3 * x]) / vr * wb[0] * ev_scale);
+          const float cg = float(double(rp[3 * x + 1]) / vg * wb[1] * ev_scale);
+          const float cb = float(double(rp[3 * x + 2]) / vb * wb[2] * ev_scale);
           const float lum = std::max(0.2126f * cr + 0.7152f * cg + 0.0722f * cb, 1e-4f);
           lp[x] = lum;
           llp[x] = std::log2(lum);
@@ -1951,14 +1960,14 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           valid.reserve(size_t(grid_i.width) * size_t(grid_i.height) / 2);
 
           for (int y = 0; y < grid_i.height; ++y) {
-            const uint8_t* mp = data_i.static_mask.ptr<uint8_t>(y);
-            const uint8_t* sp = data_i.depth_smooth.ptr<uint8_t>(y);
+            const uint8_t* mp = data_i.static_mask.Row<uint8_t>(y);
+            const uint8_t* sp = data_i.depth_smooth.Row<uint8_t>(y);
             const uint8_t* cp = clip_i.empty() ? nullptr : clip_i.ptr<uint8_t>(y);
             const uint8_t* np = person_near.empty() ? nullptr : person_near.ptr<uint8_t>(y);
             const float* ep = view_i.env_log2_lum.ptr<float>(y);
-            const float* srp = data_i.lum_srgb.ptr<float>(y);
-            const float* mxrp = data_i.max_srgb.ptr<float>(y);
-            const float* dp = data_i.depth.ptr<float>(y);
+            const float* srp = data_i.lum_srgb.Row<float>(y);
+            const float* mxrp = data_i.max_srgb.Row<float>(y);
+            const float* dp = data_i.depth.Row<float>(y);
             for (int x = 0; x < grid_i.width; ++x) {
               if (!mp[x] || !sp[x] || (cp && cp[x]))
                 continue;
@@ -2010,11 +2019,11 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
                 if (!ProjectWorldToPhoto(context, j, valid[k].world, u, v, d_proj, rho_j))
                   continue;
                 const int ui = int(std::lround(u)), vi = int(std::lround(v));
-                if (!data_j.static_mask.at<uint8_t>(vi, ui))
+                if (!data_j.static_mask.At<uint8_t>(vi, ui))
                   continue;
                 if (!clip_j.empty() && clip_j.at<uint8_t>(vi, ui))
                   continue;
-                const float d_j = data_j.depth.at<float>(vi, ui);
+                const float d_j = data_j.depth.At<float>(vi, ui);
                 if (d_j <= 0.30f ||
                     std::abs(d_proj - double(d_j)) > std::max(0.10, 0.05 * d_proj))
                   continue;
@@ -2125,7 +2134,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       cv::Mat halo_in = w_map.clone();
       cv::Mat raw_core = cv::Mat::zeros(grid_i.height, grid_i.width, CV_8UC1);
       for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* dp = grid_i.domain.ptr<uint8_t>(y);
+        const uint8_t* dp = grid_i.domain.Row<uint8_t>(y);
         const uint8_t* cp = clip_i.empty() ? nullptr : clip_i.ptr<uint8_t>(y);
         const uint8_t* pp = view_i.person_small.empty() ? nullptr : view_i.person_small.ptr<uint8_t>(y);
         float* hp = halo_in.ptr<float>(y);
@@ -2163,8 +2172,8 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
 
       view_i.diffuse_weight.create(grid_i.height, grid_i.width, CV_8UC1);
       for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* dp = grid_i.domain.ptr<uint8_t>(y);
-        const uint8_t* sp = data_i.static_mask.ptr<uint8_t>(y);
+        const uint8_t* dp = grid_i.domain.Row<uint8_t>(y);
+        const uint8_t* sp = data_i.static_mask.Row<uint8_t>(y);
         const uint8_t* cp = clip_i.empty() ? nullptr : clip_i.ptr<uint8_t>(y);
         const uint8_t* pp = view_i.person_small.empty() ? nullptr : view_i.person_small.ptr<uint8_t>(y);
         const uint8_t* sfp = shadow_flag.ptr<uint8_t>(y);
@@ -2194,12 +2203,12 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
   for (const uint32_t id : written) {
     auto& data = context.photo_data[id];
     auto& view = context.photo_views[id];
-    data.rgb_lin.release();
-    data.lum_srgb.release();
-    data.max_srgb.release();
-    data.grad_srgb.release();
-    data.depth_smooth.release();
-    data.static_mask.release();
+    data.rgb_lin = {};
+    data.lum_srgb = {};
+    data.max_srgb = {};
+    data.grad_srgb = {};
+    data.depth_smooth = {};
+    data.static_mask = {};
     view.lum_lin.release();
     view.env_log2_lum.release();
     view.person_small.release();
@@ -2304,7 +2313,7 @@ ApplyCounts Apply(Context& context, uint32_t id, cv::Size grid) {
     }
   const auto path = context.destination(id);
   fs::create_directories(path.parent_path());
-  WriteImage(path, labelled.mask, 1);
+  WriteImage(path, ViewCvMat(labelled.mask), 1);
   auto& diffuse_w = context.photo_views[id].diffuse_weight;
   if (!diffuse_w.empty()) {
     const cv::Mat transient_zero = (labelled.mask == 0) & context.full_domains[cam_idx];
@@ -2339,7 +2348,7 @@ ApplyCounts Apply(Context& context, uint32_t id, cv::Size grid) {
     cv::Mat mask_zero_small;
     cv::resize(labelled.mask == 0, mask_zero_small, diffuse_w.size(), 0, 0, cv::INTER_AREA);
     diffuse_w.setTo(0, mask_zero_small >= 128);
-    WriteImage(path.parent_path() / ("w_" + std::to_string(id) + ".png"), diffuse_w, 1);
+    WriteImage(path.parent_path() / ("w_" + std::to_string(id) + ".png"), ViewCvMat(diffuse_w), 1);
   }
   return counts;
 }
@@ -2455,7 +2464,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   context.photo_data.resize(model.images.size());
   context.photo_views.resize(model.images.size());
   for (int c = 0; c < 2; ++c) {
-    cv::Mat domain = model.cameras[c].Mask();
+    cv::Mat domain = ToCvMat(model.cameras[c].Mask());
     context.full_domains[c] = domain.clone();
     const auto grid_cam = MapCamera(model.cameras[c], MapSize);
     cv::Mat grid_domain;
@@ -2479,7 +2488,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     pg.rays.resize(size_t(pg.width) * size_t(pg.height));
     pg.rho.resize(size_t(pg.width) * size_t(pg.height), 0.f);
     for (int y = 0; y < pg.height; ++y) {
-      const uint8_t* dp = pg.domain.ptr<uint8_t>(y);
+      const uint8_t* dp = pg.domain.Row<uint8_t>(y);
       for (int x = 0; x < pg.width; ++x) {
         if (!dp[x])
           continue;
@@ -2513,9 +2522,9 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     OpenCvThreadsGuard opencv_threads_guard(1);
     BoundedTaskPool pool(pool_workers, size_t(pool_workers) * 2);
     ProjectLasDepths(cache, header, model, motion, MapSize,
-                     [&](uint32_t id, cv::Mat&& depth) {
+                     [&](uint32_t id, Image&& depth) {
                        pool.Enqueue([&context, id, depth = std::move(depth)]() {
-                         Collect(context, id, depth);
+                         Collect(context, id, AsCvMatConst(depth));
                        });
                        if (++images % 64 == 0)
                          Log("Static masks: located " + std::to_string(images) + "/" +
@@ -2573,9 +2582,9 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     for (const uint32_t id : written) {
       auto& data = context.photo_data[id];
       auto& view = context.photo_views[id];
-      if (!data.depth.empty() && !view.diffuse_weight.empty() && !view.srgb_cal.empty()) {
+      if (!data.depth.Empty() && !view.diffuse_weight.empty() && !view.srgb_cal.empty()) {
         records.push_back({id, model.images[id].camera, std::move(data.depth),
-                           std::move(view.diffuse_weight), std::move(view.srgb_cal)});
+                           FromCvMat(view.diffuse_weight), FromCvMat(view.srgb_cal)});
       }
     }
     if (!records.empty()) {

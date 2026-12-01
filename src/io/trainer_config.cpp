@@ -1,5 +1,5 @@
 #include "io/trainer_config.h"
-#include "frontend/inference.h"
+#include "gpu/device.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>

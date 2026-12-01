@@ -7,7 +7,6 @@
 #include "geometry/photometric.h"
 #include "geometry/static_masks.h"
 #include "sfm/shutter.h"
-#include <opencv2/imgcodecs.hpp>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -567,8 +566,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                {"image_size", fs::file_size(destination)}};
     if (photometric_calibrated) {
       const auto weight_src = masks / ("w_" + std::to_string(e.id) + ".png");
-      const cv::Mat w_grid = ReadImage(weight_src, cv::IMREAD_GRAYSCALE);
-      if (w_grid.empty())
+      const Image w_grid = ReadImage(weight_src, ImageReadMode::Gray);
+      if (w_grid.Empty() || w_grid.type != PixelType::U8 || w_grid.channels != 1)
         throw std::runtime_error("Missing cached diffuse weight map: " + weight_src.u8string());
       const auto& out_cam = model.cameras[e.camera];
       const auto& orig_cam = selected.cameras[e.camera];
@@ -580,23 +579,23 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       const int h_out = std::max(1, int(std::lround(double(out_cam.height) * scale)));
       const double step_x = double(out_cam.width) / double(w_out);
       const double step_y = double(out_cam.height) / double(h_out);
-      const double grid_sx = double(w_grid.cols) / double(orig_cam.width);
-      const double grid_sy = double(w_grid.rows) / double(orig_cam.height);
-      cv::Mat weight_out(h_out, w_out, CV_8UC1);
+      const double grid_sx = double(w_grid.width) / double(orig_cam.width);
+      const double grid_sy = double(w_grid.height) / double(orig_cam.height);
+      Image weight_out = Image::Create(w_out, h_out, 1, PixelType::U8, false);
       for (int y = 0; y < h_out; ++y) {
         const double full_y = win_y + (double(y) + 0.5) * step_y;
-        const double gv = std::clamp(full_y * grid_sy - 0.5, 0.0, double(w_grid.rows - 1));
+        const double gv = std::clamp(full_y * grid_sy - 0.5, 0.0, double(w_grid.height - 1));
         const int y0 = int(std::floor(gv));
-        const int y1 = std::min(y0 + 1, w_grid.rows - 1);
+        const int y1 = std::min(y0 + 1, w_grid.height - 1);
         const float fy = float(gv - double(y0));
-        const uint8_t* r0 = w_grid.ptr<uint8_t>(y0);
-        const uint8_t* r1 = w_grid.ptr<uint8_t>(y1);
-        uint8_t* dst = weight_out.ptr<uint8_t>(y);
+        const uint8_t* r0 = w_grid.Row<uint8_t>(y0);
+        const uint8_t* r1 = w_grid.Row<uint8_t>(y1);
+        uint8_t* dst = weight_out.Row<uint8_t>(y);
         for (int x = 0; x < w_out; ++x) {
           const double full_x = win_x + (double(x) + 0.5) * step_x;
-          const double gu = std::clamp(full_x * grid_sx - 0.5, 0.0, double(w_grid.cols - 1));
+          const double gu = std::clamp(full_x * grid_sx - 0.5, 0.0, double(w_grid.width - 1));
           const int x0 = int(std::floor(gu));
-          const int x1 = std::min(x0 + 1, w_grid.cols - 1);
+          const int x1 = std::min(x0 + 1, w_grid.width - 1);
           const float fx = float(gu - double(x0));
           const float val =
               (1.0f - fy) * ((1.0f - fx) * float(r0[x0]) + fx * float(r0[x1])) +

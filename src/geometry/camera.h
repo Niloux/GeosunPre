@@ -1,8 +1,8 @@
 #pragma once
 #include <array>
 #include <Eigen/Geometry>
-#include <opencv2/core.hpp>
-#include "app/runtime.h"
+#include "core/image.h"
+#include "core/runtime.h"
 
 namespace geosun {
 constexpr double Pi = 3.14159265358979323846;
@@ -18,7 +18,7 @@ struct Camera {
   static Camera FromJson(const Json& value);
   Json ToJson() const;
   double Radius(double fov = FieldOfViewDegrees) const;
-  cv::Mat Mask(double fov = FieldOfViewDegrees) const;
+  Image Mask(double fov = FieldOfViewDegrees) const;
   Eigen::Vector2d Project(const Eigen::Vector3d& xyz) const;
   Eigen::Matrix<double, 2, 3> ProjectionJacobian(const Eigen::Vector3d& xyz) const;
   Eigen::Vector3d Ray(const Eigen::Vector2d& pixel) const;

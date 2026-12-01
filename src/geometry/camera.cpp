@@ -39,13 +39,13 @@ double Camera::Radius(double fov) const {
   const double t2 = limit * limit;
   return limit * (1 + t2 * (params[4] + t2 * (params[5] + t2 * (params[6] + t2 * params[7]))));
 }
-cv::Mat Camera::Mask(double fov) const {
-  cv::Mat out(height, width, CV_8UC1);
+Image Camera::Mask(double fov) const {
+  Image out = Image::Create(width, height, 1, PixelType::U8, false);
   const double r = Radius(fov);
   for (int y = 0; y < height; ++y)
     for (int x = 0; x < width; ++x) {
       const double dx = (x + .5 - params[2]) / params[0], dy = (y + .5 - params[3]) / params[1];
-      out.at<uint8_t>(y, x) = dx * dx + dy * dy <= r * r ? 255 : 0;
+      out.At<uint8_t>(y, x) = dx * dx + dy * dy <= r * r ? 255 : 0;
     }
   return out;
 }

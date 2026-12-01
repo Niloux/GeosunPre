@@ -96,6 +96,13 @@
   - `Optimize` / `ImuShutterRotation` 支持按镜头配置 `imu_shutter_sigma[2]`。
   - `PolishAcceptedShutter` 基于去畸变后位姿重估共享 IMU 时差、按 `0.5 * |readout[c]|` 重采精确读出窗 IMU 运动学、在 `explained_rotation >= 0.40` 且样本 `>= 20` 时按残差 MAD自适应收紧 `imu_shutter_sigma`（`[0.04°, 0.15°]`）、并在 polish BA 后同步刷新终态 `velocity` 供 `RectifyModel` 与 `RescueRigFrames` 使用。
 
+### 架构基础重构（已完成）：跨平台 + Slang + 轻依赖单向 DAG 分层
+
+- **单向分层与后端接缝**：
+  - **Layer 0 `src/core/`**：收敛 OS/运行时原语（`build_info.h`、`runtime.{h,cpp}` 含 `DynamicLibrary`/`WorkLock`/`PathContains`/`PlatformLibraryPath`/`SrgbToLin`，隔离 Win32/POSIX）与零依赖图像容器（`image.{h,cpp}` 含 `Image`/`ImageView`/`PixelType`/`ResizeWeights`，及仅供 `.cpp` 内部过渡的 `image_cv.h` + `OpenCvThreadsGuard`）。
+  - **Layer 1 `src/gpu/`**：收拢计算与推理后端接缝（`device.h`/`device_cuda.{h,cpp}`/`inference.h`/`inference_trt.cpp`/`keypoints_cuda.cu`/`preprocessing.h`/`preprocessing_cuda.cu`/`supervision_kernels.h`/`supervision_cuda.cu`），公共头文件零 CUDA/TensorRT/OpenCV/Win32 类型，业务模块零直接 CUDA 调用，为后续引入 Slang/Vulkan 或轻量推理后端预留单一替换点。
+  - **Layer 2+ 公共头零 OpenCV 与大文件拆分**：清理 `camera.h`、`scene.h`、`supervision.h`、`monocular.h`、`photometric.h` 中的 `opencv2/`/`cv::`；将 `src/sfm/shutter.cpp` 拆为 `shutter_internal.h` + `shutter.cpp` + `rig_rescue.cpp`，`src/sfm/reconstruction.cpp` 拆为无 OpenCV 的 `sfm_internal.h` + `verification.cpp` + `guided.cpp` + `reconstruction.cpp`；`CMakeLists.txt` 移除纯 Windows 阻断并转为条件平台选项，`tests/unit_tests.cpp` 扩至 11 项通过。
+
 ### Batch 6（下一批）：全分辨率亚像素轨迹精化 + LAS 约束收口
 
 - **6.1 原图 7×7 局部亚像素轨迹精化**：接入 `sfm` 终局 `principal BA` 前（`GuidedDensifyTracks` 之后），在不改变 `cache/features` 格式的前提下，对活跃多视角轨迹在原始图像上做归一化灰度/梯度局部亚像素对齐（限制位移 `<= 2 px`，严格降差且跨视一致采纳，预算 `+15–30 s`），突破 `1536` 推理分辨率的像素定位底噪。

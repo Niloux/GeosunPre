@@ -11,19 +11,19 @@ struct PhotometricCamGrid {
   double scale_x = 1.0, scale_y = 1.0;
   std::vector<Eigen::Vector3d> rays;
   std::vector<float> rho;  // normalized KB8 incidence angle theta / (80 deg)
-  cv::Mat domain;
+  Image domain;            // PixelType::U8, 1ch
 };
 
 // Per-image coarse grid buffers; rgb_lin is strictly in RGB channel order (0=R, 1=G, 2=B) in
 // un-devignetted IEC linear sRGB space.
 struct PhotometricViewData {
-  cv::Mat rgb_lin;       // CV_32FC3, RGB
-  cv::Mat lum_srgb;      // CV_32FC1, blurred sRGB luminance
-  cv::Mat max_srgb;      // CV_32FC1, unblurred max(R, G, B) in [0, 1]
-  cv::Mat grad_srgb;     // CV_32FC1, sRGB gradient magnitude
-  cv::Mat depth;         // CV_32FC1, cleaned LAS ray depth (m)
-  cv::Mat depth_smooth;  // CV_8UC1
-  cv::Mat static_mask;   // CV_8UC1
+  Image rgb_lin;       // PixelType::F32, 3ch, RGB
+  Image lum_srgb;      // PixelType::F32, 1ch, blurred sRGB luminance
+  Image max_srgb;      // PixelType::F32, 1ch, unblurred max(R, G, B) in [0, 1]
+  Image grad_srgb;     // PixelType::F32, 1ch, sRGB gradient magnitude
+  Image depth;         // PixelType::F32, 1ch, cleaned LAS ray depth (m)
+  Image depth_smooth;  // PixelType::U8, 1ch
+  Image static_mask;   // PixelType::U8, 1ch
 };
 
 struct PhotometricCalibration {
@@ -60,8 +60,8 @@ PhotometricCalibration SolvePhotometricCalibration(
 void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint32_t>& written,
                             const std::array<PhotometricCamGrid, 2>& grids,
                             const std::vector<PhotometricViewData>& views,
-                            const std::vector<cv::Mat>& clip_masks,
-                            PhotometricCalibration& cal, std::vector<cv::Mat>& post_clip_masks);
+                            const std::vector<Image>& clip_masks,
+                            PhotometricCalibration& cal, std::vector<Image>& post_clip_masks);
 
 // Decision constants recorded in static_masks.json for cache invalidation.
 Json PhotometricRules();
@@ -69,9 +69,9 @@ Json PhotometricRules();
 struct DiffuseViewRecord {
   uint32_t image_id = 0;
   uint32_t camera_id = 0;
-  cv::Mat depth;           // CV_32FC1, cleaned LAS ray depth (m)
-  cv::Mat diffuse_weight;  // CV_8UC1, 0..255
-  cv::Mat srgb_cal;        // CV_8UC3, RGB order, reference-EV calibrated sRGB
+  Image depth;           // PixelType::F32, 1ch, cleaned LAS ray depth (m)
+  Image diffuse_weight;  // PixelType::U8, 1ch, 0..255
+  Image srgb_cal;        // PixelType::U8, 3ch, RGB order, reference-EV calibrated sRGB
 };
 
 void WriteDiffuseViewsArchive(const fs::path& path, const std::array<PhotometricCamGrid, 2>& grids,

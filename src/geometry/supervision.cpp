@@ -1,7 +1,7 @@
 #include "geometry/supervision.h"
-#include "geometry/supervision_kernels.h"
-#include "frontend/frontend.h"
-#include "frontend/inference.h"
+#include "core/image_cv.h"
+#include "gpu/supervision_kernels.h"
+#include "gpu/inference.h"
 #include "geometry/monocular.h"
 #include "io/las.h"
 #include <opencv2/imgcodecs.hpp>
@@ -50,7 +50,7 @@ constexpr size_t MaxSlabPoints = 64 * 1000 * 1000;
 constexpr int SlabBins = 1 << 16;
 
 struct RawBounds {
-  int3 min, max;
+  Vec3i min, max;
 };
 bool Overlaps(const RawBounds& a, const RawBounds& b) {
   return a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y &&
@@ -92,8 +92,8 @@ RawBounds WorldBoxToRawBounds(const LasHeader& header, const Eigen::Vector3d& lo
     r_lo[k] = std::floor(std::min(a, b));
     r_hi[k] = std::ceil(std::max(a, b));
   }
-  return {make_int3(ClampRawCoord(r_lo[0]), ClampRawCoord(r_lo[1]), ClampRawCoord(r_lo[2])),
-          make_int3(ClampRawCoord(r_hi[0]), ClampRawCoord(r_hi[1]), ClampRawCoord(r_hi[2]))};
+  return {Vec3i{ClampRawCoord(r_lo[0]), ClampRawCoord(r_lo[1]), ClampRawCoord(r_lo[2])},
+          Vec3i{ClampRawCoord(r_hi[0]), ClampRawCoord(r_hi[1]), ClampRawCoord(r_hi[2])}};
 }
 std::optional<RawBounds> ModelReachBounds(const LasHeader& header, const Reconstruction& model,
                                           double reach_m) {
@@ -130,32 +130,14 @@ RawBounds BatchReachBounds(const LasHeader& header, const Reconstruction& model,
   return WorldBoxToRawBounds(header, lo - Eigen::Vector3d::Constant(reach),
                              hi + Eigen::Vector3d::Constant(reach));
 }
-struct Stream {
-  cudaStream_t value = nullptr;
-  Stream() { CudaCheck(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
-  ~Stream() {
-    cudaStreamSynchronize(value);
-    cudaStreamDestroy(value);
-  }
-};
-struct Event {
-  cudaEvent_t value = nullptr;
-  Event() { CudaCheck(cudaEventCreateWithFlags(&value, cudaEventDisableTiming)); }
-  ~Event() { cudaEventDestroy(value); }
-};
-struct PinnedPoints {
-  Surfel* data = nullptr;
-  PinnedPoints() {
-    CudaCheck(cudaMallocHost(reinterpret_cast<void**>(&data), PointChunk * sizeof(Surfel)));
-  }
-  ~PinnedPoints() { cudaFreeHost(data); }
-};
 struct PointTransfer {
-  PinnedPoints host;
+  HostBuffer host;
   DeviceBuffer device;
-  Event copied, consumed;
+  ComputeEvent copied, consumed;
   bool used = false;
-  explicit PointTransfer(bool streaming) : device(streaming ? PointChunk * sizeof(Surfel) : 0) {}
+  explicit PointTransfer(bool streaming)
+      : host(streaming ? PointChunk * sizeof(Surfel) : 0),
+        device(streaming ? PointChunk * sizeof(Surfel) : 0) {}
 };
 class LasPointCache {
   struct SurfelChunk {
@@ -166,7 +148,7 @@ class LasPointCache {
   std::unique_ptr<DeviceBuffer> resident_;
   std::array<std::unique_ptr<PointTransfer>, 2> transfers_;
   // Drain both streams before releasing any buffers, including constructor failure.
-  Stream compute_, upload_;
+  ComputeStream compute_, upload_;
   fs::path coordinates_file_, file_;
   uint64_t count_ = 0;
   size_t slabs_ = 0;
@@ -175,10 +157,8 @@ class LasPointCache {
 
  public:
   ~LasPointCache() {
-    if (compute_.value)
-      cudaStreamSynchronize(compute_.value);
-    if (upload_.value)
-      cudaStreamSynchronize(upload_.value);
+    compute_.Synchronize();
+    upload_.Synchronize();
     std::error_code ec;
     if (!coordinates_file_.empty())
       fs::remove(coordinates_file_, ec);
@@ -225,7 +205,7 @@ class LasPointCache {
       std::ofstream packed(coordinates, std::ios::binary);
       if (!packed)
         throw std::runtime_error("Cannot create LAS coordinate cache");
-      std::vector<int3> kept;
+      std::vector<Vec3i> kept;
       ScanLas(las, header, [&](uint64_t, const std::vector<LasPoint>& chunk) {
         kept.clear();
         for (const auto& point : chunk) {
@@ -233,11 +213,11 @@ class LasPointCache {
             continue;
           if (reach_bounds && !Contains(*reach_bounds, point.raw))
             continue;
-          kept.push_back(make_int3(point.raw[0], point.raw[1], point.raw[2]));
+          kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
           ++histogram[bin(point.raw[axis])];
         }
         packed.write(reinterpret_cast<const char*>(kept.data()),
-                     std::streamsize(kept.size() * sizeof(int3)));
+                     std::streamsize(kept.size() * sizeof(Vec3i)));
         if (!packed)
           throw std::runtime_error("Cannot write LAS coordinate cache");
         count_ += kept.size();
@@ -248,10 +228,9 @@ class LasPointCache {
     }
     if (!count_)
       throw std::runtime_error("No valid LAS points within camera reach");
-    size_t free, total;
-    CudaCheck(cudaMemGetInfo(&free, &total));
-    const size_t budget = std::min(size_t(cache_mb) * 1024 * 1024, free / 4);
-    const size_t capacity = std::min(MaxSlabPoints, free / 2 / SlabPointBytes),
+    const auto mem = QueryDeviceMemory();
+    const size_t budget = std::min(size_t(cache_mb) * 1024 * 1024, mem.free_bytes / 4);
+    const size_t capacity = std::min(MaxSlabPoints, mem.free_bytes / 2 / SlabPointBytes),
                  own_capacity = capacity * 3 / 4;
     // Each slab is a run of histogram bins; its points own the surfels they produce.
     std::vector<std::pair<int, int>> slabs;
@@ -281,20 +260,22 @@ class LasPointCache {
     // neighbours, whose spacing the stray test reads.
     const double halo = (2 * NormalRings + 1) * NormalCell / header.scale[axis];
     uint64_t stored = 0;
-    std::vector<int3> chunk(PointChunk), own, rest;
+    std::vector<Vec3i> chunk(PointChunk), own, rest;
     for (const auto& [first, last] : slabs) {
       const double lo = lower + first * bin_width,
                    hi = last == SlabBins ? std::numeric_limits<double>::infinity()
                                          : lower + last * bin_width;
       own.clear();
       rest.clear();
-      int3 origin = make_int3(INT_MAX, INT_MAX, INT_MAX);
+      const int32_t inf32 = std::numeric_limits<int32_t>::max();
+      Vec3i origin{inf32, inf32, inf32};
       std::ifstream packed(coordinates, std::ios::binary);
       if (!packed)
         throw std::runtime_error("Cannot read LAS coordinate cache");
       for (uint64_t read = 0; read < count_; read += PointChunk) {
         const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
-        if (!packed.read(reinterpret_cast<char*>(chunk.data()), std::streamsize(n * sizeof(int3))))
+        if (!packed.read(reinterpret_cast<char*>(chunk.data()),
+                         std::streamsize(n * sizeof(Vec3i))))
           throw std::runtime_error("Truncated LAS coordinate cache");
         for (size_t i = 0; i < n; ++i) {
           const auto& p = chunk[i];
@@ -303,8 +284,7 @@ class LasPointCache {
           if (!mine && (a < lo - halo || a >= hi + halo))
             continue;
           (mine ? own : rest).push_back(p);
-          origin = make_int3(std::min(origin.x, p.x), std::min(origin.y, p.y),
-                             std::min(origin.z, p.z));
+          origin = Vec3i{std::min(origin.x, p.x), std::min(origin.y, p.y), std::min(origin.z, p.z)};
         }
         if (own.size() + rest.size() > capacity)
           throw std::runtime_error("LAS normal slab and halo exceed device capacity");
@@ -313,24 +293,21 @@ class LasPointCache {
         continue;
       const size_t mine = own.size();
       own.insert(own.end(), rest.begin(), rest.end());
-      const auto scale =
-          make_float3(float(header.scale.x()), float(header.scale.y()), float(header.scale.z()));
-      const auto result = SlabSurfels(own, mine, origin, scale, compute_.value, stats_);
+      const Vec3f scale{float(header.scale.x()), float(header.scale.y()), float(header.scale.z())};
+      const auto result = SlabSurfels(own, mine, origin, scale, compute_.Handle(), stats_);
       for (size_t base = 0; base < result.size(); base += PointChunk) {
         const size_t n = std::min(PointChunk, result.size() - base);
-        int3 cmin = result[base].raw, cmax = result[base].raw;
+        Vec3i cmin = result[base].raw, cmax = result[base].raw;
         for (size_t k = 1; k < n; ++k) {
           const auto& raw = result[base + k].raw;
-          cmin = make_int3(std::min(cmin.x, raw.x), std::min(cmin.y, raw.y),
-                           std::min(cmin.z, raw.z));
-          cmax = make_int3(std::max(cmax.x, raw.x), std::max(cmax.y, raw.y),
-                           std::max(cmax.z, raw.z));
+          cmin = Vec3i{std::min(cmin.x, raw.x), std::min(cmin.y, raw.y), std::min(cmin.z, raw.z)};
+          cmax = Vec3i{std::max(cmax.x, raw.x), std::max(cmax.y, raw.y), std::max(cmax.z, raw.z)};
         }
         chunks_.push_back({stored + base, uint32_t(n), {cmin, cmax}});
       }
       if (resident_)
-        CudaCheck(cudaMemcpy(static_cast<Surfel*>(resident_->data) + stored, result.data(),
-                             result.size() * sizeof(Surfel), cudaMemcpyHostToDevice));
+        CopyH2D(static_cast<Surfel*>(resident_->data) + stored, result.data(),
+                result.size() * sizeof(Surfel));
       else {
         surfels.write(reinterpret_cast<const char*>(result.data()),
                       std::streamsize(result.size() * sizeof(Surfel)));
@@ -376,7 +353,7 @@ class LasPointCache {
       else {
         transfer = transfers_[index++ % transfers_.size()].get();
         if (transfer->used)
-          CudaCheck(cudaEventSynchronize(transfer->copied.value));
+          transfer->copied.Synchronize();
         if (file_offset != chunk.offset) {
           packed.seekg(std::streamoff(chunk.offset * sizeof(Surfel)), std::ios::beg);
           if (!packed)
@@ -388,43 +365,40 @@ class LasPointCache {
           throw std::runtime_error("Truncated LAS surfel cache");
         file_offset += chunk.count;
         if (transfer->used)
-          CudaCheck(cudaStreamWaitEvent(upload_.value, transfer->consumed.value, 0));
-        CudaCheck(cudaMemcpyAsync(transfer->device.data, transfer->host.data, bytes,
-                                  cudaMemcpyHostToDevice, upload_.value));
-        CudaCheck(cudaEventRecord(transfer->copied.value, upload_.value));
-        CudaCheck(cudaStreamWaitEvent(compute_.value, transfer->copied.value, 0));
+          upload_.Wait(transfer->consumed);
+        CopyH2DAsync(transfer->device.data, transfer->host.data, bytes, upload_.Handle());
+        transfer->copied.Record(upload_.Handle());
+        compute_.Wait(transfer->copied);
         points = static_cast<const Surfel*>(transfer->device.data);
       }
       run(points, chunk.count);
       if (transfer) {
-        CudaCheck(cudaEventRecord(transfer->consumed.value, compute_.value));
+        transfer->consumed.Record(compute_.Handle());
         transfer->used = true;
       }
     }
   }
 
  public:
-  cudaStream_t StreamHandle() const { return compute_.value; }
-  void ProjectNearest(const Projection* cameras, const float3* rays, float* nearest, int width,
+  StreamHandle Handle() const { return compute_.Handle(); }
+  void ProjectNearest(const Projection* cameras, const Vec3f* rays, float* nearest, int width,
                       int height, size_t images, const RawBounds* batch_bounds = nullptr) {
     StreamSurfelChunks(batch_bounds, [&](const Surfel* points, uint32_t count) {
       supervision_gpu::ProjectNearest(points, count, images, cameras, rays, nearest, width,
-                                      height, compute_.value);
+                                      height, compute_.Handle());
     });
   }
-  void ProjectNearestWithNormals(const Projection* cameras, const float3* rays, uint64_t* packed,
+  void ProjectNearestWithNormals(const Projection* cameras, const Vec3f* rays, uint64_t* packed,
                                  int width, int height, size_t images,
                                  const RawBounds* batch_bounds = nullptr) {
     StreamSurfelChunks(batch_bounds, [&](const Surfel* points, uint32_t count) {
       supervision_gpu::ProjectNearestWithNormals(points, count, images, cameras, rays, packed,
-                                                 width, height, compute_.value);
+                                                 width, height, compute_.Handle());
     });
   }
   void Finish() {
-    if (compute_.value)
-      CudaCheck(cudaStreamSynchronize(compute_.value));
-    if (upload_.value)
-      CudaCheck(cudaStreamSynchronize(upload_.value));
+    compute_.Synchronize();
+    upload_.Synchronize();
     resident_.reset();
     for (auto& slot : transfers_)
       slot.reset();
@@ -447,11 +421,11 @@ struct SupervisionMasks {
 SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& masks,
                                             uint32_t image, const Camera& camera,
                                             const SupervisionOptions& options) {
-  auto raw = ReadImage(StaticMaskPath(masks, image), cv::IMREAD_GRAYSCALE);
+  auto raw = ToCvMat(ReadImage(StaticMaskPath(masks, image), ImageReadMode::Gray));
   cv::Mat ignore_full = (raw == 0);
   const cv::Mat sky_full = (raw == 128);
   if (!options.mask_dir.empty() && fs::exists(ExtraMask(options, scene.images[image].name))) {
-    auto extra = ReadImage(ExtraMask(options, scene.images[image].name), cv::IMREAD_GRAYSCALE);
+    auto extra = ToCvMat(ReadImage(ExtraMask(options, scene.images[image].name), ImageReadMode::Gray));
     if (extra.size() != raw.size())
       throw std::runtime_error("Geometry exclusion mask must match its original image");
     ignore_full |= (extra != 255);
@@ -496,7 +470,7 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   cv::Mat allowed = (dilated_ignore == 0) & (dilated_sky == 0);
   return {std::move(static_mask), std::move(allowed)};
 }
-std::pair<uint64_t, uint64_t> Counts(const cv::Mat& depth, const cv::Mat& normal) {
+std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
   static const auto squares = [] {
     std::array<double, 256> values;
     for (int v = 0; v < 256; ++v)
@@ -504,10 +478,10 @@ std::pair<uint64_t, uint64_t> Counts(const cv::Mat& depth, const cv::Mat& normal
     return values;
   }();
   uint64_t depths = 0, normals = 0;
-  for (int y = 0; y < depth.rows; ++y) {
-    const auto* d = depth.ptr<uint16_t>(y);
-    const auto* n = normal.ptr<uint8_t>(y);
-    for (int x = 0; x < depth.cols; ++x, n += 3) {
+  for (int y = 0; y < depth.height; ++y) {
+    const auto* d = depth.Row<uint16_t>(y);
+    const auto* n = normal.Row<uint8_t>(y);
+    for (int x = 0; x < depth.width; ++x, n += 3) {
       const bool has_depth = d[x] != 0;
       const bool has_normal = n[0] || n[1] || n[2];
       if (has_depth && d[x] < MinValidSsiDepth)
@@ -539,10 +513,10 @@ Json GeometryIdentity(const fs::path& root) {
           {"tokens", manifest.at("geometry_tokens")}};
 }
 cv::Mat ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eigen::Vector3d* omega,
-                          int axis, const cv::Mat& metric_depth, const cv::Mat* las_depth,
+                          int axis, const Image& metric_depth, const Image* las_depth,
                           const RoiCropBox& box) {
   const int w = lens.grid.width, h = lens.grid.height;
-  if (!box.valid || metric_depth.empty() || metric_depth.cols != w || metric_depth.rows != h)
+  if (!box.valid || metric_depth.Empty() || metric_depth.width != w || metric_depth.height != h)
     return {};
   const Eigen::Vector3d box_c = 0.5 * (box.min + box.max);
   const Eigen::Vector3d box_h = 0.5 * (box.max - box.min);
@@ -563,16 +537,16 @@ cv::Mat ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const E
   const Eigen::Matrix3d r_wc = pose.Rotation().toRotationMatrix().transpose();
   cv::Mat raw_oob = cv::Mat::zeros(h, w, CV_8UC1);
   for (int y = 0; y < h; ++y) {
-    const float* md_row = metric_depth.ptr<float>(y);
+    const float* md_row = metric_depth.Row<float>(y);
     const float* las_row =
-        (las_depth && !las_depth->empty()) ? las_depth->ptr<float>(y) : nullptr;
-    const cv::Vec3f* ray_row = lens.rays.ptr<cv::Vec3f>(y);
+        (las_depth && !las_depth->Empty()) ? las_depth->Row<float>(y) : nullptr;
+    const float* ray_row = lens.rays.Row<float>(y);
     uint8_t* dst = raw_oob.ptr<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       const float md = md_row[x];
       if (!(md > 0.f))
         continue;
-      const cv::Vec3f& r_cv = ray_row[x];
+      const float* r_cv = ray_row + 3 * x;
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
         continue;
       Eigen::Vector3d r_ref(r_cv[0], r_cv[1], r_cv[2]);
@@ -631,13 +605,14 @@ struct MaskFusionCounts {
 };
 MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
                                  const Eigen::Vector3d* omega, int axis,
-                                 const cv::Mat& moge_invalid, const cv::Mat* las_depth,
+                                 const Image& moge_invalid, const Image* las_depth,
                                  const cv::Mat* oob_grid, const fs::path& src_mask_path,
                                  const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
-  if (moge_invalid.type() != CV_8UC1 || moge_invalid.cols != w || moge_invalid.rows != h)
+  if (moge_invalid.type != PixelType::U8 || moge_invalid.channels != 1 ||
+      moge_invalid.width != w || moge_invalid.height != h)
     throw std::runtime_error("MoGe invalid mask differs from supervision grid");
-  cv::Mat full_mask = ReadImage(src_mask_path, cv::IMREAD_GRAYSCALE);
+  cv::Mat full_mask = ToCvMat(ReadImage(src_mask_path, ImageReadMode::Gray));
   if (full_mask.empty() || full_mask.type() != CV_8UC1 || full_mask.cols != lens.source.width ||
       full_mask.rows != lens.source.height)
     throw std::runtime_error("Delivered static mask differs from camera dimensions: " +
@@ -658,17 +633,17 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   const Eigen::Vector3d up_cam = r_cw.col(2);
   cv::Mat moge_sky_grid = cv::Mat::zeros(h, w, CV_8UC1);
   for (int y = 0; y < h; ++y) {
-    const uint8_t* inv_row = moge_invalid.ptr<uint8_t>(y);
+    const uint8_t* inv_row = moge_invalid.Row<uint8_t>(y);
     const float* las_row =
-        (las_depth && !las_depth->empty()) ? las_depth->ptr<float>(y) : nullptr;
-    const cv::Vec3f* ray_row = lens.rays.ptr<cv::Vec3f>(y);
+        (las_depth && !las_depth->Empty()) ? las_depth->Row<float>(y) : nullptr;
+    const float* ray_row = lens.rays.Row<float>(y);
     uint8_t* dst_row = moge_sky_grid.ptr<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       if (!inv_row[x])
         continue;
       if (las_row && las_row[x] > 0.f)
         continue;
-      const cv::Vec3f& r_cv = ray_row[x];
+      const float* r_cv = ray_row + 3 * x;
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
         continue;
       Eigen::Vector3d r_ref(r_cv[0], r_cv[1], r_cv[2]);
@@ -705,15 +680,9 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     oob_ignored = uint64_t(cv::countNonZero(oob_mask));
     full_mask.setTo(0, oob_mask);
   }
-  WriteImage(dst_mask_path, full_mask, 1);
+  WriteImage(dst_mask_path, ViewCvMat(full_mask), 1);
   return {promoted, oob_ignored, uint64_t(full_mask.total())};
 }
-
-struct OpenCvThreadsGuard {
-  int previous = cv::getNumThreads();
-  explicit OpenCvThreadsGuard(int threads) { cv::setNumThreads(threads); }
-  ~OpenCvThreadsGuard() { cv::setNumThreads(previous); }
-};
 
 struct WrittenSupervision {
   uint32_t id;
@@ -968,9 +937,9 @@ Projection MakeProjection(const LasHeader& header, const Reconstruction& model,
   }
   return p;
 }
-std::vector<float3> BuildCameraRays(const Camera& camera) {
+std::vector<Vec3f> BuildCameraRays(const Camera& camera) {
   const int w = camera.width, h = camera.height, size = w * h;
-  std::vector<float3> ray_host(size);
+  std::vector<Vec3f> ray_host(size);
   const double valid_radius = camera.Radius();
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
@@ -979,7 +948,7 @@ std::vector<float3> BuildCameraRays(const Camera& camera) {
       const Eigen::Vector3d ray = dx * dx + dy * dy <= valid_radius * valid_radius
                                       ? camera.Ray({x + .5, y + .5})
                                       : Eigen::Vector3d::Zero();
-      ray_host[size_t(y) * w + x] = make_float3(float(ray.x()), float(ray.y()), float(ray.z()));
+      ray_host[size_t(y) * w + x] = Vec3f{float(ray.x()), float(ray.y()), float(ray.z())};
     }
   return ray_host;
 }
@@ -994,9 +963,9 @@ LasSurfelCache::~LasSurfelCache() = default;
 void LasSurfelCache::Finish() { impl_->Finish(); }
 void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reconstruction& model,
                       const ShutterMotion* motion, int max_size,
-                      const std::function<void(uint32_t, cv::Mat&&)>& consume) {
+                      const std::function<void(uint32_t, Image&&)>& consume) {
   auto& points = cache.Impl();
-  const auto stream = points.StreamHandle();
+  const auto stream = points.Handle();
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
     std::vector<uint32_t> images;
     for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -1010,34 +979,32 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
         std::min<size_t>(160, std::max<size_t>(1, DepthBudget / (size * sizeof(float))));
     const auto ray_host = BuildCameraRays(camera);
     DeviceBuffer nearest(batch * size * sizeof(float)), cameras(batch * sizeof(Projection)),
-        rays(size * sizeof(float3));
-    CudaCheck(
-        cudaMemcpyAsync(rays.data, ray_host.data(), rays.bytes, cudaMemcpyHostToDevice, stream));
+        rays(size * sizeof(Vec3f));
+    CopyH2DAsync(rays.data, ray_host.data(), rays.bytes, stream);
     for (size_t first = 0; first < images.size(); first += batch) {
       const size_t count = std::min(batch, images.size() - first);
       std::vector<Projection> projection(count);
       for (size_t j = 0; j < count; ++j)
         projection[j] = MakeProjection(header, model, motion, images[first + j], cid, camera);
-      CudaCheck(cudaMemcpyAsync(cameras.data, projection.data(), count * sizeof(Projection),
-                                cudaMemcpyHostToDevice, stream));
-      CudaCheck(cudaMemsetAsync(nearest.data, 0x7f, count * size * sizeof(float), stream));
+      CopyH2DAsync(cameras.data, projection.data(), count * sizeof(Projection), stream);
+      MemsetDeviceAsync(nearest.data, 0x7f, count * size * sizeof(float), stream);
       const auto batch_bounds =
           BatchReachBounds(header, model, motion, images, first, count, cid);
       points.ProjectNearest(static_cast<const Projection*>(cameras.data),
-                            static_cast<const float3*>(rays.data),
+                            static_cast<const Vec3f*>(rays.data),
                             static_cast<float*>(nearest.data), w, h, count, &batch_bounds);
       ResolveNearest(static_cast<float*>(nearest.data), count * size_t(size), stream);
       for (size_t j = 0; j < count; ++j) {
-        cv::Mat result(h, w, CV_32FC1);
-        CudaCheck(cudaMemcpyAsync(result.data,
-                                  static_cast<const float*>(nearest.data) + j * size_t(size),
-                                  size_t(size) * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        CudaCheck(cudaStreamSynchronize(stream));
+        Image result = Image::Create(w, h, 1, PixelType::F32, false);
+        CopyD2HAsync(result.bytes.data(),
+                     static_cast<const float*>(nearest.data) + j * size_t(size),
+                     size_t(size) * sizeof(float), stream);
+        SynchronizeStream(stream);
         consume(images[first + j], std::move(result));
       }
     }
   }
-  CudaCheck(cudaStreamSynchronize(stream));
+  SynchronizeStream(stream);
 }
 namespace {
 void ProjectLasDepthsAndNormals(
@@ -1046,7 +1013,7 @@ void ProjectLasDepthsAndNormals(
     const std::function<void(uint32_t, int, int, const std::vector<uint16_t>&,
                              const std::vector<uint32_t>&)>& consume) {
   auto& points = cache.Impl();
-  const auto stream = points.StreamHandle();
+  const auto stream = points.Handle();
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
     std::vector<uint32_t> images;
     for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -1056,19 +1023,17 @@ void ProjectLasDepthsAndNormals(
       continue;
     const auto camera = MapCamera(model.cameras[cid], max_size);
     const int w = camera.width, h = camera.height, size = w * h;
-    size_t free_bytes = 0, total_bytes = 0;
-    CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const auto mem = QueryDeviceMemory();
     const size_t budget = std::min<size_t>(
         size_t(2) * 1024 * 1024 * 1024,
-        std::max<size_t>(size_t(size) * sizeof(uint64_t), free_bytes / 4));
+        std::max<size_t>(size_t(size) * sizeof(uint64_t), mem.free_bytes / 4));
     const size_t batch =
         std::min<size_t>(160, std::max<size_t>(1, budget / (size_t(size) * sizeof(uint64_t))));
     const auto ray_host = BuildCameraRays(camera);
     DeviceBuffer packed(batch * size_t(size) * sizeof(uint64_t)),
-        cameras(batch * sizeof(Projection)), rays(size_t(size) * sizeof(float3)),
+        cameras(batch * sizeof(Projection)), rays(size_t(size) * sizeof(Vec3f)),
         depth_mm(size_t(size) * sizeof(uint16_t)), normals(size_t(size) * sizeof(uint32_t));
-    CudaCheck(
-        cudaMemcpyAsync(rays.data, ray_host.data(), rays.bytes, cudaMemcpyHostToDevice, stream));
+    CopyH2DAsync(rays.data, ray_host.data(), rays.bytes, stream);
     std::vector<uint16_t> host_depth(static_cast<size_t>(size));
     std::vector<uint32_t> host_normals(static_cast<size_t>(size));
     for (size_t first = 0; first < images.size(); first += batch) {
@@ -1076,13 +1041,12 @@ void ProjectLasDepthsAndNormals(
       std::vector<Projection> projection(count);
       for (size_t j = 0; j < count; ++j)
         projection[j] = MakeProjection(header, model, motion, images[first + j], cid, camera);
-      CudaCheck(cudaMemcpyAsync(cameras.data, projection.data(), count * sizeof(Projection),
-                                cudaMemcpyHostToDevice, stream));
-      CudaCheck(cudaMemsetAsync(packed.data, 0xff, count * size_t(size) * sizeof(uint64_t), stream));
+      CopyH2DAsync(cameras.data, projection.data(), count * sizeof(Projection), stream);
+      MemsetDeviceAsync(packed.data, 0xff, count * size_t(size) * sizeof(uint64_t), stream);
       const auto batch_bounds =
           BatchReachBounds(header, model, motion, images, first, count, cid);
       points.ProjectNearestWithNormals(static_cast<const Projection*>(cameras.data),
-                                       static_cast<const float3*>(rays.data),
+                                       static_cast<const Vec3f*>(rays.data),
                                        static_cast<uint64_t*>(packed.data), w, h, count,
                                        &batch_bounds);
       for (size_t j = 0; j < count; ++j) {
@@ -1090,16 +1054,14 @@ void ProjectLasDepthsAndNormals(
             static_cast<const uint64_t*>(packed.data) + j * size_t(size),
             static_cast<uint16_t*>(depth_mm.data), static_cast<uint32_t*>(normals.data),
             size_t(size), stream);
-        CudaCheck(cudaMemcpyAsync(host_depth.data(), depth_mm.data,
-                                  size_t(size) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-        CudaCheck(cudaMemcpyAsync(host_normals.data(), normals.data,
-                                  size_t(size) * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
-        CudaCheck(cudaStreamSynchronize(stream));
+        CopyD2HAsync(host_depth.data(), depth_mm.data, size_t(size) * sizeof(uint16_t), stream);
+        CopyD2HAsync(host_normals.data(), normals.data, size_t(size) * sizeof(uint32_t), stream);
+        SynchronizeStream(stream);
         consume(images[first + j], w, h, host_depth, host_normals);
       }
     }
   }
-  CudaCheck(cudaStreamSynchronize(stream));
+  SynchronizeStream(stream);
 }
 }  // namespace
 SupervisionLasProjections PrepareSupervisionLasProjections(
@@ -1207,8 +1169,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   struct LoadedInput {
     cv::Mat allowed;
     int static_pixels = 0;
-    cv::Mat prefiltered;
-    cv::Mat las_depth;
+    Image prefiltered;
+    Image las_depth;
     std::vector<uint32_t> las_normal_codes;
   };
   // Lens plans outlive their camera's loop: the CPU blend/write tasks run concurrently.
@@ -1244,13 +1206,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
           const int static_count = cv::countNonZero(masks.static_mask);
           cv::Mat allowed = std::move(masks.allowed);
           const fs::path photo_path = output / "images" / fs::u8path(scene.images[id].name);
-          auto photo = ReadImage(photo_path, cv::IMREAD_COLOR);
+          auto photo = ToCvMat(ReadImage(photo_path, ImageReadMode::Color));
           if (photo.empty() || photo.cols != model.cameras[cid].width ||
               photo.rows != model.cameras[cid].height)
             throw std::runtime_error("Delivered image missing or differs from model camera: " +
                                      scene.images[id].name);
           cv::cvtColor(photo, photo, cv::COLOR_BGR2RGB);
-          cv::Mat las_depth;
+          Image las_depth;
           std::vector<uint32_t> las_normal_codes;
           const auto& rec = las_records[id];
           if (rec.valid) {
@@ -1269,13 +1231,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                 !in.read(reinterpret_cast<char*>(las_normal_codes.data()),
                          std::streamsize(n * sizeof(uint32_t))))
               throw std::runtime_error("Truncated temporary LAS projection cache");
-            las_depth = cv::Mat(rec.height, rec.width, CV_32FC1);
-            float* dst = las_depth.ptr<float>();
+            las_depth = Image::Create(rec.width, rec.height, 1, PixelType::F32, false);
+            float* dst = las_depth.Data<float>();
             for (size_t k = 0; k < n; ++k)
               dst[k] = raw[k] ? float(raw[k]) * 0.001f : 0.f;
           }
-          return LoadedInput{std::move(allowed), static_count, lens->Prefilter(photo),
-                             std::move(las_depth), std::move(las_normal_codes)};
+          return LoadedInput{std::move(allowed), static_count,
+                             lens->Prefilter(ViewCvMat(photo)), std::move(las_depth),
+                             std::move(las_normal_codes)};
         }));
     };
     load_inputs();
@@ -1313,18 +1276,18 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
            las_normal_codes = std::move(loaded.las_normal_codes),
            static_pixels = loaded.static_pixels]() mutable {
             const Eigen::Vector3d* omega_ptr = rolling_moge ? &omega : nullptr;
-            const cv::Mat* las_ptr = las_depth.empty() ? nullptr : &las_depth;
+            const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
-            auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
-                                         las_norm_ptr);
+            auto ssi = EncodeMogeSsiMaps(*plan, estimates, ViewCvMat(allowed), omega_ptr, axis,
+                                         las_ptr, las_norm_ptr);
             cv::Mat oob_grid;
             if (apply_oob) {
               oob_grid = ComputeOutOfBoxGrid(*plan, pose, omega_ptr, axis, ssi.metric_depth,
                                              las_ptr, *roi_box);
               if (!oob_grid.empty() && cv::countNonZero(oob_grid) > 0) {
-                ssi.depth_u16.setTo(0, oob_grid);
-                ssi.normal_rgb.setTo(cv::Scalar(0, 0, 0), oob_grid);
+                AsCvMat(ssi.depth_u16).setTo(0, oob_grid);
+                AsCvMat(ssi.normal_rgb).setTo(cv::Scalar(0, 0, 0), oob_grid);
               }
             }
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
@@ -1460,11 +1423,11 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       throw std::runtime_error("Supervision file size differs");
     if (row.at("width") != camera.width || row.at("height") != camera.height)
       throw std::runtime_error("Supervision map dimensions differ");
-    const auto depth = ReadImage(dp, cv::IMREAD_UNCHANGED),
-               normal = ReadImage(np, cv::IMREAD_UNCHANGED);
-    if (depth.type() != CV_16UC1 || normal.type() != CV_8UC3 ||
-        depth.size() != normal.size() || depth.cols != camera.width ||
-        depth.rows != camera.height)
+    const auto depth = ReadImage(dp, ImageReadMode::Unchanged),
+               normal = ReadImage(np, ImageReadMode::Unchanged);
+    if (depth.type != PixelType::U16 || depth.channels != 1 || normal.type != PixelType::U8 ||
+        normal.channels != 3 || depth.width != normal.width || depth.height != normal.height ||
+        depth.width != camera.width || depth.height != camera.height)
       throw std::runtime_error("Supervision map dimensions or pixel types differ");
     const auto counts = Counts(depth, normal);
     if (counts.first != row.at("depth_pixels").get<uint64_t>() ||

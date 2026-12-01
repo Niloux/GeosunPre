@@ -1,5 +1,6 @@
 #include "geometry/monocular.h"
-#include "geometry/supervision_kernels.h"
+#include "core/image_cv.h"
+#include "gpu/supervision_kernels.h"
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <array>
@@ -32,14 +33,19 @@ void AddRing(std::vector<Eigen::Matrix3d>& rotations, int ring, double tilt) {
   }
 }
 }  // namespace
-cv::Mat MonocularLens::Prefilter(const cv::Mat& rgb) const {
-  if (rgb.type() != CV_8UC3 || rgb.cols != source.width || rgb.rows != source.height)
+Image MonocularLens::Prefilter(ImageView rgb) const {
+  if (rgb.Empty() || rgb.type != PixelType::U8 || rgb.channels != 3 ||
+      rgb.width != source.width || rgb.height != source.height)
     throw std::runtime_error("Photo size differs from the lens calibration");
-  if (prefilter >= 1)
-    return rgb;
+  if (prefilter >= 1) {
+    Image out = Image::Create(rgb.width, rgb.height, 3, PixelType::U8, false);
+    std::memcpy(out.bytes.data(), rgb.data, out.ByteSize());
+    return out;
+  }
+  const cv::Mat src(rgb.height, rgb.width, CV_8UC3, const_cast<void*>(rgb.data));
   cv::Mat small;
-  cv::resize(rgb, small, cv::Size(prefilter_width, prefilter_height), 0, 0, cv::INTER_AREA);
-  return small;
+  cv::resize(src, small, cv::Size(prefilter_width, prefilter_height), 0, 0, cv::INTER_AREA);
+  return FromCvMat(small);
 }
 int MonocularLens::SamplesAtRay(const Eigen::Vector3d& ray_ref,
                                 std::array<FaceSample, MaxSamples>& out) const {
@@ -165,18 +171,20 @@ MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int si
     lens.faces.push_back({rotation});
   lens.samples.assign(rays.size(), {});
   lens.counts.assign(rays.size(), 0);
-  lens.rays = cv::Mat::zeros(h, w, CV_32FC3);
+  lens.rays = Image::Create(w, h, 3, PixelType::F32, true);
   for (size_t i = 0; i < rays.size(); ++i) {
     if (rays[i].isZero())
       continue;
-    lens.rays.at<cv::Vec3f>(int(i / w), int(i % w)) =
-        cv::Vec3f(float(rays[i].x()), float(rays[i].y()), float(rays[i].z()));
+    float* rptr = &lens.rays.At<float>(int(i / w), int(i % w), 0);
+    rptr[0] = float(rays[i].x());
+    rptr[1] = float(rays[i].y());
+    rptr[2] = float(rays[i].z());
     lens.counts[i] = uint8_t(lens.SamplesAtRay(rays[i], lens.samples[i]));
   }
   return lens;
 }
 struct MonocularEstimator::Workspace {
-  cudaStream_t stream = nullptr;
+  StreamHandle stream{};
   int faces = 0;
   int max_batch = 1;
   int cached_max_batch = 0;
@@ -188,10 +196,10 @@ struct MonocularEstimator::Workspace {
   std::shared_ptr<DeviceBuffer> d_all_face_inputs, d_face_input;
   std::unique_ptr<HostBuffer> h_prefiltered, h_metric_scales, h_shifts, h_shift_ok,
       h_to_camera, h_out_distance, h_out_normal, h_valid_counts;
-  explicit Workspace(cudaStream_t s) : stream(s) {}
+  explicit Workspace(StreamHandle s) : stream(s) {}
   ~Workspace() {
     if (stream)
-      cudaStreamSynchronize(stream);
+      SynchronizeStream(stream);
   }
   void ReservePrefiltered(size_t bytes) {
     if (bytes <= prefiltered_capacity)
@@ -212,7 +220,7 @@ struct MonocularEstimator::Workspace {
     d_masks = std::make_unique<DeviceBuffer>(total_pixels * sizeof(float));
     d_face_valid = std::make_unique<DeviceBuffer>(total_pixels);
     d_metric_scales = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(float));
-    d_shift_samples = std::make_unique<DeviceBuffer>(size_t(count) * 4096 * sizeof(float4));
+    d_shift_samples = std::make_unique<DeviceBuffer>(size_t(count) * 4096 * sizeof(Vec4f));
     d_shifts = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(double));
     d_shift_ok = std::make_unique<DeviceBuffer>(size_t(count));
     d_to_camera = std::make_unique<DeviceBuffer>(size_t(count) * 9 * sizeof(double));
@@ -245,11 +253,12 @@ MonocularEstimator::MonocularEstimator(Models& models)
 }
 MonocularEstimator::~MonocularEstimator() = default;
 std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens,
-                                                       const cv::Mat& prefiltered,
+                                                       ImageView prefiltered,
                                                        const Eigen::Vector3d& omega, int axis,
                                                        bool rolling) {
-  if (lens.size != size_ || prefiltered.type() != CV_8UC3 ||
-      prefiltered.cols != lens.prefilter_width || prefiltered.rows != lens.prefilter_height)
+  if (lens.size != size_ || prefiltered.Empty() || prefiltered.type != PixelType::U8 ||
+      prefiltered.channels != 3 || prefiltered.width != lens.prefilter_width ||
+      prefiltered.height != lens.prefilter_height)
     throw std::runtime_error("Monocular photo differs from the geometry engine or lens plan");
   const int size = size_, faces = int(lens.faces.size());
   if (!faces)
@@ -259,21 +268,19 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
   if (workspace_->cached_max_batch <= 0) {
     int mb = models_.MaxBatch("geometry");
     if (mb > 4) {
-      size_t free_bytes = 0, total_bytes = 0;
-      CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
-      if (free_bytes < size_t(5) * 1024 * 1024 * 1024)
+      const auto mem = QueryDeviceMemory();
+      if (mem.free_bytes < size_t(5) * 1024 * 1024 * 1024)
         mb = 4;
     }
     workspace_->cached_max_batch = std::max(1, mb);
   }
   const int max_batch = std::min(workspace_->cached_max_batch, faces);
   workspace_->Reserve(faces, size, max_batch);
-  const cv::Mat contiguous = prefiltered.isContinuous() ? prefiltered : prefiltered.clone();
-  const size_t pref_bytes = contiguous.total() * 3;
+  const size_t pref_bytes = prefiltered.ByteSize();
   workspace_->ReservePrefiltered(pref_bytes);
-  std::memcpy(workspace_->h_prefiltered->data, contiguous.data, pref_bytes);
-  CudaCheck(cudaMemcpyAsync(workspace_->d_prefiltered->data, workspace_->h_prefiltered->data,
-                            pref_bytes, cudaMemcpyHostToDevice, stream));
+  std::memcpy(workspace_->h_prefiltered->data, prefiltered.data, pref_bytes);
+  CopyH2DAsync(workspace_->d_prefiltered->data, workspace_->h_prefiltered->data, pref_bytes,
+               stream);
   if (workspace_->cached_lens != &lens) {
     auto* to_camera = static_cast<double*>(workspace_->h_to_camera->data);
     for (int f = 0; f < faces; ++f) {
@@ -282,13 +289,13 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
         for (int c = 0; c < 3; ++c)
           to_camera[f * 9 + r * 3 + c] = tc(r, c);
     }
-    CudaCheck(cudaMemcpyAsync(workspace_->d_to_camera->data, to_camera,
-                              size_t(faces) * 9 * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CudaCheck(cudaMemcpyAsync(workspace_->d_source_params->data, lens.source.params.data(),
-                              8 * sizeof(double), cudaMemcpyHostToDevice, stream));
+    CopyH2DAsync(workspace_->d_to_camera->data, to_camera, size_t(faces) * 9 * sizeof(double),
+                 stream);
+    CopyH2DAsync(workspace_->d_source_params->data, lens.source.params.data(), 8 * sizeof(double),
+                 stream);
     workspace_->cached_lens = &lens;
   }
-  const double3 gpu_omega = make_double3(omega.x(), omega.y(), omega.z());
+  const Vec3d gpu_omega{omega.x(), omega.y(), omega.z()};
   const bool use_rolling = rolling && !omega.isZero();
   supervision_gpu::SampleMogeFaces(
       static_cast<const uint8_t*>(workspace_->d_prefiltered->data), lens.prefilter_width,
@@ -325,11 +332,10 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
       const std::vector<int64_t> map{batch, size, size, 3};
       Tensor input;
       input.shape = {batch, 3, size, size};
-      CudaCheck(cudaMemcpyAsync(workspace_->d_face_input->data,
-                                static_cast<const float*>(workspace_->d_all_face_inputs->data) +
-                                    size_t(start) * 3 * face_pixels,
-                                size_t(batch) * 3 * face_pixels * sizeof(float),
-                                cudaMemcpyDeviceToDevice, stream));
+      CopyD2DAsync(workspace_->d_face_input->data,
+                   static_cast<const float*>(workspace_->d_all_face_inputs->data) +
+                       size_t(start) * 3 * face_pixels,
+                   size_t(batch) * 3 * face_pixels * sizeof(float), stream);
       input.device = workspace_->d_face_input;
       const auto outputs = models_.Predict("geometry", {input}, true);
       if (outputs.size() != 4 || outputs[0].shape != map || outputs[1].shape != map ||
@@ -337,32 +343,26 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
           outputs[3].shape != std::vector<int64_t>{batch} || !outputs[0].device ||
           !outputs[1].device || !outputs[2].device || !outputs[3].device)
         throw std::runtime_error("Geometry engine output contract differs");
-      CudaCheck(cudaMemcpyAsync(
-          static_cast<float*>(workspace_->d_points->data) + size_t(start) * face_pixels * 3,
-          outputs[0].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
-          cudaMemcpyDeviceToDevice, stream));
-      CudaCheck(cudaMemcpyAsync(
-          static_cast<float*>(workspace_->d_normals->data) + size_t(start) * face_pixels * 3,
-          outputs[1].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
-          cudaMemcpyDeviceToDevice, stream));
-      CudaCheck(cudaMemcpyAsync(
-          static_cast<float*>(workspace_->d_masks->data) + size_t(start) * face_pixels,
-          outputs[2].device->data, size_t(batch) * face_pixels * sizeof(float),
-          cudaMemcpyDeviceToDevice, stream));
-      CudaCheck(cudaMemcpyAsync(static_cast<float*>(workspace_->d_metric_scales->data) + start,
-                                outputs[3].device->data, size_t(batch) * sizeof(float),
-                                cudaMemcpyDeviceToDevice, stream));
+      CopyD2DAsync(static_cast<float*>(workspace_->d_points->data) + size_t(start) * face_pixels * 3,
+                   outputs[0].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
+                   stream);
+      CopyD2DAsync(static_cast<float*>(workspace_->d_normals->data) + size_t(start) * face_pixels * 3,
+                   outputs[1].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
+                   stream);
+      CopyD2DAsync(static_cast<float*>(workspace_->d_masks->data) + size_t(start) * face_pixels,
+                   outputs[2].device->data, size_t(batch) * face_pixels * sizeof(float), stream);
+      CopyD2DAsync(static_cast<float*>(workspace_->d_metric_scales->data) + start,
+                   outputs[3].device->data, size_t(batch) * sizeof(float), stream);
     }
   }
   supervision_gpu::SampleMogeShiftGrid(
       points_ptr, masks_ptr,
       static_cast<const uint8_t*>(workspace_->d_face_valid->data), faces, size,
-      static_cast<float4*>(workspace_->d_shift_samples->data), stream);
-  supervision_gpu::SolveMogeShifts(static_cast<const float4*>(workspace_->d_shift_samples->data),
+      static_cast<Vec4f*>(workspace_->d_shift_samples->data), stream);
+  supervision_gpu::SolveMogeShifts(static_cast<const Vec4f*>(workspace_->d_shift_samples->data),
                                    faces, size, static_cast<double*>(workspace_->d_shifts->data),
                                    static_cast<uint8_t*>(workspace_->d_shift_ok->data), stream);
-  CudaCheck(cudaMemsetAsync(workspace_->d_valid_counts->data, 0, size_t(faces) * sizeof(uint32_t),
-                            stream));
+  MemsetDeviceAsync(workspace_->d_valid_counts->data, 0, size_t(faces) * sizeof(uint32_t), stream);
   supervision_gpu::BuildMogeFaceEstimates(
       points_ptr, normals_ptr, masks_ptr,
       static_cast<const uint8_t*>(workspace_->d_face_valid->data),
@@ -373,21 +373,18 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
       static_cast<float*>(workspace_->d_out_distance->data),
       static_cast<float*>(workspace_->d_out_normal->data),
       static_cast<uint32_t*>(workspace_->d_valid_counts->data), stream);
-  CudaCheck(cudaMemcpyAsync(workspace_->h_metric_scales->data, metric_scales_ptr,
-                            size_t(faces) * sizeof(float), cudaMemcpyDeviceToHost, stream));
-  CudaCheck(cudaMemcpyAsync(workspace_->h_shifts->data, workspace_->d_shifts->data,
-                            size_t(faces) * sizeof(double), cudaMemcpyDeviceToHost, stream));
-  CudaCheck(cudaMemcpyAsync(workspace_->h_shift_ok->data, workspace_->d_shift_ok->data,
-                            size_t(faces), cudaMemcpyDeviceToHost, stream));
-  CudaCheck(cudaMemcpyAsync(workspace_->h_out_distance->data, workspace_->d_out_distance->data,
-                            size_t(faces) * face_pixels * sizeof(float), cudaMemcpyDeviceToHost,
-                            stream));
-  CudaCheck(cudaMemcpyAsync(workspace_->h_out_normal->data, workspace_->d_out_normal->data,
-                            size_t(faces) * face_pixels * 3 * sizeof(float), cudaMemcpyDeviceToHost,
-                            stream));
-  CudaCheck(cudaMemcpyAsync(workspace_->h_valid_counts->data, workspace_->d_valid_counts->data,
-                            size_t(faces) * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
-  CudaCheck(cudaStreamSynchronize(stream));
+  CopyD2HAsync(workspace_->h_metric_scales->data, metric_scales_ptr,
+               size_t(faces) * sizeof(float), stream);
+  CopyD2HAsync(workspace_->h_shifts->data, workspace_->d_shifts->data,
+               size_t(faces) * sizeof(double), stream);
+  CopyD2HAsync(workspace_->h_shift_ok->data, workspace_->d_shift_ok->data, size_t(faces), stream);
+  CopyD2HAsync(workspace_->h_out_distance->data, workspace_->d_out_distance->data,
+               size_t(faces) * face_pixels * sizeof(float), stream);
+  CopyD2HAsync(workspace_->h_out_normal->data, workspace_->d_out_normal->data,
+               size_t(faces) * face_pixels * 3 * sizeof(float), stream);
+  CopyD2HAsync(workspace_->h_valid_counts->data, workspace_->d_valid_counts->data,
+               size_t(faces) * sizeof(uint32_t), stream);
+  SynchronizeStream(stream);
   const auto* metric_scales = static_cast<const float*>(workspace_->h_metric_scales->data);
   const auto* shifts = static_cast<const double*>(workspace_->h_shifts->data);
   const auto* shift_ok = static_cast<const uint8_t*>(workspace_->h_shift_ok->data);
@@ -404,10 +401,11 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
     e.metric_scale = metric_scales[f];
     e.shift = shift_ok[f] ? shifts[f] : 0.0;
     e.valid = valid_counts[f];
-    e.distance = cv::Mat(size, size, CV_32FC1);
-    std::memcpy(e.distance.data, out_dist + size_t(f) * face_pixels, face_pixels * sizeof(float));
-    e.normal = cv::Mat(size, size, CV_32FC3);
-    std::memcpy(e.normal.data, out_norm + size_t(f) * face_pixels * 3,
+    e.distance = Image::Create(size, size, 1, PixelType::F32, false);
+    std::memcpy(e.distance.bytes.data(), out_dist + size_t(f) * face_pixels,
+                face_pixels * sizeof(float));
+    e.normal = Image::Create(size, size, 3, PixelType::F32, false);
+    std::memcpy(e.normal.bytes.data(), out_norm + size_t(f) * face_pixels * 3,
                 face_pixels * 3 * sizeof(float));
   }
   return estimates;
@@ -421,10 +419,11 @@ bool SampleFace(const FaceEstimate& face, const FaceSample& sample, double& dist
   distance = 0;
   normal.setZero();
   for (int c = 0; c < 4; ++c) {
-    const float d = face.distance.at<float>(y + c / 2, x + c % 2);
+    const int sy = y + c / 2, sx = x + c % 2;
+    const float d = face.distance.At<float>(sy, sx);
     if (!(d > 0.f) || !std::isfinite(d))
       return false;
-    const auto& value = face.normal.at<cv::Vec3f>(y + c / 2, x + c % 2);
+    const float* value = &face.normal.At<float>(sy, sx, 0);
     if (!std::isfinite(value[0]) || !std::isfinite(value[1]) || !std::isfinite(value[2]))
       return false;
     distance += corner[c] * d;
@@ -446,16 +445,17 @@ constexpr double BilateralSigmaR = 0.25;
 constexpr double BilateralDamping = 2.0;
 constexpr double BilateralMaxLogShift = 0.45;
 
-cv::Mat CleanLasDepth(const cv::Mat& las_depth, const cv::Mat& allowed) {
-  if (las_depth.empty())
+cv::Mat CleanLasDepth(ImageView las_depth, ImageView allowed) {
+  if (las_depth.Empty())
     return {};
-  if (las_depth.type() != CV_32FC1 || las_depth.size() != allowed.size())
+  if (las_depth.type != PixelType::F32 || las_depth.channels != 1 ||
+      las_depth.width != allowed.width || las_depth.height != allowed.height)
     throw std::runtime_error("LAS depth map differs from the supervision grid");
-  const int h = las_depth.rows, w = las_depth.cols;
+  const int h = las_depth.height, w = las_depth.width;
   cv::Mat las_inf(h, w, CV_32FC1, cv::Scalar(1e9f));
   for (int y = 0; y < h; ++y) {
-    const float* src = las_depth.ptr<float>(y);
-    const uint8_t* allow = allowed.ptr<uint8_t>(y);
+    const float* src = las_depth.Row<float>(y);
+    const uint8_t* allow = allowed.Row<uint8_t>(y);
     float* dst = las_inf.ptr<float>(y);
     for (int x = 0; x < w; ++x) {
       const float d = src[x];
@@ -798,7 +798,7 @@ float SmoothRamp(float v, float lo, float hi) {
 
 // Per-pixel geometric confidence for LAS depth alignment: attenuates isolated thin-structure
 // stray hits, grazing surfaces, and see-through glass/specular mismatches against MoGe normals.
-std::vector<float> ComputeLasDepthConfidence(int w, int h, const cv::Mat& rays,
+std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
                                              const uint8_t* allowed_ptr, const float* las_clean_ptr,
                                              const std::vector<uint32_t>* las_normal_codes,
                                              const std::vector<uint8_t>& has_normal,
@@ -806,8 +806,7 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const cv::Mat& rays,
   const size_t pixels = size_t(w) * size_t(h);
   if (!las_clean_ptr)
     return {};
-  const cv::Mat rays_contig = rays.isContinuous() ? rays : rays.clone();
-  const cv::Vec3f* rays_ptr = rays_contig.ptr<cv::Vec3f>();
+  const float* rays_ptr = rays.Data<float>();
   const bool have_las_normals = las_normal_codes && las_normal_codes->size() == pixels;
   std::vector<float> conf(pixels, 0.f);
   for (int y = 0; y < h; ++y) {
@@ -838,7 +837,8 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const cv::Mat& rays,
         if (code != 0u) {
           const cv::Vec3f n_las = DecodeOctahedralNormal(code);
           if (n_las[0] != 0.f || n_las[1] != 0.f || n_las[2] != 0.f) {
-            const float cos_inc = -(n_las.dot(rays_ptr[i]));
+            const float* rp = rays_ptr + 3 * i;
+            const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
             w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
             if (has_normal[i]) {
               const float cos_ang = n_las.dot(blended_normals[i]);
@@ -862,7 +862,7 @@ struct NormalFusionStats {
   double median_angle_after_deg = 0.0;
 };
 
-NormalFusionStats FuseLasNormals(int w, int h, const cv::Mat& rays, const uint8_t* allowed_ptr,
+NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t* allowed_ptr,
                                  const float* las_clean_ptr,
                                  const std::vector<uint32_t>* las_normal_codes,
                                  const std::vector<double>& merged,
@@ -872,11 +872,10 @@ NormalFusionStats FuseLasNormals(int w, int h, const cv::Mat& rays, const uint8_
   NormalFusionStats stats;
   const size_t pixels = size_t(w) * size_t(h);
   if (!las_clean_ptr || !las_normal_codes || las_normal_codes->size() != pixels ||
-      rays.type() != CV_32FC3 || rays.cols != w || rays.rows != h)
+      rays.type != PixelType::F32 || rays.channels != 3 || rays.width != w || rays.height != h)
     return stats;
 
-  const cv::Mat rays_contig = rays.isContinuous() ? rays : rays.clone();
-  const cv::Vec3f* rays_ptr = rays_contig.ptr<cv::Vec3f>();
+  const float* rays_ptr = rays.Data<float>();
 
   std::vector<uint8_t> las_ok(pixels, 0);
   std::vector<cv::Vec3f> las_n(pixels, cv::Vec3f(0.f, 0.f, 0.f));
@@ -889,7 +888,8 @@ NormalFusionStats FuseLasNormals(int w, int h, const cv::Mat& rays, const uint8_
     const cv::Vec3f n = DecodeOctahedralNormal(code);
     if (n[0] == 0.f && n[1] == 0.f && n[2] == 0.f)
       continue;
-    const cv::Vec3f& r = rays_ptr[i];
+    const float* rp = rays_ptr + 3 * i;
+    const cv::Vec3f r(rp[0], rp[1], rp[2]);
     if (-(n.dot(r)) < 0.15f)
       continue;
     las_ok[i] = 1;
@@ -1014,29 +1014,29 @@ NormalFusionStats FuseLasNormals(int w, int h, const cv::Mat& rays, const uint8_
 
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
-                                const cv::Mat& allowed,
+                                ImageView allowed,
                                 const Eigen::Vector3d* omega,
                                 int axis,
-                                const cv::Mat* las_depth,
+                                const Image* las_depth,
                                 const std::vector<uint32_t>* las_normal_codes) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
-  if (faces.size() != lens.faces.size() || allowed.type() != CV_8UC1 || allowed.cols != w ||
-      allowed.rows != h)
+  if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
+      allowed.channels != 1 || allowed.width != w || allowed.height != h)
     throw std::runtime_error("Static mask or face count differs from the lens plan");
 
   const size_t face_count = faces.size();
   for (size_t f = 0; f < face_count; ++f) {
     const auto& face = faces[f];
-    if (face.distance.type() != CV_32FC1 || face.normal.type() != CV_32FC3 ||
-        face.distance.rows != fsize || face.distance.cols != fsize ||
-        face.normal.size() != face.distance.size())
+    if (face.distance.type != PixelType::F32 || face.distance.channels != 1 ||
+        face.normal.type != PixelType::F32 || face.normal.channels != 3 ||
+        face.distance.height != fsize || face.distance.width != fsize ||
+        face.normal.width != face.distance.width || face.normal.height != face.distance.height)
       throw std::runtime_error("Monocular face estimate differs from the lens plan");
   }
 
-  const cv::Mat allowed_contig = allowed.isContinuous() ? allowed : allowed.clone();
-  const uint8_t* allowed_ptr = allowed_contig.ptr<uint8_t>();
+  const uint8_t* allowed_ptr = allowed.TypedData<uint8_t>();
   const cv::Mat las_clean =
-      las_depth && !las_depth->empty() ? CleanLasDepth(*las_depth, allowed_contig) : cv::Mat();
+      las_depth && !las_depth->Empty() ? CleanLasDepth(*las_depth, allowed) : cv::Mat();
   const float* las_clean_ptr = las_clean.empty() ? nullptr : las_clean.ptr<float>();
   const size_t pixels = size_t(w) * h;
   const bool rolling = omega && !omega->isZero();
@@ -1047,7 +1047,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
 
   std::vector<cv::Vec3f> blended_normals(pixels, cv::Vec3f(0.f, 0.f, 0.f));
   std::vector<uint8_t> has_normal(pixels, 0);
-  cv::Mat moge_invalid = cv::Mat::zeros(h, w, CV_8UC1);
+  Image moge_invalid = Image::Create(w, h, 1, PixelType::U8, true);
 
   std::vector<Eigen::Matrix3d> r_pos, face_rot_line;
   if (rolling) {
@@ -1070,7 +1070,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
-      const auto& r_cv = lens.rays.at<cv::Vec3f>(y, x);
+      const float* r_cv = &lens.rays.At<float>(y, x, 0);
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
         continue;
       const Eigen::Vector3d r_exp(r_cv[0], r_cv[1], r_cv[2]);
@@ -1125,7 +1125,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       }
 
       if (count > 0 && !(w_sum > 0.0))
-        moge_invalid.at<uint8_t>(y, x) = 255;
+        moge_invalid.At<uint8_t>(y, x) = 255;
 
       if (!allowed_ptr[i] || !(w_sum > 0.0))
         continue;
@@ -1224,12 +1224,12 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   }
 
   MogeSsiResult out;
-  out.depth_u16 = cv::Mat::zeros(h, w, CV_16UC1);
-  out.normal_rgb = cv::Mat::zeros(h, w, CV_8UC3);
+  out.depth_u16 = Image::Create(w, h, 1, PixelType::U16, true);
+  out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
   out.moge_invalid = std::move(moge_invalid);
-  out.metric_depth = cv::Mat::zeros(h, w, CV_32FC1);
+  out.metric_depth = Image::Create(w, h, 1, PixelType::F32, true);
   for (int y = 0; y < h; ++y) {
-    float* md_row = out.metric_depth.ptr<float>(y);
+    float* md_row = out.metric_depth.Row<float>(y);
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
       if (merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.0)
@@ -1255,12 +1255,14 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
           continue;
         const double clamped = std::clamp(merged[i], min_d, max_d);
         const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
-        out.depth_u16.at<uint16_t>(y, x) =
+        out.depth_u16.At<uint16_t>(y, x) =
             uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
         if (has_normal[i]) {
           const auto& n = blended_normals[i];
-          out.normal_rgb.at<cv::Vec3b>(y, x) =
-              cv::Vec3b(encode_norm(n[2]), encode_norm(n[1]), encode_norm(n[0]));
+          uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
+          rgb[0] = encode_norm(n[2]);
+          rgb[1] = encode_norm(n[1]);
+          rgb[2] = encode_norm(n[0]);
         }
       }
   }
