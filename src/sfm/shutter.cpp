@@ -1175,9 +1175,54 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
   auto& report = accepted_axis.correction.report;
   Reconstruction model = accepted_axis.unrectified;
   ShutterMotion motion = accepted_axis.correction.motion;
+  std::vector<RigFrame> rescue_frames = inputs.frames;
+  if (inputs.rig_mode == "asynchronous" && inputs.imu_attitude_verified) {
+    std::set<std::pair<uint32_t, uint32_t>> existing_pairs;
+    for (const auto& f : rescue_frames)
+      existing_pairs.emplace(f.left, f.right);
+    std::array<std::vector<double>, 3> offsets;
+    for (uint32_t i = 0; i < model.images.size(); ++i)
+      if (model.images[i].registered) {
+        const Eigen::Vector3d diff = model.images[i].pose.Center() - inputs.navigation[i];
+        for (int k = 0; k < 3; ++k)
+          offsets[k].push_back(diff[k]);
+      }
+    if (!offsets[0].empty()) {
+      const Eigen::Vector3d c_offset(Quantile(offsets[0], .5), Quantile(offsets[1], .5),
+                                     Quantile(offsets[2], .5));
+      std::map<int, std::array<uint32_t, 2>> lenses;
+      for (uint32_t i = 0; i < scene.images.size(); ++i)
+        lenses.try_emplace(scene.images[i].frame,
+                           std::array<uint32_t, 2>{UINT32_MAX, UINT32_MAX})
+            .first->second[scene.images[i].camera] = i;
+      for (const auto& [frame, ids] : lenses) {
+        (void)frame;
+        if (ids[0] == UINT32_MAX || ids[1] == UINT32_MAX ||
+            existing_pairs.count({ids[0], ids[1]}))
+          continue;
+        const uint32_t l = ids[0], r = ids[1];
+        if (model.images[l].registered == model.images[r].registered)
+          continue;
+        const auto& a = scene.images[l];
+        const auto& b = scene.images[r];
+        if (a.week != b.week)
+          continue;
+        const double dt_s = ExposureTime(a) - ExposureTime(b);
+        if (std::abs(dt_s) > .2)
+          continue;
+        const Eigen::Quaterniond dR =
+            (inputs.kinematics.body_rotation[l] * inputs.kinematics.body_rotation[r].conjugate())
+                .normalized();
+        const Eigen::Vector3d p_l = inputs.kinematics.body_position[l] + c_offset;
+        const Eigen::Vector3d p_r = inputs.kinematics.body_position[r] + c_offset;
+        const Eigen::Vector3d dt = p_l - dR * p_r;
+        rescue_frames.push_back({l, r, dt_s, false, dR, dt});
+      }
+    }
+  }
   Pose rig;
-  if (inputs.frames.empty() || model.Registered() == model.images.size() ||
-      !RigExtrinsic(model, inputs.frames, rig)) {
+  if (rescue_frames.empty() || model.Registered() == model.images.size() ||
+      !RigExtrinsic(model, rescue_frames, rig)) {
     report["rig_rescue"] = {{"attempted_images", 0}, {"rescued_images", 0}};
     return;
   }
@@ -1188,8 +1233,8 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
   };
   std::vector<Candidate> candidates;
   const double tl_global = motion.readout[0], tr_global = motion.readout[1];
-  for (size_t fi = 0; fi < inputs.frames.size(); ++fi) {
-    const auto& f = inputs.frames[fi];
+  for (size_t fi = 0; fi < rescue_frames.size(); ++fi) {
+    const auto& f = rescue_frames[fi];
     const bool r0 = model.images[f.left].registered, r1 = model.images[f.right].registered;
     if (r0 == r1)
       continue;
@@ -1680,13 +1725,13 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
         active_cands.insert(u);
     if (!active_cands.empty()) {
       Optimize(model, scene.cameras, "fixed", ba_workers, 40, active_cands, {}, inputs.navigation,
-               selected_points, &motion, inputs.frames, selected_points, true, inputs.imu_omega);
+               selected_points, &motion, rescue_frames, selected_points, true, inputs.imu_omega);
       for (const uint32_t u : active_cands)
         UpdateImageVelocity(model, inputs, motion, u);
       sanitize_tracks(4.0, false);
       if (!selected_points.empty()) {
         Optimize(model, scene.cameras, "fixed", ba_workers, 30, active_cands, {},
-                 inputs.navigation, selected_points, &motion, inputs.frames, touched_existing,
+                 inputs.navigation, selected_points, &motion, rescue_frames, touched_existing,
                  true, inputs.imu_omega);
         for (const uint32_t u : active_cands)
           UpdateImageVelocity(model, inputs, motion, u);
@@ -1702,7 +1747,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
     const uint32_t id = cand.missing;
     const auto& image = model.images[id];
     const auto& cam = model.cameras[image.camera];
-    const auto& f = inputs.frames[cand.frame_index];
+    const auto& f = rescue_frames[cand.frame_index];
     std::vector<double> errs;
     std::set<int> cells;
     for (size_t k = 0; k < image.points.size(); ++k)

@@ -1367,12 +1367,33 @@ struct Tracks {
 };
 bool AddPoint(Reconstruction& model, const std::vector<Observation>& observations,
               uint64_t& identity, bool refine = false) {
+  auto point_within_range = [&](const std::vector<Observation>& obs, const Eigen::Vector3d& pt) {
+    if (obs.size() < 2 || !pt.allFinite())
+      return false;
+    double max_baseline = 0.0;
+    for (size_t i = 0; i < obs.size(); ++i) {
+      const Eigen::Vector3d ci = model.images[obs[i].image].pose.Center();
+      for (size_t j = i + 1; j < obs.size(); ++j)
+        max_baseline = std::max(max_baseline, (ci - model.images[obs[j].image].pose.Center()).norm());
+    }
+    const double max_dist = std::max(2000.0, 500.0 * max_baseline);
+    for (const auto& o : obs) {
+      const auto& image = model.images[o.image];
+      if (!image.registered)
+        return false;
+      const Eigen::Vector3d v = image.pose.Apply(pt);
+      if (v.z() <= 1e-4 || (pt - image.pose.Center()).norm() > max_dist)
+        return false;
+    }
+    return true;
+  };
   if (identity != NoPoint && !model.points[identity].track.empty()) {
     auto& point = model.points[identity];
     std::set<uint32_t> seen;
     for (const auto& o : point.track)
       seen.insert(o.image);
     const size_t before = point.track.size();
+    const Eigen::Vector3d prev_xyz = point.xyz;
     for (const auto& o : observations) {
       const auto& image = model.images[o.image];
       if (!image.registered || seen.count(o.image) ||
@@ -1386,8 +1407,16 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
         seen.insert(o.image);
       }
     }
-    if (refine || point.track.size() > before)
+    if (refine || point.track.size() > before) {
       RefinePoint(model, point.track, point.xyz);
+      if (!point_within_range(point.track, point.xyz)) {
+        for (size_t k = before; k < point.track.size(); ++k)
+          model.images[point.track[k].image].points[point.track[k].feature] = NoPoint;
+        point.track.resize(before);
+        point.xyz = prev_xyz;
+        return false;
+      }
+    }
     return true;
   }
   std::vector<Observation> track;
@@ -1428,12 +1457,11 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
     if (v.z() > 1e-4 && (model.cameras[im.camera].Project(v) - im.pixels[o.feature]).norm() <= 6)
       good.push_back(o);
   }
-  if (good.size() < 2)
+  if (!point_within_range(good, point))
     return false;
   RefinePoint(model, good, point);
-  for (const auto& o : good)
-    if (model.images[o.image].pose.Apply(point).z() <= 1e-4)
-      return false;
+  if (!point_within_range(good, point))
+    return false;
   if (identity == NoPoint) {
     identity = model.points.size();
     model.points.push_back({point, {127, 127, 127}, 0, good});

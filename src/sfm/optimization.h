@@ -30,7 +30,16 @@ void RefineTrackPoint(const std::vector<Observation>& track, Eigen::Vector3d& po
       normal.noalias() += weight * j.transpose() * j;
       rhs.noalias() -= weight * j.transpose() * residual;
     }
-    const Eigen::Vector3d step = normal.ldlt().solve(rhs);
+    if (!normal.allFinite())
+      break;
+    const double max_diag = normal.diagonal().maxCoeff();
+    if (!(max_diag > 0.0))
+      break;
+    normal.diagonal().array() += 1e-6 * std::max(1.0, max_diag);
+    const Eigen::LDLT<Eigen::Matrix3d> ldlt(normal);
+    if (ldlt.info() != Eigen::Success)
+      break;
+    const Eigen::Vector3d step = ldlt.solve(rhs);
     if (!step.allFinite())
       throw std::runtime_error(nonfinite);
     bool accepted = false;

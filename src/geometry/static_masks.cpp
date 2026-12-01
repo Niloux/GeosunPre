@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <thread>
 #include <tuple>
@@ -636,15 +639,134 @@ struct ApplyCounts {
   uint64_t photo_clipped = 0;
   int x0 = INT_MAX, y0 = INT_MAX, x1 = 0, y1 = 0;
 };
+struct OpenCvThreadsGuard {
+  int previous = cv::getNumThreads();
+  explicit OpenCvThreadsGuard(int threads) { cv::setNumThreads(threads); }
+  ~OpenCvThreadsGuard() { cv::setNumThreads(previous); }
+};
+
+class BoundedTaskPool {
+ public:
+  BoundedTaskPool(int workers, size_t max_pending)
+      : max_pending_(std::max<size_t>(1, max_pending)) {
+    const int n = std::max(1, workers);
+    threads_.reserve(size_t(n));
+    for (int i = 0; i < n; ++i)
+      threads_.emplace_back([this] { WorkerLoop(); });
+  }
+  ~BoundedTaskPool() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopping_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& t : threads_)
+      if (t.joinable())
+        t.join();
+  }
+  template <class Fn>
+  void Enqueue(Fn&& fn) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_space_.wait(lock, [&] { return pending_ < max_pending_ || err_ != nullptr; });
+    if (err_)
+      std::rethrow_exception(err_);
+    queue_.emplace_back(std::forward<Fn>(fn));
+    ++pending_;
+    lock.unlock();
+    cv_work_.notify_one();
+  }
+  void Wait() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_done_.wait(lock, [&] { return pending_ == 0; });
+    if (err_) {
+      auto ex = err_;
+      err_ = nullptr;
+      std::rethrow_exception(ex);
+    }
+  }
+
+ private:
+  void WorkerLoop() {
+    for (;;) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_work_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+        if (stopping_ && queue_.empty())
+          return;
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      try {
+        task();
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!err_)
+          err_ = std::current_exception();
+      }
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        --pending_;
+      }
+      cv_space_.notify_all();
+      cv_done_.notify_all();
+    }
+  }
+  size_t max_pending_;
+  std::mutex mu_;
+  std::condition_variable cv_work_, cv_space_, cv_done_;
+  std::deque<std::function<void()>> queue_;
+  std::vector<std::thread> threads_;
+  size_t pending_ = 0;
+  bool stopping_ = false;
+  std::exception_ptr err_;
+};
+
+const std::array<float, 256>& ByteToFloatLut() {
+  static const std::array<float, 256> lut = [] {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i)
+      t[size_t(i)] = float(double(i) / 255.0);
+    return t;
+  }();
+  return lut;
+}
+
+struct AxisSample {
+  int i0 = 0, i1 = 0;
+  float f = 0.f;
+};
+
+std::vector<AxisSample> BuildResizeAxis(int src_len, int dst_len) {
+  std::vector<AxisSample> out(static_cast<size_t>(dst_len));
+  const float scale = float(src_len) / float(dst_len);
+  const float max_pos = float(std::max(0, src_len - 1));
+  for (int i = 0; i < dst_len; ++i) {
+    const float u = std::clamp((float(i) + 0.5f) * scale - 0.5f, 0.f, max_pos);
+    const int i0 = int(std::floor(u));
+    const int i1 = std::min(i0 + 1, src_len - 1);
+    out[size_t(i)] = {i0, i1, u - float(i0)};
+  }
+  return out;
+}
+
+inline float SampleGrid(const cv::Mat& src, const AxisSample& ys, const AxisSample& xs) {
+  const float* r0 = src.ptr<float>(ys.i0);
+  const float* r1 = src.ptr<float>(ys.i1);
+  const float a = r0[xs.i0] + xs.f * (r0[xs.i1] - r0[xs.i0]);
+  const float b = r1[xs.i0] + xs.f * (r1[xs.i1] - r1[xs.i0]);
+  return a + ys.f * (b - a);
+}
+
 // Smooth local per-channel mean and variance over seed_mask != 0 using 4x block accumulation
 // (exact squared-sum accumulation before smoothing avoids downsampling variance bias), blending
-// to global seed statistics where local seed support falls below 64 pixels.
-void LocalColorStats(const std::array<cv::Mat, 3>& ch, const cv::Mat& seed_mask, int box_size,
-                     float min_var, std::array<cv::Mat, 3>& mean_out,
-                     std::array<cv::Mat, 3>& var_out) {
+// to global seed statistics where local seed support falls below 64 pixels. Returns 1/4-res grids.
+void LocalColorStats(const cv::Mat& bgr_roi, const cv::Mat& seed_mask, int box_size, float min_var,
+                     std::array<cv::Mat, 3>& mean_ds, std::array<cv::Mat, 3>& var_ds) {
   const int rows = seed_mask.rows, cols = seed_mask.cols;
   constexpr int ds = 4;
   const int rows_ds = (rows + ds - 1) / ds, cols_ds = (cols + ds - 1) / ds;
+  const auto& lut = ByteToFloatLut();
   cv::Mat ds_w = cv::Mat::zeros(rows_ds, cols_ds, CV_64FC1);
   std::array<cv::Mat, 3> ds_c, ds_c2;
   for (int c = 0; c < 3; ++c) {
@@ -656,9 +778,7 @@ void LocalColorStats(const std::array<cv::Mat, 3>& ch, const cv::Mat& seed_mask,
   for (int y = 0; y < rows; ++y) {
     const int by = y / ds;
     const uint8_t* m = seed_mask.ptr<uint8_t>(y);
-    const float* p0 = ch[0].ptr<float>(y);
-    const float* p1 = ch[1].ptr<float>(y);
-    const float* p2 = ch[2].ptr<float>(y);
+    const cv::Vec3b* bgr_p = bgr_roi.ptr<cv::Vec3b>(y);
     double* wp = ds_w.ptr<double>(by);
     double *c0p = ds_c[0].ptr<double>(by), *c1p = ds_c[1].ptr<double>(by),
            *c2p = ds_c[2].ptr<double>(by);
@@ -666,7 +786,8 @@ void LocalColorStats(const std::array<cv::Mat, 3>& ch, const cv::Mat& seed_mask,
            *s2p = ds_c2[2].ptr<double>(by);
     for (int x = 0; x < cols; ++x)
       if (m[x]) {
-        const double v0 = p0[x], v1 = p1[x], v2 = p2[x];
+        const cv::Vec3b& px = bgr_p[x];
+        const double v0 = lut[px[0]], v1 = lut[px[1]], v2 = lut[px[2]];
         g_sum[0] += v0;
         g_sum[1] += v1;
         g_sum[2] += v2;
@@ -700,13 +821,14 @@ void LocalColorStats(const std::array<cv::Mat, 3>& ch, const cv::Mat& seed_mask,
     cv::Mat sm, sm2;
     cv::boxFilter(ds_c[c], sm, CV_64F, ksize_ds, {-1, -1}, false, cv::BORDER_REFLECT_101);
     cv::boxFilter(ds_c2[c], sm2, CV_64F, ksize_ds, {-1, -1}, false, cv::BORDER_REFLECT_101);
-    cv::Mat mean_ds(rows_ds, cols_ds, CV_32FC1), var_ds(rows_ds, cols_ds, CV_32FC1);
+    mean_ds[c].create(rows_ds, cols_ds, CV_32FC1);
+    var_ds[c].create(rows_ds, cols_ds, CV_32FC1);
     for (int by = 0; by < rows_ds; ++by) {
       const double* swp = sw.ptr<double>(by);
       const double* smp = sm.ptr<double>(by);
       const double* sm2p = sm2.ptr<double>(by);
-      float* mo = mean_ds.ptr<float>(by);
-      float* vo = var_ds.ptr<float>(by);
+      float* mo = mean_ds[c].ptr<float>(by);
+      float* vo = var_ds[c].ptr<float>(by);
       for (int bx = 0; bx < cols_ds; ++bx) {
         const double cnt = swp[bx];
         if (cnt >= 64.0) {
@@ -725,8 +847,6 @@ void LocalColorStats(const std::array<cv::Mat, 3>& ch, const cv::Mat& seed_mask,
         }
       }
     }
-    cv::resize(mean_ds, mean_out[c], {cols, rows}, 0, 0, cv::INTER_LINEAR);
-    cv::resize(var_ds, var_out[c], {cols, rows}, 0, 0, cv::INTER_LINEAR);
   }
 }
 void GuidedFilterCoefficients(const std::array<cv::Mat, 3>& ch, const cv::Mat& p, int radius,
@@ -789,29 +909,84 @@ void GuidedFilterCoefficients(const std::array<cv::Mat, 3>& ch, const cv::Mat& p
 }
 // 3-channel Fast Guided Filter: solves linear model coefficients at 2x downsample when radius >= 6,
 // then evaluates at full resolution strictly inside the boundary band.
-cv::Mat GuidedFilterColor(const std::array<cv::Mat, 3>& ch, const cv::Mat& p, const cv::Mat& band,
+cv::Mat GuidedFilterColor(const cv::Mat& bgr_roi, const cv::Mat& p, const cv::Mat& band,
                           int radius, float eps) {
   const int rows = p.rows, cols = p.cols;
-  std::array<cv::Mat, 3> ma;
-  cv::Mat mb;
+  const auto& lut = ByteToFloatLut();
+  cv::Mat q = cv::Mat::zeros(rows, cols, CV_32FC1);
   if (radius >= 6 && cols >= 64 && rows >= 64) {
-    const cv::Size sub_size(cols / 2, rows / 2);
+    const int sub_w = cols / 2, sub_h = rows / 2;
+    const cv::Size sub_size(sub_w, sub_h);
     const int r_sub = std::max(2, (radius + 1) / 2);
     std::array<cv::Mat, 3> ch_sub;
     for (int c = 0; c < 3; ++c)
-      cv::resize(ch[c], ch_sub[c], sub_size, 0, 0, cv::INTER_AREA);
+      ch_sub[c].create(sub_size, CV_32FC1);
+    if (cols % 2 == 0 && rows % 2 == 0) {
+      for (int sy = 0; sy < sub_h; ++sy) {
+        const cv::Vec3b* r0 = bgr_roi.ptr<cv::Vec3b>(2 * sy);
+        const cv::Vec3b* r1 = bgr_roi.ptr<cv::Vec3b>(2 * sy + 1);
+        float *o0 = ch_sub[0].ptr<float>(sy), *o1 = ch_sub[1].ptr<float>(sy),
+              *o2 = ch_sub[2].ptr<float>(sy);
+        for (int sx = 0; sx < sub_w; ++sx) {
+          const cv::Vec3b& a = r0[2 * sx];
+          const cv::Vec3b& b = r0[2 * sx + 1];
+          const cv::Vec3b& c = r1[2 * sx];
+          const cv::Vec3b& d = r1[2 * sx + 1];
+          o0[sx] = 0.25f * (lut[a[0]] + lut[b[0]] + lut[c[0]] + lut[d[0]]);
+          o1[sx] = 0.25f * (lut[a[1]] + lut[b[1]] + lut[c[1]] + lut[d[1]]);
+          o2[sx] = 0.25f * (lut[a[2]] + lut[b[2]] + lut[c[2]] + lut[d[2]]);
+        }
+      }
+    } else {
+      cv::Mat bgr_sub, bgr_sub_f;
+      cv::resize(bgr_roi, bgr_sub, sub_size, 0, 0, cv::INTER_AREA);
+      bgr_sub.convertTo(bgr_sub_f, CV_32FC3, 1.0 / 255.0);
+      cv::split(bgr_sub_f, ch_sub.data());
+    }
     cv::Mat p_sub;
     cv::resize(p, p_sub, sub_size, 0, 0, cv::INTER_AREA);
     std::array<cv::Mat, 3> ma_sub;
     cv::Mat mb_sub;
     GuidedFilterCoefficients(ch_sub, p_sub, r_sub, eps, ma_sub, mb_sub);
-    for (int c = 0; c < 3; ++c)
-      cv::resize(ma_sub[c], ma[c], {cols, rows}, 0, 0, cv::INTER_LINEAR);
-    cv::resize(mb_sub, mb, {cols, rows}, 0, 0, cv::INTER_LINEAR);
-  } else {
-    GuidedFilterCoefficients(ch, p, radius, eps, ma, mb);
+    const auto x_axes = BuildResizeAxis(sub_w, cols);
+    const auto y_axes = BuildResizeAxis(sub_h, rows);
+    for (int y = 0; y < rows; ++y) {
+      const uint8_t* bp = band.ptr<uint8_t>(y);
+      const cv::Vec3b* bgr_p = bgr_roi.ptr<cv::Vec3b>(y);
+      const AxisSample& ys = y_axes[size_t(y)];
+      const float* a0r0 = ma_sub[0].ptr<float>(ys.i0);
+      const float* a0r1 = ma_sub[0].ptr<float>(ys.i1);
+      const float* a1r0 = ma_sub[1].ptr<float>(ys.i0);
+      const float* a1r1 = ma_sub[1].ptr<float>(ys.i1);
+      const float* a2r0 = ma_sub[2].ptr<float>(ys.i0);
+      const float* a2r1 = ma_sub[2].ptr<float>(ys.i1);
+      const float* br0 = mb_sub.ptr<float>(ys.i0);
+      const float* br1 = mb_sub.ptr<float>(ys.i1);
+      float* qo = q.ptr<float>(y);
+      for (int x = 0; x < cols; ++x) {
+        if (!bp[x])
+          continue;
+        const AxisSample& xs = x_axes[size_t(x)];
+        auto sample_row = [&](const float* r0, const float* r1) {
+          const float v0 = r0[xs.i0] + xs.f * (r0[xs.i1] - r0[xs.i0]);
+          const float v1 = r1[xs.i0] + xs.f * (r1[xs.i1] - r1[xs.i0]);
+          return v0 + ys.f * (v1 - v0);
+        };
+        const cv::Vec3b& px = bgr_p[x];
+        const float val = sample_row(a0r0, a0r1) * lut[px[0]] +
+                          sample_row(a1r0, a1r1) * lut[px[1]] +
+                          sample_row(a2r0, a2r1) * lut[px[2]] + sample_row(br0, br1);
+        qo[x] = std::clamp(val, 0.f, 1.f);
+      }
+    }
+    return q;
   }
-  cv::Mat q = cv::Mat::zeros(rows, cols, CV_32FC1);
+  cv::Mat bgr_f;
+  bgr_roi.convertTo(bgr_f, CV_32FC3, 1.0 / 255.0);
+  std::array<cv::Mat, 3> ch, ma;
+  cv::split(bgr_f, ch.data());
+  cv::Mat mb;
+  GuidedFilterCoefficients(ch, p, radius, eps, ma, mb);
   for (int y = 0; y < rows; ++y) {
     const uint8_t* bp = band.ptr<uint8_t>(y);
     const float *p0 = ma[0].ptr<float>(y), *p1 = ma[1].ptr<float>(y), *p2 = ma[2].ptr<float>(y),
@@ -878,17 +1053,17 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
     fg_seed = (mask_roi == 255) & (dom_roi != 0);
   if (cv::countNonZero(fg_seed) < 64)
     return;
-  cv::Mat bgr_f;
-  bgr(roi).convertTo(bgr_f, CV_32FC3, 1.0 / 255.0);
-  std::array<cv::Mat, 3> ch, mu_sky, var_sky, mu_fg, var_fg;
-  cv::split(bgr_f, ch.data());
-  LocalColorStats(ch, sky_core, 2 * r_stat + 1, .03f * .03f, mu_sky, var_sky);
-  LocalColorStats(ch, fg_seed, 2 * r_stat + 1, .05f * .05f, mu_fg, var_fg);
-  cv::Mat sky_f, p_prior;
-  sky_roi.convertTo(sky_f, CV_32FC1, 1.0 / 255.0);
-  cv::boxFilter(sky_f, p_prior, CV_32F, {2 * r_gf + 1, 2 * r_gf + 1}, {-1, -1}, true,
+  const cv::Mat bgr_roi = bgr(roi);
+  std::array<cv::Mat, 3> mu_sky_ds, var_sky_ds, mu_fg_ds, var_fg_ds;
+  LocalColorStats(bgr_roi, sky_core, 2 * r_stat + 1, .03f * .03f, mu_sky_ds, var_sky_ds);
+  LocalColorStats(bgr_roi, fg_seed, 2 * r_stat + 1, .05f * .05f, mu_fg_ds, var_fg_ds);
+  cv::Mat p_prior;
+  cv::boxFilter(sky_roi, p_prior, CV_32F, {2 * r_gf + 1, 2 * r_gf + 1}, {-1, -1}, true,
                 cv::BORDER_REFLECT_101);
   const cv::Mat band = (sky_outer & ~sky_core) & editable;
+  const auto ds_x_axes = BuildResizeAxis(mu_sky_ds[0].cols, roi.width);
+  const auto ds_y_axes = BuildResizeAxis(mu_sky_ds[0].rows, roi.height);
+  const auto& lut = ByteToFloatLut();
   cv::Mat p0(roi.size(), CV_32FC1);
   for (int y = 0; y < roi.height; ++y) {
     const uint8_t* bp = band.ptr<uint8_t>(y);
@@ -897,25 +1072,31 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
     const uint8_t* dp = dom_roi.ptr<uint8_t>(y);
     const uint8_t* sp = sky_roi.ptr<uint8_t>(y);
     const float* pp = p_prior.ptr<float>(y);
-    const float *c0 = ch[0].ptr<float>(y), *c1 = ch[1].ptr<float>(y), *c2 = ch[2].ptr<float>(y);
-    const float *ms0 = mu_sky[0].ptr<float>(y), *ms1 = mu_sky[1].ptr<float>(y),
-                *ms2 = mu_sky[2].ptr<float>(y);
-    const float *vs0 = var_sky[0].ptr<float>(y), *vs1 = var_sky[1].ptr<float>(y),
-                *vs2 = var_sky[2].ptr<float>(y);
-    const float *mf0 = mu_fg[0].ptr<float>(y), *mf1 = mu_fg[1].ptr<float>(y),
-                *mf2 = mu_fg[2].ptr<float>(y);
-    const float *vf0 = var_fg[0].ptr<float>(y), *vf1 = var_fg[1].ptr<float>(y),
-                *vf2 = var_fg[2].ptr<float>(y);
+    const cv::Vec3b* bgr_p = bgr_roi.ptr<cv::Vec3b>(y);
+    const AxisSample& ys = ds_y_axes[size_t(y)];
     float* out = p0.ptr<float>(y);
     for (int x = 0; x < roi.width; ++x) {
       if (bp[x]) {
-        const float d0s = c0[x] - ms0[x], d1s = c1[x] - ms1[x], d2s = c2[x] - ms2[x];
-        const float d0f = c0[x] - mf0[x], d1f = c1[x] - mf1[x], d2f = c2[x] - mf2[x];
+        const AxisSample& xs = ds_x_axes[size_t(x)];
+        const cv::Vec3b& px = bgr_p[x];
+        const float c0 = lut[px[0]], c1 = lut[px[1]], c2 = lut[px[2]];
+        const float d0s = c0 - SampleGrid(mu_sky_ds[0], ys, xs);
+        const float d1s = c1 - SampleGrid(mu_sky_ds[1], ys, xs);
+        const float d2s = c2 - SampleGrid(mu_sky_ds[2], ys, xs);
+        const float d0f = c0 - SampleGrid(mu_fg_ds[0], ys, xs);
+        const float d1f = c1 - SampleGrid(mu_fg_ds[1], ys, xs);
+        const float d2f = c2 - SampleGrid(mu_fg_ds[2], ys, xs);
         const float d_sky2 =
-            std::clamp(d0s * d0s / vs0[x] + d1s * d1s / vs1[x] + d2s * d2s / vs2[x], 0.f, 36.f);
+            std::clamp(d0s * d0s / SampleGrid(var_sky_ds[0], ys, xs) +
+                           d1s * d1s / SampleGrid(var_sky_ds[1], ys, xs) +
+                           d2s * d2s / SampleGrid(var_sky_ds[2], ys, xs),
+                       0.f, 36.f);
         const float d_fg2 =
-            std::clamp(d0f * d0f / vf0[x] + d1f * d1f / vf1[x] + d2f * d2f / vf2[x], 0.f, 36.f);
-        const float prior = std::clamp(pp[x], .15f, .85f);
+            std::clamp(d0f * d0f / SampleGrid(var_fg_ds[0], ys, xs) +
+                           d1f * d1f / SampleGrid(var_fg_ds[1], ys, xs) +
+                           d2f * d2f / SampleGrid(var_fg_ds[2], ys, xs),
+                       0.f, 36.f);
+        const float prior = std::clamp(pp[x] * (1.f / 255.f), .15f, .85f);
         const float logit =
             std::clamp(std::log(prior / (1.f - prior)) + .5f * (d_fg2 - d_sky2), -20.f, 20.f);
         out[x] = 1.f / (1.f + std::exp(-logit));
@@ -926,7 +1107,7 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
       }
     }
   }
-  const cv::Mat alpha_sky = GuidedFilterColor(ch, p0, band, r_gf, 1e-3f);
+  const cv::Mat alpha_sky = GuidedFilterColor(bgr_roi, p0, band, r_gf, 1e-3f);
   for (int y = 0; y < roi.height; ++y) {
     const uint8_t* bp = band.ptr<uint8_t>(y);
     const float* ap = alpha_sky.ptr<float>(y);
@@ -948,27 +1129,31 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
   cv::Mat pore_cand = cv::Mat::zeros(roi.size(), CV_8UC1);
   for (int y = 0; y < roi.height; ++y) {
     const uint8_t* cz = canopy_zone.ptr<uint8_t>(y);
-    const float *c0 = ch[0].ptr<float>(y), *c1 = ch[1].ptr<float>(y), *c2 = ch[2].ptr<float>(y);
-    const float *ms0 = mu_sky[0].ptr<float>(y), *ms1 = mu_sky[1].ptr<float>(y),
-                *ms2 = mu_sky[2].ptr<float>(y);
-    const float *vs0 = var_sky[0].ptr<float>(y), *vs1 = var_sky[1].ptr<float>(y),
-                *vs2 = var_sky[2].ptr<float>(y);
+    const cv::Vec3b* bgr_p = bgr_roi.ptr<cv::Vec3b>(y);
+    const AxisSample& ys = ds_y_axes[size_t(y)];
     uint8_t* po = pore_cand.ptr<uint8_t>(y);
     for (int x = 0; x < roi.width; ++x) {
       if (!cz[x])
         continue;
-      const float b = c0[x], g = c1[x], r = c2[x];
+      const cv::Vec3b& px = bgr_p[x];
+      const float b = lut[px[0]], g = lut[px[1]], r = lut[px[2]];
       const float lum = .114f * b + .587f * g + .299f * r;
       const float chroma = std::max({b, g, r}) - std::min({b, g, r});
       if (chroma > .12f)
         continue;
-      const float mu_l = .114f * ms0[x] + .587f * ms1[x] + .299f * ms2[x];
-      const float var_l =
-          .114f * .114f * vs0[x] + .587f * .587f * vs1[x] + .299f * .299f * vs2[x];
+      const AxisSample& xs = ds_x_axes[size_t(x)];
+      const float ms0 = SampleGrid(mu_sky_ds[0], ys, xs);
+      const float ms1 = SampleGrid(mu_sky_ds[1], ys, xs);
+      const float ms2 = SampleGrid(mu_sky_ds[2], ys, xs);
+      const float vs0 = SampleGrid(var_sky_ds[0], ys, xs);
+      const float vs1 = SampleGrid(var_sky_ds[1], ys, xs);
+      const float vs2 = SampleGrid(var_sky_ds[2], ys, xs);
+      const float mu_l = .114f * ms0 + .587f * ms1 + .299f * ms2;
+      const float var_l = .114f * .114f * vs0 + .587f * .587f * vs1 + .299f * .299f * vs2;
       if (lum < std::max(.70f, mu_l - 1.5f * std::sqrt(var_l)))
         continue;
-      const float d0 = b - ms0[x], d1 = g - ms1[x], d2 = r - ms2[x];
-      const float d_sky2 = d0 * d0 / vs0[x] + d1 * d1 / vs1[x] + d2 * d2 / vs2[x];
+      const float d0 = b - ms0, d1 = g - ms1, d2 = r - ms2;
+      const float d_sky2 = d0 * d0 / vs0 + d1 * d1 / vs1 + d2 * d2 / vs2;
       if (d_sky2 <= 4.f)
         po[x] = 255;
     }
@@ -998,13 +1183,12 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
     int border_total = 0, border_foliage = 0;
     for (int py = 0; py < pbox.height; ++py) {
       const uint8_t* br = border.ptr<uint8_t>(py);
-      const float* b_ptr = ch[0].ptr<float>(pbox.y + py) + pbox.x;
-      const float* g_ptr = ch[1].ptr<float>(pbox.y + py) + pbox.x;
-      const float* r_ptr = ch[2].ptr<float>(pbox.y + py) + pbox.x;
+      const cv::Vec3b* bgr_p = bgr_roi.ptr<cv::Vec3b>(pbox.y + py) + pbox.x;
       for (int px = 0; px < pbox.width; ++px)
         if (br[px]) {
           ++border_total;
-          const float b = b_ptr[px], g = g_ptr[px], r = r_ptr[px];
+          const cv::Vec3b& c = bgr_p[px];
+          const float b = lut[c[0]], g = lut[c[1]], r = lut[c[2]];
           const float lum = .114f * b + .587f * g + .299f * r;
           if (lum < .45f && (2.f * g - r - b > .03f || lum < .28f))
             ++border_foliage;
@@ -1019,13 +1203,14 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, cv::Mat& mask
     cv::Mat halo = cv::Mat::zeros(pbox.size(), CV_8UC1);
     for (int py = 0; py < pbox.height; ++py) {
       const uint8_t* hp = halo_cand.ptr<uint8_t>(py);
-      const float* b_ptr = ch[0].ptr<float>(pbox.y + py) + pbox.x;
-      const float* g_ptr = ch[1].ptr<float>(pbox.y + py) + pbox.x;
-      const float* r_ptr = ch[2].ptr<float>(pbox.y + py) + pbox.x;
+      const cv::Vec3b* bgr_p = bgr_roi.ptr<cv::Vec3b>(pbox.y + py) + pbox.x;
       uint8_t* ho = halo.ptr<uint8_t>(py);
       for (int px = 0; px < pbox.width; ++px)
-        if (hp[px] && .114f * b_ptr[px] + .587f * g_ptr[px] + .299f * r_ptr[px] >= .65f)
-          ho[px] = 255;
+        if (hp[px]) {
+          const cv::Vec3b& c = bgr_p[px];
+          if (.114f * lut[c[0]] + .587f * lut[c[1]] + .299f * lut[c[2]] >= .65f)
+            ho[px] = 255;
+        }
     }
     pore_to_sky(pbox) |= comp_patch | halo;
   }
@@ -1377,11 +1562,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
   const auto started = Clock::now();
   if (written.size() < size_t(PhotoDiffuseMinSeen + 1))
     return;
-  struct OpenCvThreadsGuard {
-    int previous = cv::getNumThreads();
-    explicit OpenCvThreadsGuard(int threads) { cv::setNumThreads(threads); }
-    ~OpenCvThreadsGuard() { cv::setNumThreads(previous); }
-  } opencv_threads_guard(1);
+  OpenCvThreadsGuard opencv_threads_guard(1);
 
   for (const uint32_t id : written) {
     auto& view = context.photo_views[id];
@@ -2322,26 +2503,24 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     context.seconds.push_back(week * 604800. + second + millisecond / 1000.);
   }
   // Pass 1: every image's candidates and their places, while the LAS is projected.
-  std::deque<std::future<void>> jobs;
-  size_t images = 0;
-  ProjectLasDepths(cache, header, model, motion, MapSize,
-                   [&](uint32_t id, cv::Mat&& depth) {
-                     if (jobs.size() >= 6) {
-                       jobs.front().get();
-                       jobs.pop_front();
-                     }
-                     jobs.push_back(std::async(std::launch::async,
-                                               [&context, id, depth = std::move(depth)] {
-                                                 Collect(context, id, depth);
-                                               }));
-                     if (++images % 64 == 0)
-                       Log("Static masks: located " + std::to_string(images) + "/" +
-                           std::to_string(model.Registered()));
-                   });
-  for (auto& job : jobs)
-    job.get();
-  // Pass 2: judge every candidate against all views.
   const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  const int pool_workers = std::clamp(workers, 1, 12);
+  size_t images = 0;
+  {
+    OpenCvThreadsGuard opencv_threads_guard(1);
+    BoundedTaskPool pool(pool_workers, size_t(pool_workers) * 2);
+    ProjectLasDepths(cache, header, model, motion, MapSize,
+                     [&](uint32_t id, cv::Mat&& depth) {
+                       pool.Enqueue([&context, id, depth = std::move(depth)]() {
+                         Collect(context, id, depth);
+                       });
+                       if (++images % 64 == 0)
+                         Log("Static masks: located " + std::to_string(images) + "/" +
+                             std::to_string(model.Registered()));
+                     });
+    pool.Wait();
+  }
+  // Pass 2: judge every candidate against all views.
   std::vector<std::pair<uint32_t, size_t>> work;
   for (uint32_t i = 0; i < model.images.size(); ++i)
     for (size_t k = 0; k < context.candidates[i].size(); ++k)
@@ -2379,11 +2558,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const auto map_camera = [&](uint32_t id) { return MapCamera(model.cameras[model.images[id].camera], MapSize); };
   std::vector<ApplyCounts> applied(model.images.size());
   {
-    struct OpenCvThreadsGuard {
-      int previous = cv::getNumThreads();
-      explicit OpenCvThreadsGuard(int threads) { cv::setNumThreads(threads); }
-      ~OpenCvThreadsGuard() { cv::setNumThreads(previous); }
-    } opencv_threads_guard(1);
+    OpenCvThreadsGuard opencv_threads_guard(1);
     ParallelFor(written.size(), workers, 1, [&](size_t i) {
       const auto grid = map_camera(written[i]);
       applied[written[i]] = Apply(context, written[i], {grid.width, grid.height});

@@ -8,11 +8,15 @@
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <numeric>
+#include <thread>
 
 namespace geosun {
 namespace {
@@ -704,6 +708,123 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   WriteImage(dst_mask_path, full_mask, 1);
   return {promoted, oob_ignored, uint64_t(full_mask.total())};
 }
+
+struct OpenCvThreadsGuard {
+  int previous = cv::getNumThreads();
+  explicit OpenCvThreadsGuard(int threads) { cv::setNumThreads(threads); }
+  ~OpenCvThreadsGuard() { cv::setNumThreads(previous); }
+};
+
+struct WrittenSupervision {
+  uint32_t id;
+  Json row;
+  uint64_t sky_promoted_pixels = 0;
+  uint64_t oob_ignored_pixels = 0;
+  uint64_t sky_total_pixels = 0;
+};
+
+class SupervisionWritePool {
+ public:
+  SupervisionWritePool(int workers, size_t max_pending)
+      : max_pending_(std::max<size_t>(1, max_pending)) {
+    const int n = std::max(1, workers);
+    threads_.reserve(size_t(n));
+    for (int i = 0; i < n; ++i)
+      threads_.emplace_back([this] { Loop(); });
+  }
+  ~SupervisionWritePool() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopping_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& t : threads_)
+      if (t.joinable())
+        t.join();
+  }
+  template <class Fn, class Consume>
+  void Enqueue(Fn&& fn, Consume&& consume) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_space_.wait(lock, [&] {
+      return in_flight_ < max_pending_ || !completed_.empty() || err_ != nullptr;
+    });
+    DrainLocked(lock, consume);
+    if (in_flight_ >= max_pending_) {
+      cv_space_.wait(lock, [&] {
+        return in_flight_ < max_pending_ || !completed_.empty() || err_ != nullptr;
+      });
+      DrainLocked(lock, consume);
+    }
+    queue_.emplace_back(std::forward<Fn>(fn));
+    ++in_flight_;
+    lock.unlock();
+    cv_work_.notify_one();
+  }
+  template <class Consume>
+  void DrainAll(Consume&& consume) {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+      DrainLocked(lock, consume);
+      if (in_flight_ == 0)
+        break;
+      cv_done_.wait(lock, [&] { return !completed_.empty() || in_flight_ == 0 || err_ != nullptr; });
+    }
+  }
+
+ private:
+  template <class Consume>
+  void DrainLocked(std::unique_lock<std::mutex>& lock, Consume&& consume) {
+    if (err_) {
+      auto ex = err_;
+      err_ = nullptr;
+      lock.unlock();
+      std::rethrow_exception(ex);
+    }
+    if (completed_.empty())
+      return;
+    std::deque<WrittenSupervision> ready;
+    ready.swap(completed_);
+    lock.unlock();
+    for (auto& item : ready)
+      consume(std::move(item));
+    lock.lock();
+  }
+  void Loop() {
+    for (;;) {
+      std::function<WrittenSupervision()> task;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_work_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+        if (stopping_ && queue_.empty())
+          return;
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      try {
+        WrittenSupervision res = task();
+        std::lock_guard<std::mutex> lock(mu_);
+        completed_.push_back(std::move(res));
+        --in_flight_;
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!err_)
+          err_ = std::current_exception();
+        --in_flight_;
+      }
+      cv_space_.notify_all();
+      cv_done_.notify_all();
+    }
+  }
+  size_t max_pending_;
+  std::mutex mu_;
+  std::condition_variable cv_work_, cv_space_, cv_done_;
+  std::deque<std::function<WrittenSupervision()>> queue_;
+  std::deque<WrittenSupervision> completed_;
+  std::vector<std::thread> threads_;
+  size_t in_flight_ = 0;
+  bool stopping_ = false;
+  std::exception_ptr err_;
+};
 }  // namespace
 Camera MapCamera(const Camera& source, int max_size) {
   auto camera = source;
@@ -981,76 +1102,72 @@ void ProjectLasDepthsAndNormals(
   CudaCheck(cudaStreamSynchronize(stream));
 }
 }  // namespace
+SupervisionLasProjections PrepareSupervisionLasProjections(
+    const Scene& scene, const Reconstruction& model, const fs::path& output,
+    const SupervisionOptions& options, const ShutterMotion* motion, LasSurfelCache* surfel_cache) {
+  SupervisionLasProjections proj;
+  proj.scratch_dir = output / ".las_scratch";
+  fs::create_directories(proj.scratch_dir);
+  proj.las_proj_path = proj.scratch_dir / "las_proj.bin";
+  proj.records.resize(model.images.size());
+  const auto las_started = Clock::now();
+  const auto header = ReadSceneLas(scene);
+  std::unique_ptr<LasSurfelCache> owned_cache;
+  LasSurfelCache* active_cache = surfel_cache;
+  if (!active_cache) {
+    owned_cache = std::make_unique<LasSurfelCache>(scene.las, header, proj.scratch_dir,
+                                                   options.cache_mb, &model);
+    active_cache = owned_cache.get();
+  }
+  std::ofstream out(proj.las_proj_path, std::ios::binary);
+  if (!out)
+    throw std::runtime_error("Cannot create temporary LAS projection cache");
+  uint64_t offset = 0;
+  ProjectLasDepthsAndNormals(
+      *active_cache, header, model, motion, options.max_size,
+      [&](uint32_t id, int mw, int mh, const std::vector<uint16_t>& depth_mm,
+          const std::vector<uint32_t>& normals) {
+        const size_t n = size_t(mw) * size_t(mh);
+        if (depth_mm.size() != n || normals.size() != n)
+          throw std::runtime_error("Unexpected projected LAS buffer size");
+        out.write(reinterpret_cast<const char*>(depth_mm.data()),
+                  std::streamsize(n * sizeof(uint16_t)));
+        out.write(reinterpret_cast<const char*>(normals.data()),
+                  std::streamsize(n * sizeof(uint32_t)));
+        if (!out)
+          throw std::runtime_error("Cannot write temporary LAS projection cache");
+        proj.records[id] = {offset, mw, mh, true};
+        offset += uint64_t(n * (sizeof(uint16_t) + sizeof(uint32_t)));
+      });
+  out.close();
+  if (!out)
+    throw std::runtime_error("Incomplete temporary LAS projection cache write");
+  proj.seconds = Seconds(las_started);
+  // Release LAS GPU buffers and temporary files before TensorRT loads the geometry engine.
+  active_cache->Finish();
+  owned_cache.reset();
+  Log("Supervision LAS depths and normals projected in " + std::to_string(proj.seconds) + " s");
+  return proj;
+}
+
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
-                       const std::function<std::optional<RoiCropBox>()>& roi_provider) {
+                       const std::function<std::optional<RoiCropBox>()>& roi_provider,
+                       SupervisionLasProjections* precomputed_las) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
-  struct LasScratchGuard {
-    fs::path dir;
-    void Cleanup() {
-      if (dir.empty())
-        return;
-      std::error_code ec;
-      fs::remove_all(dir, ec);
-      dir.clear();
-    }
-    ~LasScratchGuard() { Cleanup(); }
-  };
-  const fs::path scratch_dir = output / ".las_scratch";
-  fs::create_directories(scratch_dir);
-  LasScratchGuard scratch_guard{scratch_dir};
-
-  struct LasProjRecord {
-    uint64_t offset = 0;
-    int width = 0, height = 0;
-    bool valid = false;
-  };
-  std::vector<LasProjRecord> las_records(model.images.size());
-  const fs::path las_proj_path = scratch_dir / "las_proj.bin";
-  double las_project_seconds = 0.0;
-  {
-    const auto las_started = Clock::now();
-    const auto header = ReadSceneLas(scene);
-    std::unique_ptr<LasSurfelCache> owned_cache;
-    LasSurfelCache* active_cache = surfel_cache;
-    if (!active_cache) {
-      owned_cache = std::make_unique<LasSurfelCache>(scene.las, header, scratch_dir,
-                                                     options.cache_mb, &model);
-      active_cache = owned_cache.get();
-    }
-    std::ofstream out(las_proj_path, std::ios::binary);
-    if (!out)
-      throw std::runtime_error("Cannot create temporary LAS projection cache");
-    uint64_t offset = 0;
-    ProjectLasDepthsAndNormals(
-        *active_cache, header, model, motion, options.max_size,
-        [&](uint32_t id, int mw, int mh, const std::vector<uint16_t>& depth_mm,
-            const std::vector<uint32_t>& normals) {
-          const size_t n = size_t(mw) * size_t(mh);
-          if (depth_mm.size() != n || normals.size() != n)
-            throw std::runtime_error("Unexpected projected LAS buffer size");
-          out.write(reinterpret_cast<const char*>(depth_mm.data()),
-                    std::streamsize(n * sizeof(uint16_t)));
-          out.write(reinterpret_cast<const char*>(normals.data()),
-                    std::streamsize(n * sizeof(uint32_t)));
-          if (!out)
-            throw std::runtime_error("Cannot write temporary LAS projection cache");
-          las_records[id] = {offset, mw, mh, true};
-          offset += uint64_t(n * (sizeof(uint16_t) + sizeof(uint32_t)));
-        });
-    out.close();
-    if (!out)
-      throw std::runtime_error("Incomplete temporary LAS projection cache write");
-    las_project_seconds = Seconds(las_started);
-    // Release LAS GPU buffers and temporary files before TensorRT loads the geometry engine.
-    active_cache->Finish();
-    owned_cache.reset();
-    Log("Supervision LAS depths and normals projected in " + std::to_string(las_project_seconds) +
-        " s");
+  std::optional<SupervisionLasProjections> owned_las;
+  SupervisionLasProjections* las_proj = precomputed_las;
+  if (!las_proj) {
+    owned_las.emplace(PrepareSupervisionLasProjections(scene, model, output, options, motion,
+                                                       surfel_cache));
+    las_proj = &*owned_las;
   }
+  const auto& las_records = las_proj->records;
+  const fs::path las_proj_path = las_proj->las_proj_path;
+  const double las_project_seconds = las_proj->seconds;
 
   std::optional<RoiCropBox> roi_box;
   if (options.fuse_moge_sky && options.ignore_out_of_box && roi_provider)
@@ -1066,22 +1183,12 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   size_t done = 0;
-  struct Written {
-    uint32_t id;
-    Json row;
-    uint64_t sky_promoted_pixels = 0;
-    uint64_t oob_ignored_pixels = 0;
-    uint64_t sky_total_pixels = 0;
-  };
-  std::deque<std::future<Written>> writes;
+  OpenCvThreadsGuard opencv_threads_guard(1);
+  const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 2, 2, 10);
+  const size_t max_pending_writes = std::max<size_t>(12, size_t(write_workers) * 2);
+  SupervisionWritePool write_pool(write_workers, max_pending_writes);
   double estimate_seconds = 0, write_wait_seconds = 0, load_wait_seconds = 0;
-  auto finish = [&] {
-    const auto waiting = Clock::now();
-    // Leave the queue before get(): a throwing task must not leave an invalid future behind.
-    auto pending = std::move(writes.front());
-    writes.pop_front();
-    auto written = pending.get();
-    write_wait_seconds += Seconds(waiting);
+  auto consume_written = [&](WrittenSupervision&& written) {
     depth_pixels += written.row.at("depth_pixels").get<uint64_t>();
     normal_pixels += written.row.at("normal_pixels").get<uint64_t>();
     sky_promoted_pixels += written.sky_promoted_pixels;
@@ -1106,14 +1213,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   };
   // Lens plans outlive their camera's loop: the CPU blend/write tasks run concurrently.
   std::array<std::optional<MonocularLens>, 2> lens_plans;
-  struct DrainWrites {
-    std::deque<std::future<Written>>& queue;
-    ~DrainWrites() {
-      for (auto& write : queue)
-        if (write.valid())
-          write.wait();
-    }
-  } drain_writes{writes};
+  constexpr size_t InputLookahead = 4;
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
     std::vector<uint32_t> images;
     for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -1138,7 +1238,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     } drain_inputs{inputs};
     size_t requested = 0;
     auto load_inputs = [&] {
-      for (; inputs.size() < Lookahead && requested < images.size(); ++requested)
+      for (; inputs.size() < InputLookahead && requested < images.size(); ++requested)
         inputs.push_back(std::async(std::launch::async, [&, id = images[requested]] {
           auto masks = BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options);
           const int static_count = cv::countNonZero(masks.static_mask);
@@ -1206,10 +1306,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       fs::create_directories(np.parent_path());
       if (fuse_sky)
         fs::create_directories(dst_mask.parent_path());
-      if (writes.size() >= Lookahead)
-        finish();
-      writes.push_back(std::async(
-          std::launch::async,
+      const auto waiting = Clock::now();
+      write_pool.Enqueue(
           [=, allowed = std::move(loaded.allowed), estimates = std::move(estimates),
            las_depth = std::move(loaded.las_depth),
            las_normal_codes = std::move(loaded.las_normal_codes),
@@ -1230,8 +1328,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               }
             }
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
-            WriteImage(dp, ssi.depth_u16);
-            WriteImage(np, ssi.normal_rgb);
+            WriteImage(dp, ssi.depth_u16, 1);
+            WriteImage(np, ssi.normal_rgb, 1);
             Json row = {{"image_index", id},
                         {"name", name},
                         {"width", w},
@@ -1254,13 +1352,16 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               if (apply_oob)
                 row["out_of_box_ignored_pixels"] = oob_ignored;
             }
-            return Written{id, std::move(row), sky_promoted, oob_ignored, sky_total};
-          }));
+            return WrittenSupervision{id, std::move(row), sky_promoted, oob_ignored, sky_total};
+          },
+          consume_written);
+      write_wait_seconds += Seconds(waiting);
     }
   }
-  while (!writes.empty())
-    finish();
-  scratch_guard.Cleanup();
+  const auto waiting_end = Clock::now();
+  write_pool.DrainAll(consume_written);
+  write_wait_seconds += Seconds(waiting_end);
+  las_proj->Cleanup();
   const Json geometry_profile = geometry->Profile();
   estimator.reset();
   geometry.reset();
@@ -1342,15 +1443,10 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       summary.value("normal_frame", std::string()) != NormalFrame ||
       summary.at("images").size() != photos.size())
     throw std::runtime_error("Unexpected MoGe-2 SSI supervision contract");
-  uint64_t depth_total = 0, normal_total = 0;
-  std::deque<std::future<std::pair<uint64_t, uint64_t>>> checks;
-  auto finish = [&] {
-    const auto counts = checks.front().get();
-    checks.pop_front();
-    depth_total += counts.first;
-    normal_total += counts.second;
-  };
-  for (size_t i = 0; i < photos.size(); ++i) {
+  OpenCvThreadsGuard opencv_threads_guard(1);
+  const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  std::vector<std::pair<uint64_t, uint64_t>> per_image(photos.size(), {0, 0});
+  ParallelFor(photos.size(), check_workers, 2, [&](size_t i) {
     const auto& image = photos[i];
     const auto& row = summary.at("images")[i];
     if (row.at("image_index") != image.at("image_index") || row.at("name") != image.at("name"))
@@ -1364,25 +1460,23 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       throw std::runtime_error("Supervision file size differs");
     if (row.at("width") != camera.width || row.at("height") != camera.height)
       throw std::runtime_error("Supervision map dimensions differ");
-    if (checks.size() >= Lookahead)
-      finish();
-    checks.push_back(std::async(
-        std::launch::async, [=, depths = row.at("depth_pixels").get<uint64_t>(),
-                             normals = row.at("normal_pixels").get<uint64_t>()] {
-          const auto depth = ReadImage(dp, cv::IMREAD_UNCHANGED),
-                     normal = ReadImage(np, cv::IMREAD_UNCHANGED);
-          if (depth.type() != CV_16UC1 || normal.type() != CV_8UC3 ||
-              depth.size() != normal.size() || depth.cols != camera.width ||
-              depth.rows != camera.height)
-            throw std::runtime_error("Supervision map dimensions or pixel types differ");
-          const auto counts = Counts(depth, normal);
-          if (counts.first != depths || counts.second != normals)
-            throw std::runtime_error("Supervision valid pixel counts differ");
-          return counts;
-        }));
+    const auto depth = ReadImage(dp, cv::IMREAD_UNCHANGED),
+               normal = ReadImage(np, cv::IMREAD_UNCHANGED);
+    if (depth.type() != CV_16UC1 || normal.type() != CV_8UC3 ||
+        depth.size() != normal.size() || depth.cols != camera.width ||
+        depth.rows != camera.height)
+      throw std::runtime_error("Supervision map dimensions or pixel types differ");
+    const auto counts = Counts(depth, normal);
+    if (counts.first != row.at("depth_pixels").get<uint64_t>() ||
+        counts.second != row.at("normal_pixels").get<uint64_t>())
+      throw std::runtime_error("Supervision valid pixel counts differ");
+    per_image[i] = counts;
+  });
+  uint64_t depth_total = 0, normal_total = 0;
+  for (const auto& c : per_image) {
+    depth_total += c.first;
+    normal_total += c.second;
   }
-  while (!checks.empty())
-    finish();
   if (!depth_total || !normal_total || depth_total != summary.at("depth_pixels").get<uint64_t>() ||
       normal_total != summary.at("normal_pixels").get<uint64_t>())
     throw std::runtime_error("Supervision totals differ");

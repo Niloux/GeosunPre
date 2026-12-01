@@ -179,6 +179,7 @@ struct MonocularEstimator::Workspace {
   cudaStream_t stream = nullptr;
   int faces = 0;
   int max_batch = 1;
+  int cached_max_batch = 0;
   size_t prefiltered_capacity = 0;
   const MonocularLens* cached_lens = nullptr;
   std::unique_ptr<DeviceBuffer> d_prefiltered, d_source_params, d_points,
@@ -255,14 +256,17 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
     return {};
   const size_t face_pixels = size_t(size) * size;
   const auto stream = models_.Stream();
-  int max_batch = models_.MaxBatch("geometry");
-  if (max_batch > 4) {
-    size_t free_bytes = 0, total_bytes = 0;
-    CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
-    if (free_bytes < size_t(5) * 1024 * 1024 * 1024)
-      max_batch = 4;
+  if (workspace_->cached_max_batch <= 0) {
+    int mb = models_.MaxBatch("geometry");
+    if (mb > 4) {
+      size_t free_bytes = 0, total_bytes = 0;
+      CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
+      if (free_bytes < size_t(5) * 1024 * 1024 * 1024)
+        mb = 4;
+    }
+    workspace_->cached_max_batch = std::max(1, mb);
   }
-  max_batch = std::max(1, std::min(max_batch, faces));
+  const int max_batch = std::min(workspace_->cached_max_batch, faces);
   workspace_->Reserve(faces, size, max_batch);
   const cv::Mat contiguous = prefiltered.isContinuous() ? prefiltered : prefiltered.clone();
   const size_t pref_bytes = contiguous.total() * 3;
@@ -294,46 +298,64 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
       use_rolling ? 1 : 0, axis, faces, size, lens.focal,
       static_cast<float*>(workspace_->d_all_face_inputs->data),
       static_cast<uint8_t*>(workspace_->d_face_valid->data), stream);
-  for (int start = 0; start < faces; start += max_batch) {
-    const int batch = std::min(max_batch, faces - start);
-    const std::vector<int64_t> map{batch, size, size, 3};
+  std::vector<Tensor> single_outputs;
+  const float* points_ptr = static_cast<const float*>(workspace_->d_points->data);
+  const float* normals_ptr = static_cast<const float*>(workspace_->d_normals->data);
+  const float* masks_ptr = static_cast<const float*>(workspace_->d_masks->data);
+  const float* metric_scales_ptr = static_cast<const float*>(workspace_->d_metric_scales->data);
+  if (faces <= max_batch) {
+    const std::vector<int64_t> map{faces, size, size, 3};
     Tensor input;
-    input.shape = {batch, 3, size, size};
-    if (start == 0 && batch == faces) {
-      input.device = workspace_->d_all_face_inputs;
-    } else {
+    input.shape = {faces, 3, size, size};
+    input.device = workspace_->d_all_face_inputs;
+    single_outputs = models_.Predict("geometry", {input}, true);
+    if (single_outputs.size() != 4 || single_outputs[0].shape != map ||
+        single_outputs[1].shape != map ||
+        single_outputs[2].shape != std::vector<int64_t>{faces, size, size} ||
+        single_outputs[3].shape != std::vector<int64_t>{faces} || !single_outputs[0].device ||
+        !single_outputs[1].device || !single_outputs[2].device || !single_outputs[3].device)
+      throw std::runtime_error("Geometry engine output contract differs");
+    points_ptr = static_cast<const float*>(single_outputs[0].device->data);
+    normals_ptr = static_cast<const float*>(single_outputs[1].device->data);
+    masks_ptr = static_cast<const float*>(single_outputs[2].device->data);
+    metric_scales_ptr = static_cast<const float*>(single_outputs[3].device->data);
+  } else {
+    for (int start = 0; start < faces; start += max_batch) {
+      const int batch = std::min(max_batch, faces - start);
+      const std::vector<int64_t> map{batch, size, size, 3};
+      Tensor input;
+      input.shape = {batch, 3, size, size};
       CudaCheck(cudaMemcpyAsync(workspace_->d_face_input->data,
                                 static_cast<const float*>(workspace_->d_all_face_inputs->data) +
                                     size_t(start) * 3 * face_pixels,
                                 size_t(batch) * 3 * face_pixels * sizeof(float),
                                 cudaMemcpyDeviceToDevice, stream));
       input.device = workspace_->d_face_input;
+      const auto outputs = models_.Predict("geometry", {input}, true);
+      if (outputs.size() != 4 || outputs[0].shape != map || outputs[1].shape != map ||
+          outputs[2].shape != std::vector<int64_t>{batch, size, size} ||
+          outputs[3].shape != std::vector<int64_t>{batch} || !outputs[0].device ||
+          !outputs[1].device || !outputs[2].device || !outputs[3].device)
+        throw std::runtime_error("Geometry engine output contract differs");
+      CudaCheck(cudaMemcpyAsync(
+          static_cast<float*>(workspace_->d_points->data) + size_t(start) * face_pixels * 3,
+          outputs[0].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
+          cudaMemcpyDeviceToDevice, stream));
+      CudaCheck(cudaMemcpyAsync(
+          static_cast<float*>(workspace_->d_normals->data) + size_t(start) * face_pixels * 3,
+          outputs[1].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
+          cudaMemcpyDeviceToDevice, stream));
+      CudaCheck(cudaMemcpyAsync(
+          static_cast<float*>(workspace_->d_masks->data) + size_t(start) * face_pixels,
+          outputs[2].device->data, size_t(batch) * face_pixels * sizeof(float),
+          cudaMemcpyDeviceToDevice, stream));
+      CudaCheck(cudaMemcpyAsync(static_cast<float*>(workspace_->d_metric_scales->data) + start,
+                                outputs[3].device->data, size_t(batch) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream));
     }
-    const auto outputs = models_.Predict("geometry", {input}, true);
-    if (outputs.size() != 4 || outputs[0].shape != map || outputs[1].shape != map ||
-        outputs[2].shape != std::vector<int64_t>{batch, size, size} ||
-        outputs[3].shape != std::vector<int64_t>{batch} || !outputs[0].device ||
-        !outputs[1].device || !outputs[2].device || !outputs[3].device)
-      throw std::runtime_error("Geometry engine output contract differs");
-    CudaCheck(cudaMemcpyAsync(
-        static_cast<float*>(workspace_->d_points->data) + size_t(start) * face_pixels * 3,
-        outputs[0].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
-        cudaMemcpyDeviceToDevice, stream));
-    CudaCheck(cudaMemcpyAsync(
-        static_cast<float*>(workspace_->d_normals->data) + size_t(start) * face_pixels * 3,
-        outputs[1].device->data, size_t(batch) * face_pixels * 3 * sizeof(float),
-        cudaMemcpyDeviceToDevice, stream));
-    CudaCheck(cudaMemcpyAsync(
-        static_cast<float*>(workspace_->d_masks->data) + size_t(start) * face_pixels,
-        outputs[2].device->data, size_t(batch) * face_pixels * sizeof(float),
-        cudaMemcpyDeviceToDevice, stream));
-    CudaCheck(cudaMemcpyAsync(static_cast<float*>(workspace_->d_metric_scales->data) + start,
-                              outputs[3].device->data, size_t(batch) * sizeof(float),
-                              cudaMemcpyDeviceToDevice, stream));
   }
   supervision_gpu::SampleMogeShiftGrid(
-      static_cast<const float*>(workspace_->d_points->data),
-      static_cast<const float*>(workspace_->d_masks->data),
+      points_ptr, masks_ptr,
       static_cast<const uint8_t*>(workspace_->d_face_valid->data), faces, size,
       static_cast<float4*>(workspace_->d_shift_samples->data), stream);
   supervision_gpu::SolveMogeShifts(static_cast<const float4*>(workspace_->d_shift_samples->data),
@@ -342,18 +364,16 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
   CudaCheck(cudaMemsetAsync(workspace_->d_valid_counts->data, 0, size_t(faces) * sizeof(uint32_t),
                             stream));
   supervision_gpu::BuildMogeFaceEstimates(
-      static_cast<const float*>(workspace_->d_points->data),
-      static_cast<const float*>(workspace_->d_normals->data),
-      static_cast<const float*>(workspace_->d_masks->data),
+      points_ptr, normals_ptr, masks_ptr,
       static_cast<const uint8_t*>(workspace_->d_face_valid->data),
       static_cast<const double*>(workspace_->d_shifts->data),
       static_cast<const uint8_t*>(workspace_->d_shift_ok->data),
-      static_cast<const float*>(workspace_->d_metric_scales->data),
+      metric_scales_ptr,
       static_cast<const double*>(workspace_->d_to_camera->data), faces, size, lens.focal,
       static_cast<float*>(workspace_->d_out_distance->data),
       static_cast<float*>(workspace_->d_out_normal->data),
       static_cast<uint32_t*>(workspace_->d_valid_counts->data), stream);
-  CudaCheck(cudaMemcpyAsync(workspace_->h_metric_scales->data, workspace_->d_metric_scales->data,
+  CudaCheck(cudaMemcpyAsync(workspace_->h_metric_scales->data, metric_scales_ptr,
                             size_t(faces) * sizeof(float), cudaMemcpyDeviceToHost, stream));
   CudaCheck(cudaMemcpyAsync(workspace_->h_shifts->data, workspace_->d_shifts->data,
                             size_t(faces) * sizeof(double), cudaMemcpyDeviceToHost, stream));
@@ -1029,18 +1049,23 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   std::vector<uint8_t> has_normal(pixels, 0);
   cv::Mat moge_invalid = cv::Mat::zeros(h, w, CV_8UC1);
 
-  std::vector<Eigen::Matrix3d> r_neg, r_pos;
+  std::vector<Eigen::Matrix3d> r_pos, face_rot_line;
   if (rolling) {
     const int axis_len = axis ? h : w;
-    r_neg.resize(size_t(axis_len));
     r_pos.resize(size_t(axis_len));
+    face_rot_line.resize(size_t(axis_len) * face_count);
     for (int c = 0; c < axis_len; ++c) {
       const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
       const Eigen::Vector3d w_rot = s * (*omega);
-      r_neg[size_t(c)] = RodriguesMatrix(-w_rot);
+      const Eigen::Matrix3d r_neg_c = RodriguesMatrix(-w_rot);
       r_pos[size_t(c)] = RodriguesMatrix(w_rot);
+      for (size_t f = 0; f < face_count; ++f)
+        face_rot_line[size_t(c) * face_count + f] = lens.faces[f].rotation * r_neg_c;
     }
   }
+  const double half_width = std::tan(Radians(lens.half_degrees));
+  const double half_fsize = 0.5 * double(fsize) - 0.5;
+  const double fsize_limit = double(fsize - 1);
 
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
@@ -1054,8 +1079,33 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       int count = 0;
       const int line = axis ? y : x;
       if (rolling) {
-        const Eigen::Vector3d r_ref = (r_neg[size_t(line)] * r_exp).normalized();
-        count = lens.SamplesAtRay(r_ref, samples);
+        const Eigen::Matrix3d* rots = face_rot_line.data() + size_t(line) * face_count;
+        for (size_t f = 0; f < face_count; ++f) {
+          const Eigen::Vector3d q = rots[f] * r_exp;
+          if (q.z() <= 0.0)
+            continue;
+          const double xn = q.x() / q.z(), yn = q.y() / q.z();
+          const double t =
+              std::clamp((1.0 - std::max(std::abs(xn), std::abs(yn)) / half_width) / FeatherBand,
+                         0.0, 1.0);
+          const float weight = float(t * t);
+          if (!(weight > 0.f))
+            continue;
+          const float fx = float(lens.focal * xn + half_fsize);
+          const float fy = float(lens.focal * yn + half_fsize);
+          if (fx >= 0.f && fy >= 0.f && fx < float(fsize_limit) && fy < float(fsize_limit)) {
+            if (count < MonocularLens::MaxSamples || weight > samples[MonocularLens::MaxSamples - 1].weight) {
+              int pos = std::min(count, MonocularLens::MaxSamples - 1);
+              while (pos > 0 && samples[size_t(pos - 1)].weight < weight) {
+                samples[size_t(pos)] = samples[size_t(pos - 1)];
+                --pos;
+              }
+              samples[size_t(pos)] = {fx, fy, weight, uint8_t(f)};
+              if (count < MonocularLens::MaxSamples)
+                ++count;
+            }
+          }
+        }
       } else {
         samples = lens.samples[i];
         count = lens.counts[i];

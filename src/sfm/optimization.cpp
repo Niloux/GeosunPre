@@ -828,6 +828,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   options.function_tolerance =
       function_tolerance > 0 ? function_tolerance
                              : (iterations <= 100 && planes.empty() ? 1e-5 : 1e-6);
+  options.parameter_tolerance = 0.0;
   Progress progress;
   if (use_cuda_dense && options.use_mixed_precision_solves)
     progress.max_invalid_steps = 4;

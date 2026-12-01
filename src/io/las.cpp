@@ -87,7 +87,7 @@ unsigned Bucket(uint64_t key) {
 uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, bool is_corridor,
                                  double cell_size, const double z_scale[3], bool has_rgb,
                                  double color_scale) {
-  constexpr double kTierWeights[5] = {1.45, 0.85, 0.55, 0.30, 0.16};
+  constexpr double kTierWeights[5] = {1.10, 1.00, 0.80, 0.55, 0.30};
   const size_t tier_idx =
       level == 0 ? (is_corridor ? 0u : 1u) : std::min<size_t>(size_t(level) + 1u, 4u);
   const double tier_w = kTierWeights[tier_idx];
@@ -101,7 +101,7 @@ uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, bool is_corr
               : 0.0;
   const double detail = 1.0 + 0.85 * geom_boost + 0.65 * color_boost;
   const double score = tier_w * detail;
-  return uint16_t(std::clamp(std::lround(score / 3.625 * 65535.0), 1L, 65535L));
+  return uint16_t(std::clamp(std::lround(score / 2.75 * 65535.0), 1L, 65535L));
 }
 std::string Header(uint64_t count) {
   return "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(count) +

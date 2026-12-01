@@ -500,6 +500,19 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           : Reconstruction{};
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
+  std::future<SupervisionLasProjections> las_proj_job;
+  struct JoinLasProj {
+    std::future<SupervisionLasProjections>& job;
+    ~JoinLasProj() {
+      if (job.valid())
+        job.wait();
+    }
+  } join_las_proj{las_proj_job};
+  if (options.enabled)
+    las_proj_job = std::async(std::launch::async, [&] {
+      return PrepareSupervisionLasProjections(scene, model, pending, options,
+                                               rolling ? &motion : nullptr, surfel_cache.get());
+    });
   for (const auto* e : registered) {
     fs::create_directories((pending / "images" / fs::u8path(e->name)).parent_path());
     fs::create_directories((pending / "masks" / fs::u8path(e->name + ".png")).parent_path());
@@ -511,8 +524,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     for (int c = 0; c < 2; ++c)
       vig_luts[size_t(c)] = BuildVignettingLut(selected.cameras[c], vig_coeffs_rgb[size_t(c)]);
   }
+  const int photo_workers = options.enabled ? std::max(1, workers - 1) : workers;
   std::vector<Json> rows(registered.size());
-  ParallelFor(registered.size(), workers, 1, [&](size_t i) {
+  ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];
     const auto destination = pending / "images" / fs::u8path(e.name);
     const auto mask = pending / "masks" / fs::u8path(e.name + ".png");
@@ -663,13 +677,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     roi_promise.set_value(std::nullopt);
   Json supervision = nullptr;
   if (options.enabled) {
+    auto precomputed_las = las_proj_job.get();
+    surfel_cache.reset();
     supervision = ExportSupervision(
-        scene, model, masks, pending, options, rolling ? &motion : nullptr, surfel_cache.get(),
-        [roi_future]() { return roi_future.get(); });
+        scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
+        [roi_future]() { return roi_future.get(); }, &precomputed_las);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"max_size", 320},
                                           {"encoding", "uint8_linear_0_255"}};
-    surfel_cache.reset();
     WriteJson(pending / "supervision.json", supervision);
   }
   surfel_cache.reset();

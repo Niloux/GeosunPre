@@ -47,13 +47,62 @@ Camera MapCamera(const Camera& source, int max_size);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);
+struct SupervisionLasProjections {
+  struct Record {
+    uint64_t offset = 0;
+    int width = 0, height = 0;
+    bool valid = false;
+  };
+  fs::path scratch_dir, las_proj_path;
+  std::vector<Record> records;
+  double seconds = 0.0;
+
+  SupervisionLasProjections() = default;
+  SupervisionLasProjections(const SupervisionLasProjections&) = delete;
+  SupervisionLasProjections& operator=(const SupervisionLasProjections&) = delete;
+  SupervisionLasProjections(SupervisionLasProjections&& other) noexcept
+      : scratch_dir(std::move(other.scratch_dir)),
+        las_proj_path(std::move(other.las_proj_path)),
+        records(std::move(other.records)),
+        seconds(other.seconds) {
+    other.scratch_dir.clear();
+    other.las_proj_path.clear();
+  }
+  SupervisionLasProjections& operator=(SupervisionLasProjections&& other) noexcept {
+    if (this != &other) {
+      Cleanup();
+      scratch_dir = std::move(other.scratch_dir);
+      las_proj_path = std::move(other.las_proj_path);
+      records = std::move(other.records);
+      seconds = other.seconds;
+      other.scratch_dir.clear();
+      other.las_proj_path.clear();
+    }
+    return *this;
+  }
+  void Cleanup() {
+    if (scratch_dir.empty())
+      return;
+    std::error_code ec;
+    fs::remove_all(scratch_dir, ec);
+    scratch_dir.clear();
+    las_proj_path.clear();
+  }
+  ~SupervisionLasProjections() { Cleanup(); }
+};
+// Pre-projects LAS depths and normals to a temporary scratch file and finishes surfel_cache.
+SupervisionLasProjections PrepareSupervisionLasProjections(
+    const Scene& scene, const Reconstruction& model, const fs::path& output,
+    const SupervisionOptions& options, const ShutterMotion* motion = nullptr,
+    LasSurfelCache* surfel_cache = nullptr);
 // Exports pure MoGe-2 SSI depth and OpenCV camera-frame normal maps. With motion, faces are
 // rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion = nullptr,
                        LasSurfelCache* surfel_cache = nullptr,
-                       const std::function<std::optional<RoiCropBox>()>& roi_provider = {});
+                       const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
+                       SupervisionLasProjections* precomputed_las = nullptr);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

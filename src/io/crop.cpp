@@ -552,7 +552,8 @@ void CropMask(const fs::path& source, const fs::path& destination, const CropWin
   const auto mask = ReadImage(source, cv::IMREAD_GRAYSCALE);
   if (window.x + window.width > mask.cols || window.y + window.height > mask.rows)
     throw std::runtime_error("Crop window lies outside mask " + source.u8string());
-  WriteImage(destination, mask(cv::Rect(window.x, window.y, window.width, window.height)).clone());
+  WriteImage(destination, mask(cv::Rect(window.x, window.y, window.width, window.height)).clone(),
+             1);
 }
 VignettingLut BuildVignettingLut(const Camera& cam,
                                   const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb) {
