@@ -49,10 +49,11 @@ struct ExposureKinematics {
   std::vector<Eigen::Vector3d> omega_world;
   bool has_attitude = false;
 };
-// High-precision ENH trajectory velocity (+-20 ms), rigid lever arm (lens minus trajectory),
-// and 200 Hz IMU attitude/angular velocity in the LAS frame at every exposure (shifted by
-// time_offset_s on the POS clock when calibrated).
-ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset_s = 0.);
+// High-precision ENH trajectory velocity (within +-half_window_s[camera]), rigid lever arm
+// (lens minus trajectory), and 200 Hz IMU attitude/angular velocity in the LAS frame at every
+// exposure (shifted by time_offset_s on the POS clock when calibrated).
+ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset_s = 0.,
+                                          std::array<double, 2> half_window_s = {0.02, 0.02});
 // Self-calibrates a shared exposure-to-IMU clock offset (s) by minimizing per-lens boresight
 // attitude scatter across registered images. Returns 0.0 when unavailable or improvement is minor.
 double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Json& report);

@@ -5,10 +5,10 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
 #include <algorithm>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
-#include <unordered_map>
 
 namespace geosun {
 namespace {
@@ -265,7 +265,9 @@ std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
   return medians;
 }
 std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
-                                     const ShutterInputs& inputs, std::string& rig_mode) {
+                                     const ExposureKinematics& kinematics,
+                                     const std::vector<Eigen::Vector3d>& navigation,
+                                     bool imu_attitude_verified, std::string& rig_mode) {
   rig_mode = "none";
   std::map<int, std::array<uint32_t, 2>> lenses;
   for (uint32_t i = 0; i < scene.images.size(); ++i)
@@ -296,12 +298,12 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
                         true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
     return frames;
   }
-  if (!inputs.imu_attitude_verified || max_abs_dt > .2)
+  if (!imu_attitude_verified || max_abs_dt > .2)
     return {};
   std::array<std::vector<double>, 3> offsets;
   for (uint32_t i = 0; i < model.images.size(); ++i)
     if (model.images[i].registered) {
-      const Eigen::Vector3d diff = model.images[i].pose.Center() - inputs.navigation[i];
+      const Eigen::Vector3d diff = model.images[i].pose.Center() - navigation[i];
       for (int k = 0; k < 3; ++k)
         offsets[k].push_back(diff[k]);
     }
@@ -323,14 +325,18 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
     if (filter_dt_glitches && std::abs(dt_s - dt_med) > .005)
       continue;
     const Eigen::Quaterniond dR =
-        (inputs.kinematics.body_rotation[l] * inputs.kinematics.body_rotation[r].conjugate())
-            .normalized();
-    const Eigen::Vector3d p_l = inputs.kinematics.body_position[l] + c_offset;
-    const Eigen::Vector3d p_r = inputs.kinematics.body_position[r] + c_offset;
+        (kinematics.body_rotation[l] * kinematics.body_rotation[r].conjugate()).normalized();
+    const Eigen::Vector3d p_l = kinematics.body_position[l] + c_offset;
+    const Eigen::Vector3d p_r = kinematics.body_position[r] + c_offset;
     const Eigen::Vector3d dt = p_l - dR * p_r;
     frames.push_back({l, r, dt_s, false, dR, dt});
   }
   return frames;
+}
+std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
+                                     const ShutterInputs& inputs, std::string& rig_mode) {
+  return BuildRigFrames(scene, model, inputs.kinematics, inputs.navigation,
+                        inputs.imu_attitude_verified, rig_mode);
 }
 Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
                           bool missing_is_right) {
@@ -821,22 +827,88 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
                                               {"checks", checks},
                                               {"seconds", Seconds(started)}};
 }
+void UpdateImageVelocity(const Reconstruction& model, const ExposureKinematics& kinematics,
+                         ShutterMotion& motion, uint32_t id) {
+  const Eigen::Vector3d v_nav = model.images[id].pose.Rotation() * kinematics.velocity[id];
+  const Eigen::Vector3d r_cam = model.images[id].pose.Rotation() * kinematics.lever_arm[id];
+  const double tau = motion.readout[model.images[id].camera];
+  motion.velocity[id] =
+      std::abs(tau) > 1e-3 ? Eigen::Vector3d(v_nav - (motion.rotation[id] / tau).cross(r_cam))
+                           : v_nav;
+}
+void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,
+                         ShutterMotion& motion, uint32_t id) {
+  UpdateImageVelocity(model, inputs.kinematics, motion, id);
+}
 void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
-                           const ShutterInputs& inputs, int workers, const AlignmentLimits& limits,
+                           ShutterInputs& inputs, int workers, const AlignmentLimits& limits,
                            int ba_workers, EvaluatedAxis& accepted_axis) {
   const auto started = Clock::now();
   Reconstruction model = accepted_axis.unrectified;
   ShutterMotion motion = accepted_axis.correction.motion;
-  for (uint32_t i = 0; i < model.images.size(); ++i)
-    if (model.images[i].registered) {
-      const Eigen::Vector3d v_nav = model.images[i].pose.Rotation() * inputs.kinematics.velocity[i];
-      const Eigen::Vector3d r_cam =
-          model.images[i].pose.Rotation() * inputs.kinematics.lever_arm[i];
-      const double tau = motion.readout[model.images[i].camera];
-      motion.velocity[i] = std::abs(tau) > 1e-3
-                               ? Eigen::Vector3d(v_nav - (motion.rotation[i] / tau).cross(r_cam))
-                               : v_nav;
+  ExposureKinematics polish_kinematics = inputs.kinematics;
+  std::vector<Eigen::Vector3d> polish_omega = inputs.imu_omega;
+  std::vector<RigFrame> polish_frames = inputs.frames;
+  std::array<double, 2> polish_half_window{0.02, 0.02};
+  std::array<double, 2> polish_imu_sigma{ImuShutterRotationSigma, ImuShutterRotationSigma};
+  Json polish_time_report = nullptr;
+  bool refreshed_kinematics = false;
+  if (inputs.kinematics.has_attitude && inputs.imu_attitude_verified) {
+    const double polish_offset_s = EstimateImuTimeOffset(scene, model, polish_time_report);
+    for (size_t c = 0; c < 2; ++c)
+      polish_half_window[c] = std::clamp(0.5 * std::abs(motion.readout[c]), 0.005, 0.025);
+    ExposureKinematics candidate_kin =
+        ReadExposureKinematics(scene, polish_offset_s, polish_half_window);
+    bool polish_imu_ok = false;
+    VerifyImuAttitude(model, candidate_kin, polish_imu_ok);
+    if (polish_imu_ok) {
+      refreshed_kinematics = true;
+      polish_kinematics = std::move(candidate_kin);
+      polish_omega = polish_kinematics.omega_world;
+      if (inputs.rig_mode == "asynchronous" && !inputs.frames.empty()) {
+        std::string ignored_mode;
+        auto candidate_frames = BuildRigFrames(scene, model, polish_kinematics, inputs.navigation,
+                                               true, ignored_mode);
+        if (candidate_frames.size() == inputs.frames.size())
+          polish_frames = std::move(candidate_frames);
+      }
+      bool pre_consistent = false;
+      const auto pre_consistency =
+          ReadoutConsistency(scene, model, motion, polish_omega, pre_consistent);
+      std::array<double, 2> pre_explained{0.0, 0.0};
+      for (const auto& entry : pre_consistency) {
+        const uint32_t cid = entry.at("camera").get<uint32_t>();
+        if (cid < 2)
+          pre_explained[cid] = entry.at("explained_rotation").get<double>();
+      }
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        if (pre_explained[cid] < 0.40)
+          continue;
+        std::vector<double> axis_abs;
+        size_t samples = 0;
+        const double tau = motion.readout[cid];
+        for (uint32_t i = 0; i < model.images.size(); ++i) {
+          if (!model.images[i].registered || model.images[i].camera != cid ||
+              !polish_omega[i].allFinite())
+            continue;
+          const Eigen::Vector3d pred =
+              tau * (model.images[i].pose.Rotation() * polish_omega[i]);
+          const Eigen::Vector3d diff = (motion.rotation[i] - pred).cwiseAbs();
+          for (int k = 0; k < 3; ++k)
+            axis_abs.push_back(diff[k]);
+          ++samples;
+        }
+        if (samples >= 20 && !axis_abs.empty()) {
+          const double mad = 1.4826 * Quantile(axis_abs, .5);
+          polish_imu_sigma[cid] =
+              std::clamp(mad, 0.04 * Pi / 180.0, ImuShutterRotationSigma);
+        }
+      }
     }
+  }
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered)
+      UpdateImageVelocity(model, polish_kinematics, motion, i);
   std::set<uint64_t> all_tracks;
   for (uint64_t id = 0; id < model.points.size(); ++id) {
     const auto& point = model.points[id];
@@ -851,7 +923,11 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
       std::to_string(polish_planes.size()) + " LAS planes");
   const auto polish_opt =
       Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, polish_planes,
-               inputs.navigation, all_tracks, &motion, inputs.frames, {}, false, inputs.imu_omega);
+               inputs.navigation, all_tracks, &motion, polish_frames, {}, false, polish_omega, {},
+               0., polish_imu_sigma);
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered)
+      UpdateImageVelocity(model, polish_kinematics, motion, i);
   std::vector<double> shift;
   auto rectified = RectifyModel(model, motion, workers, shift);
   const auto quality = rectified.Quality(scene, limits.median_px, limits.p90_px);
@@ -859,7 +935,7 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
   const auto polish_plane_fit = PlaneErrors(rectified, polish_planes);
   bool consistent = false;
   const auto consistency =
-      ReadoutConsistency(scene, rectified, motion, inputs.imu_omega, consistent);
+      ReadoutConsistency(scene, rectified, motion, polish_omega, consistent);
   std::vector<double> rotation, translation;
   const bool bounded = MotionStats(source, motion, rotation, translation);
   const auto& unpolished_quality = report.at("candidate_quality");
@@ -869,6 +945,10 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
   checks["physical_readout"] = consistent;
   checks["motion_within_bounds"] = bounded;
   const auto failed = FailedChecks(checks);
+  const std::array<double, 2> sigma_deg{polish_imu_sigma[0] * 180.0 / Pi,
+                                        polish_imu_sigma[1] * 180.0 / Pi};
+  const std::array<double, 2> hw_ms{polish_half_window[0] * 1000.0,
+                                    polish_half_window[1] * 1000.0};
   if (!failed.empty()) {
     double max_rot = 0;
     for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -879,10 +959,18 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
                         {"surface_constraints", polish_planes.size()},
                         {"readout_s", motion.readout},
                         {"max_rotation_rad", max_rot},
+                        {"half_window_ms", hw_ms},
+                        {"imu_shutter_sigma_deg", sigma_deg},
+                        {"time_offset", polish_time_report},
                         {"checks", checks},
                         {"failed_checks", failed},
                         {"seconds", Seconds(started)}};
     return;
+  }
+  if (refreshed_kinematics) {
+    inputs.kinematics = std::move(polish_kinematics);
+    inputs.imu_omega = std::move(polish_omega);
+    inputs.frames = std::move(polish_frames);
   }
   accepted_axis.unrectified = std::move(model);
   accepted_axis.correction.candidate = std::move(rectified);
@@ -897,20 +985,13 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
   report["polish"] = {{"used", true},
                       {"tracks", all_tracks.size()},
                       {"surface_constraints", polish_planes.size()},
+                      {"half_window_ms", hw_ms},
+                      {"imu_shutter_sigma_deg", sigma_deg},
+                      {"time_offset", polish_time_report},
                       {"plane_after_reassociated_m", polish_plane_fit},
                       {"optimization", polish_opt},
                       {"checks", checks},
                       {"seconds", Seconds(started)}};
-}
-
-void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,
-                         ShutterMotion& motion, uint32_t id) {
-  const Eigen::Vector3d v_nav = model.images[id].pose.Rotation() * inputs.kinematics.velocity[id];
-  const Eigen::Vector3d r_cam = model.images[id].pose.Rotation() * inputs.kinematics.lever_arm[id];
-  const double tau = motion.readout[model.images[id].camera];
-  motion.velocity[id] =
-      std::abs(tau) > 1e-3 ? Eigen::Vector3d(v_nav - (motion.rotation[id] / tau).cross(r_cam))
-                           : v_nav;
 }
 struct LocalFeatureData {
   std::vector<float> normalized_descriptors;  // N * 256 L2-normalized floats
@@ -1546,7 +1627,15 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
 
   // 3) Triangulate new multi-view tracks among unattached features.
   std::sort(raw_edges.begin(), raw_edges.end(), [](const RawEdge& a, const RawEdge& b) {
-    return a.weight > b.weight;
+    if (a.weight != b.weight)
+      return a.weight > b.weight;
+    if (a.a != b.a)
+      return a.a < b.a;
+    if (a.fa != b.fa)
+      return a.fa < b.fa;
+    if (a.b != b.b)
+      return a.b < b.b;
+    return a.fb < b.fb;
   });
   std::vector<RawEdge> verified_edges;
   for (const auto& e : raw_edges) {
@@ -1620,7 +1709,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
     comp_images.erase(rb);
   }
 
-  std::unordered_map<size_t, std::vector<Observation>> cand_tracks;
+  std::map<size_t, std::vector<Observation>> cand_tracks;
   for (const uint32_t id : local_list) {
     const size_t off = local_offset[id];
     for (uint32_t k = 0; k < uint32_t(model.images[id].pixels.size()); ++k) {

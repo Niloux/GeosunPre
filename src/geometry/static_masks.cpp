@@ -1615,8 +1615,9 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           continue;
         clip_cand.push_back({dist, dev, j});
       }
-      std::sort(clip_cand.begin(), clip_cand.end(),
-                [](const ClipNbrCand& a, const ClipNbrCand& b) { return a.dist < b.dist; });
+      std::sort(clip_cand.begin(), clip_cand.end(), [](const ClipNbrCand& a, const ClipNbrCand& b) {
+        return a.dist != b.dist ? a.dist < b.dist : a.j < b.j;
+      });
       std::vector<uint32_t> clip_nbrs;
       clip_nbrs.reserve(size_t(PhotoClipNeighbors));
       std::vector<uint8_t> clip_used(clip_cand.size(), 0);
@@ -1832,8 +1833,9 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
     const cv::Mat k3 = cv::Mat::ones(3, 3, CV_8UC1);
 
     auto weighted_quantile = [](std::vector<std::pair<float, float>>& samples, float q) -> float {
-      std::sort(samples.begin(), samples.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
+      std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first < b.first : a.second < b.second;
+      });
       double total_w = 0.0;
       for (const auto& s : samples)
         total_w += double(s.second);
@@ -1883,8 +1885,9 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             continue;
           cand.push_back({dist, j, offset / dist});
         }
-        std::sort(cand.begin(), cand.end(),
-                  [](const DiffuseNbrCand& a, const DiffuseNbrCand& b) { return a.dist < b.dist; });
+        std::sort(cand.begin(), cand.end(), [](const DiffuseNbrCand& a, const DiffuseNbrCand& b) {
+          return a.dist != b.dist ? a.dist < b.dist : a.j < b.j;
+        });
 
         std::vector<uint32_t> nbrs;
         std::vector<Eigen::Vector3d> chosen_dirs;

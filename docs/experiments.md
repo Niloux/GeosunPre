@@ -860,3 +860,54 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
   1. 未额外基于 `work/小场景-b2.work` 冻结同位姿重跑 `-b4-exp` + `lfs-b4-exp` 对照；当前结论由从零完整全流程（含 `00167-L` 恢复 `+2.288 dB` 与 `Depth AbsRel 0.0126 -> 0.0111`）支撑。
   2. `ExportSupervision` 中延迟等待 `roi_provider()` 以与 MoGe-2 推理重叠的进一步优化未纳入本批实现。
 
+---
+
+### Batch 5：结构确定性 + CTest 核心单测底座 + 卷帘/IMU 物理耦合精修
+
+- **代码改动摘要**：
+  - **5.1 结构确定性与 CUDA FP64 小问题求解**：`src/sfm/shutter.cpp`（`RescueRigFrames` `raw_edges` 全字段破平排序、`cand_tracks` 改用 `std::map`）、`src/geometry/photometric.cpp`（`cands`/`seq`/`obs` 排序补充二级键）、`src/geometry/static_masks.cpp`（`clip_cand`/`samples`/`cand` 排序补充破平键）与 `src/sfm/reconstruction.cpp`（`BuildRelativeRotationPriors` 补充 `a < b`）；`src/sfm/optimization.cpp` 将 `use_mixed_precision_solves` 限制为 `schur_cols > 5000`，消除小规模标定块（`sfm.json` Step 15 `focal`，104 图、`schur_cols = 640`）FP32 混合精度导致的双轨数值分叉。
+  - **5.2 CTest 核心单测底座与 `RigExtrinsic` 修复**：`CMakeLists.txt` 拆出 `geosunpre_core` 静态库与 `geosunpre_tests`（`tests/unit_tests.cpp`），`tools/windows/build.ps1 -Tests` 编译并跑 `ctest --output-on-failure`；7 项核心单测全过（`1/1`，`1.21 sec`：`CameraKB8_ProjectRayAndJacobian`、`SO3_RodriguesAndLeftJacobian`、`ShutterMotion_RoundtripAndSyntheticBA`、`RefineTrackPoint_DampingAndNearParallel`、`RigExtrinsic_SyncAndAsyncWithOutliers`、`AdaptiveTrainerConfig_ScalingAndVramCap`、`ShutterMotion_JsonRoundtrip`）。同步修复 `src/sfm/optimization.cpp` 中 `RigExtrinsic` pass-0 外参初值：改用 `5° / 0.25 m` 最高一致核心后再做 `1° / 5 cm` 收紧，避免 `15%` 极端异常帧拉偏初值 `>1°`。
+  - **5.3 卷帘与 IMU 物理耦合精修**：`ReadExposureKinematics` 支持动态读出半窗 `half_window_s[2]`（`[5, 25] ms`）；`Optimize` / `ImuShutterRotation` 支持按镜头配置 `imu_shutter_sigma[2]`；`PolishAcceptedShutter` 基于去畸变后位姿重估严格共享 `EstimateImuTimeOffset`、按 `0.5 * |readout[c]|` 重采读出窗运动学、按高解释率（`>= 0.40` 且样本 `>= 20`）残差 MAD 收紧 `imu_shutter_sigma`（`[0.04°, 0.15°]`），并在 polish BA 后调用 `UpdateImageVelocity` 刷新终态速度供 `RectifyModel` 使用。
+
+- **`小场景` 确定性复跑验证（同前端缓存从零执行 `sfm -> align -> shutter`，`work/小场景-b5-fp64` vs `work/小场景-b5-fp64-det`）**：
+
+| 阶段文件 | 修复前最大平移漂移 (`use_mixed_precision_solves=true`) | 修复后 `dC` med / p90 / max (`schur_cols <= 5000` 纯 FP64) | 修复后 `dAng` |
+| --- | --- | --- | --- |
+| `visual.bin` | `27.091 mm` | `0.000 / 0.000 / 0.000 mm` | `0.0000°` |
+| `aligned.bin` | `4.517 mm` | `0.001 / 0.004 / 0.005 mm` | `0.0000°` |
+| `shutter.bin` | `2.562 mm` | `0.000 / 0.000 / 0.001 mm` | `0.0000°` |
+
+- **`小场景` 共享单时差 vs `per_lens` 独立时差消融（RTX 5070 Ti，20k 步）**：
+
+| 方案 / 目录 | 预处理指标（重投影 / val / readouts / 时差修正） | PSNR (dB) | Aligned PSNR | SSIM (raw/al.) | LPIPS (raw/al.) | Eval Diffuse |
+| --- | --- | --- | --- | --- | --- | --- |
+| `per_lens`（否决：`小场景-b5-fp64` / `lfs-b5`） | `0.6757 / 1.7076 px`，`val 1.1230 -> 0.8735 px`，`[-0.04126, 0.03774] s`，`[5.5, 0.0] ms` | `23.8258` | `25.1196` | `0.7824 / 0.8057` | `0.2946 / 0.2901` | `21.4916 / 0.7527 / 0.3116` |
+| **`shared`（保留：`小场景-b5-shared` / `lfs-b5-shared`）** | `0.6743 / 1.7081 px`，`val 1.1230 -> 0.8690 px`，`[-0.04096, 0.03750] s`，`offset used=false` | **`23.8700`** | **`25.1655`** | **`0.7833 / 0.8070`** | **`0.2931 / 0.2888`** | **`21.5189 / 0.7534 / 0.3104`** |
+
+- **三场景预处理实测与 `check` 回读验收（Batch 5 定稿）**：
+
+| 场景 / 目录 | 耗时 | 注册 / 观测 / 点数 | 重投影 med/p90 (`px`) | LAS `p2p` / `plane_after` (`mm`) | Shutter 关键读出参数与 `check` |
+| --- | --- | --- | --- | --- | --- |
+| `小场景` (`work/小场景-b5-shared`) | `123.87 s`（`shutter->export`，复用 `b5-fp64` 确定性 `align`；从零全流程 `b5-fp64` `282.28 s`） | `296/296` / `403,329` / `120,553` | `0.6743 / 1.7081` | `9.42 / 27.50` \| `4.42 / 15.95`（reassoc `4.36 / 15.31`） | `val 1.1230 -> 0.8690 px`，`half_window=[19.46, 18.02] ms`，`sigma=[0.15, 0.15]°`，`offset used=false`，`check=true` |
+| `展厅` (`work/展厅-b5`) | `594.35 s`（从零全流程） | `588/588`（`rig_rescue 2/2`） / `773,190` / `156,276` | `0.8243 / 1.9757` | `5.68 / 17.06` \| `5.53 / 16.80`（reassoc `5.48 / 16.07`） | `val 1.3299 -> 1.0127 px`，`readout=[0.02467, 0.02380] s`，`explained=[0.9602, 0.9512]`，`half_window=[12.20, 11.81] ms`，`sigma=[0.0753, 0.0773]°`，`offset=-13.5 ms (0.340°->0.249°)`，`recolor 78.40%`，`check=true` |
+| `电力` (`work/电力-b5`) | `766.55 s`（从零全流程） | `740/740`（`rig_rescue 6/6`） / `346,799` / `113,783` | `0.5133 / 1.4871` | `6.62 / 62.32` \| `5.28 / 23.46`（reassoc `5.06 / 21.70`） | `val 0.9417 -> 0.7905 px`，`readout=[0.03568, -0.03518] s`，`explained=[0.8318, 0.8362]`，`half_window=[17.70, 17.51] ms`，`sigma=[0.15, 0.15]°`，`offset=5.5 ms (0.144°->0.103°)`，`recolor 94.76%`（`2368968/2500000`），`check=true` |
+
+- **三场景下游 LichtFeld-Studio 3DGS 实训对照（注：Batch 5 运行于 `RTX 5070 Ti 16275 MB`，Batch 4 基线运行于 `RTX 4090 23.99 GiB`；耗时/`ms/it`/显存不可跨卡直接横比，`configs/trainer.json` 冻结一致，`rolling_shutter_cameras == K/N`）**：
+
+| 场景 / 工作目录 | 步数 | PSNR (dB) | Aligned PSNR | SSIM (raw/al.) | LPIPS (raw/al.) | Eval Diffuse (PSNR/SSIM/LPIPS) | Normal (°) | Depth AbsRel | 用时 / 稳态 / 显存 / 点数 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `小场景` (`work/小场景-lfs-b4`, RTX 4090) | 20k | 23.9736 | 25.1964 | 0.7851 / 0.8064 | 0.2924 / 0.2886 | 21.5728 / 0.7554 / 0.3098 | 13.3727 | 0.0111 | `371.40 s` / `18.46 ms/it` / `14545.5 MiB` / `2,497,598` |
+| `小场景` (`work/小场景-lfs-b5-shared`, RTX 5070 Ti) | 20k | 23.8700 | 25.1655 (`-0.031`) | 0.7833 / **0.8070** | 0.2931 / 0.2888 | 21.5189 / 0.7534 / 0.3104 | 13.4014 | 0.0123 | `578.67 s` / `28.75 ms/it` / `6638.8 MiB` / `2,496,000` |
+| `展厅` (`work/展厅-lfs-b4`, RTX 4090) | 29k | 25.4534 | 26.1488 | 0.8335 / 0.8485 | 0.2828 / 0.2793 | 23.2059 / 0.8181 / 0.2945 | 14.2945 | 0.0087 | `614.18 s` / `20.92 ms/it` / `14571.5 MiB` / `2,596,502` |
+| `展厅` (`work/展厅-lfs-b5`, RTX 5070 Ti) | 29k | 25.4240 | **26.1919** (`+0.043`) | 0.8318 / **0.8487** | 0.2833 / 0.2797 | **23.2413** / 0.8167 / 0.2949 | 14.3008 | 0.0097 | `906.24 s` / `31.05 ms/it` / `8130.8 MiB` / `2,596,816` |
+| `电力` (`work/电力-lfs-b4`, RTX 4090, 93 val) | 33k | 16.2577 | 16.5997 | 0.3943 / 0.4144 | 0.4851 / 0.4803 | 15.7403 / 0.3806 / 0.4922 | 23.3851 | 0.0216 | `1507.01 s` / `45.31 ms/it` / `16463.5 MiB` / `7,740,724` |
+| `电力` (`work/电力-lfs-b5`, RTX 5070 Ti, 93 val) | 33k | **16.4069** (`+0.149`) | **16.6715** (`+0.072`) | **0.4047 / 0.4219** | **0.4797 / 0.4756** | **15.8713 / 0.3903 / 0.4866** | 23.5378 | 0.0237 | `1892.25 s` / `57.11 ms/it` / `13559.8 MiB` / `7,746,678` |
+
+- **关键结论**：
+  1. **确定性与单元测试底座达标**：消除容器/排序破平漏洞并把 `schur_cols <= 5000` 切回纯 FP64 后，多阶段复跑归零到亚微米/零角度级；CTest `7/7` 单测在 `1.21 s` 内覆盖核心几何与刚体配准逻辑，并顺手消除了 `RigExtrinsic` 在高异常率下的初值偏差。
+  2. **动态读出窗 + 共享单时差重估有效提升多场景精度**：`展厅` 通过 `polish` 共享时差重估（`-13.5 ms`）与 `MAD` 收紧 `sigma`（`[0.0753°, 0.0773°]`）将 `Aligned PSNR` 推高至 `26.1919 dB`（`displacement med 0.303 px / max 4.709 px`，`Eval Diffuse +0.035 dB`）；`电力` 在共享 `+5.5 ms` 重估与动窗运动学协同下，raw PSNR 提升 **`+0.149 dB`**、`Aligned PSNR` 提升 **`+0.072 dB`**（`16.6715 dB` 创 Batch 2–5 新高）、`SSIM` 提升 **`+0.0104 / +0.0075`**（验证集最大位移由 `18.802 px` 降至 **`15.485 px`**）、`Eval Diffuse +0.131 dB`。
+  3. **物理约束边界确认**：异步双鱼眼硬件在 `RigLink` 强外参耦合下必须严格保持共享单一 IMU 时差；`per_lens` 独立时差已正式归档为否决方案。
+
+- **未验证项**：
+  1. 未针对 `Batch 6` 目标的“原图 7×7 局部亚像素轨迹精化”或 `configs/trainer.json` 漫反射/颜色正则开展实验（按规划留待 Batch 6 / Batch 7 依次验证）。
+

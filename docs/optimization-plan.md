@@ -79,6 +79,36 @@
 
 ---
 
+## 新一轮演进路线（Batch 5–7：质量与工程双线推进）
+
+> 约束边界：Batch 5–6 期间严格冻结 `configs/trainer.json`、TensorRT `models/` 与下游 `LichtFeld-Studio`，保证三场景（`小场景` / `展厅` / `电力`）预处理与 3DGS A/B 归因纯净。
+
+### Batch 5（已完成）：结构确定性 + CTest 核心单测底座 + 卷帘/IMU 物理耦合精修
+
+- **5.1 结构级强确定性（零耗时惩罚、不加旁路开关）**
+  - 消除已知离散顺序非确定性源：`src/sfm/shutter.cpp`（`RescueRigFrames` `raw_edges` 严格破平排序、`cand_tracks` 改用有序 `std::map`）、`src/geometry/photometric.cpp`（`cands`/`seq`/`obs` 排序补充唯一二级键）、`src/geometry/static_masks.cpp`（`clip_cand`/`samples`/`cand` 排序补充破平键）与 `src/sfm/reconstruction.cpp`（`BuildRelativeRotationPriors` 时间戳排序补充 `a < b` 破平键）。
+  - 小问题纯 FP64 求解消除数值分叉：`src/sfm/optimization.cpp` 将 CUDA `use_mixed_precision_solves` 限定为 `schur_cols > 5000`，消除 Step 15 `focal`（`schur_cols = 640`）FP32 混合精度引起的两位姿轨分叉；实测 `小场景` 同缓存复跑 `visual/aligned/shutter` 差异降至 `0.000 / 0.001 / 0.000 mm`（`0.0000°`）。
+- **5.2 轻量 CTest 单元测试底座（零新增第三方依赖）**
+  - `CMakeLists.txt` 拆出 `geosunpre_core` 静态库与 `geosunpre_tests` 可执行目标（启用 `enable_testing()`）；`tools/windows/build.ps1` 增加 `-Tests` 开关编译并自动跑 `ctest --output-on-failure`；覆盖 KB8 正反投影与雅可比、`SO(3)` Rodrigues/左雅可比、`ShutterMotion` 往返与合成 BA、`RefineTrackPoint` 阻尼保护、`RigExtrinsic` 鲁棒外参、`AdaptiveTrainerConfig` 缩放与 `MotionToJson`/`MotionFromJson` 校验（7 项全过，`1.21 s`）。
+  - 同步修复 `RigExtrinsic` pass-0 外参初值对 `>15%` 极端异常帧敏感的问题，改为先取 `5° / 0.25 m` 最高一致核心再执行 `1° / 5 cm` 收紧。
+- **5.3 卷帘与 IMU 物理耦合精修**
+  - `ReadExposureKinematics` 支持动态读出半窗 `half_window_s[2]`（限定 `[5, 25] ms`）；保留严格的物理共享时钟假设（仅用单一共享 `EstimateImuTimeOffset`）。
+  - `Optimize` / `ImuShutterRotation` 支持按镜头配置 `imu_shutter_sigma[2]`。
+  - `PolishAcceptedShutter` 基于去畸变后位姿重估共享 IMU 时差、按 `0.5 * |readout[c]|` 重采精确读出窗 IMU 运动学、在 `explained_rotation >= 0.40` 且样本 `>= 20` 时按残差 MAD自适应收紧 `imu_shutter_sigma`（`[0.04°, 0.15°]`）、并在 polish BA 后同步刷新终态 `velocity` 供 `RectifyModel` 与 `RescueRigFrames` 使用。
+
+### Batch 6（下一批）：全分辨率亚像素轨迹精化 + LAS 约束收口
+
+- **6.1 原图 7×7 局部亚像素轨迹精化**：接入 `sfm` 终局 `principal BA` 前（`GuidedDensifyTracks` 之后），在不改变 `cache/features` 格式的前提下，对活跃多视角轨迹在原始图像上做归一化灰度/梯度局部亚像素对齐（限制位移 `<= 2 px`，严格降差且跨视一致采纳，预算 `+15–30 s`），突破 `1536` 推理分辨率的像素定位底噪。
+- **6.2 LAS 几何约束刚度与对齐收口**：结合 Batch 5 实测继续核查 `align`/`shutter` 平面约束与主点自由度对位姿稳定性的影响。
+
+### Batch 7（后续储备与可选跨仓项）
+
+- **7.1 `configs/trainer.json` 独立调参批次**：针对 `Eval Diffuse` 偏暗问题评估 `sb_min_beta` / `sb_color_reg`，以及室内/室外分场景训练参数自适应。
+- **7.2 吞吐深挖与大场景/低显存压测**：`ExportSupervision` 延迟等待 `roi_provider()` 与 MoGe-2 推理重叠、`static_masks` 与重复 LAS 扫盘优化、`> 1330` 图超大场景（超越 CUDA `DENSE_SCHUR` `schur_cols <= 12000`）BA 扩展与 `8 GB` 物理显存端到端验证。
+- **7.3 室外薄结构/天空边缘与可选跨仓评估**：大步距室外场景天空贴边/细电线/镂空围栏监督策略及潜在跨仓接口评估。
+
+---
+
 ## 已验证否决方向（不再重复投入）
 
 | 否决方案 | 实测现象与结论 |
@@ -86,3 +116,4 @@
 | 用 `LoMa-R` 替换 `LoMa-B` | `loma_R.pth` 变更了 `_descriptor` 322 个非计数参数及全部 matcher 权重；虽增加 `+6.6%–13.6%` 原始匹配，但在竖直双鱼眼 rig 与重复纹理路段将 IMU 拒收配对抬高 `+24.1%–33.3%`，两场景注册完整性（`588->586` SfM、`740->737` 最终）与重投影（`+0.01 px`）均弱于 `LoMa-B`，结论否决 |
 | `GuidedDensifyTracks` 使用 64 槽 LRU 磁盘特征缓存 | 在 `展厅` 8 m 邻域含 150–250 图时缓存失效抖动，触发随机读盘导致运行 >22 min 挂死；已由单遍线性 `PointDescriptors` + `<= 16` 近邻取代（耗时 `6.7–7.2 s`） |
 | 增量停滞时在锁死主点下连续执行 `1e-5` 严格 `"radial"` BA | 在主点先验偏差场景（`电力` `14 px`）加剧悬臂弯曲并破坏 `shutter` `per_image_validation` 验收，回退至 `592/740`；应直接解锁 `"principal"` BA |
+| 异步双镜头允许独立 `per_lens` IMU 时差 | 双镜头与 IMU 共享同一硬件时钟；放开独立 `per_lens` 时差会在 `RigLink` 强外参耦合下引入虚假 L/R 时差错位（如 `小场景` `[5.5, 0.0] ms`），导致部分帧（如 `00119-L`/`00111-L`）卷帘读出角被压扁并拉低 3DGS 指标（`PSNR 23.8258 -> 23.8700 dB`、`Aligned 25.1196 -> 25.1655 dB` 退回共享单时差即恢复）；结论严格保持共享单时差 `EstimateImuTimeOffset` |

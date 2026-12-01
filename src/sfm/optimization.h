@@ -103,5 +103,7 @@ Json Optimize(Reconstruction& model, const std::array<Camera, 2>& initial, const
               bool fixed_rig_and_readout = false,
               const std::vector<Eigen::Vector3d>& imu_omega = {},
               const std::vector<RelativeRotationPrior>& relative_rotations = {},
-              double function_tolerance = 0.);
+              double function_tolerance = 0.,
+              std::array<double, 2> imu_shutter_sigma = {ImuShutterRotationSigma,
+                                                         ImuShutterRotationSigma});
 }  // namespace geosun

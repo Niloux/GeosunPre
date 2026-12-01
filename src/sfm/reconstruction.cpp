@@ -579,7 +579,9 @@ struct ImuPriorContext {
         if (scene.images[i].camera == cid)
           ids.push_back(i);
       std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
-        return ExposureTime(scene.images[a]) < ExposureTime(scene.images[b]);
+        const double ta = ExposureTime(scene.images[a]);
+        const double tb = ExposureTime(scene.images[b]);
+        return ta != tb ? ta < tb : a < b;
       });
       for (size_t k = 1; k < ids.size(); ++k) {
         const uint32_t a = ids[k - 1], b = ids[k];

@@ -319,6 +319,7 @@ struct RigShutterRotation {
 // Weak IMU angular-rate prior tying per-image readout rotation to tau * R_w2c * omega_world.
 struct ImuShutterRotation {
   Eigen::Vector3d omega_world;
+  double sigma = ImuShutterRotationSigma;
   template <class T>
   bool operator()(const T* image, const T* cam, T* r) const {
     const T q[] = {image[3], image[0], image[1], image[2]};
@@ -327,7 +328,7 @@ struct ImuShutterRotation {
     ceres::QuaternionRotatePoint(q, w_world, w_cam);
     const T tau = cam[8];
     for (int i = 0; i < 3; ++i)
-      r[i] = (image[7 + i] - tau * w_cam[i]) / T(ImuShutterRotationSigma);
+      r[i] = (image[7 + i] - tau * w_cam[i]) / T(sigma);
     return true;
   }
 };
@@ -449,8 +450,8 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
   }
   if (rotations.size() < 4)
     return false;
-  // Start from the per-axis median translation and the full mean, then average the frames
-  // within 1 degree and 5 cm of the estimate: a wrong registration does not move it.
+  // Start from the per-axis median translation and the highest-consensus sample rotation (within
+  // 5 deg and 25 cm), then iteratively refine with the Markley mean inside 1 degree and 5 cm.
   Eigen::Vector3d t;
   for (int k = 0; k < 3; ++k) {
     std::vector<double> values;
@@ -458,7 +459,27 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
       values.push_back(x[k]);
     t[k] = Quantile(values, .5);
   }
+  size_t best_support = 0;
+  size_t best_idx = 0;
+  for (size_t i = 0; i < rotations.size(); ++i) {
+    if ((translations[i] - t).norm() > .25)
+      continue;
+    size_t support = 0;
+    for (size_t j = 0; j < rotations.size(); ++j)
+      if (rotations[j].angularDistance(rotations[i]) <= 5.0 * Pi / 180.0 &&
+          (translations[j] - t).norm() <= .25)
+        ++support;
+    if (support > best_support) {
+      best_support = support;
+      best_idx = i;
+    }
+  }
   std::vector<uint8_t> inlier(rotations.size(), 1);
+  if (best_support >= 4) {
+    for (size_t i = 0; i < rotations.size(); ++i)
+      inlier[i] = rotations[i].angularDistance(rotations[best_idx]) <= 5.0 * Pi / 180.0 &&
+                  (translations[i] - t).norm() <= .25;
+  }
   Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
   for (int pass = 0; pass < 3; ++pass) {
     Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
@@ -491,7 +512,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
               const std::vector<RigFrame>& frames, const std::set<uint64_t>& fixed_points,
               bool fixed_rig_and_readout, const std::vector<Eigen::Vector3d>& imu_omega,
               const std::vector<RelativeRotationPrior>& relative_rotations,
-              double function_tolerance) {
+              double function_tolerance, std::array<double, 2> imu_shutter_sigma) {
   const auto started = Clock::now();
   ceres::Problem problem;
   auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
@@ -693,11 +714,14 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         continue;
       if (!imu_shutter_loss)
         imu_shutter_loss = new ceres::HuberLoss(3.);
+      const uint32_t cid = m.images[id].camera;
+      const double sigma =
+          (cid < 2 && imu_shutter_sigma[cid] > 0.0) ? imu_shutter_sigma[cid] : ImuShutterRotationSigma;
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<ImuShutterRotation, 3, 10, 9>(
-              new ImuShutterRotation{imu_omega[id]}),
+              new ImuShutterRotation{imu_omega[id], sigma}),
           imu_shutter_loss, shutter_images[id].data(),
-          shutter_cameras[m.images[id].camera].data());
+          shutter_cameras[cid].data());
     }
   }
   if (shutter && !fixed_rig_and_readout && used_cameras.size() == 2 &&
@@ -797,10 +821,11 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   options.logging_type = ceres::SILENT;
   const bool global_large =
       has_variable_points && variable_images.empty() && used_images.size() >= 64;
+  size_t schur_cols = 0;
   bool use_cuda_dense = false;
   if (global_large) {
-    const size_t schur_cols = used_images.size() * (shutter ? 9 : 6) +
-                              used_cameras.size() * (shutter ? 9 : 8) + (rig_frames ? 6 : 0);
+    schur_cols = used_images.size() * (shutter ? 9 : 6) +
+                 used_cameras.size() * (shutter ? 9 : 8) + (rig_frames ? 6 : 0);
     // Mixed-precision CUDA Cholesky holds ~12 B/entry on GPU (FP64 + FP32 lhs plus workspace).
     const size_t dense_bytes = size_t(12) * schur_cols * schur_cols;
     size_t free_bytes = 0, total_bytes = 0;
@@ -816,7 +841,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
                                           : (iterative ? ceres::ITERATIVE_SCHUR : ceres::SPARSE_SCHUR));
   if (use_cuda_dense) {
     options.dense_linear_algebra_library_type = ceres::CUDA;
-    options.use_mixed_precision_solves = true;
+    options.use_mixed_precision_solves = (schur_cols > 5000);
   } else if (iterative) {
     options.preconditioner_type = ceres::SCHUR_JACOBI;
   }

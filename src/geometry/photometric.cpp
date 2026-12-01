@@ -350,8 +350,9 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
         }
     if (cands.size() < 2)
       return;
-    std::sort(cands.begin(), cands.end(),
-              [](const CandFrame& a, const CandFrame& b) { return a.dist < b.dist; });
+    std::sort(cands.begin(), cands.end(), [](const CandFrame& a, const CandFrame& b) {
+      return a.dist != b.dist ? a.dist < b.dist : a.slot < b.slot;
+    });
     std::vector<TrackObs> valid_obs;
     valid_obs.reserve(std::min<size_t>(cands.size(), kMaxLasTrackObs * 2));
     for (const auto& cf : cands) {
@@ -827,8 +828,13 @@ std::vector<double> SmoothWbChannel(const Reconstruction& model, const std::vect
         seq.push_back(s);
     if (seq.empty())
       continue;
-    std::sort(seq.begin(), seq.end(),
-              [&](size_t a, size_t b) { return seconds[written[a]] < seconds[written[b]]; });
+    std::sort(seq.begin(), seq.end(), [&](size_t a, size_t b) {
+      const double sa = seconds[written[a]];
+      const double sb = seconds[written[b]];
+      if (sa != sb)
+        return sa < sb;
+      return written[a] != written[b] ? written[a] < written[b] : a < b;
+    });
     const int k = int(seq.size());
     std::vector<double> hw(size_t(std::max(0, k - 1)), 1.0);
     std::vector<double> cur(k, 0.0);
@@ -1861,8 +1867,9 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
       }
       if (cands.size() < 3)
         return;
-      std::sort(cands.begin(), cands.end(),
-                [](const CandView& a, const CandView& b) { return a.dist_sq < b.dist_sq; });
+      std::sort(cands.begin(), cands.end(), [](const CandView& a, const CandView& b) {
+        return a.dist_sq != b.dist_sq ? a.dist_sq < b.dist_sq : a.k < b.k;
+      });
 
       std::vector<uint32_t> selected;
       std::vector<Eigen::Vector3d> selected_dirs;
@@ -1900,6 +1907,7 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
         float lum = 0.0f;
         float r = 0.0f, g = 0.0f, b = 0.0f;
         float w = 0.0f;
+        uint32_t k = 0;
       };
       std::vector<ColorObs> obs;
       obs.reserve(selected.size());
@@ -1942,14 +1950,17 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
         const float w_obs =
             (float(w_u8) / 255.0f) * float(cos_theta) / float(std::max(1.0, d_proj * d_proj));
         if (w_obs > 0.0f)
-          obs.push_back({lum, r_lin, g_lin, b_lin, w_obs});
+          obs.push_back({lum, r_lin, g_lin, b_lin, w_obs, k});
       }
 
       if (obs.size() < 3)
         return;
 
-      std::sort(obs.begin(), obs.end(),
-                [](const ColorObs& a, const ColorObs& b) { return a.lum < b.lum; });
+      std::sort(obs.begin(), obs.end(), [](const ColorObs& a, const ColorObs& b) {
+        if (a.lum != b.lum)
+          return a.lum < b.lum;
+        return a.k < b.k;
+      });
       double total_w = 0.0;
       for (const auto& o : obs)
         total_w += double(o.w);

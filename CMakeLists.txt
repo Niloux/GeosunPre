@@ -14,8 +14,8 @@ set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 include(dependencies/dependencies.cmake)
 find_package(CUDAToolkit REQUIRED)
-set(GEOSUN_SOURCES
-  src/app/main.cpp src/app/pipeline.cpp src/app/runtime.cpp
+set(GEOSUN_CORE_SOURCES
+  src/app/pipeline.cpp src/app/runtime.cpp
   src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp
   src/io/trainer_config.cpp
   src/geometry/camera.cpp src/geometry/model.cpp src/geometry/monocular.cpp
@@ -67,28 +67,40 @@ namespace geosun {
 extern const char DefaultTrainerConfig[] = R"json(@GEOSUN_DEFAULT_TRAINER_CONFIG@)json";
 }  // namespace geosun
 ]=] @ONLY)
-add_executable(geosunpre ${GEOSUN_SOURCES} "${GEOSUN_BUILD_INFO}"
+add_library(geosunpre_core STATIC ${GEOSUN_CORE_SOURCES} "${GEOSUN_BUILD_INFO}"
   "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
   "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp")
-target_include_directories(geosunpre PRIVATE src ${tensorrt_SOURCE_DIR}/include ${OpenCV_INCLUDE_DIRS})
-target_include_directories(geosunpre SYSTEM PRIVATE ${opencv_BINARY_DIR} ${CMAKE_BINARY_DIR}
+target_include_directories(geosunpre_core PUBLIC src ${tensorrt_SOURCE_DIR}/include ${OpenCV_INCLUDE_DIRS})
+target_include_directories(geosunpre_core SYSTEM PUBLIC ${opencv_BINARY_DIR} ${CMAKE_BINARY_DIR}
   ${opencv_SOURCE_DIR}/modules/core/include ${opencv_SOURCE_DIR}/modules/imgproc/include
   ${opencv_SOURCE_DIR}/modules/imgcodecs/include ${opencv_SOURCE_DIR}/modules/calib3d/include
   ${opencv_SOURCE_DIR}/modules/features2d/include ${opencv_SOURCE_DIR}/modules/flann/include
   ${opencv_SOURCE_DIR}/3rdparty/libjpeg-turbo/src ${opencv_BINARY_DIR}/3rdparty/libjpeg-turbo)
-target_link_libraries(geosunpre PRIVATE Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
+target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
   nanoflann::nanoflann opencv_core opencv_imgproc opencv_imgcodecs opencv_calib3d CUDA::cudart
-  libjpeg-turbo)
+  libjpeg-turbo psapi)
+target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+
+add_executable(geosunpre src/app/main.cpp)
+target_link_libraries(geosunpre PRIVATE geosunpre_core)
+target_compile_options(geosunpre PRIVATE /utf-8 /W4)
+set_target_properties(geosunpre PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 add_executable(geosun bundle/main.cpp)
 target_compile_definitions(geosun PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(geosun PRIVATE /utf-8 /W4)
 set_target_properties(geosun PROPERTIES
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-target_compile_definitions(geosunpre PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(geosunpre PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-target_link_libraries(geosunpre PRIVATE psapi)
-set_target_properties(geosunpre PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+enable_testing()
+add_executable(geosunpre_tests tests/unit_tests.cpp)
+target_link_libraries(geosunpre_tests PRIVATE geosunpre_core)
+target_compile_options(geosunpre_tests PRIVATE /utf-8 /W4)
+set_target_properties(geosunpre_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 install(TARGETS geosunpre RUNTIME DESTINATION .)
 install(DIRECTORY docs DESTINATION .)
 install(FILES README.md DESTINATION .)

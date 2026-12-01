@@ -559,8 +559,8 @@ std::vector<Eigen::Vector3d> NavigationVelocities(const Scene& scene) {
   }
   return velocities;
 }
-ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset_s) {
-  constexpr double half_window = .02;
+ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset_s,
+                                          std::array<double, 2> half_window_s) {
   const auto navigation = ReadNavigation(scene);
   const auto& rows = navigation.rows;
   auto at = [&](double time) {
@@ -577,11 +577,13 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
     result.omega_world.reserve(scene.images.size());
   }
   for (const auto& image : scene.images) {
+    const size_t cid = image.camera < 2 ? size_t(image.camera) : 0;
+    const double hw = std::clamp(half_window_s[cid], 0.005, 0.025);
     const double t_pos = image.pose_seconds;
     const double t_eff = std::clamp(t_pos + time_offset_s, rows.front().time, rows.back().time);
-    const double low = std::max(rows.front().time, t_eff - half_window),
-                 high = std::min(rows.back().time, t_eff + half_window);
-    if (high - low < half_window)
+    const double low = std::max(rows.front().time, t_eff - hw),
+                 high = std::min(rows.back().time, t_eff + hw);
+    if (high - low < 0.5 * hw)
       throw std::runtime_error("Navigation trajectory does not bracket exposure: " + image.name);
     const Eigen::Vector3d body_at_pos = at(t_pos);
     result.velocity.push_back((at(high) - at(low)) / (high - low));
@@ -643,8 +645,10 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
       std::vector<Eigen::Quaterniond> samples;
       for (uint32_t i = 0; i < model.images.size(); ++i)
         if (model.images[i].registered && model.images[i].camera == cid) {
-          const double t = std::clamp(scene.images[i].pose_seconds + dt, rows.front().time, rows.back().time);
-          samples.push_back((model.images[i].pose.Rotation() * InterpolateAttitude(rows, t)).normalized());
+          const double t =
+              std::clamp(scene.images[i].pose_seconds + dt, rows.front().time, rows.back().time);
+          samples.push_back(
+              (model.images[i].pose.Rotation() * InterpolateAttitude(rows, t)).normalized());
         }
       if (samples.size() < 8)
         continue;

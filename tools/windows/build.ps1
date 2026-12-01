@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateRange(1, 2147483647)][int]$Jobs = 8, [switch]$Configure)
+param([ValidateRange(1, 2147483647)][int]$Jobs = 8, [switch]$Configure, [switch]$Tests)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location $projectRoot
@@ -37,7 +37,9 @@ try {
         & cmake --preset windows
         if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
     }
-    & cmake --build --preset release --target geosunpre geosun --parallel $Jobs
+    $targets = @('geosunpre', 'geosun')
+    if ($Tests) { $targets += 'geosunpre_tests' }
+    & cmake --build --preset release --target @targets --parallel $Jobs
     if ($LASTEXITCODE) { throw 'Native compilation failed.' }
     if (-not $env:CUDA_PATH) { throw 'CUDA_PATH must point to the CUDA Toolkit.' }
     foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll',
@@ -48,4 +50,9 @@ try {
     Get-ChildItem -LiteralPath (Join-Path $crt.FullName 'x64\Microsoft.VC143.CRT') -Filter '*.dll' | Copy-Item -Destination $bin
     Write-Host "Built: $bin\geosunpre.exe"
     Write-Host "Built: $bin\geosun.exe"
+    if ($Tests) {
+        Write-Host "Built: $bin\geosunpre_tests.exe"
+        & ctest --test-dir $buildRoot --output-on-failure
+        if ($LASTEXITCODE) { throw 'Unit tests failed.' }
+    }
 } finally { Pop-Location }
