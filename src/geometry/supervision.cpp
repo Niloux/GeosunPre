@@ -18,7 +18,7 @@ namespace geosun {
 namespace {
 constexpr const char* SupervisionSource = "moge2_ssi";
 constexpr const char* DepthSource = "moge2_ssi";
-constexpr const char* DepthAlignment = "las_face_bilateral_v1";
+constexpr const char* DepthAlignment = "las_face_bilateral_v2";
 constexpr const char* NormalSource = "moge2_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v1";
 constexpr const char* PhotoInput = "delivered_images";

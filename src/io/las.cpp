@@ -42,7 +42,7 @@ struct Aggregate {
   int64_t xyz[3];
   uint64_t rgb[3];
   int32_t min_raw[3], max_raw[3];
-  uint16_t min_lum, max_lum, pad0, pad1;
+  uint16_t min_lum, max_lum, corridor, pad1;
 };
 static_assert(sizeof(Aggregate) == 96);
 struct ScoredVertex {
@@ -62,6 +62,7 @@ void Add(Aggregate& a, const Aggregate& b) {
   }
   a.min_lum = std::min(a.min_lum, b.min_lum);
   a.max_lum = std::max(a.max_lum, b.max_lum);
+  a.corridor = std::max(a.corridor, b.corridor);
 }
 std::vector<Aggregate> Reduce(std::vector<Aggregate> records) {
   std::sort(records.begin(), records.end(),
@@ -83,10 +84,13 @@ unsigned Bucket(uint64_t key) {
   key ^= key >> 33;
   return unsigned(key & 127);
 }
-uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, double cell_size,
-                                 const double z_scale[3], bool has_rgb, double color_scale) {
-  constexpr double kTierWeights[4] = {1.00, 0.72, 0.42, 0.22};
-  const double tier_w = kTierWeights[std::min<uint8_t>(level, 3)];
+uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, bool is_corridor,
+                                 double cell_size, const double z_scale[3], bool has_rgb,
+                                 double color_scale) {
+  constexpr double kTierWeights[5] = {1.45, 0.85, 0.55, 0.30, 0.16};
+  const size_t tier_idx =
+      level == 0 ? (is_corridor ? 0u : 1u) : std::min<size_t>(size_t(level) + 1u, 4u);
+  const double tier_w = kTierWeights[tier_idx];
   double dz_world = 0.0;
   for (int j = 0; j < 3; ++j)
     dz_world += z_scale[j] * double(int64_t(v.max_raw[j]) - int64_t(v.min_raw[j]));
@@ -97,7 +101,7 @@ uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, double cell_
               : 0.0;
   const double detail = 1.0 + 0.85 * geom_boost + 0.65 * color_boost;
   const double score = tier_w * detail;
-  return uint16_t(std::clamp(std::lround(score / 2.5 * 65535.0), 1L, 65535L));
+  return uint16_t(std::clamp(std::lround(score / 3.625 * 65535.0), 1L, 65535L));
 }
 std::string Header(uint64_t count) {
   return "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(count) +
@@ -864,14 +868,18 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       half_diag = 0.5 * std::sqrt(3.0) * cell_m;
     }
   }
+  constexpr double CorridorNearRangeM = 5.0;
   const double half_fov = FieldOfViewDegrees * Pi / 360.0;
   const double sin_half_fov = std::sin(half_fov), cos_half_fov = std::cos(half_fov);
-  auto classify = [&](const Eigen::Vector3d& xyz) -> int {
-    if (!model)
-      return 0;
+  auto classify = [&](const Eigen::Vector3d& xyz, int& level, uint16_t& corridor) -> bool {
+    if (!model) {
+      level = 0;
+      corridor = 0;
+      return true;
+    }
     if (vis_empty || (xyz.array() < vis_lo.array()).any() ||
         (xyz.array() > vis_hi.array()).any())
-      return -1;
+      return false;
     std::array<int64_t, 3> cell{};
     for (int j = 0; j < 3; ++j)
       cell[j] = std::clamp<int64_t>(int64_t(std::floor((xyz[j] - vis_lo[j]) / cell_m)), 0,
@@ -908,22 +916,28 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             continue;
         }
         best_dist = eff_dist;
-        if (best_dist <= 10.0)
+        if (best_dist <= CorridorNearRangeM)
           break;
       }
-      if (best_dist <= 10.0)
+      if (best_dist <= CorridorNearRangeM)
         state = 1;
-      else if (best_dist <= 20.0)
+      else if (best_dist <= 10.0)
         state = 2;
-      else if (best_dist <= 40.0)
+      else if (best_dist <= 20.0)
         state = 3;
-      else if (best_dist <= MaxPlyRange)
+      else if (best_dist <= 40.0)
         state = 4;
+      else if (best_dist <= MaxPlyRange)
+        state = 5;
       else
         state = 0;
       coarse[idx] = state;
     }
-    return state ? int(state) - 1 : -1;
+    if (!state)
+      return false;
+    level = (state <= 2) ? 0 : int(state - 2);
+    corridor = (state == 1) ? 1 : 0;
+    return true;
   };
   std::vector<std::ofstream> buckets;
   for (unsigned i = 0; i < 128; ++i)
@@ -938,8 +952,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         continue;
       }
       const auto xyz = LasCoordinates(h, p);
-      const int level = classify(xyz);
-      if (level < 0) {
+      int level = 0;
+      uint16_t corridor = 0;
+      if (!classify(xyz, level, corridor)) {
         ++culled;
         continue;
       }
@@ -1001,6 +1016,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       Aggregate a{};
       a.key = (uint64_t(level) << 60) | (linear_key << 3) | sub;
       a.count = 1;
+      a.corridor = corridor;
       a.min_lum = a.max_lum =
           uint16_t((77ULL * p.rgb[0] + 150ULL * p.rgb[1] + 29ULL * p.rgb[2]) >> 8);
       for (int j = 0; j < 3; ++j) {
@@ -1044,16 +1060,20 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   Eigen::Vector3d minimum = Eigen::Vector3d::Constant(INFINITY),
                   maximum = Eigen::Vector3d::Constant(-INFINITY);
   const auto payload = workspace / "vertices.bin";
-  const auto fine_l0_path = workspace / "fine_l0.bin";
-  const auto coarse_l0_path = workspace / "coarse_l0.bin";
+  const auto fine_corridor_path = workspace / "fine_corridor.bin";
+  const auto fine_mid_path = workspace / "fine_mid.bin";
+  const auto coarse_mid_path = workspace / "coarse_mid.bin";
   const auto coarse_rest_path = workspace / "coarse_rest.bin";
-  uint64_t fine_l0_count = 0, coarse_l0_count = 0, coarse_rest_count = 0;
-  std::array<uint64_t, 1024> fine_hist{}, coarse_hist{};
+  uint64_t fine_corridor_count = 0, fine_mid_count = 0, coarse_mid_count = 0,
+           coarse_l0_count = 0, coarse_rest_count = 0;
+  std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
   if (model) {
-    std::ofstream fine_l0_out(fine_l0_path, std::ios::binary);
-    std::ofstream coarse_l0_out(coarse_l0_path, std::ios::binary);
+    std::ofstream fine_corridor_out(fine_corridor_path, std::ios::binary);
+    std::ofstream fine_mid_out(fine_mid_path, std::ios::binary);
+    std::ofstream coarse_mid_out(coarse_mid_path, std::ios::binary);
     std::ofstream coarse_rest_out(coarse_rest_path, std::ios::binary);
-    auto make_scored = [&](const Aggregate& v, uint8_t lvl, double cell_size) -> ScoredVertex {
+    auto make_scored = [&](const Aggregate& v, uint8_t lvl, bool is_corridor,
+                           double cell_size) -> ScoredVertex {
       ScoredVertex sv{};
       Eigen::Vector3d mean;
       for (int j = 0; j < 3; ++j)
@@ -1067,20 +1087,44 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             uint8_t(std::clamp(std::nearbyint(double(v.rgb[j]) / v.count * color_scale), 0., 255.));
       }
       sv.level = lvl;
-      sv.score_q = ComputeImportanceScoreQ(v, lvl, cell_size, z_scale, rgb, color_scale);
+      sv.score_q =
+          ComputeImportanceScoreQ(v, lvl, is_corridor, cell_size, z_scale, rgb, color_scale);
+      sv.pad = is_corridor ? 1 : 0;
       return sv;
     };
     for (unsigned i = 0; i < 128; ++i) {
       bool has_parent = false;
       uint64_t cur_parent = 0;
       Aggregate parent_agg{};
+      std::vector<Aggregate> parent_children;
+      parent_children.reserve(8);
       auto flush_parent = [&]() {
         if (!has_parent)
           return;
-        const auto sv = make_scored(parent_agg, 0, voxel);
-        coarse_l0_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
+        const bool is_corridor = parent_agg.corridor != 0;
+        if (is_corridor) {
+          for (const auto& child : parent_children) {
+            const auto sv = make_scored(child, 0, true, 0.5 * voxel);
+            fine_corridor_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
+            ++fine_corridor_count;
+            const size_t bin = sv.score_q >> 6;
+            ++fine_all_hist[bin];
+            ++corridor_hist[bin];
+          }
+        } else {
+          for (const auto& child : parent_children) {
+            const auto sv = make_scored(child, 0, false, 0.5 * voxel);
+            fine_mid_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
+            ++fine_mid_count;
+            ++fine_all_hist[sv.score_q >> 6];
+          }
+          const auto sv_coarse = make_scored(parent_agg, 0, false, voxel);
+          coarse_mid_out.write(reinterpret_cast<const char*>(&sv_coarse), sizeof(sv_coarse));
+          ++coarse_mid_count;
+          ++corridor_hist[sv_coarse.score_q >> 6];
+        }
         ++coarse_l0_count;
-        ++coarse_hist[sv.score_q >> 6];
+        parent_children.clear();
         has_parent = false;
       };
       MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
@@ -1095,27 +1139,25 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           } else {
             Add(parent_agg, v);
           }
-          const auto sv = make_scored(v, 0, 0.5 * voxel);
-          fine_l0_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
-          ++fine_l0_count;
-          ++fine_hist[sv.score_q >> 6];
+          parent_children.push_back(v);
         } else {
           flush_parent();
           const double cell_size = voxel * double(1ULL << lvl);
-          const auto sv = make_scored(v, lvl, cell_size);
+          const auto sv = make_scored(v, lvl, false, cell_size);
           coarse_rest_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
           ++coarse_rest_count;
           const size_t bin = sv.score_q >> 6;
-          ++fine_hist[bin];
-          ++coarse_hist[bin];
+          ++fine_all_hist[bin];
+          ++corridor_hist[bin];
         }
       });
       flush_parent();
     }
-    fine_l0_out.close();
-    coarse_l0_out.close();
+    fine_corridor_out.close();
+    fine_mid_out.close();
+    coarse_mid_out.close();
     coarse_rest_out.close();
-    if (!fine_l0_out || !coarse_l0_out || !coarse_rest_out)
+    if (!fine_corridor_out || !fine_mid_out || !coarse_mid_out || !coarse_rest_out)
       throw std::runtime_error("Incomplete scored PLY vertex write");
     vertices = coarse_l0_count + coarse_rest_count;
   } else {
@@ -1146,7 +1188,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   if (source != FileMetadata(las))
     throw std::runtime_error("LAS changed during initialization");
   const uint64_t ref_voxel_vertices = vertices;
-  const uint64_t fine_voxel_vertices = fine_l0_count + coarse_rest_count;
+  const uint64_t fine_voxel_vertices = fine_corridor_count + fine_mid_count + coarse_rest_count;
+  const uint64_t corridor_voxel_vertices =
+      fine_corridor_count + coarse_mid_count + coarse_rest_count;
   std::vector<VisualCandidate> visual_out;
   if (!visual_cands.empty()) {
     std::vector<VisualCandidate> uncovered;
@@ -1182,17 +1226,24 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   }
   const uint64_t las_cap =
       effective_max_points > visual_vertices ? (effective_max_points - visual_vertices) : 0ULL;
-  const bool use_fine_near = model && (ref_voxel_vertices < las_cap);
+  const bool use_fine_all = model && (ref_voxel_vertices < las_cap);
+  const bool use_corridor_fine = model && !use_fine_all && (fine_corridor_count > 0);
   const uint64_t selected_total =
-      model ? (use_fine_near ? fine_voxel_vertices : ref_voxel_vertices) : ref_voxel_vertices;
+      model ? (use_fine_all
+                   ? fine_voxel_vertices
+                   : (use_corridor_fine ? corridor_voxel_vertices : ref_voxel_vertices))
+            : ref_voxel_vertices;
   const uint64_t las_vertices =
       (model && selected_total > las_cap) ? las_cap : selected_total;
-  const double effective_near_voxel = use_fine_near ? 0.5 * voxel : voxel;
+  const double effective_near_voxel = (use_fine_all || use_corridor_fine) ? 0.5 * voxel : voxel;
   const char* subsampling_mode = "all";
   if (model) {
-    if (use_fine_near)
+    if (use_fine_all)
       subsampling_mode =
           (selected_total > las_cap) ? "adaptive_near_fine_importance" : "adaptive_near_fine";
+    else if (use_corridor_fine)
+      subsampling_mode =
+          (selected_total > las_cap) ? "corridor_near_fine_importance" : "corridor_near_fine";
     else
       subsampling_mode = (selected_total > las_cap) ? "importance_tiered" : "all";
   }
@@ -1211,10 +1262,11 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     ++roi_emitted;
   };
   std::array<uint64_t, 4> tier_points{};
+  uint64_t corridor_points = 0;
   if (model) {
     minimum = Eigen::Vector3d::Constant(INFINITY);
     maximum = Eigen::Vector3d::Constant(-INFINITY);
-    const auto& selected_hist = use_fine_near ? fine_hist : coarse_hist;
+    const auto& selected_hist = use_fine_all ? fine_all_hist : corridor_hist;
     const bool subsample = selected_total > las_cap;
     std::array<uint64_t, 1024> target{};
     if (subsample && las_cap > 0) {
@@ -1270,8 +1322,13 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     }
     std::array<uint64_t, 1024> acc{};
     uint64_t emitted = 0;
-    const std::array<fs::path, 2> files = {use_fine_near ? fine_l0_path : coarse_l0_path,
-                                           coarse_rest_path};
+    std::vector<fs::path> files;
+    if (use_fine_all)
+      files = {fine_corridor_path, fine_mid_path, coarse_rest_path};
+    else if (use_corridor_fine)
+      files = {fine_corridor_path, coarse_mid_path, coarse_rest_path};
+    else
+      files = {coarse_mid_path, coarse_rest_path};
     std::vector<ScoredVertex> buf(131072);
     if (las_vertices > 0) {
       for (const auto& fpath : files) {
@@ -1304,6 +1361,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
             final.write(reinterpret_cast<const char*>(sv.vertex), 27);
             ++tier_points[std::min<uint8_t>(sv.level, 3)];
+            if (sv.pad)
+              ++corridor_points;
             ++emitted;
           }
         }
@@ -1372,6 +1431,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     result["voxel_points_before_cap"] = ref_voxel_vertices;
     result["near_voxel_size_m"] = effective_near_voxel;
     result["fine_voxel_points"] = fine_voxel_vertices;
+    result["corridor_radius_m"] = CorridorNearRangeM;
+    result["corridor_voxel_points"] = fine_corridor_count;
+    result["corridor_points"] = corridor_points;
     result["subsampling_mode"] = subsampling_mode;
     result["tier_points"] = {tier_points[0], tier_points[1], tier_points[2], tier_points[3]};
     result["max_range_m"] = MaxPlyRange;

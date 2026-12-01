@@ -363,10 +363,19 @@ class Progress : public ceres::IterationCallback {
   Clock::time_point last = Clock::now();
 
  public:
+  int max_invalid_steps = 0;
+  int invalid_steps = 0;
+  bool early_fp64_promote = false;
   ceres::CallbackReturnType operator()(const ceres::IterationSummary& s) override {
+    if (s.iteration > 0 && !s.step_is_valid)
+      ++invalid_steps;
     if (Seconds(last) >= 25) {
       Log("BA iteration " + std::to_string(s.iteration) + ", cost " + std::to_string(s.cost));
       last = Clock::now();
+    }
+    if (max_invalid_steps > 0 && invalid_steps >= max_invalid_steps) {
+      early_fp64_promote = true;
+      return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
     }
     return ceres::SOLVER_CONTINUE;
   }
@@ -820,6 +829,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       function_tolerance > 0 ? function_tolerance
                              : (iterations <= 100 && planes.empty() ? 1e-5 : 1e-6);
   Progress progress;
+  if (use_cuda_dense && options.use_mixed_precision_solves)
+    progress.max_invalid_steps = 4;
   options.callbacks.push_back(&progress);
   ceres::Solver::Summary summary;
   Log("BA " + stage + ": " + std::to_string(used_images.size()) + " images, " +
@@ -865,10 +876,61 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   ceres::Solve(options, &problem, &summary);
   bool mixed_precision_fallback = false;
   bool cuda_fallback_iterative = false;
+  if (progress.early_fp64_promote && summary.IsSolutionUsable() && use_cuda_dense &&
+      options.use_mixed_precision_solves) {
+    const int used_iters = std::max(1, int(summary.iterations.size()) - 1);
+    const int remaining = iterations - used_iters;
+    if (remaining > 0) {
+      Log("BA CUDA mixed-precision hit " + std::to_string(progress.invalid_steps) +
+          " invalid steps; promoting hot state to CUDA FP64 (" + std::to_string(remaining) +
+          " iters left)");
+      const ceres::Solver::Summary first_summary = summary;
+      options.use_mixed_precision_solves = false;
+      options.max_num_iterations = remaining;
+      progress.max_invalid_steps = 0;
+      progress.early_fp64_promote = false;
+      mixed_precision_fallback = true;
+      ceres::Solver::Summary fp64_summary;
+      ceres::Solve(options, &problem, &fp64_summary);
+      if (fp64_summary.IsSolutionUsable()) {
+        summary = std::move(fp64_summary);
+        summary.initial_cost = first_summary.initial_cost;
+        summary.total_time_in_seconds += first_summary.total_time_in_seconds;
+        summary.preprocessor_time_in_seconds += first_summary.preprocessor_time_in_seconds;
+        summary.minimizer_time_in_seconds += first_summary.minimizer_time_in_seconds;
+        summary.postprocessor_time_in_seconds += first_summary.postprocessor_time_in_seconds;
+        summary.linear_solver_time_in_seconds += first_summary.linear_solver_time_in_seconds;
+        summary.jacobian_evaluation_time_in_seconds +=
+            first_summary.jacobian_evaluation_time_in_seconds;
+        summary.residual_evaluation_time_in_seconds +=
+            first_summary.residual_evaluation_time_in_seconds;
+        summary.num_successful_steps += first_summary.num_successful_steps;
+        summary.num_unsuccessful_steps += first_summary.num_unsuccessful_steps;
+        summary.num_linear_solves += first_summary.num_linear_solves;
+        summary.num_residual_evaluations += first_summary.num_residual_evaluations;
+        summary.num_jacobian_evaluations += first_summary.num_jacobian_evaluations;
+        auto merged_iters = first_summary.iterations;
+        int next_iter = merged_iters.empty() ? 0 : merged_iters.back().iteration + 1;
+        for (const auto& it : summary.iterations) {
+          if (it.iteration == 0 && !merged_iters.empty())
+            continue;
+          auto shifted = it;
+          shifted.iteration = next_iter++;
+          merged_iters.push_back(std::move(shifted));
+        }
+        summary.iterations = std::move(merged_iters);
+      } else {
+        summary = std::move(fp64_summary);
+      }
+    }
+  }
   if (!summary.IsSolutionUsable() && use_cuda_dense && options.use_mixed_precision_solves) {
     Log("BA CUDA mixed-precision failed (" + summary.message + "); retrying CUDA FP64");
     restore_snapshot();
     options.use_mixed_precision_solves = false;
+    options.max_num_iterations = iterations;
+    progress.max_invalid_steps = 0;
+    progress.early_fp64_promote = false;
     mixed_precision_fallback = true;
     summary = ceres::Solver::Summary();
     ceres::Solve(options, &problem, &summary);
@@ -878,6 +940,9 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     restore_snapshot();
     use_cuda_dense = false;
     cuda_fallback_iterative = true;
+    options.max_num_iterations = iterations;
+    progress.max_invalid_steps = 0;
+    progress.early_fp64_promote = false;
     options.linear_solver_type = ceres::ITERATIVE_SCHUR;
     options.preconditioner_type = ceres::SCHUR_JACOBI;
     options.use_explicit_schur_complement = used_images.size() <= 4096;

@@ -85,6 +85,8 @@ constexpr double PhotoPersonMinEv = 0.10, PhotoPersonDarkC = 0.30;
 constexpr double PhotoPersonMinPerceptualDiff = 0.045, PhotoPersonPerceptualC = 0.08;
 constexpr int PhotoDiffuseCoreMinArea = 4;
 constexpr double PhotoMinDiffuseWeight = 0.02;
+constexpr double PhotoTransientEdgeFeatherPx = 1.5;
+constexpr double PhotoTransientEdgeMinWeight = 0.25;
 // Motion-blur / camera-shake frame attenuation merged into weights/.
 constexpr int BlurMinEdges = 256;
 constexpr int BlurMinImagesPerLens = 8;
@@ -2121,6 +2123,35 @@ ApplyCounts Apply(Context& context, uint32_t id, cv::Size grid) {
   WriteImage(path, labelled.mask, 1);
   auto& diffuse_w = context.photo_views[id].diffuse_weight;
   if (!diffuse_w.empty()) {
+    const cv::Mat transient_zero = (labelled.mask == 0) & context.full_domains[cam_idx];
+    cv::Mat tz_small;
+    cv::resize(transient_zero, tz_small, diffuse_w.size(), 0, 0, cv::INTER_AREA);
+    if (cv::countNonZero(tz_small >= 13) > 0) {
+      cv::Mat non_tz = (tz_small < 13);
+      cv::Mat dist_map;
+      cv::distanceTransform(non_tz, dist_map, cv::DIST_L2, 3);
+      for (int y = 0; y < diffuse_w.rows; ++y) {
+        const uint8_t* tzp = tz_small.ptr<uint8_t>(y);
+        const float* dp = dist_map.ptr<float>(y);
+        uint8_t* wp = diffuse_w.ptr<uint8_t>(y);
+        for (int x = 0; x < diffuse_w.cols; ++x) {
+          if (!wp[x])
+            continue;
+          const float tz_frac = float(tzp[x]) / 255.0f;
+          const float d = dp[x];
+          float scale = 1.0f - tz_frac;
+          if (d < float(PhotoTransientEdgeFeatherPx)) {
+            const float t = std::clamp(d / float(PhotoTransientEdgeFeatherPx), 0.0f, 1.0f);
+            const float smooth = t * t * (3.0f - 2.0f * t);
+            const float ramp = float(PhotoTransientEdgeMinWeight) +
+                               (1.0f - float(PhotoTransientEdgeMinWeight)) * smooth;
+            scale = std::min(scale, ramp);
+          }
+          if (scale < 0.999f)
+            wp[x] = uint8_t(std::clamp(int(std::lround(float(wp[x]) * scale)), 0, 255));
+        }
+      }
+    }
     cv::Mat mask_zero_small;
     cv::resize(labelled.mask == 0, mask_zero_small, diffuse_w.size(), 0, 0, cv::INTER_AREA);
     diffuse_w.setTo(0, mask_zero_small >= 128);
@@ -2190,6 +2221,8 @@ Json StaticMaskRules() {
           {"photo_person_perceptual_c", PhotoPersonPerceptualC},
           {"photo_diffuse_core_min_area", PhotoDiffuseCoreMinArea},
           {"photo_min_diffuse_weight", PhotoMinDiffuseWeight},
+          {"photo_transient_edge_feather_px", PhotoTransientEdgeFeatherPx},
+          {"photo_transient_edge_min_weight", PhotoTransientEdgeMinWeight},
           {"blur_min_edges", BlurMinEdges},
           {"blur_min_images_per_lens", BlurMinImagesPerLens},
           {"blur_min_motion_deg_s", BlurMinMotionDegS},

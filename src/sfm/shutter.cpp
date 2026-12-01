@@ -523,6 +523,11 @@ struct AxisScreen {
 };
 std::set<uint64_t> SelectScreenTracks(const Reconstruction& source,
                                       const std::set<uint64_t>& training) {
+  auto by_length = [&](uint64_t a, uint64_t b) {
+    const size_t sa = source.points[a].track.size();
+    const size_t sb = source.points[b].track.size();
+    return sa != sb ? sa > sb : a < b;
+  };
   std::vector<uint64_t> pool;
   pool.reserve(training.size());
   for (uint64_t id : training)
@@ -530,7 +535,7 @@ std::set<uint64_t> SelectScreenTracks(const Reconstruction& source,
       pool.push_back(id);
   if (pool.empty())
     pool.assign(training.begin(), training.end());
-  const size_t stride = std::max<size_t>(1, pool.size() / 8000);
+  std::sort(pool.begin(), pool.end(), by_length);
   std::set<uint64_t> selected;
   std::vector<size_t> observations(source.images.size(), 0);
   auto add = [&](uint64_t id) {
@@ -539,9 +544,12 @@ std::set<uint64_t> SelectScreenTracks(const Reconstruction& source,
     for (const auto& o : source.points[id].track)
       ++observations[o.image];
   };
-  for (size_t i = 0; i < pool.size(); i += stride)
+  const size_t limit = std::min<size_t>(8000, pool.size());
+  for (size_t i = 0; i < limit; ++i)
     add(pool[i]);
-  for (uint64_t id : training)
+  std::vector<uint64_t> ordered(training.begin(), training.end());
+  std::sort(ordered.begin(), ordered.end(), by_length);
+  for (uint64_t id : ordered)
     for (const auto& o : source.points[id].track)
       if (observations[o.image] < 24) {
         add(id);

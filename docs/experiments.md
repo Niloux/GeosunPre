@@ -747,3 +747,58 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 - **未验证项（显式记录）**：
   1. `小场景` Batch 2 完整流程回归尚未运行。
   2. Batch 2 输出（`work/电力-b2-lomab4`、`work/展厅-b2-lomab2`）的下游定制 LichtFeld-Studio 3DGS 实训 A/B 尚未运行（已转入后续计划）。
+
+---
+
+## 2026-12-01 P0.1：Batch 2 三场景 3DGS 闭环验证与 `小场景` 全流程回归
+
+- **目的**：补齐 `小场景` Batch 2 预处理回归，并在 `展厅`（29k）、`小场景`（20k）、`电力`（33k）建立 Batch 2 下游定制 LichtFeld-Studio 3DGS 实训 A/B 基线。
+- **`小场景` Batch 2 预处理回归**（`work/小场景-b2`，`.\run.ps1 run` + `check`，`279.42 s`）：
+  - `check`：`passed: true`，`296/296` 注册，`119,685` 点 / `409,421` 观测。
+  - `reprojection_px`：`0.6810 / 1.7235 px`（vs `b1` `0.7216 / 1.7584 px`）。
+  - `align point_to_plane_m`：`6.57 / 21.18 mm`（vs `b1` `15.21 / 81.82 mm`）。
+  - `shutter val`：`1.1056 -> 0.8714 px`。
+- **三场景下游 3DGS 实训对比（Batch 2 vs Batch 1 / fix4c）**：
+
+| 场景 / 工作目录 | 步数 | PSNR (dB) | Aligned PSNR | SSIM (raw/al.) | LPIPS (raw/al.) | Eval Diffuse (PSNR/SSIM/LPIPS) | Normal (°) | Depth AbsRel | 用时 / 稳态 / 缓存 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `展厅` (`work/展厅-lfs-b2`) | 29k | **25.5354** (`+0.1803` vs b1) | **26.2276** (`+0.0521`) | 0.8347 / 0.8492 | 0.2818 / 0.2787 | 23.3220 (`+0.1152`) / 0.8193 / 0.2934 | 14.2955 | 0.0097 | `606.13 s` / `20.72 ms/it` / `14569.5 MiB` |
+| `小场景` (`work/小场景-lfs-b2`) | 20k | **24.4130** (`+0.2261` vs b1) | 25.3435 | 0.7936 / 0.8104 | 0.2889 / 0.2861 | 21.8803 (`+0.1590`) / 0.7648 / 0.3057 | 13.3199 | 0.0108 | `391.76 s` / `19.41 ms/it` / `14599.5 MiB` |
+| `电力` (`work/电力-lfs-b2`) | 33k | 16.2289 | 16.5136 (disp med `0.450 px`) | 0.3992 / 0.4173 | 0.4818 / 0.4775 | 15.7031 / 0.3856 / 0.4886 | 23.0879 | **0.0215** (vs fix4c `0.0677`) | `1488.81 s` / `44.74 ms/it` / `16465.5 MiB` (`7,753,176` splats) |
+
+- **逐视角关键改善**：`展厅` `54/74` 验证视角 PSNR 胜出（`00215-R +2.383 dB`，disp med `0.301 px`）；`小场景` `22/37` 胜出；`电力` 完成 33k 全量基线建立（Depth AbsRel 从 `fix4c` 的 `0.0677` 收敛至 `0.0215`）。
+
+---
+
+## 2026-12-01 Batch 3（P0.2/P0.3 + P1.1–P1.4）：BA 热晋升 FP64、停滞预筛补偿、动态边界羽化、长轨迹卷帘、LAS 置信校准与 5 m 走廊体素
+
+- **代码改动与构建**：
+  - `src/sfm/optimization.cpp`（P0.2）：`Progress` 跟踪 `invalid_steps`；`use_cuda_dense && use_mixed_precision_solves` 累计 `4` 次无效步且仍有剩余迭代时，以 `USER_SUCCESS` 提前收口并热态晋升（不做快照回滚）至 CUDA FP64 `DENSE_SCHUR` 续算并合并摘要。
+  - `src/sfm/reconstruction.cpp`（P0.3）：`GuidedRegisterStalled` 在 `P_pred` 2D-3D 投影预筛阶段计算局部邻域中位位置偏置 `delta_C`（clamp `0.35 m`，`0.50 m` 内至少 `3` 个邻居）与同镜头局部旋转偏置 `delta_r`（clamp `3°`，`5°` 内至少 `3` 个邻居），同时仍将未偏置 `R_pred, &positions[id]` 传给 `SolvePnPKnownRotation`（保留 `NavigationGate = 0.25 m` 硬门槛）。
+  - `src/sfm/shutter.cpp`（P1.2）：`SelectScreenTracks` 按轨迹长度降序筛选 `>=3` 视角轨迹（取前 `8000`），不足时对 `<24` 观察数图像按长度降序补足。
+  - `src/geometry/static_masks.cpp`（P1.1）：写 `w_<id>.png` 前在 `320` 网格对有效域内的瞬态 `0` 边界做 `cv::distanceTransform` 羽化（`PhotoTransientEdgeFeatherPx = 1.5`，`PhotoTransientEdgeMinWeight = 0.25`），保持二值 `masks/` 锐利并将规则同步写入 `StaticMaskRules()`。
+  - `src/geometry/monocular.cpp`、`src/geometry/supervision.cpp`（P1.3）：新增 `ComputeLasDepthConfidence`（3×3 局部深度一致性 × 掠射角 × MoGe/LAS 法向一致性），加权 `FitFaceToLas` 与 `ApplyBilateralLasRefinement`，`DepthAlignment` 升级为 `"las_face_bilateral_v2"`。
+  - `src/io/las.cpp`（P1.4）：将 `Aggregate::pad0` 替换为 `corridor`，引入 5 档距离分类（`<=5 m` 走廊权重 `1.45`、`5..10 m` `0.85`、`10..20 m` `0.55`、`20..40 m` `0.30`、`40..50 m` `0.16`）；当 `ref_voxel_vertices >= las_cap` 时启用 `corridor_near_fine(_importance)`（`5 m` 内 `2.5 cm` 体素），保持 `voxel_points_before_cap` 与 `max_cap` 不变，并在 `initialization.json` 新增 `corridor_radius_m`、`corridor_voxel_points`、`corridor_points`。
+  - 构建：`tools/windows/build.ps1`（Ninja Release，`/W4`）`0 errors`、无新增警告。
+- **预处理与 `check` 结果**（均通过 `.\run.ps1 check` -> `passed: true`）：
+  - `work/小场景-b3`（`286.84 s`，`296/296`）：`reproj 0.6677 / 1.7009 px`，`pts 118,527 / obs 394,306`，`align p2p 7.36 / 25.95 mm`，`shutter rc explained [0.464, 0.626]`，`val 1.1141 -> 0.8752 px`，`las_face_bilateral_v2` `las_err 1.18 / 4.20 cm`（vs b2 `1.25 cm`），`corridor_points = 1,503,545`，`recolor 92.26%`。
+  - **`小场景` 32 图增量 BA 早停分叉定位与同位姿对照（`work/小场景-b3-exp`）**：`小场景-b3` 在 `<64` 图阶段 CPU `SPARSE_SCHUR`（Batch 3 未改动）因 Ceres 多线程浮点和差异于第 `2` 步提前触发 `Parameter tolerance reached`（`cost 12493.46` vs b2 第 `7` 步 `10111.06`），导致增量阶段观测数为 `507,662`（vs `525,611`）且 `00119-L`/`00111-L` 卷帘 `rotation_rad` 偏移 `0.60° / 0.34°`（单帧 `-4.33 / -3.02 dB`）。为隔离 Batch 3 的 P1.1/P1.3/P1.4 效果，从 `work/小场景-b2.work` 拷贝位姿/掩码并重跑 `export + check` 得到 `work/小场景-b3-exp`（`296/296`，`119,685` 点 / `409,421` 观测，`recolor 92.23%`）。
+  - `work/展厅-b3`（`544.74 s`，`588/588`）：`reproj 0.8242 / 1.9799 px`，`pts 154,971 / obs 770,194`，`align p2p 5.67 / 15.75 mm`，`shutter val 1.3362 -> 1.0304 px`，`geom_points = 881,495`（与 b2 严格一致），`corridor_points = 1,749,213`，`recolor 78.61%`，`las_face_bilateral_v2` `las_err 1.84 / 3.31 cm`（vs b2 `1.89 / 3.44 cm`）。
+  - `work/电力-b3`（`762.42 s`，`739/740`，`00249-L` 未注册）：`sfm` 用时 `110.78 s`（vs b2 `134.13 s`）；终局 `principal BA` 从 `98 iters / 52.71 s / 50 inval`（b2）降至 **`28 iters / 20.39 s / 4 inval`**（`-61%` BA 用时，`mp_fb = true` 热晋升 FP64）；`align p2p 7.52 / 67.13 mm`（vs b2 `10.47 / 65.40 mm`）；`rig_rescue 4/4`；`subsampling_mode = "corridor_near_fine_importance"`，`near_voxel_size_m = 0.025`，`corridor_points = 2,223,477`，`tier_points = [2456792, 35805, 4578, 113]`，`voxel_points_before_cap = 10,174,291`（`max_cap = 7,800,000`，`33,000` 步），`recolor 95.10%`（vs b2 `93.20%`）；`las_face_bilateral_v2` `las_err 2.00 / 2.98 cm`（vs b2 `2.03 / 3.01 cm`）。
+- **三场景下游 3DGS A/B 实训结果（vs Batch 2 基线）**：
+
+| 场景 / 工作目录 | 步数 | PSNR (dB) | Aligned PSNR | SSIM (raw/al.) | LPIPS (raw/al.) | Eval Diffuse (PSNR/SSIM/LPIPS) | Normal (°) | Depth AbsRel | 用时 / 稳态 / 缓存 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `小场景` 同位姿 (`work/小场景-lfs-b3-exp`) | 20k | 24.3391 (`-0.0739`) | 25.2476 (`20/37` wins) | **0.7938 / 0.8107** | **0.2886 / 0.2858** | 21.7767 / 0.7640 / 0.3054 | 13.5403 | 0.0126 | **`369.75 s`** (`-5.6%`) / `18.39 ms/it` / `14569.5 MiB` |
+| `小场景` 分叉参照 (`work/小场景-lfs-b3`) | 20k | 23.9689 | — | — | — | — | — | **0.0101** | — |
+| `展厅` (`work/展厅-lfs-b3`) | 29k | 25.5062 (`-0.0292`) | 26.2050 (`35/74` wins, med `+0.0185`) | 0.8345 / 0.8489 | **0.2818 / 0.2786** (`45/74` wins) | 23.3098 / 0.8192 / 0.2934 | 14.3487 | **0.0082** (`-15.5%` vs `0.0097`) | **`570.63 s`** (`-5.9%`) / `19.50 ms/it` / `14587.5 MiB` |
+| `电力` 全集 (`work/电力-lfs-b3`) | 33k | **16.3459** (`+0.1170`) | **16.6297** (`+0.1161`) | 0.3975 / 0.4160 | 0.4836 / 0.4790 | **15.8432** (`+0.1401`) / 0.3837 / 0.4906 | 23.6751 | **0.0214** | **`1427.59 s`** (`-4.1%`) / `42.97 ms/it` / `16463.5 MiB` (`7,729,597` splats) |
+| `电力` 共有 28 验证视角 (`b2 -> b3`) | 33k | **16.0396 -> 16.3768** (**`+0.3372`**, `19/28` wins) | **16.3334 -> 16.6893** (**`+0.3559`**, `20/28` wins) | **0.4113 -> 0.4154** | **0.4799 -> 0.4788** | — | — | — | `739` vs `740` 注册导致 `test_every=8` 索引错位，同相机对严格对比 |
+
+- **取舍与后续观察项**：
+  1. **保留全部 Batch 3 改动**：P0.2 将 `电力` 终局 `principal BA` 耗时砍半且零 `Spotrf` 刷屏；P1.1 将 `展厅` 重点异常视角 `00047-R` 拉升 `+0.706 dB`（`SSIM +0.0173 / LPIPS -0.0179`）；P1.3 在三场景均降低 LAS 深度中位误差（`展厅` 3DGS `Depth AbsRel` 降 `15.5%` 至 `0.0082`）；P1.4 在不突破 `7.8M` 点数上限前提下把 `电力` 近景体素加密到 `2.5 cm`（重着色 `93.20% -> 95.10%`），共有验证视角提升 `+0.3372 dB` 且三场景训练均提速 `4.1%–5.9%`。
+  2. **待后续优化问题**：
+     - `<64` 图增量 BA 的 CPU `SPARSE_SCHUR` 在 `ba_workers=8` 下偶发 Ceres 早停分叉（`小场景-b3` 32 图第 2 步停机）。
+     - `P1.4` 将远景点数占比收窄后（`电力 tier_points=[2456792, 35805, 4578, 113]`），户外远景法向误差微增（`23.0879° -> 23.6751°`）且 `小场景` 同位姿出现 `00167-L`（`-2.56 dB`）与 `Depth AbsRel`（`0.0108 -> 0.0126`）轻微回撤，后续可微调走廊与远景分档权重。
+     - `电力-b3` 仍有 `1/740`（`00249-L`）未注册，需结合 `rig_rescue` / `P0.3` 进一步排查该单一帧特征/几何退化原因。
+

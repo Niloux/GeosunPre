@@ -2295,15 +2295,69 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     const Eigen::Matrix3d R_pred =
         imu.boresight[cam_id] * imu.body_rotation[id].conjugate().toRotationMatrix();
     const Eigen::Vector3d& C_pred = positions[id];
-    Pose P_pred;
-    P_pred.Set(Eigen::Quaterniond(R_pred), -(R_pred * C_pred));
     const double t_id = ExposureTime(scene.images[id]);
+
+    // Estimate local SfM-vs-prior offset from nearby well-aligned images strictly for 2D-3D
+    // projection screening; SolvePnPKnownRotation still enforces the uncompensated NavigationGate.
+    std::array<std::vector<double>, 3> dv_axes, dr_axes;
+    for (uint32_t v = 0; v < n; ++v) {
+      if (!m.images[v].registered || v >= positions.size() || !positions[v].allFinite())
+        continue;
+      if ((centers[v] - C_pred).squaredNorm() > 144.0 &&
+          std::abs(ExposureTime(scene.images[v]) - t_id) > 12.0)
+        continue;
+      const Eigen::Vector3d dv = centers[v] - positions[v];
+      if (dv.norm() <= 0.50) {
+        for (int k = 0; k < 3; ++k)
+          dv_axes[k].push_back(dv[k]);
+      }
+      if (scene.images[v].camera == cam_id && imu.body_rotation[v].coeffs().allFinite()) {
+        const Eigen::Matrix3d R_imu_v =
+            imu.boresight[cam_id] * imu.body_rotation[v].conjugate().toRotationMatrix();
+        const Eigen::AngleAxisd aa(m.images[v].pose.Rotation().toRotationMatrix() *
+                                   R_imu_v.transpose());
+        if (aa.angle() <= 5.0 * Pi / 180.0) {
+          const Eigen::Vector3d dr = aa.angle() * aa.axis();
+          for (int k = 0; k < 3; ++k)
+            dr_axes[k].push_back(dr[k]);
+        }
+      }
+    }
+    auto median_vec = [](std::array<std::vector<double>, 3>& axes) {
+      Eigen::Vector3d out = Eigen::Vector3d::Zero();
+      for (int k = 0; k < 3; ++k) {
+        auto& a = axes[k];
+        const size_t mid = a.size() / 2;
+        std::nth_element(a.begin(), a.begin() + std::ptrdiff_t(mid), a.end());
+        out[k] = a[mid];
+      }
+      return out;
+    };
+    Eigen::Vector3d C_screen = C_pred;
+    if (dv_axes[0].size() >= 3) {
+      Eigen::Vector3d delta_C = median_vec(dv_axes);
+      const double n_dc = delta_C.norm();
+      if (n_dc > 0.35)
+        delta_C *= (0.35 / n_dc);
+      C_screen += delta_C;
+    }
+    Eigen::Matrix3d R_screen = R_pred;
+    if (dr_axes[0].size() >= 3) {
+      Eigen::Vector3d delta_r = median_vec(dr_axes);
+      const double ang = delta_r.norm();
+      if (ang > 1e-12) {
+        const double clamped = std::min(ang, 3.0 * Pi / 180.0);
+        R_screen = Eigen::AngleAxisd(clamped, delta_r / ang).toRotationMatrix() * R_pred;
+      }
+    }
+    Pose P_pred;
+    P_pred.Set(Eigen::Quaterniond(R_screen), -(R_screen * C_screen));
 
     candidate_pids.clear();
     for (uint32_t v = 0; v < n; ++v) {
       if (!m.images[v].registered)
         continue;
-      if ((centers[v] - C_pred).squaredNorm() > 144.0 &&
+      if ((centers[v] - C_screen).squaredNorm() > 144.0 &&
           std::abs(ExposureTime(scene.images[v]) - t_id) > 12.0)
         continue;
       for (const uint64_t pid : m.images[v].points) {
