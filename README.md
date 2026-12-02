@@ -96,4 +96,4 @@ models/
 
 `package.ps1` 在整包模式下编译启动器，原样复制两个子包到 `preprocess/` 和 `trainer/`。脚本核对文件哈希、提交和训练配置，并检查启动器、五模型和训练器。整体包用法见 [bundle/README.md](bundle/README.md)。
 
-构建依赖使用固定版本；Ceres 启用 CUDA 混合精度 `DENSE_SCHUR`（并保留 `ITERATIVE_SCHUR` / `EIGEN_SPARSE` 回退）与轻量日志，OpenCV 只构建图像处理所需模块。Ceres 回代补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。
+构建依赖使用固定版本；Ceres 启用 CUDA 混合精度 `DENSE_SCHUR`（并保留 `ITERATIVE_SCHUR` / `EIGEN_SPARSE` 回退）与轻量日志，图像编解码与算子采用原生 C++17 + zlib/libpng/libjpeg-turbo（无 OpenCV 依赖）。Ceres 回代补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。
