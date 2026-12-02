@@ -1,7 +1,6 @@
 #include "geometry/monocular.h"
-#include "core/image_cv.h"
+#include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
-#include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -42,10 +41,7 @@ Image MonocularLens::Prefilter(ImageView rgb) const {
     std::memcpy(out.bytes.data(), rgb.data, out.ByteSize());
     return out;
   }
-  const cv::Mat src(rgb.height, rgb.width, CV_8UC3, const_cast<void*>(rgb.data));
-  cv::Mat small;
-  cv::resize(src, small, cv::Size(prefilter_width, prefilter_height), 0, 0, cv::INTER_AREA);
-  return FromCvMat(small);
+  return Resize(rgb, prefilter_width, prefilter_height, ResizeMode::Area);
 }
 int MonocularLens::SamplesAtRay(const Eigen::Vector3d& ray_ref,
                                 std::array<FaceSample, MaxSamples>& out) const {
@@ -445,31 +441,29 @@ constexpr double BilateralSigmaR = 0.25;
 constexpr double BilateralDamping = 2.0;
 constexpr double BilateralMaxLogShift = 0.45;
 
-cv::Mat CleanLasDepth(ImageView las_depth, ImageView allowed) {
+Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
   if (las_depth.Empty())
     return {};
   if (las_depth.type != PixelType::F32 || las_depth.channels != 1 ||
       las_depth.width != allowed.width || las_depth.height != allowed.height)
     throw std::runtime_error("LAS depth map differs from the supervision grid");
   const int h = las_depth.height, w = las_depth.width;
-  cv::Mat las_inf(h, w, CV_32FC1, cv::Scalar(1e9f));
+  Image las_inf = Image::Create(w, h, 1, PixelType::F32, false);
   for (int y = 0; y < h; ++y) {
     const float* src = las_depth.Row<float>(y);
     const uint8_t* allow = allowed.Row<uint8_t>(y);
-    float* dst = las_inf.ptr<float>(y);
+    float* dst = las_inf.Row<float>(y);
     for (int x = 0; x < w; ++x) {
       const float d = src[x];
-      if (allow[x] && std::isfinite(d) && d >= 0.20f && d <= 60.0f)
-        dst[x] = d;
+      dst[x] = (allow[x] && std::isfinite(d) && d >= 0.20f && d <= 60.0f) ? d : 1e9f;
     }
   }
-  cv::Mat las_min;
-  cv::erode(las_inf, las_min, cv::getStructuringElement(cv::MORPH_RECT, {5, 5}));
-  cv::Mat las_clean = cv::Mat::zeros(h, w, CV_32FC1);
+  const Image las_min = Erode(las_inf, 5, 5, MorphShape::Rect, BorderMode::Replicate, 1e9);
+  Image las_clean = Image::Create(w, h, 1, PixelType::F32, true);
   for (int y = 0; y < h; ++y) {
-    const float* src = las_inf.ptr<float>(y);
-    const float* mmin = las_min.ptr<float>(y);
-    float* dst = las_clean.ptr<float>(y);
+    const float* src = las_inf.Row<float>(y);
+    const float* mmin = las_min.Row<float>(y);
+    float* dst = las_clean.Row<float>(y);
     for (int x = 0; x < w; ++x) {
       const float d = src[x];
       if (d < 1e8f && d <= mmin[x] * 1.08f + 0.08f)
@@ -770,11 +764,11 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
   return stats;
 }
 
-cv::Vec3f DecodeOctahedralNormal(uint32_t code) {
+Eigen::Vector3f DecodeOctahedralNormal(uint32_t code) {
   const uint32_t hi = code >> 16;
   const uint32_t lo = code & 65535u;
   if (code == 0u || hi == 0u || lo == 0u)
-    return cv::Vec3f(0.f, 0.f, 0.f);
+    return Eigen::Vector3f::Zero();
   float x = float(hi - 1u) / 65534.f * 2.f - 1.f;
   float y = float(lo - 1u) / 65534.f * 2.f - 1.f;
   const float z = 1.f - std::abs(x) - std::abs(y);
@@ -786,9 +780,9 @@ cv::Vec3f DecodeOctahedralNormal(uint32_t code) {
   }
   const float len = std::sqrt(x * x + y * y + z * z);
   if (!(len > 1e-6f) || !std::isfinite(len))
-    return cv::Vec3f(0.f, 0.f, 0.f);
+    return Eigen::Vector3f::Zero();
   const float inv = 1.f / len;
-  return cv::Vec3f(x * inv, y * inv, z * inv);
+  return {x * inv, y * inv, z * inv};
 }
 
 float SmoothRamp(float v, float lo, float hi) {
@@ -802,7 +796,7 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
                                              const uint8_t* allowed_ptr, const float* las_clean_ptr,
                                              const std::vector<uint32_t>* las_normal_codes,
                                              const std::vector<uint8_t>& has_normal,
-                                             const std::vector<cv::Vec3f>& blended_normals) {
+                                             const std::vector<Eigen::Vector3f>& blended_normals) {
   const size_t pixels = size_t(w) * size_t(h);
   if (!las_clean_ptr)
     return {};
@@ -835,7 +829,7 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
       if (have_las_normals) {
         const uint32_t code = (*las_normal_codes)[i];
         if (code != 0u) {
-          const cv::Vec3f n_las = DecodeOctahedralNormal(code);
+          const Eigen::Vector3f n_las = DecodeOctahedralNormal(code);
           if (n_las[0] != 0.f || n_las[1] != 0.f || n_las[2] != 0.f) {
             const float* rp = rays_ptr + 3 * i;
             const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
@@ -868,7 +862,7 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
                                  const std::vector<double>& merged,
                                  const std::vector<double>& merged_weight,
                                  const std::vector<uint8_t>& has_normal,
-                                 std::vector<cv::Vec3f>& blended_normals) {
+                                 std::vector<Eigen::Vector3f>& blended_normals) {
   NormalFusionStats stats;
   const size_t pixels = size_t(w) * size_t(h);
   if (!las_clean_ptr || !las_normal_codes || las_normal_codes->size() != pixels ||
@@ -878,18 +872,18 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
   const float* rays_ptr = rays.Data<float>();
 
   std::vector<uint8_t> las_ok(pixels, 0);
-  std::vector<cv::Vec3f> las_n(pixels, cv::Vec3f(0.f, 0.f, 0.f));
-  std::vector<cv::Vec3f> las_p(pixels, cv::Vec3f(0.f, 0.f, 0.f));
+  std::vector<Eigen::Vector3f> las_n(pixels, Eigen::Vector3f::Zero());
+  std::vector<Eigen::Vector3f> las_p(pixels, Eigen::Vector3f::Zero());
   for (size_t i = 0; i < pixels; ++i) {
     const float d = las_clean_ptr[i];
     const uint32_t code = (*las_normal_codes)[i];
     if (!allowed_ptr[i] || !(d > 0.f) || code == 0u)
       continue;
-    const cv::Vec3f n = DecodeOctahedralNormal(code);
+    const Eigen::Vector3f n = DecodeOctahedralNormal(code);
     if (n[0] == 0.f && n[1] == 0.f && n[2] == 0.f)
       continue;
     const float* rp = rays_ptr + 3 * i;
-    const cv::Vec3f r(rp[0], rp[1], rp[2]);
+    const Eigen::Vector3f r(rp[0], rp[1], rp[2]);
     if (-(n.dot(r)) < 0.15f)
       continue;
     las_ok[i] = 1;
@@ -928,9 +922,9 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
 
       const float plane_tol = std::max(0.025f, 0.008f * d_p);
       const float max_dd = 0.25f * d_p;
-      const cv::Vec3f& ni = las_n[i];
-      const cv::Vec3f& pi = las_p[i];
-      cv::Vec3f sn(0.f, 0.f, 0.f);
+      const Eigen::Vector3f& ni = las_n[i];
+      const Eigen::Vector3f& pi = las_p[i];
+      Eigen::Vector3f sn = Eigen::Vector3f::Zero();
       int n_in = 0;
       const int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
       for (int yy = y0; yy <= y1; ++yy) {
@@ -952,19 +946,19 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       const float sn_norm = std::sqrt(sn.dot(sn));
       if (!(sn_norm > 1e-6f))
         continue;
-      const cv::Vec3f ns = sn * (1.f / sn_norm);
+      const Eigen::Vector3f ns = sn * (1.f / sn_norm);
       const float r_len = std::clamp(sn_norm / float(n_in), 0.f, 1.f);
       const float disp_deg = std::sqrt(2.f * std::max(0.f, 1.f - r_len)) * RadToDeg;
       if (!(disp_deg < 12.0f) || ni.dot(ns) < Cos12Deg)
         continue;
 
-      const cv::Vec3f& r_exp = rays_ptr[i];
+      const Eigen::Vector3f r_exp(rays_ptr[i], 0.f, 0.f);
       const float cos_inc = -(ns.dot(r_exp));
       if (!(cos_inc > 0.15f))
         continue;
       const float w_inc = SmoothRamp(cos_inc, 0.15f, 0.35f);
 
-      const cv::Vec3f nm = blended_normals[i];
+      const Eigen::Vector3f nm = blended_normals[i];
       const float angle_before_deg = std::acos(std::clamp(nm.dot(ns), -1.f, 1.f)) * RadToDeg;
       if (!(angle_before_deg < 55.0f))
         continue;
@@ -987,7 +981,7 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       const Eigen::Vector3d re(r_exp[0], r_exp[1], r_exp[2]);
       if (nf.dot(re) > 0.0)
         nf = -nf;
-      blended_normals[i] = cv::Vec3f(float(nf.x()), float(nf.y()), float(nf.z()));
+      blended_normals[i] = {float(nf.x()), float(nf.y()), float(nf.z())};
 
       ++stats.fused_pixels;
       weight_sum += double(w_blend);
@@ -1035,9 +1029,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   }
 
   const uint8_t* allowed_ptr = allowed.TypedData<uint8_t>();
-  const cv::Mat las_clean =
-      las_depth && !las_depth->Empty() ? CleanLasDepth(*las_depth, allowed) : cv::Mat();
-  const float* las_clean_ptr = las_clean.empty() ? nullptr : las_clean.ptr<float>();
+  const Image las_clean =
+      las_depth && !las_depth->Empty() ? CleanLasDepth(*las_depth, allowed) : Image{};
+  const float* las_clean_ptr = las_clean.Empty() ? nullptr : las_clean.Data<float>();
   const size_t pixels = size_t(w) * h;
   const bool rolling = omega && !omega->isZero();
 
@@ -1045,7 +1039,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   for (auto& list : face_samples)
     list.reserve(pixels / std::max<size_t>(1, face_count / 2));
 
-  std::vector<cv::Vec3f> blended_normals(pixels, cv::Vec3f(0.f, 0.f, 0.f));
+  std::vector<Eigen::Vector3f> blended_normals(pixels, Eigen::Vector3f::Zero());
   std::vector<uint8_t> has_normal(pixels, 0);
   Image moge_invalid = Image::Create(w, h, 1, PixelType::U8, true);
 
@@ -1137,7 +1131,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         normal = (r_pos[size_t(line)] * normal).normalized();
       if (normal.dot(r_exp) > 0.0)
         normal = -normal;
-      blended_normals[i] = cv::Vec3f(float(normal.x()), float(normal.y()), float(normal.z()));
+      blended_normals[i] = {float(normal.x()), float(normal.y()), float(normal.z())};
       has_normal[i] = 1;
     }
 

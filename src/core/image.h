@@ -5,7 +5,7 @@
 #include <vector>
 
 namespace geosun {
-enum class PixelType : uint8_t { U8, U16, F32 };
+enum class PixelType : uint8_t { U8, U16, F32, F64 };
 
 inline size_t PixelTypeBytes(PixelType type) {
   switch (type) {
@@ -15,9 +15,20 @@ inline size_t PixelTypeBytes(PixelType type) {
       return 2;
     case PixelType::F32:
       return 4;
+    case PixelType::F64:
+      return 8;
   }
   throw std::runtime_error("Unsupported pixel type");
 }
+
+struct Point2i {
+  int x = 0, y = 0;
+};
+
+struct Rect {
+  int x = 0, y = 0, width = 0, height = 0;
+  bool Empty() const { return width <= 0 || height <= 0; }
+};
 
 enum class ImageReadMode : uint8_t { Gray, Color, ColorHalf, ColorQuarter, Unchanged };
 

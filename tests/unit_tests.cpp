@@ -1,12 +1,16 @@
 #include "core/image.h"
-#include "core/image_cv.h"
+#include "core/image_ops.h"
 #include "core/runtime.h"
 #include "gpu/device.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
+#include "geometry/solvers.h"
+#include "io/scene.h"
 #include "io/trainer_config.h"
 #include "sfm/optimization.h"
 #include "sfm/shutter.h"
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -364,7 +368,20 @@ void TestShutterMotionJsonRoundtrip() {
   Require(threw, "MotionFromJson must reject out-of-bounds readout_s");
 }
 
-void TestCoreImageCreateViewAndCvRoundtrip() {
+struct TempDirGuard {
+  fs::path path;
+  explicit TempDirGuard(const std::string& tag) {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    path = fs::temp_directory_path() / ("geosunpre_ut_" + tag + "_" + std::to_string(tick));
+    fs::create_directories(path);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+void TestCoreImageCodecJpegPng16BitRoundtrip() {
   Image img = Image::Create(5, 4, 3, PixelType::U8, true);
   Require(!img.Empty(), "Image::Create should produce non-empty image");
   Require(img.RowBytes() == 15, "RowBytes mismatch");
@@ -379,22 +396,220 @@ void TestCoreImageCreateViewAndCvRoundtrip() {
   Require(view.Row<uint8_t>(2)[3 * 3 + 1] == img.At<uint8_t>(2, 3, 1),
           "ImageView::Row content mismatch");
 
-  const cv::Mat mat = AsCvMatConst(img);
-  Require(mat.rows == 4 && mat.cols == 5 && mat.channels() == 3, "AsCvMatConst shape mismatch");
-  const ImageView cv_view = ViewCvMat(mat);
-  Require(cv_view.data == mat.data && cv_view.width == 5 && cv_view.height == 4,
-          "ViewCvMat pointer/shape mismatch");
+  TempDirGuard tmp("codecs");
 
-  const cv::Mat owned = ToCvMat(img);
-  const Image roundtrip = FromCvMat(owned);
-  Require(roundtrip.bytes == img.bytes, "FromCvMat(ToCvMat(img)) must match bytes exactly");
+  // 1) Lossless 8-bit grayscale PNG roundtrip.
+  Image png_u8 = Image::Create(13, 9, 1, PixelType::U8, false);
+  for (int y = 0; y < png_u8.height; ++y)
+    for (int x = 0; x < png_u8.width; ++x)
+      png_u8.At<uint8_t>(y, x) = uint8_t((y * 29 + x * 11) & 0xFF);
+  const fs::path png_u8_path = tmp.path / "u8_gray.png";
+  WriteImage(png_u8_path, png_u8, 1);
+  const Image png_u8_back = ReadImage(png_u8_path, ImageReadMode::Gray);
+  Require(png_u8_back.width == 13 && png_u8_back.height == 9 && png_u8_back.channels == 1 &&
+              png_u8_back.type == PixelType::U8 && png_u8_back.bytes == png_u8.bytes,
+          "U8 grayscale PNG roundtrip mismatch");
 
-  const int prev_threads = cv::getNumThreads();
-  {
-    OpenCvThreadsGuard guard(1);
-    Require(cv::getNumThreads() == 1 || prev_threads == 0, "OpenCvThreadsGuard did not apply");
+  // 2) Lossless 8-bit BGR PNG roundtrip.
+  const fs::path png_bgr_path = tmp.path / "u8_bgr.png";
+  WriteImage(png_bgr_path, img, 1);
+  const Image png_bgr_back = ReadImage(png_bgr_path, ImageReadMode::Color);
+  Require(png_bgr_back.width == 5 && png_bgr_back.height == 4 && png_bgr_back.channels == 3 &&
+              png_bgr_back.type == PixelType::U8 && png_bgr_back.bytes == img.bytes,
+          "U8 BGR PNG roundtrip mismatch");
+
+  // 3) Lossless 16-bit grayscale PNG roundtrip (high + low bytes).
+  Image png_u16 = Image::Create(11, 7, 1, PixelType::U16, false);
+  for (int y = 0; y < png_u16.height; ++y)
+    for (int x = 0; x < png_u16.width; ++x)
+      png_u16.At<uint16_t>(y, x) = uint16_t(1000 + y * 307 + x * 509);
+  const fs::path png_u16_path = tmp.path / "u16_gray.png";
+  WriteImage(png_u16_path, png_u16, 1);
+  const Image png_u16_back = ReadImage(png_u16_path, ImageReadMode::Unchanged);
+  Require(png_u16_back.width == 11 && png_u16_back.height == 7 && png_u16_back.channels == 1 &&
+              png_u16_back.type == PixelType::U16 && png_u16_back.bytes == png_u16.bytes,
+          "U16 grayscale PNG roundtrip mismatch");
+
+  // 4) JPEG Color / Gray / ColorHalf / ColorQuarter roundtrip.
+  Image jpg_src = Image::Create(64, 48, 3, PixelType::U8, false);
+  for (int y = 0; y < jpg_src.height; ++y)
+    for (int x = 0; x < jpg_src.width; ++x) {
+      jpg_src.At<uint8_t>(y, x, 0) = uint8_t(30 + (x * 180) / jpg_src.width);
+      jpg_src.At<uint8_t>(y, x, 1) = uint8_t(40 + (y * 170) / jpg_src.height);
+      jpg_src.At<uint8_t>(y, x, 2) = uint8_t(200 - (x * 120) / jpg_src.width);
+    }
+  const fs::path jpg_path = tmp.path / "grad.jpg";
+  WriteImage(jpg_path, jpg_src);
+  const Image jpg_color = ReadImage(jpg_path, ImageReadMode::Color);
+  Require(jpg_color.width == 64 && jpg_color.height == 48 && jpg_color.channels == 3,
+          "JPEG Color decode dimensions mismatch");
+  for (int c = 0; c < 3; ++c) {
+    const int diff = std::abs(int(jpg_color.At<uint8_t>(24, 32, c)) -
+                              int(jpg_src.At<uint8_t>(24, 32, c)));
+    Require(diff <= 8, "JPEG Color decode intensity drifted too far on smooth gradient");
   }
-  Require(cv::getNumThreads() == prev_threads, "OpenCvThreadsGuard must restore thread count");
+  const Image jpg_gray = ReadImage(jpg_path, ImageReadMode::Gray);
+  Require(jpg_gray.width == 64 && jpg_gray.height == 48 && jpg_gray.channels == 1,
+          "JPEG Gray decode dimensions mismatch");
+  const Image jpg_half = ReadImage(jpg_path, ImageReadMode::ColorHalf);
+  Require(jpg_half.width == 32 && jpg_half.height == 24 && jpg_half.channels == 3,
+          "JPEG ColorHalf decode dimensions mismatch");
+  const Image jpg_quarter = ReadImage(jpg_path, ImageReadMode::ColorQuarter);
+  Require(jpg_quarter.width == 16 && jpg_quarter.height == 12 && jpg_quarter.channels == 3,
+          "JPEG ColorQuarter decode dimensions mismatch");
+}
+
+void TestCoreImageOpsResizeMorphCcBoxSobelDistance() {
+  // Resize Nearest / Linear / Area
+  Image ramp = Image::Create(8, 8, 1, PixelType::U8, false);
+  for (int y = 0; y < 8; ++y)
+    for (int x = 0; x < 8; ++x)
+      ramp.At<uint8_t>(y, x) = uint8_t(x >= 4 ? 200 : 40);
+  const Image r_area = Resize(ramp, 2, 2, ResizeMode::Area);
+  Require(r_area.At<uint8_t>(0, 0) == 40 && r_area.At<uint8_t>(0, 1) == 200,
+          "Resize Area block average mismatch");
+  const Image r_near = Resize(r_area, 4, 4, ResizeMode::Nearest);
+  Require(r_near.At<uint8_t>(0, 1) == 40 && r_near.At<uint8_t>(0, 2) == 200,
+          "Resize Nearest upsample mismatch");
+  Image pair = Image::Create(2, 1, 1, PixelType::F32, false);
+  pair.At<float>(0, 0) = 0.0f;
+  pair.At<float>(0, 1) = 4.0f;
+  const Image pair_lin = Resize(pair, 4, 1, ResizeMode::Linear);
+  RequireNearScalar(pair_lin.At<float>(0, 1), 1.0, 1e-5, "Resize Linear x=1");
+  RequireNearScalar(pair_lin.At<float>(0, 2), 3.0, 1e-5, "Resize Linear x=2");
+
+  // Erode / Dilate / MorphClose (Rect & Ellipse + Constant border)
+  Image rect_src = Image::Create(7, 7, 1, PixelType::U8, true);
+  for (int y = 2; y <= 4; ++y)
+    for (int x = 2; x <= 4; ++x)
+      rect_src.At<uint8_t>(y, x) = 255;
+  rect_src.At<uint8_t>(3, 3) = 0;
+  const Image closed = MorphClose(rect_src, 3, 3, MorphShape::Rect);
+  Require(closed.At<uint8_t>(3, 3) == 255 && closed.At<uint8_t>(0, 0) == 0,
+          "MorphClose Rect failed to fill single interior hole");
+  const Image edge_one = Image::Create(3, 3, 1, PixelType::U8, false);
+  Image ones = edge_one;
+  std::fill(ones.bytes.begin(), ones.bytes.end(), uint8_t{255});
+  const Image eroded_const = Erode(ones, 3, 3, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+  Require(eroded_const.At<uint8_t>(0, 0) == 0 && eroded_const.At<uint8_t>(1, 1) == 255,
+          "Erode Ellipse Constant border mismatch");
+  Image dot7 = Image::Create(7, 7, 1, PixelType::U8, true);
+  dot7.At<uint8_t>(3, 3) = 255;
+  const Image ell5 = Dilate(dot7, 5, 5, MorphShape::Ellipse);
+  Require(CountNonZero(ell5) == 17 && ell5.At<uint8_t>(1, 3) == 255 && ell5.At<uint8_t>(2, 1) == 255 &&
+              ell5.At<uint8_t>(1, 2) == 0,
+          "Dilate 5x5 Ellipse shape must match 1-5-5-5-1 (17 pixels)");
+
+  // ConnectedComponentsWithStats (4-conn vs 8-conn)
+  Image diag = Image::Create(4, 4, 1, PixelType::U8, true);
+  diag.At<uint8_t>(1, 1) = 255;
+  diag.At<uint8_t>(2, 2) = 255;
+  const ConnectedComponents cc8 = ConnectedComponentsWithStats(diag, 8);
+  const ConnectedComponents cc4 = ConnectedComponentsWithStats(diag, 4);
+  Require(cc8.count == 2 && cc8.stats[1].area == 2, "8-connected components mismatch");
+  RequireNearScalar(cc8.stats[1].cx, 1.5, 1e-6, "8-conn centroid x");
+  RequireNearScalar(cc8.stats[1].cy, 1.5, 1e-6, "8-conn centroid y");
+  Require(cc4.count == 3 && cc4.stats[1].area == 1 && cc4.stats[2].area == 1,
+          "4-connected components mismatch");
+
+  // BoxFilterF32 / BoxFilterF64 / GaussianBlurF32
+  Image c_f32 = Image::Create(7, 7, 1, PixelType::F32, false);
+  std::fill(c_f32.Data<float>(), c_f32.Data<float>() + c_f32.Pixels(), 3.25f);
+  const Image b_f32 = BoxFilterF32(c_f32, 3, 3, true, BorderMode::Reflect101);
+  RequireNearScalar(b_f32.At<float>(3, 3), 3.25, 1e-5, "BoxFilterF32 constant preservation");
+  const Image g_f32 = GaussianBlurF32(c_f32, 5, 5, 1.2);
+  RequireNearScalar(g_f32.At<float>(2, 4), 3.25, 1e-5, "GaussianBlurF32 constant preservation");
+  Image c_f64 = Image::Create(5, 5, 1, PixelType::F64, false);
+  std::fill(c_f64.Data<double>(), c_f64.Data<double>() + c_f64.Pixels(), 2.0);
+  const Image b_f64 = BoxFilterF64(c_f64, 3, 3, false, BorderMode::Reflect101);
+  RequireNearScalar(b_f64.At<double>(2, 2), 18.0, 1e-9, "BoxFilterF64 unnormalized sum");
+
+  // Sobel3x3F32 / MagnitudeF32
+  Image plane = Image::Create(7, 7, 1, PixelType::F32, false);
+  for (int y = 0; y < 7; ++y)
+    for (int x = 0; x < 7; ++x)
+      plane.At<float>(y, x) = float(x + 2 * y);
+  Image gx, gy;
+  Sobel3x3F32(plane, gx, gy);
+  const Image mag = MagnitudeF32(gx, gy);
+  RequireNearScalar(gx.At<float>(3, 3), 8.0, 1e-5, "Sobel3x3F32 dx mismatch");
+  RequireNearScalar(gy.At<float>(3, 3), 16.0, 1e-5, "Sobel3x3F32 dy mismatch");
+  RequireNearScalar(mag.At<float>(3, 3), std::hypot(8.0, 16.0), 1e-5, "MagnitudeF32 mismatch");
+
+  // DistanceTransformL2
+  Image mask = Image::Create(9, 9, 1, PixelType::U8, false);
+  std::fill(mask.bytes.begin(), mask.bytes.end(), uint8_t{255});
+  mask.At<uint8_t>(4, 4) = 0;
+  const Image dt = DistanceTransformL2(mask);
+  RequireNearScalar(dt.At<float>(4, 4), 0.0, 1e-6, "DistanceTransformL2 zero pixel");
+  RequireNearScalar(dt.At<float>(1, 0), std::hypot(3.0, 4.0), 1e-4, "DistanceTransformL2 (3,4,5)");
+}
+
+void TestSolversLambdaTwistP3PAndRecoverPose() {
+  // 1) Wide-angle (>100 deg FOV between rays) Lambda Twist P3P recovery.
+  const Eigen::Matrix3d R_gt =
+      (Eigen::AngleAxisd(0.41, Eigen::Vector3d(0.2, 0.9, -0.35).normalized())).toRotationMatrix();
+  const Eigen::Vector3d t_gt(1.35, -0.75, 2.10);
+  const std::array<Eigen::Vector3d, 3> rays = {
+      Eigen::Vector3d(-1.25, 0.18, 0.62).normalized(),
+      Eigen::Vector3d(1.30, -0.27, 0.58).normalized(),
+      Eigen::Vector3d(0.08, 1.38, 0.52).normalized(),
+  };
+  Require(std::acos(rays[0].dot(rays[1])) * 180.0 / Pi > 100.0,
+          "Synthetic P3P rays must exceed 100 degrees separation");
+  const std::array<double, 3> depths = {4.2, 6.7, 5.1};
+  std::array<Eigen::Vector3d, 3> world_pts;
+  for (int i = 0; i < 3; ++i) {
+    const Eigen::Vector3d cam_pt = depths[i] * rays[i];
+    world_pts[i] = R_gt.transpose() * (cam_pt - t_gt);
+  }
+  const std::vector<Pose> p3p_poses = SolveP3P(world_pts, rays);
+  Require(!p3p_poses.empty(), "SolveP3P returned no solutions");
+  double best_rot_err = 1e9, best_t_err = 1e9;
+  for (const auto& pose : p3p_poses) {
+    const Eigen::Matrix3d dR = pose.Rotation().toRotationMatrix() * R_gt.transpose();
+    const double rot_err = std::acos(std::clamp(0.5 * (dR.trace() - 1.0), -1.0, 1.0));
+    const double t_err = (pose.Translation() - t_gt).norm();
+    if (rot_err + t_err < best_rot_err + best_t_err) {
+      best_rot_err = rot_err;
+      best_t_err = t_err;
+    }
+  }
+  Require(best_rot_err < 1e-8 && best_t_err < 1e-8,
+          "SolveP3P failed to recover ground-truth pose within 1e-8");
+
+  // 2) Essential matrix E = [t]_x R decomposition & ray-midpoint cheirality recovery.
+  const Eigen::Matrix3d R_rel =
+      (Eigen::AngleAxisd(0.28, Eigen::Vector3d(-0.3, 0.85, 0.42).normalized())).toRotationMatrix();
+  const Eigen::Vector3d t_rel = Eigen::Vector3d(0.8, -0.25, 0.3).normalized();
+  Eigen::Matrix3d tx;
+  tx << 0.0, -t_rel.z(), t_rel.y(), t_rel.z(), 0.0, -t_rel.x(), -t_rel.y(), t_rel.x(), 0.0;
+  const Eigen::Matrix3d E = tx * R_rel;
+
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> uxy(-0.9, 0.9);
+  std::uniform_real_distribution<double> uz(2.5, 9.0);
+  std::vector<Eigen::Vector3d> rays_a, rays_b;
+  for (int i = 0; i < 24; ++i) {
+    const Eigen::Vector3d P_a(uxy(rng) * 3.0, uxy(rng) * 3.0, uz(rng));
+    const Eigen::Vector3d P_b = R_rel * P_a + t_rel;
+    rays_a.push_back(P_a.normalized());
+    rays_b.push_back(P_b.normalized());
+  }
+  const std::vector<uint8_t> inliers(rays_a.size(), 1);
+  Pose est_rel;
+  std::vector<uint8_t> cheirality;
+  Require(RecoverEssentialPose(E, rays_a, rays_b, inliers, est_rel, cheirality),
+          "RecoverEssentialPose failed on noise-free essential matrix");
+  const Eigen::Matrix3d dR_rel = est_rel.Rotation().toRotationMatrix() * R_rel.transpose();
+  const double rel_rot_err = std::acos(std::clamp(0.5 * (dR_rel.trace() - 1.0), -1.0, 1.0));
+  const double rel_t_err = (est_rel.Translation().normalized() - t_rel).norm();
+  Require(rel_rot_err < 1e-8 && rel_t_err < 1e-8,
+          "RecoverEssentialPose rotation/translation error exceeded 1e-8");
+  size_t passed_cnt = 0;
+  for (uint8_t v : cheirality)
+    passed_cnt += v != 0;
+  Require(passed_cnt == rays_a.size(), "RecoverEssentialPose did not pass 100% cheirality");
 }
 
 void TestCorePlatformPathContainsAndSrgbToLin() {
@@ -480,7 +695,10 @@ int main() {
       {"RigExtrinsic_SyncAndAsyncWithOutliers", geosun::TestRigExtrinsicSyncAndAsyncWithOutliers},
       {"AdaptiveTrainerConfig_ScalingAndVramCap", geosun::TestAdaptiveTrainerConfigScalingAndVramCap},
       {"ShutterMotion_JsonRoundtrip", geosun::TestShutterMotionJsonRoundtrip},
-      {"CoreImage_CreateViewAndCvRoundtrip", geosun::TestCoreImageCreateViewAndCvRoundtrip},
+      {"CoreImage_CodecJpegPng16BitRoundtrip", geosun::TestCoreImageCodecJpegPng16BitRoundtrip},
+      {"CoreImageOps_ResizeMorphCcBoxSobelDistance",
+       geosun::TestCoreImageOpsResizeMorphCcBoxSobelDistance},
+      {"Solvers_LambdaTwistP3PAndRecoverPose", geosun::TestSolversLambdaTwistP3PAndRecoverPose},
       {"CorePlatform_PathContainsAndSrgbToLin", geosun::TestCorePlatformPathContainsAndSrgbToLin},
       {"GpuDevice_BufferStreamCopyRoundtrip", geosun::TestGpuDeviceBufferStreamCopyRoundtrip},
       {"CameraMask_PureCoreImageOutput", geosun::TestCameraMaskPureCoreImageOutput},

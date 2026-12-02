@@ -937,4 +937,35 @@ Ceres 2.2.0 在 `LAPACK=OFF`、`SUITESPARSE=OFF` 下，所有纯 CPU 替代求�
 - **未验证项**：
   1. 本机仅完成 Windows Ninja + MSVC + CUDA 12.8 构建与运行验证；POSIX/Linux 分支（GCC/Clang 与 `dlopen`/`flock`）尚未在 Linux 环境原生编译验证。
 
+---
+
+### 彻底移除 OpenCV 依赖（2026-12-02）：独立轻量编解码 + 纯 C++ 图像算子 + 纯 Eigen 几何求解
+
+- **改动概要**：
+  1. **依赖瘦身与构建系统**（[dependencies.cmake](../dependencies/dependencies.cmake)、[CMakeLists.txt](../CMakeLists.txt)）：彻底移除 `OpenCV 4.12.0`（`opencv_core`/`imgproc`/`imgcodecs`/`calib3d`）；改用 `zlib 1.3.1`（`zlibstatic` + `ZLIB::ZLIB` alias）+ `libpng 1.6.44`（`png_static`）+ `libjpeg-turbo 3.0.4`（因上游禁止 `add_subdirectory()`，改用 `ExternalProject_Add` 构建并导入 `jpeg-static`）。
+  2. **纯 C++17 图像算子与独立编解码**（[image.h](../src/core/image.h)、[image_ops.h](../src/core/image_ops.h)、[image_ops.cpp](../src/core/image_ops.cpp)、[scene.cpp](../src/io/scene.cpp)、[crop.cpp](../src/io/crop.cpp)）：
+     - 删除 `src/core/image_cv.h`（去除全部 `AsCvMat`/`FromCvMat`/`OpenCvThreadsGuard`）。
+     - 在 `image_ops.{h,cpp}` 实现 `CountNonZero`、`BoundingRect`、`FindNonZero`、`Crop`、`CopyMakeBorder`、`ReduceMaxCols`/`ReduceMaxRows`、`SplitChannels`、`SwapRedBlue*`、`BgrToGray`、`Resize`（`Nearest`/`Linear`/精确面积重叠权重 `Area`）、`Erode`/`Dilate`/`MorphClose`（$O(WH)$ 单调队列矩形滑窗 + 与 OpenCV `MORPH_ELLIPSE` `cvRound` 严格一致的 `std::nearbyint` 椭圆核）、`ConnectedComponentsWithStats`（4/8 连通 + 面积/外接框/质心）、`BoxFilterF32`/`F64`、`GaussianBlurF32`、`Sobel3x3F32`、`MagnitudeF32` 与 Felzenszwalb–Huttenlocher 两遍精确 $O(WH)$ `DistanceTransformL2`。
+     - `scene.cpp` 与 `crop.cpp` 迁移至原生 `libjpeg-turbo`（`JCS_EXT_BGR`/`JCS_GRAYSCALE`/`scale_denom=2,4`）+ `libpng`（U8 1/3 通道及大端交换 U16 16-bit PNG）。
+  3. **纯双精度 Eigen 几何求解与全业务迁移**（[solvers.h](../src/geometry/solvers.h)、[solvers.cpp](../src/geometry/solvers.cpp)、[verification.cpp](../src/sfm/verification.cpp)、[reconstruction.cpp](../src/sfm/reconstruction.cpp)、[frontend.cpp](../src/frontend/frontend.cpp)、[monocular.cpp](../src/geometry/monocular.cpp)、[photometric.cpp](../src/geometry/photometric.cpp)、[supervision.cpp](../src/geometry/supervision.cpp)、[static_masks.cpp](../src/geometry/static_masks.cpp)、[main.cpp](../src/app/main.cpp)）：实现基于单位视线射线的 Persson–Nordberg Lambda Twist `SolveP3P` 与 4 候选射线中点手性 `RecoverEssentialPose`，彻底摆脱广角鱼眼投影失真对透视像素解算器的依赖。
+  4. **单测扩展与首轮核查修复**：`tests/unit_tests.cpp` 扩展至 **13 项**（`CoreImage_CodecJpegPng16BitRoundtrip`、`CoreImageOps_ResizeMorphCcBoxSobelDistance` 含 5×5 椭圆 17 像素核校验、`Solvers_LambdaTwistP3PAndRecoverPose` 校验 >100° 广角旋转/平移误差 `< 1e-8`）。首轮全流程 `work/小场景-noopencv`（`277.86 s`, `296/296` 通过 `check`）中发现 `MorphEllipseU8` 原先使用 `std::floor` 使 5×5 椭圆缩水为 13 像素并导致 `joint` 因位移 p90 `0.1049 m > 0.100 m` 拒绝对齐、预对齐 `p2p = 13.93 mm`；同时发现 `frontend.cpp` `clipped_shadows` 遗漏计数。修正为 `std::nearbyint` 并补齐计数后重跑 `work/小场景-noopencv-v2` 完全收敛。
+
+- **工程审计、单测与从零端到端实景验证（`小场景` 296 图）**：
+  - **零 OpenCV 与 7 项边界审计**：扫描 `src/`、`tests/`、`CMakeLists.txt`、`dependencies/dependencies.cmake`，OpenCV 头文件/类型/宏/链接库残留 **`0`**（仅保留 `supervision.cpp` JSON 契约字符串字面量 `"opencv_camera"`）；7 项跨层接缝违规 **`0`**。
+  - **构建与单测**：`.\tools\windows\build.ps1 -Tests` Ninja Release `/W4` **0 错误、0 新增警告**；`geosunpre_tests.exe` **13/13 `[PASS]`**（`1.49 sec`）；`geosunpre check-models` `"passed": true`（`identity_matches: 3072`）。
+  - **从零全流程实景对比（`input\小场景` -> `work\小场景-noopencv-v2` vs `work\小场景-b5-shared` / `work\小场景-arch`）**：
+
+| 指标 | `work/小场景-b5-shared` (OpenCV 基线) | `work/小场景-arch` (架构重构) | `work/小场景-noopencv-v2` (零 OpenCV) |
+| --- | :---: | :---: | :---: |
+| 从零总耗时 / `shutter` 阶段耗时 | `282.28 s` (`b5-fp64`) | — | **`257.23 s`** / **`13.30 s`** (`shutter`) |
+| 最终注册数 / `geosunpre check` | `296/296` / `passed: true` | `296/296` / `passed: true` | **`296/296` / `passed: true`** |
+| SAM3 语义统计 (`persons / rim / shadows / clipped / skies / bridges / pockets`) | `539 / 117 / 90 / 30 / 131 / 4124 / 23` | `539 / 117 / 90 / 30 / 131 / 4124 / 23` | **`539 / 117 / 90 / 30 / 131 / 4124 / 23`**（完全一致） |
+| 交付稀疏点数 / 观测数 | `120,553` / `403,329` | `120,552` / `403,327` | `119,908` / **`415,614`** |
+| 交付重投影 `median / p90 (px)` | `0.67434 / 1.70824` | `0.67433 / 1.70824` | `0.68949 / 1.73262` |
+| `align` LAS `point_to_plane_m` `med / p90 (mm)` / `joint` | `9.42 / 27.50` / `accepted` | `9.42 / 27.50` / `accepted` | **`6.09 / 20.56` / `accepted`** |
+| `shutter.plane_after_m` `med / p90 (mm)` | `4.42 / 15.95` | `4.42 / 15.95` | **`3.88 / 14.25`** |
+| 监督有效深度像素 / `sky_promoted` | `207,690,048` / `734` | `207,665,407` / `734` | `207,573,134` / `550` |
+
+- **未验证项**：
+  1. 本次仅完成 Windows + MSVC + Ninja + CUDA 12.8 构筑与 `小场景` 从零端到端回归，尚未跑 `展厅`/`电力` 实景及 Linux 原生编译与下游 3DGS 训练对比；`crop.cpp` 在 MSVC 下存在既有的 `JpegError`/`_setjmp` 警告（`C4324`/`C4611`，`scene.cpp` 同源写法亦产生该提示）。
 

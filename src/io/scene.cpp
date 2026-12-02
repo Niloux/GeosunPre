@@ -1,30 +1,323 @@
 #include "io/scene.h"
-#include "core/image_cv.h"
+#include "core/image_ops.h"
 #include "geometry/model.h"
-#include <opencv2/imgcodecs.hpp>
-#include <fstream>
+#include <algorithm>
+#include <cctype>
+#include <csetjmp>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <tuple>
 #include <Eigen/Eigenvalues>
+extern "C" {
+#include <jpeglib.h>
+#include <png.h>
+}
 namespace geosun {
 namespace {
-int ToCvImreadMode(ImageReadMode mode) {
-  switch (mode) {
-    case ImageReadMode::Gray:
-      return cv::IMREAD_GRAYSCALE;
-    case ImageReadMode::Color:
-      return cv::IMREAD_COLOR;
-    case ImageReadMode::ColorHalf:
-      return cv::IMREAD_REDUCED_COLOR_2;
-    case ImageReadMode::ColorQuarter:
-      return cv::IMREAD_REDUCED_COLOR_4;
-    case ImageReadMode::Unchanged:
-      return cv::IMREAD_UNCHANGED;
+
+struct alignas(16) JpegError {
+  jpeg_error_mgr manager;
+  std::jmp_buf jump;
+  char message[JMSG_LENGTH_MAX];
+};
+
+void JpegErrorExit(j_common_ptr info) {
+  auto* err = reinterpret_cast<JpegError*>(info->err);
+  (*info->err->format_message)(info, err->message);
+  std::longjmp(err->jump, 1);
+}
+
+bool DecodeJpegRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* out_w, int* out_h,
+                   int* out_ch, std::vector<uint8_t>* out_pixels, char* err_buf) {
+  jpeg_decompress_struct cinfo{};
+  JpegError jerr{};
+  cinfo.err = jpeg_std_error(&jerr.manager);
+  jerr.manager.error_exit = JpegErrorExit;
+  if (setjmp(jerr.jump)) {
+    std::memcpy(err_buf, jerr.message, JMSG_LENGTH_MAX);
+    jpeg_destroy_decompress(&cinfo);
+    return false;
   }
-  throw std::runtime_error("Unsupported ImageReadMode");
+  jpeg_create_decompress(&cinfo);
+  jpeg_mem_src(&cinfo, bytes, static_cast<unsigned long>(size));
+  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+    jpeg_destroy_decompress(&cinfo);
+    std::snprintf(err_buf, JMSG_LENGTH_MAX, "Invalid JPEG header");
+    return false;
+  }
+  if (mode == ImageReadMode::Gray) {
+    cinfo.out_color_space = JCS_GRAYSCALE;
+  } else if (mode == ImageReadMode::Unchanged && cinfo.num_components == 1) {
+    cinfo.out_color_space = JCS_GRAYSCALE;
+  } else {
+#ifdef JCS_EXTENSIONS
+    cinfo.out_color_space = JCS_EXT_BGR;
+#else
+    cinfo.out_color_space = JCS_RGB;
+#endif
+  }
+  if (mode == ImageReadMode::ColorHalf) {
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = 2;
+  } else if (mode == ImageReadMode::ColorQuarter) {
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = 4;
+  }
+  jpeg_start_decompress(&cinfo);
+  const int w = int(cinfo.output_width);
+  const int h = int(cinfo.output_height);
+  const int ch = int(cinfo.output_components);
+  *out_w = w;
+  *out_h = h;
+  *out_ch = ch;
+  out_pixels->resize(size_t(w) * size_t(h) * size_t(ch));
+  const size_t row_bytes = size_t(w) * size_t(ch);
+  while (cinfo.output_scanline < cinfo.output_height) {
+    uint8_t* row = out_pixels->data() + size_t(cinfo.output_scanline) * row_bytes;
+    jpeg_read_scanlines(&cinfo, &row, 1);
+  }
+  jpeg_finish_decompress(&cinfo);
+  jpeg_destroy_decompress(&cinfo);
+  return true;
+}
+
+Image DecodeJpeg(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs::path& path) {
+  int w = 0, h = 0, ch = 0;
+  std::vector<uint8_t> pixels;
+  char err[JMSG_LENGTH_MAX]{};
+  if (!DecodeJpegRaw(bytes.data(), bytes.size(), mode, &w, &h, &ch, &pixels, err))
+    throw std::runtime_error("Cannot decode JPEG " + path.u8string() + ": " + err);
+  Image out;
+  out.width = w;
+  out.height = h;
+  out.channels = ch;
+  out.type = PixelType::U8;
+  out.bytes = std::move(pixels);
+#ifndef JCS_EXTENSIONS
+  if (ch == 3)
+    SwapRedBlueInPlace(out);
+#endif
+  return out;
+}
+
+bool EncodeJpegRaw(const uint8_t* pixels, int w, int h, int ch, int quality,
+                   std::vector<uint8_t>* out_bytes, char* err_buf) {
+  jpeg_compress_struct cinfo{};
+  JpegError jerr{};
+  unsigned char* mem_buf = nullptr;
+  unsigned long mem_size = 0;
+  cinfo.err = jpeg_std_error(&jerr.manager);
+  jerr.manager.error_exit = JpegErrorExit;
+  if (setjmp(jerr.jump)) {
+    std::memcpy(err_buf, jerr.message, JMSG_LENGTH_MAX);
+    jpeg_destroy_compress(&cinfo);
+    if (mem_buf)
+      std::free(mem_buf);
+    return false;
+  }
+  jpeg_create_compress(&cinfo);
+  jpeg_mem_dest(&cinfo, &mem_buf, &mem_size);
+  cinfo.image_width = JDIMENSION(w);
+  cinfo.image_height = JDIMENSION(h);
+  cinfo.input_components = ch;
+  if (ch == 1) {
+    cinfo.in_color_space = JCS_GRAYSCALE;
+  } else {
+#ifdef JCS_EXTENSIONS
+    cinfo.in_color_space = JCS_EXT_BGR;
+#else
+    cinfo.in_color_space = JCS_RGB;
+#endif
+  }
+  jpeg_set_defaults(&cinfo);
+  jpeg_set_quality(&cinfo, quality, TRUE);
+  jpeg_start_compress(&cinfo, TRUE);
+  const size_t row_bytes = size_t(w) * size_t(ch);
+  while (cinfo.next_scanline < cinfo.image_height) {
+    auto* row = const_cast<uint8_t*>(pixels + size_t(cinfo.next_scanline) * row_bytes);
+    jpeg_write_scanlines(&cinfo, &row, 1);
+  }
+  jpeg_finish_compress(&cinfo);
+  out_bytes->assign(mem_buf, mem_buf + mem_size);
+  jpeg_destroy_compress(&cinfo);
+  if (mem_buf)
+    std::free(mem_buf);
+  return true;
+}
+
+struct PngReaderState {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  size_t offset = 0;
+};
+
+void PngReadCallback(png_structp png, png_bytep out, png_size_t length) {
+  auto* state = static_cast<PngReaderState*>(png_get_io_ptr(png));
+  if (!state || state->offset + length > state->size) {
+    png_error(png, "Truncated PNG data");
+    return;
+  }
+  std::memcpy(out, state->data + state->offset, length);
+  state->offset += length;
+}
+
+void PngWriteCallback(png_structp png, png_bytep in, png_size_t length) {
+  auto* out = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(png));
+  out->insert(out->end(), in, in + length);
+}
+
+void PngFlushCallback(png_structp) {}
+
+void PngErrorCallback(png_structp png, png_const_charp msg) {
+  auto* err_buf = static_cast<char*>(png_get_error_ptr(png));
+  if (err_buf)
+    std::snprintf(err_buf, 256, "%s", msg ? msg : "libpng error");
+  png_longjmp(png, 1);
+}
+
+void PngWarningCallback(png_structp, png_const_charp) {}
+
+bool DecodePngRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* out_w, int* out_h,
+                  int* out_ch, int* out_bits, std::vector<uint8_t>* out_pixels,
+                  std::vector<png_bytep>* row_ptrs, char* err_buf) {
+  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
+                                           PngWarningCallback);
+  if (!png)
+    return false;
+  png_infop info = png_create_info_struct(png);
+  if (!info) {
+    png_destroy_read_struct(&png, nullptr, nullptr);
+    return false;
+  }
+  if (setjmp(png_jmpbuf(png))) {
+    png_destroy_read_struct(&png, &info, nullptr);
+    return false;
+  }
+  PngReaderState reader{bytes, size, 0};
+  png_set_read_fn(png, &reader, PngReadCallback);
+  png_read_info(png, info);
+
+  const int color_type = png_get_color_type(png, info);
+  const int bit_depth = png_get_bit_depth(png, info);
+  if (color_type == PNG_COLOR_TYPE_PALETTE)
+    png_set_palette_to_rgb(png);
+  if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
+    png_set_expand_gray_1_2_4_to_8(png);
+  if (png_get_valid(png, info, PNG_INFO_tRNS))
+    png_set_tRNS_to_alpha(png);
+
+  if (mode == ImageReadMode::Unchanged) {
+    if (color_type & PNG_COLOR_MASK_ALPHA)
+      png_set_strip_alpha(png);
+    if (bit_depth == 16)
+      png_set_swap(png);
+    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
+        color_type == PNG_COLOR_TYPE_PALETTE)
+      png_set_bgr(png);
+  } else {
+    if (bit_depth == 16)
+      png_set_strip_16(png);
+    if (color_type & PNG_COLOR_MASK_ALPHA)
+      png_set_strip_alpha(png);
+    if (mode == ImageReadMode::Gray) {
+      if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
+          color_type == PNG_COLOR_TYPE_PALETTE)
+        png_set_rgb_to_gray_fixed(png, 1, -1, -1);
+    } else {
+      if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(png);
+      png_set_bgr(png);
+    }
+  }
+
+  png_read_update_info(png, info);
+  *out_w = int(png_get_image_width(png, info));
+  *out_h = int(png_get_image_height(png, info));
+  *out_ch = int(png_get_channels(png, info));
+  *out_bits = int(png_get_bit_depth(png, info));
+  const size_t row_bytes = png_get_rowbytes(png, info);
+  out_pixels->resize(size_t(*out_h) * row_bytes);
+  row_ptrs->resize(size_t(*out_h));
+  for (int y = 0; y < *out_h; ++y)
+    (*row_ptrs)[size_t(y)] = out_pixels->data() + size_t(y) * row_bytes;
+  png_read_image(png, row_ptrs->data());
+  png_read_end(png, nullptr);
+  png_destroy_read_struct(&png, &info, nullptr);
+  return true;
+}
+
+Image DecodePng(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs::path& path) {
+  int w = 0, h = 0, ch = 0, bits = 8;
+  std::vector<uint8_t> pixels;
+  std::vector<png_bytep> row_ptrs;
+  char err[256]{};
+  if (!DecodePngRaw(bytes.data(), bytes.size(), mode, &w, &h, &ch, &bits, &pixels, &row_ptrs, err))
+    throw std::runtime_error("Cannot decode PNG " + path.u8string() + ": " + err);
+  if (bits != 8 && bits != 16)
+    throw std::runtime_error("Unsupported PNG bit depth in " + path.u8string());
+  Image out;
+  out.width = w;
+  out.height = h;
+  out.channels = ch;
+  out.type = bits == 16 ? PixelType::U16 : PixelType::U8;
+  out.bytes = std::move(pixels);
+  if (mode == ImageReadMode::ColorHalf)
+    return Resize(out, std::max(1, w / 2), std::max(1, h / 2), ResizeMode::Area);
+  if (mode == ImageReadMode::ColorQuarter)
+    return Resize(out, std::max(1, w / 4), std::max(1, h / 4), ResizeMode::Area);
+  return out;
+}
+
+bool EncodePngRaw(const ImageView& image, int png_compression, std::vector<uint8_t>* out_bytes,
+                  std::vector<png_bytep>* row_ptrs, char* err_buf) {
+  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
+                                            PngWarningCallback);
+  if (!png)
+    return false;
+  png_infop info = png_create_info_struct(png);
+  if (!info) {
+    png_destroy_write_struct(&png, nullptr);
+    return false;
+  }
+  if (setjmp(png_jmpbuf(png))) {
+    png_destroy_write_struct(&png, &info);
+    return false;
+  }
+  png_set_write_fn(png, out_bytes, PngWriteCallback, PngFlushCallback);
+  if (png_compression >= 0)
+    png_set_compression_level(png, std::clamp(png_compression, 0, 9));
+
+  const int color_type = image.channels == 1 ? PNG_COLOR_TYPE_GRAY : PNG_COLOR_TYPE_RGB;
+  const int bit_depth = image.type == PixelType::U16 ? 16 : 8;
+  png_set_IHDR(png, info, png_uint_32(image.width), png_uint_32(image.height), bit_depth,
+               color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+               PNG_FILTER_TYPE_DEFAULT);
+  png_write_info(png, info);
+  if (image.channels == 3)
+    png_set_bgr(png);
+  if (bit_depth == 16)
+    png_set_swap(png);
+
+  const size_t stride = image.RowBytes();
+  auto* base = static_cast<png_bytep>(const_cast<void*>(image.data));
+  row_ptrs->resize(size_t(image.height));
+  for (int y = 0; y < image.height; ++y)
+    (*row_ptrs)[size_t(y)] = base + size_t(y) * stride;
+  png_write_image(png, row_ptrs->data());
+  png_write_end(png, nullptr);
+  png_destroy_write_struct(&png, &info);
+  return true;
+}
+
+std::string LowerExt(const fs::path& path) {
+  std::string ext = path.extension().u8string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  return ext;
 }
 struct ImageMetadata {
   int width = 0, height = 0, orientation = 1;
@@ -132,31 +425,52 @@ Image ReadImage(const fs::path& path, ImageReadMode mode) {
   if (!stream)
     throw std::runtime_error("Cannot read image: " + path.u8string());
   std::vector<uint8_t> bytes(fs::file_size(path));
-  stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+  stream.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
   if (!stream)
     throw std::runtime_error("Truncated image: " + path.u8string());
-  auto image = cv::imdecode(bytes, ToCvImreadMode(mode));
-  if (image.empty())
-    throw std::runtime_error("Cannot decode image: " + path.u8string());
-  return FromCvMat(image);
+  if (bytes.size() >= 8 && !std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8))
+    return DecodePng(bytes, mode, path);
+  if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8)
+    return DecodeJpeg(bytes, mode, path);
+  throw std::runtime_error("Unsupported image format: " + path.u8string());
 }
 void WriteImage(const fs::path& path, ImageView image, int png_compression) {
   if (image.Empty())
     throw std::runtime_error("Cannot write empty image: " + path.u8string());
-  const cv::Mat mat(image.height, image.width, ToCvType(image.type, image.channels),
-                    const_cast<void*>(image.data));
+  if (image.channels != 1 && image.channels != 3)
+    throw std::runtime_error("WriteImage requires 1 or 3 channels: " + path.u8string());
+  if (image.type != PixelType::U8 && image.type != PixelType::U16)
+    throw std::runtime_error("WriteImage requires U8 or U16 pixels: " + path.u8string());
+
   std::vector<uint8_t> bytes;
-  std::vector<int> params;
-  const auto ext = path.extension().u8string();
-  if (png_compression >= 0 && (ext == ".png" || ext == ".PNG")) {
-    params.push_back(cv::IMWRITE_PNG_COMPRESSION);
-    params.push_back(png_compression);
+  const std::string ext = LowerExt(path);
+  if (ext == ".png") {
+    std::vector<png_bytep> row_ptrs;
+    char err[256]{};
+    if (!EncodePngRaw(image, png_compression, &bytes, &row_ptrs, err))
+      throw std::runtime_error("Cannot encode PNG " + path.u8string() + ": " + err);
+  } else if (ext == ".jpg" || ext == ".jpeg") {
+    if (image.type != PixelType::U8)
+      throw std::runtime_error("JPEG output requires U8 image: " + path.u8string());
+    char err[JMSG_LENGTH_MAX]{};
+    std::vector<uint8_t> swapped;
+    const uint8_t* ptr = static_cast<const uint8_t*>(image.data);
+#ifndef JCS_EXTENSIONS
+    if (image.channels == 3) {
+      Image tmp = SwapRedBlue(image);
+      swapped = std::move(tmp.bytes);
+      ptr = swapped.data();
+    }
+#endif
+    if (!EncodeJpegRaw(ptr, image.width, image.height, image.channels, 95, &bytes, err))
+      throw std::runtime_error("Cannot encode JPEG " + path.u8string() + ": " + err);
+  } else {
+    throw std::runtime_error("Unsupported image output extension: " + path.u8string());
   }
-  if (!cv::imencode(ext, mat, bytes, params))
-    throw std::runtime_error("Cannot encode image");
+
   fs::create_directories(path.parent_path());
   std::ofstream stream(path, std::ios::binary);
-  stream.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  stream.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
   stream.close();
   if (!stream)
     throw std::runtime_error("Cannot write image: " + path.u8string());

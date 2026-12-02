@@ -5,7 +5,6 @@
 #include "io/trainer_config.h"
 #include "gpu/inference.h"
 #include "frontend/frontend.h"
-#include <opencv2/core.hpp>
 #include <iostream>
 
 namespace geosun {
@@ -102,7 +101,6 @@ void Help(const Arguments&) {
 
 int Main(const std::vector<std::string>& argv) {
   try {
-    cv::setNumThreads(1);
     const Arguments args(argv);
     for (const auto& command : Commands) {
       if (args.command == command.name) {

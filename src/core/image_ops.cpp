@@ -1,0 +1,952 @@
+#include "core/image_ops.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <vector>
+
+namespace geosun {
+namespace {
+
+int MapIndex(int idx, int n, BorderMode mode) {
+  if (idx >= 0 && idx < n)
+    return idx;
+  switch (mode) {
+    case BorderMode::Constant:
+      return -1;
+    case BorderMode::Replicate:
+      return std::clamp(idx, 0, n - 1);
+    case BorderMode::Reflect101:
+      if (n <= 1)
+        return 0;
+      while (idx < 0 || idx >= n) {
+        if (idx < 0)
+          idx = -idx;
+        if (idx >= n)
+          idx = 2 * (n - 1) - idx;
+      }
+      return idx;
+  }
+  return -1;
+}
+
+template <class T>
+T Sample1ch(ImageView src, int y, int x, BorderMode mode, T constant_val) {
+  const int sy = MapIndex(y, src.height, mode);
+  if (sy < 0)
+    return constant_val;
+  const int sx = MapIndex(x, src.width, mode);
+  if (sx < 0)
+    return constant_val;
+  return src.Row<T>(sy)[sx];
+}
+
+// 1D sliding extrema over an array with a virtual halo of [border, border_val].
+template <class T, bool IsErode>
+void Morph1DLine(const T* in, T* out, int n, int k, BorderMode mode, T border_val,
+                 std::vector<int>& dq_idx, std::vector<T>& dq_val) {
+  const int left = k / 2;
+  const int right = k - 1 - left;
+  dq_idx.clear();
+  dq_val.clear();
+  size_t head = 0;
+
+  auto better = [](T a, T b) { return IsErode ? (a <= b) : (a >= b); };
+
+  const int total = n + left + right;
+  for (int step = 0; step < total; ++step) {
+    const int src_x = step - left;
+    const int mapped = MapIndex(src_x, n, mode);
+    const T val = mapped < 0 ? border_val : in[mapped];
+
+    while (dq_val.size() > head && better(val, dq_val.back())) {
+      dq_val.pop_back();
+      dq_idx.pop_back();
+    }
+    dq_idx.push_back(step);
+    dq_val.push_back(val);
+
+    if (dq_idx[head] <= step - k)
+      ++head;
+
+    const int out_x = step - left - right;
+    if (out_x >= 0 && out_x < n)
+      out[out_x] = dq_val[head];
+  }
+}
+
+template <class T, bool IsErode>
+Image MorphRectImpl(ImageView src, int kw, int kh, BorderMode border, T border_val) {
+  const int w = src.width, h = src.height;
+  Image horiz = Image::Create(w, h, 1, src.type, false);
+  std::vector<int> dq_idx;
+  std::vector<T> dq_val;
+  dq_idx.reserve(size_t(w) + size_t(kw));
+  dq_val.reserve(size_t(w) + size_t(kw));
+
+  for (int y = 0; y < h; ++y)
+    Morph1DLine<T, IsErode>(src.Row<T>(y), horiz.Row<T>(y), w, kw, border, border_val, dq_idx,
+                            dq_val);
+
+  if (kh == 1)
+    return horiz;
+
+  Image out = Image::Create(w, h, 1, src.type, false);
+  std::vector<T> col_in(static_cast<size_t>(h));
+  std::vector<T> col_out(static_cast<size_t>(h));
+  dq_idx.reserve(size_t(h) + size_t(kh));
+  dq_val.reserve(size_t(h) + size_t(kh));
+  for (int x = 0; x < w; ++x) {
+    for (int y = 0; y < h; ++y)
+      col_in[size_t(y)] = horiz.Row<T>(y)[x];
+    Morph1DLine<T, IsErode>(col_in.data(), col_out.data(), h, kh, border, border_val, dq_idx,
+                            dq_val);
+    for (int y = 0; y < h; ++y)
+      out.Row<T>(y)[x] = col_out[size_t(y)];
+  }
+  return out;
+}
+
+template <bool IsErode>
+Image MorphEllipseU8(ImageView src, int kw, int kh, BorderMode border, uint8_t border_val) {
+  const int w = src.width, h = src.height;
+  const int cx = kw / 2, cy = kh / 2;
+  const double inv_r2 = cy > 0 ? 1.0 / (double(cy) * double(cy)) : 0.0;
+
+  // Group ellipse rows sharing the same horizontal half-width dx to run 1D sliding extrema once.
+  struct SpanGroup {
+    int dx = 0;
+    std::vector<int> dy_offsets;  // dy - cy
+  };
+  std::vector<SpanGroup> groups;
+  for (int dy = 0; dy < kh; ++dy) {
+    const int off_y = dy - cy;
+    const int dx = cy > 0
+                       ? std::clamp(int(std::nearbyint(
+                                        cx * std::sqrt(std::max(0.0, 1.0 - double(off_y) * off_y * inv_r2)))),
+                                    0, cx)
+                       : cx;
+    auto it = std::find_if(groups.begin(), groups.end(),
+                           [&](const SpanGroup& g) { return g.dx == dx; });
+    if (it == groups.end()) {
+      groups.push_back({dx, {off_y}});
+    } else {
+      it->dy_offsets.push_back(off_y);
+    }
+  }
+
+  Image out = Image::Create(w, h, 1, PixelType::U8, false);
+  std::fill(out.bytes.begin(), out.bytes.end(), IsErode ? uint8_t(255) : uint8_t(0));
+
+  std::vector<uint8_t> horiz_row(static_cast<size_t>(w));
+  std::vector<int> dq_idx;
+  std::vector<uint8_t> dq_val;
+  dq_idx.reserve(size_t(w) + size_t(kw));
+  dq_val.reserve(size_t(w) + size_t(kw));
+
+  const int min_ry = -cy;
+  const int max_ry = h - 1 + (kh - 1 - cy);
+  for (const auto& g : groups) {
+    const int span_w = 2 * g.dx + 1;
+    for (int ry = min_ry; ry <= max_ry; ++ry) {
+      const int sy = MapIndex(ry, h, border);
+      if (sy < 0) {
+        std::fill(horiz_row.begin(), horiz_row.end(), border_val);
+      } else if (span_w == 1) {
+        std::memcpy(horiz_row.data(), src.Row<uint8_t>(sy), size_t(w));
+      } else {
+        Morph1DLine<uint8_t, IsErode>(src.Row<uint8_t>(sy), horiz_row.data(), w, span_w, border,
+                                      border_val, dq_idx, dq_val);
+      }
+      for (int off_y : g.dy_offsets) {
+        const int y = ry - off_y;
+        if (y < 0 || y >= h)
+          continue;
+        uint8_t* dst = out.Row<uint8_t>(y);
+        if constexpr (IsErode) {
+          for (int x = 0; x < w; ++x)
+            dst[x] = std::min(dst[x], horiz_row[size_t(x)]);
+        } else {
+          for (int x = 0; x < w; ++x)
+            dst[x] = std::max(dst[x], horiz_row[size_t(x)]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+struct AxisWeights {
+  int start = 0;
+  std::vector<double> w;
+};
+
+std::vector<AxisWeights> BuildAreaWeights(int src_n, int dst_n) {
+  std::vector<AxisWeights> table(static_cast<size_t>(dst_n));
+  const double scale = double(src_n) / double(dst_n);
+  for (int i = 0; i < dst_n; ++i) {
+    const double lo = i * scale;
+    const double hi = (i + 1) * scale;
+    const int s0 = std::max(0, int(std::floor(lo)));
+    const int s1 = std::min(src_n - 1, int(std::ceil(hi)) - 1);
+    AxisWeights row{s0, {}};
+    double sum = 0.0;
+    for (int s = s0; s <= s1; ++s) {
+      const double overlap = std::max(0.0, std::min(hi, double(s + 1)) - std::max(lo, double(s)));
+      row.w.push_back(overlap);
+      sum += overlap;
+    }
+    if (sum > 0.0) {
+      for (double& v : row.w)
+        v /= sum;
+    } else {
+      row.w = {1.0};
+    }
+    table[size_t(i)] = std::move(row);
+  }
+  return table;
+}
+
+std::vector<AxisWeights> BuildLinearWeights(int src_n, int dst_n) {
+  std::vector<AxisWeights> table(static_cast<size_t>(dst_n));
+  const double scale = double(src_n) / double(dst_n);
+  for (int i = 0; i < dst_n; ++i) {
+    const double fx = (i + 0.5) * scale - 0.5;
+    const int s0 = int(std::floor(fx));
+    const double a = fx - s0;
+    const int i0 = std::clamp(s0, 0, src_n - 1);
+    const int i1 = std::clamp(s0 + 1, 0, src_n - 1);
+    if (i0 == i1) {
+      table[size_t(i)] = {i0, {1.0}};
+    } else if (i1 == i0 + 1) {
+      table[size_t(i)] = {i0, {1.0 - a, a}};
+    } else {
+      table[size_t(i)] = {i0, {1.0}};
+    }
+  }
+  return table;
+}
+
+std::vector<AxisWeights> BuildResizeAxisWeights(int src_n, int dst_n, ResizeMode mode) {
+  if (mode == ResizeMode::Area && dst_n < src_n)
+    return BuildAreaWeights(src_n, dst_n);
+  return BuildLinearWeights(src_n, dst_n);
+}
+
+template <class T>
+Image SeparableBoxFilter(ImageView src, int kw, int kh, bool normalize, BorderMode border,
+                         PixelType out_type) {
+  if (src.Empty() || src.channels != 1 || kw <= 0 || kh <= 0)
+    throw std::runtime_error("Invalid input for BoxFilter");
+  const int w = src.width, h = src.height;
+  const int rx_l = kw / 2, rx_r = kw - 1 - rx_l;
+  const int ry_t = kh / 2, ry_b = kh - 1 - ry_t;
+  const double scale = normalize ? 1.0 / (double(kw) * double(kh)) : 1.0;
+
+  auto read_src = [&](int y, int x) -> double {
+    const int sy = MapIndex(y, h, border);
+    const int sx = MapIndex(x, w, border);
+    if (sy < 0 || sx < 0)
+      return 0.0;
+    switch (src.type) {
+      case PixelType::U8:
+        return double(src.Row<uint8_t>(sy)[sx]);
+      case PixelType::U16:
+        return double(src.Row<uint16_t>(sy)[sx]);
+      case PixelType::F32:
+        return double(src.Row<float>(sy)[sx]);
+      case PixelType::F64:
+        return src.Row<double>(sy)[sx];
+    }
+    return 0.0;
+  };
+
+  std::vector<double> horiz(size_t(w) * size_t(h));
+  for (int y = 0; y < h; ++y) {
+    double sum = 0.0;
+    for (int dx = -rx_l; dx <= rx_r; ++dx)
+      sum += read_src(y, dx);
+    horiz[size_t(y) * size_t(w)] = sum;
+    for (int x = 1; x < w; ++x) {
+      sum += read_src(y, x + rx_r) - read_src(y, x - 1 - rx_l);
+      horiz[size_t(y) * size_t(w) + size_t(x)] = sum;
+    }
+  }
+
+  Image out = Image::Create(w, h, 1, out_type, false);
+  auto read_h = [&](int y, int x) -> double {
+    const int sy = MapIndex(y, h, border);
+    if (sy < 0)
+      return 0.0;
+    return horiz[size_t(sy) * size_t(w) + size_t(x)];
+  };
+
+  std::vector<double> col_acc(size_t(w), 0.0);
+  for (int dy = -ry_t; dy <= ry_b; ++dy)
+    for (int x = 0; x < w; ++x)
+      col_acc[size_t(x)] += read_h(dy, x);
+
+  auto write_row = [&](int y) {
+    T* dst = out.Row<T>(y);
+    for (int x = 0; x < w; ++x)
+      dst[x] = static_cast<T>(col_acc[size_t(x)] * scale);
+  };
+  write_row(0);
+  for (int y = 1; y < h; ++y) {
+    for (int x = 0; x < w; ++x)
+      col_acc[size_t(x)] += read_h(y + ry_b, x) - read_h(y - 1 - ry_t, x);
+    write_row(y);
+  }
+  return out;
+}
+
+std::vector<double> BuildGaussianKernel1D(int ksize, double sigma) {
+  if (sigma <= 0.0)
+    sigma = 0.3 * ((ksize - 1) * 0.5 - 1.0) + 0.8;
+  const int r = ksize / 2;
+  std::vector<double> k(static_cast<size_t>(ksize));
+  const double inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+  double sum = 0.0;
+  for (int i = 0; i < ksize; ++i) {
+    const double d = double(i - r);
+    k[size_t(i)] = std::exp(-d * d * inv_2s2);
+    sum += k[size_t(i)];
+  }
+  for (double& v : k)
+    v /= sum;
+  return k;
+}
+
+void DistanceTransform1D(const float* f, int n, float* d, std::vector<int>& v, std::vector<float>& z) {
+  constexpr float kInf = 1e18f;
+  v.clear();
+  z.clear();
+  for (int q = 0; q < n; ++q) {
+    if (f[q] >= kInf * 0.5f)
+      continue;
+    if (v.empty()) {
+      v.push_back(q);
+      z.push_back(-kInf);
+      z.push_back(kInf);
+      continue;
+    }
+    for (;;) {
+      const int r = v.back();
+      const float s =
+          ((f[q] + float(q) * float(q)) - (f[r] + float(r) * float(r))) / (2.0f * float(q - r));
+      if (s <= z[v.size() - 1]) {
+        v.pop_back();
+        z.pop_back();
+        if (v.empty()) {
+          v.push_back(q);
+          z.clear();
+          z.push_back(-kInf);
+          z.push_back(kInf);
+          break;
+        }
+      } else {
+        v.push_back(q);
+        z.back() = s;
+        z.push_back(kInf);
+        break;
+      }
+    }
+  }
+  if (v.empty()) {
+    std::fill(d, d + n, kInf);
+    return;
+  }
+  size_t k = 0;
+  for (int q = 0; q < n; ++q) {
+    while (z[k + 1] < float(q))
+      ++k;
+    const float diff = float(q - v[k]);
+    d[q] = diff * diff + f[v[k]];
+  }
+}
+
+}  // namespace
+
+size_t CountNonZero(ImageView src) {
+  if (src.Empty())
+    return 0;
+  if (src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("CountNonZero requires 1-channel U8 image");
+  const size_t n = src.Pixels();
+  const uint8_t* p = src.TypedData<uint8_t>();
+  size_t count = 0;
+  for (size_t i = 0; i < n; ++i)
+    count += p[i] != 0;
+  return count;
+}
+
+Rect BoundingRect(ImageView src) {
+  if (src.Empty())
+    return {};
+  if (src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("BoundingRect requires 1-channel U8 image");
+  int x0 = src.width, y0 = src.height, x1 = -1, y1 = -1;
+  for (int y = 0; y < src.height; ++y) {
+    const uint8_t* row = src.Row<uint8_t>(y);
+    for (int x = 0; x < src.width; ++x)
+      if (row[x] != 0) {
+        x0 = std::min(x0, x);
+        y0 = std::min(y0, y);
+        x1 = std::max(x1, x);
+        y1 = std::max(y1, y);
+      }
+  }
+  if (x1 < x0)
+    return {};
+  return {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
+}
+
+std::vector<Point2i> FindNonZero(ImageView src) {
+  std::vector<Point2i> out;
+  if (src.Empty())
+    return out;
+  if (src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("FindNonZero requires 1-channel U8 image");
+  for (int y = 0; y < src.height; ++y) {
+    const uint8_t* row = src.Row<uint8_t>(y);
+    for (int x = 0; x < src.width; ++x)
+      if (row[x] != 0)
+        out.push_back({x, y});
+  }
+  return out;
+}
+
+Image Crop(ImageView src, const Rect& roi) {
+  if (roi.Empty() || roi.x < 0 || roi.y < 0 || roi.x + roi.width > src.width ||
+      roi.y + roi.height > src.height)
+    throw std::runtime_error("Crop ROI out of bounds");
+  Image out = Image::Create(roi.width, roi.height, src.channels, src.type, false);
+  const size_t elem = size_t(src.channels) * PixelTypeBytes(src.type);
+  const size_t copy_bytes = size_t(roi.width) * elem;
+  const size_t src_stride = src.RowBytes();
+  const auto* base = static_cast<const uint8_t*>(src.data);
+  for (int y = 0; y < roi.height; ++y) {
+    const uint8_t* sp = base + size_t(roi.y + y) * src_stride + size_t(roi.x) * elem;
+    std::memcpy(out.bytes.data() + size_t(y) * copy_bytes, sp, copy_bytes);
+  }
+  return out;
+}
+
+Image CopyMakeBorder(ImageView src, int top, int bottom, int left, int right, BorderMode mode,
+                     double constant_value) {
+  if (src.Empty() || src.channels != 1 || top < 0 || bottom < 0 || left < 0 || right < 0)
+    throw std::runtime_error("Invalid CopyMakeBorder arguments");
+  const int dw = src.width + left + right;
+  const int dh = src.height + top + bottom;
+  Image out = Image::Create(dw, dh, 1, src.type, false);
+  auto run = [&](auto dummy) {
+    using T = decltype(dummy);
+    const T cval = static_cast<T>(constant_value);
+    for (int y = 0; y < dh; ++y) {
+      T* dst = out.Row<T>(y);
+      for (int x = 0; x < dw; ++x)
+        dst[x] = Sample1ch<T>(src, y - top, x - left, mode, cval);
+    }
+  };
+  switch (src.type) {
+    case PixelType::U8:
+      run(uint8_t{});
+      break;
+    case PixelType::U16:
+      run(uint16_t{});
+      break;
+    case PixelType::F32:
+      run(float{});
+      break;
+    case PixelType::F64:
+      run(double{});
+      break;
+  }
+  return out;
+}
+
+std::vector<uint8_t> ReduceMaxCols(ImageView src) {
+  if (src.Empty() || src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("ReduceMaxCols requires 1-channel U8 image");
+  std::vector<uint8_t> out(size_t(src.width), 0);
+  for (int y = 0; y < src.height; ++y) {
+    const uint8_t* row = src.Row<uint8_t>(y);
+    for (int x = 0; x < src.width; ++x)
+      out[size_t(x)] = std::max(out[size_t(x)], row[x]);
+  }
+  return out;
+}
+
+std::vector<uint8_t> ReduceMaxRows(ImageView src) {
+  if (src.Empty() || src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("ReduceMaxRows requires 1-channel U8 image");
+  std::vector<uint8_t> out(size_t(src.height), 0);
+  for (int y = 0; y < src.height; ++y) {
+    const uint8_t* row = src.Row<uint8_t>(y);
+    uint8_t m = 0;
+    for (int x = 0; x < src.width; ++x)
+      m = std::max(m, row[x]);
+    out[size_t(y)] = m;
+  }
+  return out;
+}
+
+std::array<Image, 3> SplitChannels(ImageView src) {
+  if (src.Empty() || src.channels != 3 || src.type != PixelType::F32)
+    throw std::runtime_error("SplitChannels requires 3-channel F32 image");
+  std::array<Image, 3> out{
+      Image::Create(src.width, src.height, 1, PixelType::F32, false),
+      Image::Create(src.width, src.height, 1, PixelType::F32, false),
+      Image::Create(src.width, src.height, 1, PixelType::F32, false),
+  };
+  const float* p = src.TypedData<float>();
+  float* c0 = out[0].Data<float>();
+  float* c1 = out[1].Data<float>();
+  float* c2 = out[2].Data<float>();
+  const size_t n = src.Pixels();
+  for (size_t i = 0; i < n; ++i) {
+    c0[i] = p[3 * i];
+    c1[i] = p[3 * i + 1];
+    c2[i] = p[3 * i + 2];
+  }
+  return out;
+}
+
+void SwapRedBlueInPlace(Image& img) {
+  if (img.Empty())
+    return;
+  if (img.channels != 3 || img.type != PixelType::U8)
+    throw std::runtime_error("SwapRedBlueInPlace requires 3-channel U8 image");
+  uint8_t* p = img.Data<uint8_t>();
+  const size_t n = img.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    std::swap(p[3 * i], p[3 * i + 2]);
+}
+
+Image SwapRedBlue(ImageView src) {
+  if (src.Empty())
+    return {};
+  if (src.channels != 3 || src.type != PixelType::U8)
+    throw std::runtime_error("SwapRedBlue requires 3-channel U8 image");
+  Image out = Image::Create(src.width, src.height, 3, PixelType::U8, false);
+  const uint8_t* sp = src.TypedData<uint8_t>();
+  uint8_t* dp = out.Data<uint8_t>();
+  const size_t n = src.Pixels();
+  for (size_t i = 0; i < n; ++i) {
+    dp[3 * i] = sp[3 * i + 2];
+    dp[3 * i + 1] = sp[3 * i + 1];
+    dp[3 * i + 2] = sp[3 * i];
+  }
+  return out;
+}
+
+Image BgrToGray(ImageView src) {
+  if (src.Empty())
+    return {};
+  if (src.channels != 3 || src.type != PixelType::U8)
+    throw std::runtime_error("BgrToGray requires 3-channel U8 image");
+  Image out = Image::Create(src.width, src.height, 1, PixelType::U8, false);
+  const uint8_t* sp = src.TypedData<uint8_t>();
+  uint8_t* dp = out.Data<uint8_t>();
+  const size_t n = src.Pixels();
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t b = sp[3 * i], g = sp[3 * i + 1], r = sp[3 * i + 2];
+    dp[i] = uint8_t((b * 1868u + g * 9617u + r * 4899u + 8192u) >> 14);
+  }
+  return out;
+}
+
+Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
+  if (src.Empty() || dst_w <= 0 || dst_h <= 0)
+    throw std::runtime_error("Invalid Resize dimensions");
+  if (src.type != PixelType::U8 && src.type != PixelType::F32)
+    throw std::runtime_error("Resize supports U8 and F32 images only");
+  if (src.channels != 1 && src.channels != 3)
+    throw std::runtime_error("Resize supports 1 or 3 channels only");
+
+  Image out = Image::Create(dst_w, dst_h, src.channels, src.type, false);
+  if (dst_w == src.width && dst_h == src.height) {
+    std::memcpy(out.bytes.data(), src.data, out.bytes.size());
+    return out;
+  }
+
+  if (mode == ResizeMode::Nearest) {
+    const double sx_scale = double(src.width) / double(dst_w);
+    const double sy_scale = double(src.height) / double(dst_h);
+    std::vector<int> sx_map(static_cast<size_t>(dst_w));
+    for (int x = 0; x < dst_w; ++x)
+      sx_map[size_t(x)] = std::min(int(std::floor(x * sx_scale)), src.width - 1);
+    const int ch = src.channels;
+    for (int y = 0; y < dst_h; ++y) {
+      const int sy = std::min(int(std::floor(y * sy_scale)), src.height - 1);
+      if (src.type == PixelType::U8) {
+        const uint8_t* srow = src.Row<uint8_t>(sy);
+        uint8_t* drow = out.Row<uint8_t>(y);
+        for (int x = 0; x < dst_w; ++x) {
+          const int sx = sx_map[size_t(x)];
+          for (int c = 0; c < ch; ++c)
+            drow[x * ch + c] = srow[sx * ch + c];
+        }
+      } else {
+        const float* srow = src.Row<float>(sy);
+        float* drow = out.Row<float>(y);
+        for (int x = 0; x < dst_w; ++x) {
+          const int sx = sx_map[size_t(x)];
+          for (int c = 0; c < ch; ++c)
+            drow[x * ch + c] = srow[sx * ch + c];
+        }
+      }
+    }
+    return out;
+  }
+
+  const auto wx = BuildResizeAxisWeights(src.width, dst_w, mode);
+  const auto wy = BuildResizeAxisWeights(src.height, dst_h, mode);
+  const int ch = src.channels;
+  std::vector<double> horiz(size_t(src.height) * size_t(dst_w) * size_t(ch));
+
+  for (int y = 0; y < src.height; ++y) {
+    double* hrow = horiz.data() + size_t(y) * size_t(dst_w) * size_t(ch);
+    if (src.type == PixelType::U8) {
+      const uint8_t* srow = src.Row<uint8_t>(y);
+      for (int x = 0; x < dst_w; ++x) {
+        const auto& ax = wx[size_t(x)];
+        double acc[3]{};
+        for (size_t k = 0; k < ax.w.size(); ++k) {
+          const int sx = ax.start + int(k);
+          for (int c = 0; c < ch; ++c)
+            acc[c] += ax.w[k] * double(srow[sx * ch + c]);
+        }
+        for (int c = 0; c < ch; ++c)
+          hrow[x * ch + c] = acc[c];
+      }
+    } else {
+      const float* srow = src.Row<float>(y);
+      for (int x = 0; x < dst_w; ++x) {
+        const auto& ax = wx[size_t(x)];
+        double acc[3]{};
+        for (size_t k = 0; k < ax.w.size(); ++k) {
+          const int sx = ax.start + int(k);
+          for (int c = 0; c < ch; ++c)
+            acc[c] += ax.w[k] * double(srow[sx * ch + c]);
+        }
+        for (int c = 0; c < ch; ++c)
+          hrow[x * ch + c] = acc[c];
+      }
+    }
+  }
+
+  for (int y = 0; y < dst_h; ++y) {
+    const auto& ay = wy[size_t(y)];
+    if (src.type == PixelType::U8) {
+      uint8_t* drow = out.Row<uint8_t>(y);
+      for (int x = 0; x < dst_w; ++x) {
+        double acc[3]{};
+        for (size_t k = 0; k < ay.w.size(); ++k) {
+          const double* hrow = horiz.data() + size_t(ay.start + int(k)) * size_t(dst_w) * size_t(ch);
+          for (int c = 0; c < ch; ++c)
+            acc[c] += ay.w[k] * hrow[x * ch + c];
+        }
+        for (int c = 0; c < ch; ++c)
+          drow[x * ch + c] = uint8_t(std::clamp(int(std::llround(acc[c])), 0, 255));
+      }
+    } else {
+      float* drow = out.Row<float>(y);
+      for (int x = 0; x < dst_w; ++x) {
+        double acc[3]{};
+        for (size_t k = 0; k < ay.w.size(); ++k) {
+          const double* hrow = horiz.data() + size_t(ay.start + int(k)) * size_t(dst_w) * size_t(ch);
+          for (int c = 0; c < ch; ++c)
+            acc[c] += ay.w[k] * hrow[x * ch + c];
+        }
+        for (int c = 0; c < ch; ++c)
+          drow[x * ch + c] = float(acc[c]);
+      }
+    }
+  }
+  return out;
+}
+
+Image Erode(ImageView src, int kw, int kh, MorphShape shape, BorderMode border, double border_val) {
+  if (src.Empty() || src.channels != 1 || kw <= 0 || kh <= 0)
+    throw std::runtime_error("Invalid Erode arguments");
+  if (src.type == PixelType::F32) {
+    if (shape != MorphShape::Rect)
+      throw std::runtime_error("F32 Erode supports Rect only");
+    return MorphRectImpl<float, true>(src, kw, kh, border, float(border_val));
+  }
+  if (src.type != PixelType::U8)
+    throw std::runtime_error("Erode supports U8 and F32 only");
+  const uint8_t b = uint8_t(std::clamp(int(std::llround(border_val)), 0, 255));
+  if (shape == MorphShape::Rect)
+    return MorphRectImpl<uint8_t, true>(src, kw, kh, border, b);
+  return MorphEllipseU8<true>(src, kw, kh, border, b);
+}
+
+Image Dilate(ImageView src, int kw, int kh, MorphShape shape, BorderMode border, double border_val) {
+  if (src.Empty() || src.channels != 1 || kw <= 0 || kh <= 0)
+    throw std::runtime_error("Invalid Dilate arguments");
+  if (src.type == PixelType::F32) {
+    if (shape != MorphShape::Rect)
+      throw std::runtime_error("F32 Dilate supports Rect only");
+    return MorphRectImpl<float, false>(src, kw, kh, border, float(border_val));
+  }
+  if (src.type != PixelType::U8)
+    throw std::runtime_error("Dilate supports U8 and F32 only");
+  const uint8_t b = uint8_t(std::clamp(int(std::llround(border_val)), 0, 255));
+  if (shape == MorphShape::Rect)
+    return MorphRectImpl<uint8_t, false>(src, kw, kh, border, b);
+  return MorphEllipseU8<false>(src, kw, kh, border, b);
+}
+
+Image MorphClose(ImageView src, int kw, int kh, MorphShape shape, BorderMode border,
+                 double border_val) {
+  if (border == BorderMode::Constant) {
+    const Image dilated = Dilate(src, kw, kh, shape, BorderMode::Constant, 0.0);
+    return Erode(dilated, kw, kh, shape, BorderMode::Constant, 255.0);
+  }
+  const Image dilated = Dilate(src, kw, kh, shape, border, border_val);
+  return Erode(dilated, kw, kh, shape, border, border_val);
+}
+
+ConnectedComponents ConnectedComponentsWithStats(ImageView src, int connectivity) {
+  if (src.Empty() || src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("ConnectedComponentsWithStats requires 1-channel U8 image");
+  if (connectivity != 4 && connectivity != 8)
+    throw std::runtime_error("Connectivity must be 4 or 8");
+
+  const int w = src.width, h = src.height;
+  ConnectedComponents result;
+  result.width = w;
+  result.height = h;
+  result.labels.assign(size_t(w) * size_t(h), 0);
+
+  std::vector<int32_t> parent{0};
+  auto find_root = [&](int32_t x) {
+    while (parent[size_t(x)] != x) {
+      parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+      x = parent[size_t(x)];
+    }
+    return x;
+  };
+  auto unite = [&](int32_t a, int32_t b) {
+    a = find_root(a);
+    b = find_root(b);
+    if (a == b)
+      return a;
+    if (b < a)
+      std::swap(a, b);
+    parent[size_t(b)] = a;
+    return a;
+  };
+
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = src.Row<uint8_t>(y);
+    int32_t* lrow = result.labels.data() + size_t(y) * size_t(w);
+    const int32_t* prev = y > 0 ? (result.labels.data() + size_t(y - 1) * size_t(w)) : nullptr;
+    for (int x = 0; x < w; ++x) {
+      if (row[x] == 0)
+        continue;
+      int32_t best = 0;
+      auto consider = [&](int32_t lbl) {
+        if (lbl == 0)
+          return;
+        best = (best == 0) ? find_root(lbl) : unite(best, lbl);
+      };
+      if (x > 0)
+        consider(lrow[x - 1]);
+      if (prev) {
+        consider(prev[x]);
+        if (connectivity == 8) {
+          if (x > 0)
+            consider(prev[x - 1]);
+          if (x + 1 < w)
+            consider(prev[x + 1]);
+        }
+      }
+      if (best == 0) {
+        best = int32_t(parent.size());
+        parent.push_back(best);
+      }
+      lrow[x] = best;
+    }
+  }
+
+  std::vector<int32_t> remap(parent.size(), -1);
+  remap[0] = 0;
+  int next_id = 1;
+  for (int32_t& lbl : result.labels) {
+    if (lbl == 0)
+      continue;
+    const int32_t r = find_root(lbl);
+    if (remap[size_t(r)] < 0)
+      remap[size_t(r)] = next_id++;
+    lbl = remap[size_t(r)];
+  }
+
+  result.count = next_id;
+  result.stats.assign(size_t(next_id), {w, h, 0, 0, 0, 0.0, 0.0});
+  std::vector<int> max_x(size_t(next_id), -1), max_y(size_t(next_id), -1);
+  std::vector<double> sum_x(size_t(next_id), 0.0), sum_y(size_t(next_id), 0.0);
+  for (int y = 0; y < h; ++y) {
+    const int32_t* lrow = result.labels.data() + size_t(y) * size_t(w);
+    for (int x = 0; x < w; ++x) {
+      const int32_t lbl = lrow[x];
+      auto& st = result.stats[size_t(lbl)];
+      ++st.area;
+      st.left = std::min(st.left, x);
+      st.top = std::min(st.top, y);
+      max_x[size_t(lbl)] = std::max(max_x[size_t(lbl)], x);
+      max_y[size_t(lbl)] = std::max(max_y[size_t(lbl)], y);
+      sum_x[size_t(lbl)] += double(x);
+      sum_y[size_t(lbl)] += double(y);
+    }
+  }
+  for (int id = 0; id < next_id; ++id) {
+    auto& st = result.stats[size_t(id)];
+    if (st.area == 0) {
+      st = {0, 0, 0, 0, 0, 0.0, 0.0};
+    } else {
+      st.width = max_x[size_t(id)] - st.left + 1;
+      st.height = max_y[size_t(id)] - st.top + 1;
+      st.cx = sum_x[size_t(id)] / double(st.area);
+      st.cy = sum_y[size_t(id)] / double(st.area);
+    }
+  }
+  return result;
+}
+
+Image BoxFilterF32(ImageView src, int kw, int kh, bool normalize, BorderMode border) {
+  return SeparableBoxFilter<float>(src, kw, kh, normalize, border, PixelType::F32);
+}
+
+Image BoxFilterF64(ImageView src, int kw, int kh, bool normalize, BorderMode border) {
+  return SeparableBoxFilter<double>(src, kw, kh, normalize, border, PixelType::F64);
+}
+
+Image GaussianBlurF32(ImageView src, int kw, int kh, double sigma, BorderMode border) {
+  if (src.Empty() || src.type != PixelType::F32 || (src.channels != 1 && src.channels != 3) ||
+      kw <= 0 || kh <= 0)
+    throw std::runtime_error("Invalid GaussianBlurF32 arguments");
+  const auto kx = BuildGaussianKernel1D(kw, sigma);
+  const auto ky = BuildGaussianKernel1D(kh, sigma);
+  const int rx = kw / 2, ry = kh / 2;
+  const int w = src.width, h = src.height, ch = src.channels;
+
+  std::vector<double> horiz(size_t(w) * size_t(h) * size_t(ch), 0.0);
+  for (int y = 0; y < h; ++y) {
+    const float* srow = src.Row<float>(y);
+    double* hrow = horiz.data() + size_t(y) * size_t(w) * size_t(ch);
+    for (int x = 0; x < w; ++x) {
+      double acc[3]{};
+      for (int i = 0; i < kw; ++i) {
+        const int sx = MapIndex(x + i - rx, w, border);
+        if (sx < 0)
+          continue;
+        for (int c = 0; c < ch; ++c)
+          acc[c] += kx[size_t(i)] * double(srow[sx * ch + c]);
+      }
+      for (int c = 0; c < ch; ++c)
+        hrow[x * ch + c] = acc[c];
+    }
+  }
+
+  Image out = Image::Create(w, h, ch, PixelType::F32, false);
+  for (int y = 0; y < h; ++y) {
+    float* drow = out.Row<float>(y);
+    for (int x = 0; x < w; ++x) {
+      double acc[3]{};
+      for (int j = 0; j < kh; ++j) {
+        const int sy = MapIndex(y + j - ry, h, border);
+        if (sy < 0)
+          continue;
+        const double* hrow = horiz.data() + size_t(sy) * size_t(w) * size_t(ch);
+        for (int c = 0; c < ch; ++c)
+          acc[c] += ky[size_t(j)] * hrow[x * ch + c];
+      }
+      for (int c = 0; c < ch; ++c)
+        drow[x * ch + c] = float(acc[c]);
+    }
+  }
+  return out;
+}
+
+void Sobel3x3F32(ImageView src, Image& gx, Image& gy) {
+  if (src.Empty() || src.channels != 1 || src.type != PixelType::F32)
+    throw std::runtime_error("Sobel3x3F32 requires 1-channel F32 image");
+  const int w = src.width, h = src.height;
+  gx = Image::Create(w, h, 1, PixelType::F32, false);
+  gy = Image::Create(w, h, 1, PixelType::F32, false);
+  auto at = [&](int y, int x) -> float {
+    const int sy = MapIndex(y, h, BorderMode::Reflect101);
+    const int sx = MapIndex(x, w, BorderMode::Reflect101);
+    return src.Row<float>(sy)[sx];
+  };
+  for (int y = 0; y < h; ++y) {
+    float* dx = gx.Row<float>(y);
+    float* dy = gy.Row<float>(y);
+    for (int x = 0; x < w; ++x) {
+      const float tl = at(y - 1, x - 1), tc = at(y - 1, x), tr = at(y - 1, x + 1);
+      const float ml = at(y, x - 1), mr = at(y, x + 1);
+      const float bl = at(y + 1, x - 1), bc = at(y + 1, x), br = at(y + 1, x + 1);
+      dx[x] = (tr - tl) + 2.0f * (mr - ml) + (br - bl);
+      dy[x] = (bl - tl) + 2.0f * (bc - tc) + (br - tr);
+    }
+  }
+}
+
+Image MagnitudeF32(ImageView gx, ImageView gy) {
+  if (gx.Empty() || gx.width != gy.width || gx.height != gy.height || gx.channels != 1 ||
+      gy.channels != 1 || gx.type != PixelType::F32 || gy.type != PixelType::F32)
+    throw std::runtime_error("MagnitudeF32 requires matching 1-channel F32 images");
+  Image out = Image::Create(gx.width, gx.height, 1, PixelType::F32, false);
+  const float* ax = gx.TypedData<float>();
+  const float* ay = gy.TypedData<float>();
+  float* dst = out.Data<float>();
+  const size_t n = gx.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    dst[i] = std::hypot(ax[i], ay[i]);
+  return out;
+}
+
+Image DistanceTransformL2(ImageView src) {
+  if (src.Empty() || src.channels != 1 || src.type != PixelType::U8)
+    throw std::runtime_error("DistanceTransformL2 requires 1-channel U8 image");
+  const int w = src.width, h = src.height;
+  constexpr float kInf = 1e18f;
+  std::vector<float> tmp(size_t(w) * size_t(h));
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = src.Row<uint8_t>(y);
+    float* trow = tmp.data() + size_t(y) * size_t(w);
+    for (int x = 0; x < w; ++x)
+      trow[x] = row[x] == 0 ? 0.0f : kInf;
+  }
+
+  std::vector<int> v;
+  std::vector<float> z;
+  std::vector<float> col_in(static_cast<size_t>(h));
+  std::vector<float> col_out(static_cast<size_t>(h));
+  v.reserve(size_t(std::max(w, h)) + 1);
+  z.reserve(size_t(std::max(w, h)) + 2);
+  for (int x = 0; x < w; ++x) {
+    for (int y = 0; y < h; ++y)
+      col_in[size_t(y)] = tmp[size_t(y) * size_t(w) + size_t(x)];
+    DistanceTransform1D(col_in.data(), h, col_out.data(), v, z);
+    for (int y = 0; y < h; ++y)
+      tmp[size_t(y) * size_t(w) + size_t(x)] = col_out[size_t(y)];
+  }
+
+  Image out = Image::Create(w, h, 1, PixelType::F32, false);
+  std::vector<float> row_out(static_cast<size_t>(w));
+  for (int y = 0; y < h; ++y) {
+    DistanceTransform1D(tmp.data() + size_t(y) * size_t(w), w, row_out.data(), v, z);
+    float* dst = out.Row<float>(y);
+    for (int x = 0; x < w; ++x)
+      dst[x] = std::sqrt(row_out[size_t(x)]);
+  }
+  return out;
+}
+
+}  // namespace geosun

@@ -1,10 +1,8 @@
 #include "frontend/frontend.h"
-#include "core/image_cv.h"
+#include "core/image_ops.h"
 #include "gpu/inference.h"
 #include "gpu/preprocessing.h"
 #include "io/cache.h"
-#include <opencv2/imgproc.hpp>
-#include <opencv2/imgcodecs.hpp>
 #include <list>
 #include <numeric>
 #include <set>
@@ -109,7 +107,7 @@ struct FrontendTiming {
 };
 struct PreparedImage {
   uint32_t id;
-  cv::Mat rgb, mask, grounding;
+  Image rgb, mask, grounding;
   double decode = 0, preprocess = 0;
 };
 class ImageReader {
@@ -117,8 +115,8 @@ class ImageReader {
   const fs::path work;
   // Square side of the grounding input for the masks; 0 reads the masks instead.
   const int grounding;
-  const std::array<cv::Rect, 2> grounding_rois;
-  const std::array<cv::Size, 2> camera_sizes;
+  const std::array<Rect, 2> grounding_rois;
+  const std::array<Point2i, 2> camera_sizes;
   size_t next = 0;
   std::deque<std::future<PreparedImage>> ready;
   // Four photos in flight keep the GPU fed with a few full-size photos in memory.
@@ -129,37 +127,41 @@ class ImageReader {
         PreparedImage image;
         image.id = record.id;
         auto started = Clock::now();
-        const cv::Rect& roi = grounding_rois[record.camera];
+        const Rect& roi = grounding_rois[record.camera];
         const bool use_half =
             grounding > 0 && roi.width >= 2 * grounding && roi.height >= 2 * grounding;
-        image.rgb = ToCvMat(ReadImage(
-            record.source, use_half ? ImageReadMode::ColorHalf : ImageReadMode::Color));
+        image.rgb = ReadImage(
+            record.source, use_half ? ImageReadMode::ColorHalf : ImageReadMode::Color);
         image.decode = Seconds(started);
         started = Clock::now();
-        cv::cvtColor(image.rgb, image.rgb, cv::COLOR_BGR2RGB);
+        SwapRedBlueInPlace(image.rgb);
         if (grounding) {
-          cv::Rect scaled_roi = roi;
-          const cv::Size cam_sz = camera_sizes[record.camera];
-          if (!scaled_roi.empty() && cam_sz.width > 0 && cam_sz.height > 0 &&
-              (image.rgb.cols != cam_sz.width || image.rgb.rows != cam_sz.height)) {
-            const double sx = double(image.rgb.cols) / double(cam_sz.width);
-            const double sy = double(image.rgb.rows) / double(cam_sz.height);
-            const int x0 = std::clamp(int(std::lround(roi.x * sx)), 0, image.rgb.cols - 1);
-            const int y0 = std::clamp(int(std::lround(roi.y * sy)), 0, image.rgb.rows - 1);
-            const int rw = std::clamp(int(std::lround(roi.width * sx)), 1, image.rgb.cols - x0);
-            const int rh = std::clamp(int(std::lround(roi.height * sy)), 1, image.rgb.rows - y0);
+          Rect scaled_roi = roi;
+          const Point2i cam_sz = camera_sizes[record.camera];
+          if (!scaled_roi.Empty() && cam_sz.x > 0 && cam_sz.y > 0 &&
+              (image.rgb.width != cam_sz.x || image.rgb.height != cam_sz.y)) {
+            const double sx = double(image.rgb.width) / double(cam_sz.x);
+            const double sy = double(image.rgb.height) / double(cam_sz.y);
+            const int x0 = std::clamp(int(std::lround(roi.x * sx)), 0, image.rgb.width - 1);
+            const int y0 = std::clamp(int(std::lround(roi.y * sy)), 0, image.rgb.height - 1);
+            const int rw = std::clamp(int(std::lround(roi.width * sx)), 1, image.rgb.width - x0);
+            const int rh = std::clamp(int(std::lround(roi.height * sy)), 1, image.rgb.height - y0);
             scaled_roi = {x0, y0, rw, rh};
           }
-          const cv::Mat source = scaled_roi.empty() ? image.rgb : image.rgb(scaled_roi);
-          cv::resize(source, image.grounding, {grounding, grounding}, 0, 0, cv::INTER_AREA);
-          image.rgb.release();
+          if (scaled_roi.Empty()) {
+            image.grounding = Resize(image.rgb, grounding, grounding, ResizeMode::Area);
+          } else {
+            const Image cropped = Crop(image.rgb, scaled_roi);
+            image.grounding = Resize(cropped, grounding, grounding, ResizeMode::Area);
+          }
+          image.rgb = {};
         } else {
-          image.mask = ToCvMat(ReadImage(MaskPath(work, record.id), ImageReadMode::Gray));
-          if (!roi.empty()) {
-            if (image.rgb.cols != image.mask.cols || image.rgb.rows != image.mask.rows)
+          image.mask = ReadImage(MaskPath(work, record.id), ImageReadMode::Gray);
+          if (!roi.Empty()) {
+            if (image.rgb.width != image.mask.width || image.rgb.height != image.mask.height)
               throw std::runtime_error("Mask size differs from photo: " + record.name);
-            image.rgb = image.rgb(roi).clone();
-            image.mask = image.mask(roi).clone();
+            image.rgb = Crop(image.rgb, roi);
+            image.mask = Crop(image.mask, roi);
           }
         }
         image.preprocess = Seconds(started);
@@ -170,7 +172,7 @@ class ImageReader {
 
  public:
   ImageReader(const std::vector<Exposure>& records, fs::path path, int grounding_size = 0,
-              std::array<cv::Rect, 2> rois = {}, std::array<cv::Size, 2> cam_sizes = {})
+              std::array<Rect, 2> rois = {}, std::array<Point2i, 2> cam_sizes = {})
       : images(records),
         work(std::move(path)),
         grounding(grounding_size),
@@ -269,7 +271,7 @@ class WriterPool {
       std::rethrow_exception(error_);
   }
 };
-std::vector<size_t> Select(const std::vector<std::array<float, 3>>& points, const cv::Rect& roi) {
+std::vector<size_t> Select(const std::vector<std::array<float, 3>>& points, const Rect& roi) {
   std::vector<size_t> order(points.size());
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(),
@@ -530,8 +532,8 @@ int GroundingSize(const Json& manifest) {
   return manifest.at("grounding_size");
 }
 // Square ROI centered on the principal point enclosing box within [0, width) x [0, height).
-cv::Rect CenterSquareRoi(const Camera& camera, const cv::Rect& box, int target_side) {
-  if (box.empty())
+Rect CenterSquareRoi(const Camera& camera, const Rect& box, int target_side) {
+  if (box.Empty())
     return {0, 0, camera.width, camera.height};
   const int rw = std::min(camera.width, target_side);
   const int rh = std::min(camera.height, target_side);
@@ -547,9 +549,9 @@ cv::Rect CenterSquareRoi(const Camera& camera, const cv::Rect& box, int target_s
 }
 // Square ROI centered on the principal point that keeps full circular fisheye context while
 // stripping 4:3 pillarbox borders so SAM3 runs at 1:1 aspect ratio without horizontal squashing.
-cv::Rect GroundingRoi(const Camera& camera, const cv::Mat& domain) {
-  const cv::Rect box = cv::boundingRect(domain);
-  if (box.empty())
+Rect GroundingRoi(const Camera& camera, ImageView domain) {
+  const Rect box = BoundingRect(domain);
+  if (box.Empty())
     return {0, 0, camera.width, camera.height};
   const int need = std::max(box.width, box.height);
   const int side = std::min(std::max(std::min(camera.width, camera.height), need),
@@ -558,54 +560,70 @@ cv::Rect GroundingRoi(const Camera& camera, const cv::Mat& domain) {
 }
 // Tight 1:1 principal-point-centered square ROI over the active domain + 16 px context border,
 // eliminating 38-45% dead fisheye vignette corners and 4:3 aspect squashing for DaD/DeDoDe/LoMa.
-cv::Rect FeatureRoi(const Camera& camera, const cv::Mat& domain) {
-  const cv::Rect box = cv::boundingRect(domain);
-  if (box.empty())
+Rect FeatureRoi(const Camera& camera, ImageView domain) {
+  const Rect box = BoundingRect(domain);
+  if (box.Empty())
     return {0, 0, camera.width, camera.height};
   constexpr int kPad = 16;
   const int x0 = std::max(0, box.x - kPad), y0 = std::max(0, box.y - kPad);
   const int x1 = std::min(camera.width, box.x + box.width + kPad);
   const int y1 = std::min(camera.height, box.y + box.height + kPad);
-  const cv::Rect padded_box(x0, y0, x1 - x0, y1 - y0);
+  const Rect padded_box{x0, y0, x1 - x0, y1 - y0};
   const int need = std::max(padded_box.width, padded_box.height);
   const int side = std::min(need, std::max(camera.width, camera.height));
   return CenterSquareRoi(camera, padded_box, side);
 }
 struct GroundingResult {
-  cv::Mat transient, sky;
+  Image transient, sky;
 };
+void OrMaskInPlace(Image& dst, ImageView src) {
+  for (size_t i = 0; i < dst.bytes.size(); ++i)
+    dst.bytes[i] |= src.TypedData<uint8_t>()[i];
+}
+size_t CountAndMask(ImageView a, ImageView b) {
+  size_t c = 0;
+  const uint8_t* ap = a.TypedData<uint8_t>();
+  const uint8_t* bp = b.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    c += (ap[i] & bp[i]) != 0;
+  return c;
+}
 // Coarse grounding-grid (size x size) 255 where people, their bridged wrist/hand accessories, and
 // the shadows next to them are, and where the sky is. A person detection mostly covered by an at
 // least as confident robot detection is a humanoid exhibit and stays static.
 GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
-                                    const cv::Mat& roi_domain_coarse, const cv::Mat& rim_zone,
+                                    ImageView roi_domain_coarse, ImageView rim_zone,
                                     GroundingCounts& counts) {
   const int k = int(outputs[0].shape[1]), size = int(outputs[2].shape[3]);
-  if (roi_domain_coarse.cols != size || roi_domain_coarse.rows != size ||
-      rim_zone.cols != size || rim_zone.rows != size)
+  if (roi_domain_coarse.width != size || roi_domain_coarse.height != size ||
+      rim_zone.width != size || rim_zone.height != size)
     throw std::runtime_error("Grounding domain grid differs from mask output size");
   const float *scores = outputs[0].Floats(), *logits = outputs[2].Floats();
+  const size_t cells = size_t(size) * size_t(size);
   auto detections = [&](int prompt, float threshold) {
-    std::vector<std::pair<float, cv::Mat>> found;
+    std::vector<std::pair<float, Image>> found;
     // Scores arrive sorted in descending order.
     for (int q = 0; q < k && scores[prompt * k + q] >= threshold; ++q) {
-      const cv::Mat logit(size, size, CV_32FC1,
-                          const_cast<float*>(logits + (size_t(prompt) * k + q) * size * size));
-      found.emplace_back(scores[prompt * k + q], logit > 0);
+      const float* src = logits + (size_t(prompt) * size_t(k) + size_t(q)) * cells;
+      Image bin = Image::Create(size, size, 1, PixelType::U8, false);
+      for (size_t i = 0; i < cells; ++i)
+        bin.bytes[i] = src[i] > 0.f ? 255 : 0;
+      found.emplace_back(scores[prompt * k + q], std::move(bin));
     }
     return found;
   };
-  const int dom_area = std::max(1, cv::countNonZero(roi_domain_coarse));
+  const int dom_area = std::max(1, int(CountNonZero(roi_domain_coarse)));
   const auto persons = detections(0, kRimPersonScore), robots = detections(2, kRimPersonScore),
              skies = detections(3, kGroundingScore);
   // Sky is the union of its detections without margin; also gates outdoor vs indoor shadow rules.
-  cv::Mat sky = cv::Mat::zeros(size, size, CV_8UC1);
+  Image sky = Image::Create(size, size, 1, PixelType::U8, true);
   for (const auto& [score, mask] : skies)
-    sky |= mask;
+    OrMaskInPlace(sky, mask);
   counts.skies += skies.size();
   counts.sky_images += !skies.empty();
   const bool outdoor =
-      double(cv::countNonZero(sky & roi_domain_coarse)) >= kOutdoorSkyShare * double(dom_area);
+      double(CountAndMask(sky, roi_domain_coarse)) >= kOutdoorSkyShare * double(dom_area);
   const float shadow_score = outdoor ? kShadowScoreOutdoor : kShadowScoreIndoor;
   const int shadow_reach = outdoor ? kShadowReachOutdoor : kShadowReachIndoor;
   const double shadow_max_full_share =
@@ -614,150 +632,152 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
   const double shadow_max_person_ratio =
       outdoor ? kShadowMaxPersonAreaRatioOutdoor : kShadowMaxPersonAreaRatioIndoor;
   const auto shadows = detections(1, shadow_score);
-  cv::Mat people = cv::Mat::zeros(size, size, CV_8UC1);
+  Image people = Image::Create(size, size, 1, PixelType::U8, true);
   for (const auto& [score, mask] : persons) {
-    const int area = cv::countNonZero(mask);
+    const int area = int(CountNonZero(mask));
     if (!area)
       continue;
     bool robot = false;
     for (const auto& [robot_score, robot_mask] : robots)
-      robot = robot || (robot_score >= score && 2 * cv::countNonZero(mask & robot_mask) >= area);
+      robot = robot || (robot_score >= score && 2 * int(CountAndMask(mask, robot_mask)) >= area);
     if (robot) {
       ++counts.robots;
       continue;
     }
     if (score < kGroundingScore) {
-      if (!cv::countNonZero(mask & rim_zone))
+      if (!CountAndMask(mask, rim_zone))
         continue;
       ++counts.rim_persons;
     }
     ++counts.persons;
-    people |= mask;
+    OrMaskInPlace(people, mask);
   }
-  const int people_area = cv::countNonZero(people);
+  const int people_area = int(CountNonZero(people));
   if (people_area > 0) {
-    const cv::Mat close_kernel = cv::getStructuringElement(
-        cv::MORPH_ELLIPSE, {2 * kAccessoryCloseRadius + 1, 2 * kAccessoryCloseRadius + 1});
-    cv::Mat closed;
-    cv::morphologyEx(people, closed, cv::MORPH_CLOSE, close_kernel);
-    const cv::Mat bridge = closed & ~people;
-    if (cv::countNonZero(bridge) > 0) {
-      cv::Mat bridge_labels, bridge_stats, bridge_centroids;
-      const int bridge_count = cv::connectedComponentsWithStats(
-          bridge, bridge_labels, bridge_stats, bridge_centroids, 8);
+    const int close_k = 2 * kAccessoryCloseRadius + 1;
+    const Image closed = MorphClose(people, close_k, close_k, MorphShape::Ellipse);
+    Image bridge = Image::Create(size, size, 1, PixelType::U8, false);
+    for (size_t i = 0; i < cells; ++i)
+      bridge.bytes[i] = (closed.bytes[i] && !people.bytes[i]) ? 255 : 0;
+    if (CountNonZero(bridge) > 0) {
+      const ConnectedComponents cc = ConnectedComponentsWithStats(bridge, 8);
       const int max_bridge_area =
           std::min(int(std::lround(kAccessoryMaxDomainShare * dom_area)),
                    int(std::lround(kAccessoryMaxPersonRatio * people_area)));
-      cv::Mat compact_bridge = cv::Mat::zeros(size, size, CV_8UC1);
-      for (int label = 1; label < bridge_count; ++label) {
-        if (bridge_stats.at<int>(label, cv::CC_STAT_AREA) <= max_bridge_area) {
-          compact_bridge.setTo(255, bridge_labels == label);
+      Image compact_bridge = Image::Create(size, size, 1, PixelType::U8, true);
+      std::vector<uint8_t> keep_lbl(size_t(cc.count), 0);
+      for (int label = 1; label < cc.count; ++label) {
+        if (cc.stats[size_t(label)].area <= max_bridge_area) {
+          keep_lbl[size_t(label)] = 1;
           ++counts.accessory_bridges;
         }
       }
-      if (cv::countNonZero(compact_bridge) > 0) {
-        const cv::Mat bridge_dilate = cv::getStructuringElement(
-            cv::MORPH_ELLIPSE,
-            {2 * kAccessoryBridgeDilateRadius + 1, 2 * kAccessoryBridgeDilateRadius + 1});
-        cv::Mat expanded;
-        cv::dilate(compact_bridge, expanded, bridge_dilate);
-        people |= expanded;
+      for (size_t i = 0; i < cells; ++i)
+        if (cc.labels[i] > 0 && keep_lbl[size_t(cc.labels[i])])
+          compact_bridge.bytes[i] = 255;
+      if (CountNonZero(compact_bridge) > 0) {
+        const int bd_k = 2 * kAccessoryBridgeDilateRadius + 1;
+        const Image expanded = Dilate(compact_bridge, bd_k, bd_k, MorphShape::Ellipse);
+        OrMaskInPlace(people, expanded);
       }
     }
-    const cv::Mat free_zone = (people == 0) & (roi_domain_coarse > 0);
-    cv::Mat free_labels, free_stats, free_centroids;
-    const int free_count =
-        cv::connectedComponentsWithStats(free_zone, free_labels, free_stats, free_centroids, 8);
+    Image free_zone = Image::Create(size, size, 1, PixelType::U8, false);
+    const uint8_t* dom_p = roi_domain_coarse.TypedData<uint8_t>();
+    for (size_t i = 0; i < cells; ++i)
+      free_zone.bytes[i] = (people.bytes[i] == 0 && dom_p[i] > 0) ? 255 : 0;
+    const ConnectedComponents free_cc = ConnectedComponentsWithStats(free_zone, 8);
     const int max_pocket_area = int(std::lround(kPocketMaxDomainShare * dom_area));
-    const cv::Mat k3 = cv::Mat::ones(3, 3, CV_8UC1);
-    for (int label = 1; label < free_count; ++label) {
-      if (free_stats.at<int>(label, cv::CC_STAT_AREA) > max_pocket_area)
+    for (int label = 1; label < free_cc.count; ++label) {
+      if (free_cc.stats[size_t(label)].area > max_pocket_area)
         continue;
-      const cv::Mat comp = (free_labels == label);
-      cv::Mat dilated;
-      cv::dilate(comp, dilated, k3);
-      const cv::Mat border = dilated & ~comp;
-      const int border_total = cv::countNonZero(border);
-      const int border_people = cv::countNonZero(border & people);
+      Image comp = Image::Create(size, size, 1, PixelType::U8, false);
+      for (size_t i = 0; i < cells; ++i)
+        comp.bytes[i] = free_cc.labels[i] == label ? 255 : 0;
+      const Image dilated = Dilate(comp, 3, 3, MorphShape::Rect);
+      int border_total = 0, border_people = 0;
+      for (size_t i = 0; i < cells; ++i) {
+        if (dilated.bytes[i] && !comp.bytes[i]) {
+          ++border_total;
+          border_people += people.bytes[i] != 0;
+        }
+      }
       if (border_total > 0 &&
           double(border_people) >= kPocketMinPeopleBorderShare * double(border_total)) {
-        people |= comp;
+        OrMaskInPlace(people, comp);
         ++counts.filled_pockets;
       }
     }
   }
-  cv::Mat transient = people.clone();
+  Image transient = people;
   if (!shadows.empty()) {
-    cv::Mat people_labels, people_stats, people_centroids;
-    const int people_count =
-        cv::connectedComponentsWithStats(people, people_labels, people_stats, people_centroids, 8);
-    if (people_count <= 1) {
+    const ConnectedComponents people_cc = ConnectedComponentsWithStats(people, 8);
+    if (people_cc.count <= 1) {
       counts.distant_shadows += shadows.size();
     } else {
-      const cv::Mat reach_kernel = cv::getStructuringElement(
-          cv::MORPH_ELLIPSE, {2 * shadow_reach + 1, 2 * shadow_reach + 1});
-      cv::Mat reach;
-      cv::dilate(people, reach, reach_kernel);
+      const int reach_k = 2 * shadow_reach + 1;
+      const Image reach = Dilate(people, reach_k, reach_k, MorphShape::Ellipse);
       const int max_full_cells = int(std::lround(shadow_max_full_share * size * size));
       const int small_cells = int(std::lround(shadow_small_share * size * size));
       for (const auto& [score, mask] : shadows) {
-        const cv::Mat near = mask & reach;
-        if (!cv::countNonZero(near)) {
+        Image near = Image::Create(size, size, 1, PixelType::U8, false);
+        size_t near_cnt = 0;
+        for (size_t i = 0; i < cells; ++i) {
+          const uint8_t v = (mask.bytes[i] & reach.bytes[i]);
+          near.bytes[i] = v;
+          near_cnt += v != 0;
+        }
+        if (!near_cnt) {
           ++counts.distant_shadows;
           continue;
         }
-        const int shadow_area = cv::countNonZero(mask);
+        const int shadow_area = int(CountNonZero(mask));
         bool oversized = shadow_area > max_full_cells;
         if (!oversized && shadow_area > small_cells) {
-          cv::Mat mask_reach;
-          cv::dilate(mask, mask_reach, reach_kernel);
-          std::vector<uint8_t> hit(size_t(people_count), 0);
-          for (int y = 0; y < size; ++y) {
-            const uint8_t* m = mask_reach.ptr<uint8_t>(y);
-            const int* l = people_labels.ptr<int>(y);
-            for (int x = 0; x < size; ++x)
-              if (m[x] && l[x] > 0)
-                hit[size_t(l[x])] = 1;
-          }
+          const Image mask_reach = Dilate(mask, reach_k, reach_k, MorphShape::Ellipse);
+          std::vector<uint8_t> hit(size_t(people_cc.count), 0);
+          for (size_t i = 0; i < cells; ++i)
+            if (mask_reach.bytes[i] && people_cc.labels[i] > 0)
+              hit[size_t(people_cc.labels[i])] = 1;
           int touching_person_area = 0;
-          for (int label = 1; label < people_count; ++label)
+          for (int label = 1; label < people_cc.count; ++label)
             if (hit[size_t(label)])
-              touching_person_area += people_stats.at<int>(label, cv::CC_STAT_AREA);
+              touching_person_area += people_cc.stats[size_t(label)].area;
           oversized =
               double(shadow_area) > shadow_max_person_ratio * double(touching_person_area);
         }
         ++counts.shadows;
-        if (oversized) {
+        if (oversized)
           ++counts.clipped_shadows;
-          transient |= near;
-        } else {
-          transient |= mask;
-        }
+        OrMaskInPlace(transient, oversized ? near : mask);
       }
     }
   }
   // Two cells of margin cover the coarse mask boundary, dark fringes, and soft shadow edges.
-  const cv::Mat margin_kernel = cv::getStructuringElement(
-      cv::MORPH_ELLIPSE, {2 * kTransientMarginRadius + 1, 2 * kTransientMarginRadius + 1});
-  cv::dilate(transient, transient, margin_kernel);
+  const int margin_k = 2 * kTransientMarginRadius + 1;
+  transient = Dilate(transient, margin_k, margin_k, MorphShape::Ellipse);
   return {std::move(transient), std::move(sky)};
 }
-cv::Mat ComposeFullMask(const GroundingResult& coarse, const cv::Mat& domain, const cv::Rect& roi) {
-  cv::Mat transient, sky;
-  cv::resize(coarse.transient, transient, {roi.width, roi.height}, 0, 0, cv::INTER_LINEAR);
-  cv::resize(coarse.sky, sky, {roi.width, roi.height}, 0, 0, cv::INTER_LINEAR);
-  transient = transient >= 128;
-  sky = sky >= 128;
-  cv::Mat mask = domain.clone();
-  cv::Mat sub = mask(roi);
-  sub.setTo(128, sky & sub);
-  sub.setTo(0, transient);
+Image ComposeFullMask(const GroundingResult& coarse, const Image& domain, const Rect& roi) {
+  const Image transient = Resize(coarse.transient, roi.width, roi.height, ResizeMode::Linear);
+  const Image sky = Resize(coarse.sky, roi.width, roi.height, ResizeMode::Linear);
+  Image mask = domain;
+  for (int y = 0; y < roi.height; ++y) {
+    uint8_t* dp = mask.Row<uint8_t>(roi.y + y) + roi.x;
+    const uint8_t* tp = transient.Row<uint8_t>(y);
+    const uint8_t* sp = sky.Row<uint8_t>(y);
+    for (int x = 0; x < roi.width; ++x) {
+      if (sp[x] >= 128 && dp[x] != 0)
+        dp[x] = 128;
+      if (tp[x] >= 128)
+        dp[x] = 0;
+    }
+  }
   return mask;
 }
 }  // namespace
 Json CheckModels(const fs::path& root, const fs::path& image) {
-  auto rgb = ToCvMat(ReadImage(image, ImageReadMode::Color));
-  cv::cvtColor(rgb, rgb, cv::COLOR_BGR2RGB);
+  Image rgb = ReadImage(image, ImageReadMode::Color);
+  SwapRedBlueInPlace(rgb);
   const auto manifest = ReadJson(root / "manifest.json");
   auto check = [](const Tensor& tensor, const std::vector<int64_t>& shape) {
     if (tensor.shape != shape)
@@ -772,10 +792,10 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   Tensor descriptors;
   {
     Models models(root);
-    const auto size = models.DetectorSize(rgb.cols, rgb.rows);
+    const auto size = models.DetectorSize(rgb.width, rgb.height);
     report["detector_size"] = size;
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(ViewCvMat(rgb));
+    pixels.Upload(rgb);
     const auto logits = models.Predict("detector", {pixels.Normalize(size[0], size[1])})[0];
     check(logits, {1, 1, size[1], size[0]});
     for (const auto& point : DetectKeypoints(logits, size[0], size[1], 3072, models.Stream())) {
@@ -790,7 +810,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   {
     Models models(root);
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(ViewCvMat(rgb));
+    pixels.Upload(rgb);
     descriptors = models.Predict(
         "descriptor", {pixels.Normalize(784, 784),
                        Tensor::Float({1, count, 2}, keypoints.data(), keypoints.size())})[0];
@@ -854,7 +874,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   {
     Models models(root);
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(ViewCvMat(rgb));
+    pixels.Upload(rgb);
     const int64_t size = manifest.at("geometry_size");
     const auto face_in = pixels.Normalize(int(size), int(size));
     const auto outputs = models.Predict("geometry", {face_in});
@@ -906,7 +926,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   {
     Models models(root);
     ImagePreprocessor pixels(models.Stream());
-    pixels.Upload(ViewCvMat(rgb));
+    pixels.Upload(rgb);
     const int64_t size = manifest.at("grounding_size"),
                   prompts = int64_t(manifest.at("grounding_prompts").size()),
                   k = manifest.at("grounding_top_k"), cells = manifest.at("grounding_mask_size");
@@ -957,26 +977,29 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   // SAM3 decides the sky, people and the shadows next to them; the rest of the domain is static.
   const int grounding_size = GroundingSize(models.Manifest());
   const int mask_size = models.Manifest().at("grounding_mask_size");
-  const std::array<cv::Mat, 2> domains{ToCvMat(scene.cameras[0].Mask()),
-                                     ToCvMat(scene.cameras[1].Mask())};
-  const std::array<cv::Rect, 2> rois{GroundingRoi(scene.cameras[0], domains[0]),
-                                     GroundingRoi(scene.cameras[1], domains[1])};
-  const cv::Mat rim_kernel =
-      cv::getStructuringElement(cv::MORPH_ELLIPSE, {2 * kRimBandCells + 1, 2 * kRimBandCells + 1});
-  std::array<cv::Mat, 2> roi_domains_coarse, rim_zones;
+  const std::array<Image, 2> domains{scene.cameras[0].Mask(), scene.cameras[1].Mask()};
+  const std::array<Rect, 2> rois{GroundingRoi(scene.cameras[0], domains[0]),
+                                 GroundingRoi(scene.cameras[1], domains[1])};
+  const int rim_k = 2 * kRimBandCells + 1;
+  std::array<Image, 2> roi_domains_coarse, rim_zones;
   for (int c = 0; c < 2; ++c) {
-    cv::Mat resized;
-    cv::resize(domains[c](rois[c]), resized, {mask_size, mask_size}, 0, 0, cv::INTER_AREA);
-    roi_domains_coarse[c] = resized >= 128;
-    cv::Mat inner;
-    cv::erode(roi_domains_coarse[c], inner, rim_kernel, {-1, -1}, 1, cv::BORDER_CONSTANT,
-              cv::Scalar(0));
-    rim_zones[c] = (roi_domains_coarse[c] == 0) | ((roi_domains_coarse[c] > 0) & (inner == 0));
+    const Image cropped = Crop(domains[c], rois[c]);
+    const Image resized = Resize(cropped, mask_size, mask_size, ResizeMode::Area);
+    Image dom = Image::Create(mask_size, mask_size, 1, PixelType::U8, false);
+    const size_t n = dom.Pixels();
+    for (size_t i = 0; i < n; ++i)
+      dom.bytes[i] = resized.bytes[i] >= 128 ? 255 : 0;
+    const Image inner = Erode(dom, rim_k, rim_k, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+    Image rim = Image::Create(mask_size, mask_size, 1, PixelType::U8, false);
+    for (size_t i = 0; i < n; ++i)
+      rim.bytes[i] = (dom.bytes[i] == 0 || inner.bytes[i] == 0) ? 255 : 0;
+    roi_domains_coarse[c] = std::move(dom);
+    rim_zones[c] = std::move(rim);
   }
   GroundingCounts counts;
   ImageReader reader(pending, work, grounding_size, rois,
-                     {cv::Size(scene.cameras[0].width, scene.cameras[0].height),
-                      cv::Size(scene.cameras[1].width, scene.cameras[1].height)});
+                     {Point2i{scene.cameras[0].width, scene.cameras[0].height},
+                      Point2i{scene.cameras[1].width, scene.cameras[1].height}});
   WriterPool writer(workers);
   for (const auto& record : pending) {
     auto phase = Clock::now();
@@ -985,7 +1008,7 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    pixels.Upload(ViewCvMat(image.grounding));
+    pixels.Upload(image.grounding);
     const auto outputs = models.Predict(
         "grounding",
         {pixels.Normalize(grounding_size, grounding_size, {.5f, .5f, .5f}, {.5f, .5f, .5f})});
@@ -995,12 +1018,12 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
                                       rim_zones[record.camera], counts);
     timing.postprocess += Seconds(phase);
     const auto path = MaskPath(work, record.id);
-    const cv::Mat* domain = &domains[record.camera];
-    const cv::Rect roi = rois[record.camera];
+    const Image* domain = &domains[record.camera];
+    const Rect roi = rois[record.camera];
     writer.Submit([path, coarse = std::move(coarse), domain, roi] {
-      const cv::Mat mask = ComposeFullMask(coarse, *domain, roi);
+      const Image mask = ComposeFullMask(coarse, *domain, roi);
       const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
-      WriteImage(temporary, ViewCvMat(mask), 1);
+      WriteImage(temporary, mask, 1);
       PublishFile(temporary, path);
     });
     ++timing.computed;
@@ -1056,8 +1079,8 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     } else
       pending.push_back(record);
   }
-  const std::array<cv::Rect, 2> rois{FeatureRoi(scene.cameras[0], ToCvMat(scene.cameras[0].Mask())),
-                                     FeatureRoi(scene.cameras[1], ToCvMat(scene.cameras[1].Mask()))};
+  const std::array<Rect, 2> rois{FeatureRoi(scene.cameras[0], scene.cameras[0].Mask()),
+                                 FeatureRoi(scene.cameras[1], scene.cameras[1].Mask())};
   auto feature_report = [&](Models* used_models) {
     auto report = timing.Report(started, used_models);
     Json roi_json = Json::array();
@@ -1075,7 +1098,7 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
   WriterPool writer;
   for (const auto& record : pending) {
     const auto& camera = scene.cameras[record.camera];
-    const cv::Rect& roi = rois[record.camera];
+    const Rect& roi = rois[record.camera];
     const auto size = models.DetectorSize(roi.width, roi.height);
     const int width = size[0], height = size[1];
     auto phase = Clock::now();
@@ -1084,15 +1107,16 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    cv::Mat det_mask;
-    cv::resize(image.mask == 255, det_mask, {width, height}, 0, 0, cv::INTER_AREA);
-    det_mask = det_mask > 0;
-    if (!det_mask.isContinuous())
-      det_mask = det_mask.clone();
-    pixels.Upload(ViewCvMat(image.rgb));
+    Image static_bin = Image::Create(image.mask.width, image.mask.height, 1, PixelType::U8, false);
+    for (size_t i = 0; i < static_bin.bytes.size(); ++i)
+      static_bin.bytes[i] = image.mask.bytes[i] == 255 ? 255 : 0;
+    Image det_mask = Resize(static_bin, width, height, ResizeMode::Area);
+    for (uint8_t& v : det_mask.bytes)
+      v = v > 0 ? 1 : 0;
+    pixels.Upload(image.rgb);
     const auto detected = models.Predict("detector", {pixels.Normalize(width, height)}, true)[0];
-    const auto raw =
-        keypoint_detector.Detect(detected, width, height, 12288, models.Stream(), det_mask.data);
+    const auto raw = keypoint_detector.Detect(detected, width, height, 12288, models.Stream(),
+                                              det_mask.bytes.data());
     timing.gpu_pipeline += Seconds(phase);
     phase = Clock::now();
     std::vector<std::array<float, 3>> candidates;
@@ -1105,7 +1129,7 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
                    dy = (y - camera.params[3]) / camera.params[1];
       if (rx >= 0 && ry >= 0 && rx < roi.width && ry < roi.height && x >= 0 && y >= 0 &&
           x < camera.width && y < camera.height && dx * dx + dy * dy <= radius * radius &&
-          image.mask.at<uint8_t>(ry, rx) == 255)
+          image.mask.At<uint8_t>(ry, rx) == 255)
         candidates.push_back({x, y, point[2]});
     }
     const auto selected = Select(candidates, roi);
@@ -1120,8 +1144,9 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
       f.normalized.push_back(
           {2 * (p[0] - roi.x) / roi.width - 1, 2 * (p[1] - roi.y) / roi.height - 1});
       f.scores.push_back(p[2]);
-      const auto color = image.rgb.at<cv::Vec3b>(ry, rx);
-      f.colors.push_back({color[0], color[1], color[2]});
+      f.colors.push_back(
+          {image.rgb.At<uint8_t>(ry, rx, 0), image.rgb.At<uint8_t>(ry, rx, 1),
+           image.rgb.At<uint8_t>(ry, rx, 2)});
     }
     timing.postprocess += Seconds(phase);
     phase = Clock::now();

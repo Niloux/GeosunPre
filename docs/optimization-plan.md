@@ -99,9 +99,13 @@
 ### 架构基础重构（已完成）：跨平台 + Slang + 轻依赖单向 DAG 分层
 
 - **单向分层与后端接缝**：
-  - **Layer 0 `src/core/`**：收敛 OS/运行时原语（`build_info.h`、`runtime.{h,cpp}` 含 `DynamicLibrary`/`WorkLock`/`PathContains`/`PlatformLibraryPath`/`SrgbToLin`，隔离 Win32/POSIX）与零依赖图像容器（`image.{h,cpp}` 含 `Image`/`ImageView`/`PixelType`/`ResizeWeights`，及仅供 `.cpp` 内部过渡的 `image_cv.h` + `OpenCvThreadsGuard`）。
+  - **Layer 0 `src/core/`**：收敛 OS/运行时原语（`build_info.h`、`runtime.{h,cpp}` 含 `DynamicLibrary`/`WorkLock`/`PathContains`/`PlatformLibraryPath`/`SrgbToLin`，隔离 Win32/POSIX）、零依赖图像容器（`image.{h,cpp}` 含 `Image`/`ImageView`/`PixelType` `U8`/`U16`/`F32`/`F64`、`Point2i`/`Rect`/`ResizeWeights`）以及纯 C++17 图像处理算子库 `image_ops.{h,cpp}`。
   - **Layer 1 `src/gpu/`**：收拢计算与推理后端接缝（`device.h`/`device_cuda.{h,cpp}`/`inference.h`/`inference_trt.cpp`/`keypoints_cuda.cu`/`preprocessing.h`/`preprocessing_cuda.cu`/`supervision_kernels.h`/`supervision_cuda.cu`），公共头文件零 CUDA/TensorRT/OpenCV/Win32 类型，业务模块零直接 CUDA 调用，为后续引入 Slang/Vulkan 或轻量推理后端预留单一替换点。
-  - **Layer 2+ 公共头零 OpenCV 与大文件拆分**：清理 `camera.h`、`scene.h`、`supervision.h`、`monocular.h`、`photometric.h` 中的 `opencv2/`/`cv::`；将 `src/sfm/shutter.cpp` 拆为 `shutter_internal.h` + `shutter.cpp` + `rig_rescue.cpp`，`src/sfm/reconstruction.cpp` 拆为无 OpenCV 的 `sfm_internal.h` + `verification.cpp` + `guided.cpp` + `reconstruction.cpp`；`CMakeLists.txt` 移除纯 Windows 阻断并转为条件平台选项，`tests/unit_tests.cpp` 扩至 11 项通过。
+  - **Layer 2+ 彻底移除 OpenCV 与大文件拆分**：
+    - `dependencies/dependencies.cmake` 与 `CMakeLists.txt` 彻底移除 OpenCV 4.12，替换为 `zlib 1.3.1` + `libpng 1.6.44`（`ZLIB::ZLIB` alias -> `png_static`）+ `libjpeg-turbo 3.0.4`（`ExternalProject_Add` + 导入目标 `jpeg-static`）。
+    - `src/io/scene.cpp` 与 `src/io/crop.cpp` 采用原生 `libjpeg-turbo`（含 `scale_denom=2/4` 降分辨率解码、EXIF 方向及 HDR/软拐点编码）与 `libpng`（U8 灰度/BGR、U16 16 位深度/法向往返）。
+    - 新增纯双精度 Eigen 几何求解器 `src/geometry/solvers.{h,cpp}`（Persson–Nordberg Lambda Twist `SolveP3P` 与 4 候选射线中点手性 `RecoverEssentialPose`），迁移 `src/sfm/{verification,reconstruction}.cpp`、`src/geometry/{monocular,photometric,supervision,static_masks}.cpp`、`src/frontend/frontend.cpp` 与 `src/app/main.cpp`；删除 `src/core/image_cv.h`。
+    - `tests/unit_tests.cpp` 扩至 13 项无 OpenCV 单元测试并全部通过（详见 [experiments.md](experiments.md)）。
 
 ### Batch 6（下一批）：全分辨率亚像素轨迹精化 + LAS 约束收口
 

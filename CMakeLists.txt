@@ -14,14 +14,15 @@ endif()
 include(dependencies/dependencies.cmake)
 find_package(CUDAToolkit REQUIRED)
 set(GEOSUN_CORE_SOURCES
-  src/core/runtime.cpp src/core/image.cpp
+  src/core/runtime.cpp src/core/image.cpp src/core/image_ops.cpp
   src/gpu/device_cuda.cpp src/gpu/inference_trt.cpp src/gpu/keypoints_cuda.cu
   src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
   src/app/pipeline.cpp
   src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp
   src/io/trainer_config.cpp
-  src/geometry/camera.cpp src/geometry/model.cpp src/geometry/monocular.cpp
-  src/geometry/photometric.cpp src/geometry/supervision.cpp src/geometry/static_masks.cpp
+  src/geometry/camera.cpp src/geometry/model.cpp src/geometry/solvers.cpp
+  src/geometry/monocular.cpp src/geometry/photometric.cpp
+  src/geometry/supervision.cpp src/geometry/static_masks.cpp
   src/frontend/frontend.cpp
   src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/reconstruction.cpp
   src/sfm/optimization.cpp src/sfm/structure.cpp
@@ -72,15 +73,14 @@ extern const char DefaultTrainerConfig[] = R"json(@GEOSUN_DEFAULT_TRAINER_CONFIG
 add_library(geosunpre_core STATIC ${GEOSUN_CORE_SOURCES} "${GEOSUN_BUILD_INFO}"
   "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
   "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp")
-target_include_directories(geosunpre_core PUBLIC src ${tensorrt_SOURCE_DIR}/include ${OpenCV_INCLUDE_DIRS})
-target_include_directories(geosunpre_core SYSTEM PUBLIC ${opencv_BINARY_DIR} ${CMAKE_BINARY_DIR}
-  ${opencv_SOURCE_DIR}/modules/core/include ${opencv_SOURCE_DIR}/modules/imgproc/include
-  ${opencv_SOURCE_DIR}/modules/imgcodecs/include ${opencv_SOURCE_DIR}/modules/calib3d/include
-  ${opencv_SOURCE_DIR}/modules/features2d/include ${opencv_SOURCE_DIR}/modules/flann/include
-  ${opencv_SOURCE_DIR}/3rdparty/libjpeg-turbo/src ${opencv_BINARY_DIR}/3rdparty/libjpeg-turbo)
+target_include_directories(geosunpre_core PUBLIC src ${tensorrt_SOURCE_DIR}/include)
+target_include_directories(geosunpre_core SYSTEM PUBLIC ${CMAKE_BINARY_DIR}
+  "${GEOSUN_JPEG_INSTALL}/include"
+  ${libpng_SOURCE_DIR} ${libpng_BINARY_DIR}
+  ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
 target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
-  nanoflann::nanoflann opencv_core opencv_imgproc opencv_imgcodecs opencv_calib3d CUDA::cudart
-  libjpeg-turbo $<$<PLATFORM_ID:Windows>:psapi> $<$<PLATFORM_ID:Linux>:dl>)
+  nanoflann::nanoflann jpeg-static png_static zlibstatic CUDA::cudart
+  $<$<PLATFORM_ID:Windows>:psapi> $<$<PLATFORM_ID:Linux>:dl>)
 if(WIN32)
   target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()

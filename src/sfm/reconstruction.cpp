@@ -1,6 +1,6 @@
 #include "sfm/sfm_internal.h"
+#include "geometry/solvers.h"
 #include "io/cache.h"
-#include <opencv2/calib3d.hpp>
 #include <Eigen/SVD>
 #include <Eigen/Eigenvalues>
 #include <atomic>
@@ -12,16 +12,6 @@
 
 namespace geosun {
 namespace {
-Eigen::Matrix3d Matrix(const cv::Mat& input) {
-  cv::Mat m;
-  input.convertTo(m, CV_64F);
-  Eigen::Matrix3d out;
-  for (int r = 0; r < 3; ++r)
-    for (int c = 0; c < 3; ++c)
-      out(r, c) = m.at<double>(r, c);
-  return out;
-}
-
 // Cached features become the observations of a new model, or must match those of a resumed one.
 FeatureColors LoadFeatures(const Scene& scene, const fs::path& work, Reconstruction& m,
                            bool resumed) {
@@ -709,43 +699,35 @@ bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>
     }
     return false;
   };
-  auto hypothesis = [&](const cv::Mat& rv, const cv::Mat& tv) {
-    if (!cv::checkRange(rv) || !cv::checkRange(tv))
-      return;
-    cv::Mat R;
-    cv::Rodrigues(rv, R);
-    Pose pose;
-    pose.Set(Eigen::Quaterniond(Matrix(R)), {tv.at<double>(0), tv.at<double>(1), tv.at<double>(2)});
-    score(pose);
-  };
-  // Perspective coordinates are only used by the minimal solver. Every
-  // consensus decision is measured in the original fisheye image pixels.
+  // Bearing rays directly serve the minimal P3P solver without perspective blowup;
+  // consensus scoring stays in original fisheye image pixels.
+  std::vector<Eigen::Vector3d> rays;
+  rays.reserve(xyz.size());
+  for (size_t i = 0; i < xyz.size(); ++i)
+    rays.push_back(cam.Ray(image.pixels[features[i]]));
   std::mt19937 rng(id * 2654435761u ^ 0x9e3779b9u);
   std::uniform_int_distribution<size_t> choose(0, xyz.size() - 1);
   size_t trials = 2000;
   for (size_t trial = 0; trial < trials; ++trial) {
-    std::array<size_t, 4> ids;
-    std::vector<cv::Point3d> sample_xyz;
-    std::vector<cv::Point2d> sample_xy;
+    std::array<size_t, 3> ids;
     for (size_t k = 0; k < ids.size(); ++k) {
       size_t picked;
       do {
         picked = choose(rng);
       } while (std::find(ids.begin(), ids.begin() + k, picked) != ids.begin() + k);
       ids[k] = picked;
-      sample_xyz.emplace_back(xyz[picked].x(), xyz[picked].y(), xyz[picked].z());
-      sample_xy.emplace_back(xy[picked].x(), xy[picked].y());
     }
-    const auto ab = sample_xyz[1] - sample_xyz[0], ac = sample_xyz[2] - sample_xyz[0];
-    if (cv::norm(ab.cross(ac)) <= 1e-8 * cv::norm(ab) * cv::norm(ac))
+    const Eigen::Vector3d ab = xyz[ids[1]] - xyz[ids[0]];
+    const Eigen::Vector3d ac = xyz[ids[2]] - xyz[ids[0]];
+    if (ab.cross(ac).norm() <= 1e-8 * ab.norm() * ac.norm())
       continue;
-    std::vector<cv::Mat> rotations, translations;
-    cv::solvePnPGeneric(sample_xyz, sample_xy, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rotations,
-                        translations, false, cv::SOLVEPNP_AP3P);
-    for (size_t k = 0; k < rotations.size(); ++k)
-      hypothesis(rotations[k], translations[k]);
+    const auto candidates =
+        SolveP3P({xyz[ids[0]], xyz[ids[1]], xyz[ids[2]]},
+                 {rays[ids[0]], rays[ids[1]], rays[ids[2]]});
+    for (const auto& cand : candidates)
+      score(cand);
     if (maximum >= 24) {
-      const double success = std::pow(double(maximum) / xyz.size(), 4);
+      const double success = std::pow(double(maximum) / xyz.size(), 3);
       const double needed = success >= 1 ? 32 : std::ceil(std::log(.001) / std::log1p(-success));
       trials = std::min(trials, size_t(std::clamp(needed, 32., 2000.)));
     }

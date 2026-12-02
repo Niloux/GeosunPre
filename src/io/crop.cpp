@@ -1,5 +1,5 @@
 #include "io/crop.h"
-#include "core/image_cv.h"
+#include "core/image_ops.h"
 #include "sfm/shutter.h"
 #include <algorithm>
 #include <climits>
@@ -9,8 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <opencv2/imgcodecs.hpp>
-#include <opencv2/imgproc.hpp>
 extern "C" {
 #include <jpeglib.h>
 }
@@ -289,22 +287,20 @@ std::array<CropWindow, 2> ValidDomainCrop(const Scene& scene, const Reconstructi
     std::vector<Extent> boxes(registered.size());
     ParallelFor(registered.size(), workers, 1, [&](size_t i) {
       const auto& e = *registered[i];
-      const auto mask_img = ReadImage(masks / (std::to_string(e.id) + ".png"), ImageReadMode::Gray);
-      const cv::Mat mask = AsCvMatConst(mask_img);
+      const Image mask = ReadImage(masks / (std::to_string(e.id) + ".png"), ImageReadMode::Gray);
       const auto& camera = model.cameras[e.camera];
-      if (mask.cols != camera.width || mask.rows != camera.height)
+      if (mask.width != camera.width || mask.height != camera.height)
         throw std::runtime_error("Static mask size differs from its camera: " + e.name);
-      cv::Mat columns, rows;
-      cv::reduce(mask, columns, 0, cv::REDUCE_MAX);
-      cv::reduce(mask, rows, 1, cv::REDUCE_MAX);
+      const auto columns = ReduceMaxCols(mask);
+      const auto rows = ReduceMaxRows(mask);
       auto& box = boxes[i];
-      for (int x = 0; x < mask.cols; ++x)
-        if (columns.at<uint8_t>(0, x)) {
+      for (int x = 0; x < mask.width; ++x)
+        if (columns[size_t(x)]) {
           box.x0 = std::min(box.x0, x);
           box.x1 = x + 1;
         }
-      for (int y = 0; y < mask.rows; ++y)
-        if (rows.at<uint8_t>(y, 0)) {
+      for (int y = 0; y < mask.height; ++y)
+        if (rows[size_t(y)]) {
           box.y0 = std::min(box.y0, y);
           box.y1 = y + 1;
         }
@@ -551,12 +547,11 @@ std::optional<double> ReadJpegExifEv(const fs::path& path) {
   return std::nullopt;
 }
 void CropMask(const fs::path& source, const fs::path& destination, const CropWindow& window) {
-  const auto mask_img = ReadImage(source, ImageReadMode::Gray);
-  const cv::Mat mask = AsCvMatConst(mask_img);
-  if (window.x + window.width > mask.cols || window.y + window.height > mask.rows)
+  const Image mask = ReadImage(source, ImageReadMode::Gray);
+  if (window.x + window.width > mask.width || window.y + window.height > mask.height)
     throw std::runtime_error("Crop window lies outside mask " + source.u8string());
-  const cv::Mat cropped = mask(cv::Rect(window.x, window.y, window.width, window.height)).clone();
-  WriteImage(destination, ViewCvMat(cropped), 1);
+  const Image cropped = Crop(mask, Rect{window.x, window.y, window.width, window.height});
+  WriteImage(destination, cropped, 1);
 }
 VignettingLut BuildVignettingLut(const Camera& cam,
                                   const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb) {

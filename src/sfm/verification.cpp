@@ -1,6 +1,6 @@
 #include "sfm/sfm_internal.h"
+#include "geometry/solvers.h"
 #include "io/cache.h"
-#include <opencv2/calib3d.hpp>
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
 #include <algorithm>
@@ -15,15 +15,6 @@
 
 namespace geosun {
 namespace {
-Eigen::Matrix3d Matrix(const cv::Mat& input) {
-  cv::Mat m;
-  input.convertTo(m, CV_64F);
-  Eigen::Matrix3d out;
-  for (int r = 0; r < 3; ++r)
-    for (int c = 0; c < 3; ++c)
-      out(r, c) = m.at<double>(r, c);
-  return out;
-}
 // Polynomials in x, y, z of degree at most 3; monomials ordered 1, x, y, z, then degree 2 and 3.
 struct Cubic {
   std::array<double, 20> c{};
@@ -69,12 +60,12 @@ Cubic Combine(const Cubic& p, double a, const Cubic& q, double b) {
 // E = xX + yY + zZ + W spans the null space of the epipolar constraints; det(E) = 0 and
 // 2 E E^T E - tr(E E^T) E = 0 give ten cubics, whose degree-3 monomials are eliminated to an
 // action matrix for multiplication by x. Its real eigenvectors are the solutions (Stewenius).
-std::vector<Eigen::Matrix3d> FivePoint(const std::vector<cv::Point2d>& a,
-                                       const std::vector<cv::Point2d>& b) {
+std::vector<Eigen::Matrix3d> FivePoint(const std::vector<Eigen::Vector2d>& a,
+                                       const std::vector<Eigen::Vector2d>& b) {
   Eigen::Matrix<double, 5, 9> q;
   for (int i = 0; i < 5; ++i)
-    q.row(i) << b[i].x * a[i].x, b[i].x * a[i].y, b[i].x, b[i].y * a[i].x, b[i].y * a[i].y,
-        b[i].y, a[i].x, a[i].y, 1;
+    q.row(i) << b[i].x() * a[i].x(), b[i].x() * a[i].y(), b[i].x(), b[i].y() * a[i].x(),
+        b[i].y() * a[i].y(), b[i].y(), a[i].x(), a[i].y(), 1;
   const Eigen::JacobiSVD<Eigen::Matrix<double, 5, 9>> svd(q, Eigen::ComputeFullV);
   const Eigen::Matrix<double, 9, 4> basis = svd.matrixV().rightCols<4>();
   std::array<Cubic, 9> e;
@@ -255,17 +246,19 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
     return result;
   const auto& ca = model.cameras[scene.images[matches.a].camera];
   const auto& cb = model.cameras[scene.images[matches.b].camera];
-  std::vector<cv::Point2d> na, nb;
+  std::vector<Eigen::Vector2d> na, nb;
+  std::vector<Eigen::Vector3d> rays_a, rays_b;
   std::vector<Measurement> ra, rb;
   for (const auto& m : matches.matches) {
     const auto x = Measure(ca, model.images[matches.a].pixels.at(m.a)),
                y = Measure(cb, model.images[matches.b].pixels.at(m.b));
     ra.push_back(x);
     rb.push_back(y);
+    rays_a.push_back(x.ray);
+    rays_b.push_back(y.ray);
     na.emplace_back(x.ray.x() / x.ray.z(), x.ray.y() / x.ray.z());
     nb.emplace_back(y.ray.x() / y.ray.z(), y.ray.y() / y.ray.z());
   }
-  const double focal = (ca.params[0] + ca.params[1] + cb.params[0] + cb.params[1]) / 4;
   Eigen::Matrix3d essential;
   size_t best = 0;
   double best_cost = INFINITY;
@@ -286,25 +279,6 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
     return false;
   };
   const uint32_t seed = matches.a * 73856093u ^ matches.b * 19349663u;
-  const uint32_t usac_seed = (seed ^ 0x9e3779b9u) & 0x7fffffffu;
-  cv::UsacParams usac;
-  usac.confidence = .999;
-  usac.maxIterations = 1000;
-  usac.threshold = 3 / focal;
-  usac.sampler = cv::SAMPLING_UNIFORM;
-  usac.score = cv::SCORE_METHOD_MAGSAC;
-  usac.loMethod = cv::LOCAL_OPTIM_SIGMA;
-  usac.loSampleSize = 50;
-  usac.loIterations = 10;
-  usac.neighborsSearch = cv::NEIGH_FLANN_KNN;
-  usac.final_polisher = cv::MAGSAC;
-  usac.isParallel = false;
-  usac.randomGeneratorState = int(usac_seed ? usac_seed : 1u);
-  const cv::Mat eye = cv::Mat::eye(3, 3, CV_64F);
-  const cv::Mat initial =
-      cv::findEssentialMat(na, nb, eye, eye, cv::noArray(), cv::noArray(), cv::noArray(), usac);
-  for (int row = 0; row + 3 <= initial.rows; row += 3)
-    score(Matrix(initial.rowRange(row, row + 3)));
   // Five-point hypotheses use perspective coordinates only for the minimal
   // solve. Consensus and local refinement use the native fisheye pixel metric.
   std::mt19937 rng(seed);
@@ -312,7 +286,7 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
   size_t trials = 1024;
   for (size_t trial = 0; trial < trials; ++trial) {
     std::array<size_t, 5> ids;
-    std::vector<cv::Point2d> sa, sb;
+    std::vector<Eigen::Vector2d> sa, sb;
     for (size_t k = 0; k < ids.size(); ++k) {
       size_t id;
       do {
@@ -322,9 +296,15 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
       sa.push_back(na[id]);
       sb.push_back(nb[id]);
     }
+    bool improved = false;
     for (const auto& e : FivePoint(sa, sb))
-      score(e);
-    if (best >= 24) {
+      improved = score(e) || improved;
+    if (improved && best >= 24) {
+      for (int lo = 0; lo < 2; ++lo) {
+        Eigen::Matrix3d candidate;
+        if (!RefitEssential(ra, rb, essential, candidate) || !score(candidate))
+          break;
+      }
       const double success = std::pow(double(best) / ra.size(), 5);
       const double needed = success >= 1 ? 32 : std::ceil(std::log(.001) / std::log1p(-success));
       trials = std::min(trials, size_t(std::clamp(needed, 32., 1024.)));
@@ -337,24 +317,18 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
     if (!RefitEssential(ra, rb, essential, candidate) || !score(candidate))
       break;
   }
-  cv::Mat E(3, 3, CV_64F), mask(int(ra.size()), 1, CV_8UC1);
-  for (int r = 0; r < 3; ++r)
-    for (int c = 0; c < 3; ++c)
-      E.at<double>(r, c) = essential(r, c);
+  std::vector<uint8_t> epipolar_mask(ra.size(), 0);
   for (size_t i = 0; i < ra.size(); ++i)
-    mask.at<uint8_t>(int(i)) = EpipolarSquared(essential, ra[i], rb[i]) <= 9 ? 255 : 0;
-  cv::Mat rotation, translation;
-  cv::recoverPose(E, na, nb, cv::Mat::eye(3, 3, CV_64F), rotation, translation, 10000, mask);
-  if (rotation.empty())
+    epipolar_mask[i] = EpipolarSquared(essential, ra[i], rb[i]) <= 9 ? 1 : 0;
+  std::vector<uint8_t> cheirality_mask;
+  if (!RecoverEssentialPose(essential, rays_a, rays_b, epipolar_mask, result.relative,
+                            cheirality_mask, 10000.0))
     return result;
-  result.relative.Set(
-      Eigen::Quaterniond(Matrix(rotation)),
-      {translation.at<double>(0), translation.at<double>(1), translation.at<double>(2)});
   const auto R = result.relative.Rotation();
   std::vector<double> angles;
   Pose origin;
   for (size_t i = 0; i < matches.matches.size(); ++i) {
-    if (!mask.at<uint8_t>(int(i)))
+    if (!cheirality_mask[i])
       continue;
     const auto& m = matches.matches[i];
     const auto& xa = model.images[matches.a].pixels[m.a];
