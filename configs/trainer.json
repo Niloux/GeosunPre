@@ -32,7 +32,7 @@
             0.0,
             0.0
         ],
-        "bg_mode": "random",
+        "bg_mode": "skybox",
         "bg_modulation": false,
         "bilateral_grid_W": 8,
         "bilateral_grid_X": 16,
@@ -164,7 +164,7 @@
         "scaling_lr": 0.008280159905552864,
         "scaling_lr_end": 0.004999999888241291,
         "screen_share_penalty": 0.8470849990844727,
-        "sh_degree": 0,
+        "sh_degree": 3,
         "sh_degree_interval": 1,
         "sh_rest_reg": 0.375,
         "shs_lr": -1.0,
