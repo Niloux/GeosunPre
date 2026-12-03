@@ -714,6 +714,7 @@ struct Navigation {
   std::vector<NavigationRow> rows;
   std::vector<Eigen::Vector3d> enh;
   Eigen::Vector3d center;
+  Eigen::Vector3d enh_origin;
   Similarity conversion;
 };
 Navigation ReadNavigation(const Scene& scene) {
@@ -788,7 +789,7 @@ Navigation ReadNavigation(const Scene& scene) {
   for (const auto& image : scene.images)
     if (image.week != a[0].week)
       throw std::runtime_error("Camera and navigation GPS week differ");
-  return {std::move(a), std::move(target), center, conversion};
+  return {std::move(a), std::move(target), center, b[0].point, conversion};
 }
 template <class Accessor>
 Eigen::Vector3d InterpolateNavigation(const std::vector<NavigationRow>& rows, Accessor point_at,
@@ -828,20 +829,39 @@ std::vector<Eigen::Vector3d> NavigationPositions(const Scene& scene) {
 }
 LasHeader ReadSceneLas(const Scene& scene) {
   auto header = ReadLasHeader(scene.las);
+  const Eigen::Vector3d margin = Eigen::Vector3d::Constant(2);
+  auto contains = [&](const Eigen::Vector3d& p) {
+    return ((p - (header.file_lower - margin)).array() >= 0).all() &&
+           (((header.file_upper + margin) - p).array() >= 0).all();
+  };
   // A LAS whose bounds hold most raw (ECEF) exposure positions is in ECEF; it takes the same
   // conversion as the navigation, into the frame a local LAS is already in.
-  const Eigen::Vector3d margin = Eigen::Vector3d::Constant(2);
-  size_t inside = 0;
+  size_t ecef_inside = 0;
   for (const auto& image : scene.images)
-    inside += ((image.navigation_raw - (header.file_lower - margin)).array() >= 0).all() &&
-              (((header.file_upper + margin) - image.navigation_raw).array() >= 0).all();
-  if (2 * inside <= scene.images.size())
-    return header;
+    ecef_inside += contains(image.navigation_raw);
   const auto navigation = ReadNavigation(scene);
-  Similarity frame = navigation.conversion;
-  frame.translation -= frame.scale * (frame.rotation * navigation.center);
-  ConvertLasFrame(header, frame, "ecef_to_navigation_enh");
-  header.metadata["frame_exposures_inside"] = inside;
+  if (2 * ecef_inside > scene.images.size()) {
+    Similarity frame = navigation.conversion;
+    frame.translation -= frame.scale * (frame.rotation * navigation.center);
+    ConvertLasFrame(header, frame, "ecef_to_navigation_enh");
+    header.metadata["frame_exposures_inside"] = ecef_inside;
+    return header;
+  }
+  // A LAS whose bounds hold most absolute ENH exposure positions (and more than zeroed local ENH)
+  // is shifted by -ENH[0] into the same local navigation ENH frame.
+  size_t local_inside = 0, enh_inside = 0;
+  for (const auto& image : scene.images) {
+    const Eigen::Vector3d local = navigation.conversion.Apply(image.navigation_raw - navigation.center);
+    local_inside += contains(local);
+    enh_inside += contains(local + navigation.enh_origin);
+  }
+  if (2 * enh_inside > scene.images.size() && enh_inside > local_inside) {
+    Similarity frame;
+    frame.translation = -navigation.enh_origin;
+    ConvertLasFrame(header, frame, "enh_to_navigation_enh");
+    header.metadata["frame_exposures_inside"] = enh_inside;
+    return header;
+  }
   return header;
 }
 std::vector<Eigen::Vector3d> NavigationVelocities(const Scene& scene) {
