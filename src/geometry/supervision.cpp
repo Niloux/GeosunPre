@@ -998,11 +998,15 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
       continue;
     const auto camera = MapCamera(model.cameras[cid], max_size);
     const int w = camera.width, h = camera.height, size = w * h;
-    const size_t batch =
-        std::min<size_t>(160, std::max<size_t>(1, DepthBudget / (size * sizeof(float))));
+    const size_t pixel_bytes = size_t(size) * sizeof(float);
+    const auto mem = QueryDeviceMemory();
+    const size_t budget =
+        std::min<size_t>(DepthBudget, std::max<size_t>(pixel_bytes, mem.free_bytes / 4));
+    const size_t batch = std::min<size_t>(
+        images.size(), std::min<size_t>(160, std::max<size_t>(1, budget / pixel_bytes)));
     const auto ray_host = BuildCameraRays(camera);
-    DeviceBuffer nearest(batch * size * sizeof(float)), cameras(batch * sizeof(Projection)),
-        rays(size * sizeof(Vec3f));
+    DeviceBuffer nearest(batch * pixel_bytes), cameras(batch * sizeof(Projection)),
+        rays(size_t(size) * sizeof(Vec3f));
     CopyH2DAsync(rays.data, ray_host.data(), rays.bytes, stream);
     for (size_t first = 0; first < images.size(); first += batch) {
       const size_t count = std::min(batch, images.size() - first);
@@ -1050,8 +1054,9 @@ void ProjectLasDepthsAndNormals(
     const size_t budget = std::min<size_t>(
         size_t(2) * 1024 * 1024 * 1024,
         std::max<size_t>(size_t(size) * sizeof(uint64_t), mem.free_bytes / 4));
-    const size_t batch =
-        std::min<size_t>(160, std::max<size_t>(1, budget / (size_t(size) * sizeof(uint64_t))));
+    const size_t batch = std::min<size_t>(
+        images.size(),
+        std::min<size_t>(160, std::max<size_t>(1, budget / (size_t(size) * sizeof(uint64_t)))));
     const auto ray_host = BuildCameraRays(camera);
     DeviceBuffer packed(batch * size_t(size) * sizeof(uint64_t)),
         cameras(batch * sizeof(Projection)), rays(size_t(size) * sizeof(Vec3f)),

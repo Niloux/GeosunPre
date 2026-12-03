@@ -36,7 +36,7 @@ grounding 为 SAM3 概念检测，四个提示 person、shadow、robot、sky 的
 
 检测输出稠密 logits，原生 CUDA 执行 3×3 NMS，选最多 12288 个候选，用温度 0.5 的局部 softmax 修正子像素。有效域和语义筛选后，用 8×8 网格配额和置信度选最多 3072 个。归一化关键点 `(2x/W-1,2y/H-1)`。
 
-描述采样为双线性 grid_sample、align_corners=false，描述数量动态。匹配保留互为最大值且置信度>0.1 的对应，未匹配为 -1。实际数量 32–3072、Na/Nb 可不同；张量补零到 3072，有效前缀掩码为 1，其余为 0。自注意力、交叉注意力及双 softmax 均屏蔽补齐项，补齐项不改变有效特征的数学归一化。仅保存实际前缀结果。matcher 与 geometry 在运行时通过引擎 profile 查询最大支持批大小 `MaxBatch`（当可用显存低于 5 GiB 时收敛至不超过 4，静态旧包退回 1）；构建与 `check-models` 均包含 `B = 2`（geometry 另含 `B = 7`）动态批一致性与形状校验。名称及类型须与表格一致。
+描述采样为双线性 grid_sample、align_corners=false，描述数量动态。匹配保留互为最大值且置信度>0.1 的对应，未匹配为 -1。实际数量 32–3072、Na/Nb 可不同；张量补零到 3072，有效前缀掩码为 1，其余为 0。自注意力、交叉注意力及双 softmax 均屏蔽补齐项，补齐项不改变有效特征的数学归一化。仅保存实际前缀结果。TensorRT 执行上下文采用 `kUSER_MANAGED` 策略并在每次输入形状变化后通过 `updateDeviceMemorySizeForShapes()` 按实际形状分配/复用激活工作区（避免首次 `B = 1` 或小尺寸推理按最大 profile 预占显存）；matcher 与 geometry 在运行时通过引擎 profile 查询最大支持批大小 `MaxBatch`（matcher 在可用显存低于 5 GiB 时收敛至不超过 4，geometry 按 `< 5 GiB` → `<= 4`、`< 2 GiB` → `<= 2`、`< 1 GiB` → `1` 阶梯降批，静态旧包退回 1）；构建与 `check-models` 均包含 `B = 2`（geometry 另含 `B = 7`）动态批一致性与形状校验。名称及类型须与表格一致。
 
 固定权重来源：
 

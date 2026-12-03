@@ -66,7 +66,10 @@ class Logger : public nvinfer1::ILogger {
 };
 struct Engine {
   std::unique_ptr<nvinfer1::ICudaEngine> engine;
+  std::unique_ptr<DeviceBuffer> activation;
   std::unique_ptr<nvinfer1::IExecutionContext> context;
+  std::vector<std::vector<int64_t>> activation_shapes;
+  bool activation_ready = false;
   std::map<std::string, std::shared_ptr<DeviceBuffer>> buffers;
   // Host copies of the outputs by name. One still held by a caller is not reused, so an output
   // stays valid for as long as its tensor lives.
@@ -134,7 +137,8 @@ struct Models::Implementation {
     e.engine.reset(runtime->deserializeCudaEngine(data.data(), data.size()));
     if (!e.engine)
       throw std::runtime_error("TensorRT engine incompatible with runtime/GPU: " + name);
-    e.context.reset(e.engine->createExecutionContext());
+    e.context.reset(e.engine->createExecutionContext(
+        nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
     if (!e.context)
       throw std::runtime_error("Cannot allocate inference context");
     found = engines.emplace(name, std::move(e)).first;
@@ -244,6 +248,8 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
   const auto& spec = impl_->manifest.at("models").at(name);
   if (inputs.size() != spec.at("inputs").size())
     throw std::runtime_error("Wrong inference input count");
+  std::vector<std::vector<int64_t>> input_shapes;
+  input_shapes.reserve(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto key = spec.at("inputs")[i].get<std::string>();
     const auto& t = inputs[i];
@@ -254,12 +260,30 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
     if (!e.context->setInputShape(key.c_str(), dims) ||
         e.engine->getTensorDataType(key.c_str()) != nvinfer1::DataType::kFLOAT)
       throw std::runtime_error("Unsupported model input: " + key);
+    input_shapes.push_back(t.shape);
     void* pointer = t.device ? t.device->data : e.Buffer(key, t.bytes.size());
     if (!t.device)
       CudaCheck(cudaMemcpyAsync(pointer, t.bytes.data(), t.bytes.size(), cudaMemcpyHostToDevice,
                                 impl_->stream));
     if (!e.context->setTensorAddress(key.c_str(), pointer))
       throw std::runtime_error("Cannot bind model input");
+  }
+  if (!e.activation_ready || e.activation_shapes != input_shapes) {
+    CudaCheck(cudaStreamSynchronize(impl_->stream));
+    const size_t needed = e.context->updateDeviceMemorySizeForShapes();
+    if (needed == 0 && e.engine->getDeviceMemorySizeV2() > 0)
+      throw std::runtime_error("Cannot compute inference workspace size: " + name);
+    if (needed > (e.activation ? e.activation->bytes : size_t(0))) {
+      e.activation_ready = false;
+      e.activation_shapes.clear();
+      e.activation.reset();
+      e.activation = std::make_unique<DeviceBuffer>(needed);
+    }
+    e.context->setDeviceMemoryV2(
+        e.activation ? e.activation->data : nullptr,
+        e.activation ? static_cast<int64_t>(e.activation->bytes) : int64_t(0));
+    e.activation_shapes = std::move(input_shapes);
+    e.activation_ready = true;
   }
   std::vector<Tensor> outputs;
   for (const auto& key : spec.at("outputs")) {

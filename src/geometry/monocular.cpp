@@ -263,10 +263,15 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
   const auto stream = models_.Stream();
   if (workspace_->cached_max_batch <= 0) {
     int mb = models_.MaxBatch("geometry");
-    if (mb > 4) {
+    if (mb > 1) {
       const auto mem = QueryDeviceMemory();
-      if (mem.free_bytes < size_t(5) * 1024 * 1024 * 1024)
-        mb = 4;
+      constexpr size_t GiB = size_t(1024) * 1024 * 1024;
+      if (mem.free_bytes < 1 * GiB)
+        mb = 1;
+      else if (mem.free_bytes < 2 * GiB)
+        mb = std::min(mb, 2);
+      else if (mem.free_bytes < 5 * GiB)
+        mb = std::min(mb, 4);
     }
     workspace_->cached_max_batch = std::max(1, mb);
   }
