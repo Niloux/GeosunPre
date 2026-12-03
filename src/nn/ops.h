@@ -54,6 +54,10 @@ NnTensor Linear(ActivationArena& arena, StreamHandle stream, NnTensor x, NnTenso
                 const NnTensor* bias = nullptr, Activation act = Activation::None,
                 const NnTensor* residual = nullptr, DType out_dtype = DType::F32);
 
+/// In-place output variant of `Linear` writing directly into pre-allocated `out`.
+void LinearInto(ActivationArena& arena, StreamHandle stream, NnTensor x, NnTensor weight,
+                const NnTensor* bias, Activation act, const NnTensor* residual, NnTensor out);
+
 /// Batched matrix multiply: [B, M, K] x [B, K, N] (with optional trans_a / trans_b).
 NnTensor Bmm(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b, bool trans_a,
              bool trans_b, float alpha = 1.0f, DType out_dtype = DType::F32);
@@ -78,6 +82,10 @@ NnTensor Attention(ActivationArena& arena, StreamHandle stream, NnTensor q, NnTe
                    const NnTensor* key_padding_mask = nullptr, float scale = 0.0f,
                    bool fp16_compute = false);
 
+/// Unmasked self-attention on F16 [B, S, 3*H*64] packed projections. Produces F16 [B, S, H*64].
+NnTensor SelfAttentionPackedQkv(ActivationArena& arena, StreamHandle stream, NnTensor qkv,
+                                int num_heads);
+
 // --- Convolution & Pooling (conv.cu) ---
 
 /// NCHW 2D convolution via fast 1x1 GEMM or bounded-memory chunked im2col + GEMM.
@@ -95,15 +103,29 @@ NnTensor ConvTranspose2d(ActivationArena& arena, StreamHandle stream, NnTensor i
 NnTensor MaxPool2d(ActivationArena& arena, StreamHandle stream, NnTensor input, int kernel_h,
                    int kernel_w, int stride_h, int stride_w, int pad_h = 0, int pad_w = 0);
 
+/// NHWC 3x3 convolution with stride one and one-pixel replicated borders. Input and weights
+/// [3, 3, Cout, Cin] are F16 (Cin multiple of 64, Cout multiple of 32). `out` can be F16 or F32;
+/// `accumulate` adds to its existing F32 values after bias and activation.
+void Conv3x3ReplicateNhwc(StreamHandle stream, NnTensor input, NnTensor weight, NnTensor bias,
+                          NnTensor out, Activation act, bool accumulate = false);
+
+/// Rearranges F16 projections [B, H, W, 4*C] from a non-overlapping transposed convolution
+/// into [B, 2*H, 2*W, C], with the same F32 bias applied to each of the four subpixels.
+NnTensor Shuffle2x2BiasNhwc(ActivationArena& arena, StreamHandle stream, NnTensor projected,
+                            NnTensor bias);
+
 // --- Elementwise, Normalization, Spatial & Matching (elementwise.cu) ---
 
 NnTensor Cast(ActivationArena& arena, StreamHandle stream, NnTensor x, DType dst_dtype);
 void CastInto(StreamHandle stream, NnTensor src, NnTensor dst);
 
 NnTensor Add(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b);
+void AddInPlace(StreamHandle stream, NnTensor dst, NnTensor src);
 NnTensor Mul(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b);
 NnTensor ScaleBias(ActivationArena& arena, StreamHandle stream, NnTensor x, float scale, float bias);
 NnTensor ApplyActivation(ActivationArena& arena, StreamHandle stream, NnTensor x, Activation act);
+NnTensor ApplyActivation(ActivationArena& arena, StreamHandle stream, NnTensor x, Activation act,
+                         DType out_dtype);
 
 NnTensor LayerNorm(ActivationArena& arena, StreamHandle stream, NnTensor x, const NnTensor* weight,
                    const NnTensor* bias, float eps = 1e-5f, const NnTensor* residual = nullptr,
@@ -122,6 +144,10 @@ NnTensor Concat(ActivationArena& arena, StreamHandle stream, const std::vector<N
 /// NCHW spatial resize; Bicubic uses PyTorch Keys cubic (a = -0.75f).
 NnTensor Resize2d(ActivationArena& arena, StreamHandle stream, NnTensor x, int out_h, int out_w,
                   ResizeMode mode, bool align_corners = false);
+
+/// NHWC bilinear resize with half-pixel centers, optionally converting dtype on write.
+NnTensor ResizeBilinearNhwc(ActivationArena& arena, StreamHandle stream, NnTensor x, int out_h,
+                            int out_w, DType out_dtype);
 
 /// NCHW bilinear zero-padded grid sampling matching PyTorch F.grid_sample.
 NnTensor GridSample2d(ActivationArena& arena, StreamHandle stream, NnTensor input, NnTensor grid,

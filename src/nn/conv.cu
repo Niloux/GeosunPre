@@ -130,11 +130,92 @@ __global__ void Im2ColChunk3DKernel(const void* __restrict__ input, void* __rest
   WriteConvElem(col, out_idx, val, col_dt);
 }
 
+template <typename TCol>
+__global__ void Im2Col3x3TiledKernel(const void* __restrict__ input, TCol* __restrict__ col,
+                                      int Cin_g, int H, int W, int h_start, int h_count,
+                                      int64_t in_batch_stride, int64_t col_batch_stride,
+                                      int pad_mode, DType in_dt) {
+  __shared__ TCol sTile[10][34];
+
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const int tid = (ty << 5) | tx;
+
+  const int block_w0 = static_cast<int>(blockIdx.x) * 32;
+  const int block_h0 = h_start + static_cast<int>(blockIdx.y) * 8;
+  const int nc = static_cast<int>(blockIdx.z);
+  const int n = nc / Cin_g;
+  const int ic = nc - n * Cin_g;
+
+  const int64_t ch_base = static_cast<int64_t>(n) * in_batch_stride +
+                          static_cast<int64_t>(ic) * H * W;
+
+  for (int idx = tid; idx < 340; idx += 256) {
+    const int sr = idx / 34;
+    const int sc = idx - sr * 34;
+    int ih = block_h0 - 1 + sr;
+    int iw = block_w0 - 1 + sc;
+    float v = 0.0f;
+    if (pad_mode == 1) {
+      ih = ih < 0 ? 0 : (ih >= H ? H - 1 : ih);
+      iw = iw < 0 ? 0 : (iw >= W ? W - 1 : iw);
+      v = ReadConvElem(input, ch_base + static_cast<int64_t>(ih) * W + iw, in_dt);
+    } else if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+      v = ReadConvElem(input, ch_base + static_cast<int64_t>(ih) * W + iw, in_dt);
+    }
+    if constexpr (sizeof(TCol) == 2)
+      sTile[sr][sc] = __float2half_rn(v);
+    else
+      sTile[sr][sc] = v;
+  }
+  __syncthreads();
+
+  const int h_local = static_cast<int>(blockIdx.y) * 8 + ty;
+  const int ow = block_w0 + tx;
+  if (h_local >= h_count || ow >= W)
+    return;
+
+  const int p_count = h_count * W;
+  const int p_local = h_local * W + ow;
+  const int64_t col_base = static_cast<int64_t>(n) * col_batch_stride;
+  const int base_k = ic * 9;
+#pragma unroll
+  for (int kh = 0; kh < 3; ++kh) {
+#pragma unroll
+    for (int kw = 0; kw < 3; ++kw) {
+      const int64_t k_row = static_cast<int64_t>(base_k + kh * 3 + kw);
+      col[col_base + k_row * p_count + p_local] = sTile[ty + kh][tx + kw];
+    }
+  }
+}
+
 void LaunchIm2ColChunk(cudaStream_t cu_stream, const void* input, void* col, int N, int Cin_g,
                        int H, int W, int Hout, int Wout, int Kh, int Kw, int stride_h, int stride_w,
                        int pad_h, int pad_w, int dilation_h, int dilation_w, int p_start,
                        int p_count, int64_t in_batch_stride, int64_t col_batch_stride,
                        int pad_mode, DType in_dt, DType col_dt) {
+  if (Kh == 3 && Kw == 3 && stride_h == 1 && stride_w == 1 && pad_h == 1 && pad_w == 1 &&
+      dilation_h == 1 && dilation_w == 1 && Hout == H && Wout == W &&
+      static_cast<int64_t>(N) * Cin_g <= 65535 && (p_start % W) == 0 && (p_count % W) == 0) {
+    const int h_start = p_start / W;
+    const int h_count = p_count / W;
+    const dim3 grid(static_cast<unsigned>((W + 31) / 32),
+                    static_cast<unsigned>((h_count + 7) / 8),
+                    static_cast<unsigned>(N * Cin_g));
+    const dim3 block(32, 8, 1);
+    if (col_dt == DType::F16) {
+      Im2Col3x3TiledKernel<__half><<<grid, block, 0, cu_stream>>>(
+          input, static_cast<__half*>(col), Cin_g, H, W, h_start, h_count, in_batch_stride,
+          col_batch_stride, pad_mode, in_dt);
+    } else {
+      Im2Col3x3TiledKernel<float><<<grid, block, 0, cu_stream>>>(
+          input, static_cast<float*>(col), Cin_g, H, W, h_start, h_count, in_batch_stride,
+          col_batch_stride, pad_mode, in_dt);
+    }
+    CudaCheck(cudaGetLastError());
+    return;
+  }
+
   const int64_t K_col = static_cast<int64_t>(Cin_g) * Kh * Kw;
   if (K_col <= 65535 && N <= 65535) {
     const dim3 grid(static_cast<unsigned>((p_count + 255) / 256), static_cast<unsigned>(K_col),
@@ -495,14 +576,22 @@ NnTensor Conv2d(ActivationArena& arena, StreamHandle stream, NnTensor input, NnT
       return out;
     ArenaScope cast_scope(arena);
     NnTensor in_eff = input;
-    if (weight.dtype == DType::F16 && input.dtype == DType::F32 && (Cin % 8 == 0) &&
-        (P % 8 == 0)) {
-      in_eff = Cast(arena, stream, input, DType::F16);
+    NnTensor w_eff = weight;
+    if (w_eff.dtype != in_eff.dtype) {
+      if (in_eff.dtype == DType::F32)
+        in_eff = Cast(arena, stream, in_eff, DType::F16);
+      else
+        w_eff = Cast(arena, stream, w_eff, DType::F16);
     }
-    GemmIntoStrided(stream, weight.data, weight.dtype, in_eff.data, in_eff.dtype, out.data,
-                    out_dtype, bias_ptr, bias_dt, nullptr, DType::F32, static_cast<int>(N), Cout,
-                    P, Cin, 0, Cin * P, Cout * P, 0, P, false, false, /*row_bias=*/true, 1.0f,
-                    cfg.act);
+    const bool need_f32_tmp =
+        (w_eff.dtype == DType::F32 && in_eff.dtype == DType::F32 && out_dtype == DType::F16);
+    NnTensor out_target = need_f32_tmp ? arena.Allocate(out.shape, DType::F32) : out;
+    GemmIntoStrided(stream, w_eff.data, w_eff.dtype, in_eff.data, in_eff.dtype, out_target.data,
+                    out_target.dtype, bias_ptr, bias_dt, nullptr, DType::F32, static_cast<int>(N),
+                    Cout, P, Cin, 0, Cin * P, Cout * P, 0, P, false, false, /*row_bias=*/true,
+                    1.0f, cfg.act);
+    if (need_f32_tmp)
+      CastInto(stream, out_target, out);
     return out;
   }
 
@@ -512,6 +601,8 @@ NnTensor Conv2d(ActivationArena& arena, StreamHandle stream, NnTensor input, NnT
 
   const DType col_dt = (weight.dtype == DType::F16) ? DType::F16 : input.dtype;
   const size_t col_row_bytes = static_cast<size_t>(K_col) * DTypeBytes(col_dt);
+  const bool need_f32_tmp =
+      (weight.dtype == DType::F32 && col_dt == DType::F32 && out_dtype == DType::F16);
 
   // Full batched im2col + batched GEMM when groups==1 and scratch fits within limit.
   const size_t full_col_bytes = static_cast<size_t>(N) * static_cast<size_t>(P) * col_row_bytes;
@@ -525,26 +616,44 @@ NnTensor Conv2d(ActivationArena& arena, StreamHandle stream, NnTensor input, NnT
                       cfg.dilation_w, 0, static_cast<int>(P), Cin * H * W, K_col * P,
                       static_cast<int>(cfg.pad_mode), input.dtype, col_dt);
 
-    GemmIntoStrided(stream, weight.data, weight.dtype, col.data, col_dt, out.data, out_dtype,
-                    bias_ptr, bias_dt, nullptr, DType::F32, static_cast<int>(N), Cout, P, K_col, 0,
-                    K_col * P, Cout * P, 0, P, false, false, /*row_bias=*/true, 1.0f, cfg.act);
+    NnTensor w_eff = (weight.dtype == col_dt) ? weight : Cast(arena, stream, weight, col_dt);
+    NnTensor out_target = need_f32_tmp ? arena.Allocate(out.shape, DType::F32) : out;
+    GemmIntoStrided(stream, w_eff.data, w_eff.dtype, col.data, col_dt, out_target.data,
+                    out_target.dtype, bias_ptr, bias_dt, nullptr, DType::F32, static_cast<int>(N),
+                    Cout, P, K_col, 0, K_col * P, Cout * P, 0, P, false, false, /*row_bias=*/true,
+                    1.0f, cfg.act);
+    if (need_f32_tmp)
+      CastInto(stream, out_target, out);
     return out;
   }
 
   int64_t max_chunk =
       std::max<int64_t>(1, static_cast<int64_t>(kMaxScratchBytes / std::max<size_t>(1, col_row_bytes)));
-  if (max_chunk >= 8)
+  const bool is_3x3_unit = (Kh == 3 && Kw == 3 && cfg.stride_h == 1 && cfg.stride_w == 1 &&
+                            cfg.pad_h == 1 && cfg.pad_w == 1 && cfg.dilation_h == 1 &&
+                            cfg.dilation_w == 1 && Hout == H && Wout == W && Cin_g <= 65535);
+  int64_t chunk_p = std::min(P, max_chunk);
+  if (is_3x3_unit && max_chunk >= W) {
+    const int64_t h_chunk = std::clamp<int64_t>(max_chunk / W, 1, H);
+    chunk_p = std::min(P, h_chunk * W);
+  } else if (max_chunk >= 8) {
     max_chunk &= ~int64_t{7};
-  const int64_t chunk_p = std::min(P, max_chunk);
-  const size_t out_elem_bytes = DTypeBytes(out_dtype);
+    chunk_p = std::min(P, max_chunk);
+  }
+
+  ArenaScope work_scope(arena);
+  NnTensor work_out = need_f32_tmp ? arena.Allocate(out.shape, DType::F32) : out;
+  const DType work_dt = work_out.dtype;
+  const size_t work_elem_bytes = DTypeBytes(work_dt);
+  NnTensor weight_eff = (weight.dtype == col_dt) ? weight : Cast(arena, stream, weight, col_dt);
 
   for (int64_t n = 0; n < N; ++n) {
     NnTensor in_n = input.Slice0(n, 1).View({Cin, H, W});
-    NnTensor out_n = out.Slice0(n, 1).View({Cout, P});
+    NnTensor out_n = work_out.Slice0(n, 1).View({Cout, P});
 
     for (int g = 0; g < cfg.groups; ++g) {
       NnTensor in_g = in_n.Slice0(g * Cin_g, Cin_g);
-      NnTensor w_g = weight.Slice0(g * Cout_g, Cout_g).View({Cout_g, K_col});
+      NnTensor w_g = weight_eff.Slice0(g * Cout_g, Cout_g).View({Cout_g, K_col});
       NnTensor out_g = out_n.Slice0(g * Cout_g, Cout_g);
       const void* bias_g_ptr =
           bias ? static_cast<const uint8_t*>(bias->data) +
@@ -563,13 +672,16 @@ NnTensor Conv2d(ActivationArena& arena, StreamHandle stream, NnTensor input, NnT
                           Cin_g * H * W, K_col * p_cnt, static_cast<int>(cfg.pad_mode), input.dtype,
                           col_dt);
 
-        void* out_ptr = static_cast<uint8_t*>(out_g.data) + static_cast<size_t>(p0) * out_elem_bytes;
-        GemmIntoStrided(stream, w_g.data, w_g.dtype, col.data, col_dt, out_ptr, out_dtype,
+        void* out_ptr =
+            static_cast<uint8_t*>(out_g.data) + static_cast<size_t>(p0) * work_elem_bytes;
+        GemmIntoStrided(stream, w_g.data, w_g.dtype, col.data, col_dt, out_ptr, work_dt,
                         bias_g_ptr, bias_dt, nullptr, DType::F32, 1, Cout_g, p_cnt, K_col, 0, 0, 0,
                         0, P, false, false, /*row_bias=*/true, 1.0f, cfg.act);
       }
     }
   }
+  if (need_f32_tmp)
+    CastInto(stream, work_out, out);
   return out;
 }
 

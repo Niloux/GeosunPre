@@ -18,7 +18,7 @@ set(GEOSUN_CORE_SOURCES
   src/gpu/device_cuda.cpp src/gpu/inference_cuda.cpp src/gpu/keypoints_cuda.cu
   src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
   src/nn/tensor.cpp src/nn/weight_file.cpp src/nn/gemm.cu src/nn/attention.cu
-  src/nn/conv.cu src/nn/elementwise.cu
+  src/nn/conv.cu src/nn/conv_nhwc.cu src/nn/elementwise.cu
   src/nn/models/conv_refiner.cpp src/nn/models/dinov2.cpp src/nn/models/dad.cpp
   src/nn/models/dedode_g.cpp src/nn/models/loma.cpp src/nn/models/moge.cpp
   src/nn/models/sam3.cpp
@@ -84,7 +84,7 @@ target_include_directories(geosunpre_core SYSTEM PUBLIC ${CMAKE_BINARY_DIR}
   ${libpng_SOURCE_DIR} ${libpng_BINARY_DIR}
   ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
 target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
-  nanoflann::nanoflann jpeg-static png_static zlibstatic CUDA::cudart
+  nanoflann::nanoflann jpeg-static png_static zlibstatic CUDA::cudart CUDA::cublasLt
   $<$<PLATFORM_ID:Windows>:psapi>)
 if(WIN32)
   target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)

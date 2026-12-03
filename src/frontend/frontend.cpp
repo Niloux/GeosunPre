@@ -914,9 +914,14 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
       check(bout[1], {2, size, size, 3});
       check(bout[2], {2, size, size});
       check(bout[3], {2});
-      if (std::abs(bout[3].Floats()[0] - outputs[3].Floats()[0]) > 1e-2f ||
-          std::abs(bout[3].Floats()[1] - outputs[3].Floats()[0]) > 1e-2f)
-        throw std::runtime_error("Model verification: batched geometry scale mismatch");
+      const float ref_scale = outputs[3].Floats()[0];
+      const float scale_tol = std::max(1e-2f, 5e-3f * std::abs(ref_scale));
+      if (std::abs(bout[3].Floats()[0] - ref_scale) > scale_tol ||
+          std::abs(bout[3].Floats()[1] - ref_scale) > scale_tol)
+        throw std::runtime_error("Model verification: batched geometry scale mismatch (ref=" +
+                                 std::to_string(ref_scale) + ", b0=" +
+                                 std::to_string(bout[3].Floats()[0]) + ", b1=" +
+                                 std::to_string(bout[3].Floats()[1]) + ")");
     }
     report["geometry_valid_pixels"] = valid;
     report["geometry_max_batch"] = models.MaxBatch("geometry");

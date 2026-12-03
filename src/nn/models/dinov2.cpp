@@ -52,7 +52,9 @@ void DinoV2ViT::Forward(ActivationArena& arena, StreamHandle stream, NnTensor im
     throw std::runtime_error("DinoV2ViT input size does not match baked pos_embed");
 
   out_taps.clear();
-  NnTensor x_cur = arena.Allocate({B, S, kEmbedDim}, DType::F32);
+  NnTensor x_buf[2] = {arena.Allocate({B, S, kEmbedDim}, DType::F32),
+                       arena.Allocate({B, S, kEmbedDim}, DType::F32)};
+  int ping = 0;
   {
     ArenaScope scope(arena);
     const Conv2dConfig patch_cfg{kPatchSize, kPatchSize, 0, 0, 1, 1, 1, PadMode::Zeros,
@@ -72,13 +74,14 @@ void DinoV2ViT::Forward(ActivationArena& arena, StreamHandle stream, NnTensor im
     }
     NnTensor tokens = Concat(arena, stream, {cls_b, patches}, 1);
     NnTensor x_init = Add(arena, stream, tokens, pos_embed_.Tensor());
-    CopyD2DAsync(x_cur.data, x_init.data, x_cur.Bytes(), stream);
+    CopyD2DAsync(x_buf[0].data, x_init.data, x_buf[0].Bytes(), stream);
   }
 
   for (int i = 0; i < kDepth; ++i) {
     {
       ArenaScope block_scope(arena);
       const auto& blk = blocks_[static_cast<size_t>(i)];
+      const NnTensor x_cur = x_buf[ping];
 
       const NnTensor n1_w = blk.norm1_w.Tensor();
       const NnTensor n1_b = blk.norm1_b.Tensor();
@@ -88,15 +91,10 @@ void DinoV2ViT::Forward(ActivationArena& arena, StreamHandle stream, NnTensor im
       const NnTensor qkv_b = blk.qkv_b.Tensor();
       const NnTensor qkv = Linear(arena, stream, h1, blk.qkv_w.Tensor(), &qkv_b, Activation::None,
                                   nullptr, DType::F16);
-      NnTensor q, k, v;
-      SplitQkv(arena, stream, qkv, kNumHeads, kHeadDim, nullptr, nullptr, q, k, v);
-
-      const NnTensor ctx =
-          Attention(arena, stream, q, k, v, nullptr, nullptr, 0.0f, /*fp16_compute=*/true);
-      const NnTensor ctx_flat = MergeHeads(arena, stream, ctx);
+      const NnTensor ctx = SelfAttentionPackedQkv(arena, stream, qkv, kNumHeads);
 
       const NnTensor proj_b = blk.proj_b.Tensor();
-      const NnTensor x_mid = Linear(arena, stream, ctx_flat, blk.proj_w.Tensor(), &proj_b,
+      const NnTensor x_mid = Linear(arena, stream, ctx, blk.proj_w.Tensor(), &proj_b,
                                     Activation::None, &x_cur, DType::F32);
 
       const NnTensor n2_w = blk.norm2_w.Tensor();
@@ -109,14 +107,14 @@ void DinoV2ViT::Forward(ActivationArena& arena, StreamHandle stream, NnTensor im
                                   Activation::GeluErf, nullptr, DType::F16);
 
       const NnTensor fc2_b = blk.fc2_b.Tensor();
-      const NnTensor x_next = Linear(arena, stream, mlp, blk.fc2_w.Tensor(), &fc2_b,
-                                     Activation::None, &x_mid, DType::F32);
-      CopyD2DAsync(x_cur.data, x_next.data, x_cur.Bytes(), stream);
+      LinearInto(arena, stream, mlp, blk.fc2_w.Tensor(), &fc2_b, Activation::None, &x_mid,
+                 x_buf[1 - ping]);
     }
+    ping ^= 1;
 
     if (std::find(tap_blocks.begin(), tap_blocks.end(), i) != tap_blocks.end()) {
       NnTensor tap = arena.Allocate({B, S, kEmbedDim}, DType::F32);
-      CopyD2DAsync(tap.data, x_cur.data, tap.Bytes(), stream);
+      CopyD2DAsync(tap.data, x_buf[ping].data, tap.Bytes(), stream);
       out_taps.push_back(tap);
     }
   }
@@ -124,7 +122,7 @@ void DinoV2ViT::Forward(ActivationArena& arena, StreamHandle stream, NnTensor im
   if (return_final_norm && out_final_grid) {
     NnTensor nw = norm_w_.Tensor();
     NnTensor nb = norm_b_.Tensor();
-    NnTensor x_norm = LayerNorm(arena, stream, x_cur, &nw, &nb, 1e-6f, nullptr, DType::F16);
+    NnTensor x_norm = LayerNorm(arena, stream, x_buf[ping], &nw, &nb, 1e-6f, nullptr, DType::F16);
     NnTensor patch_tokens;
     if (B == 1) {
       patch_tokens = x_norm.View({S, kEmbedDim}).Slice0(1, Np).View({1, Np, kEmbedDim});

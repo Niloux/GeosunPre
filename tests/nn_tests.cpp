@@ -611,6 +611,23 @@ void TestNnAttentionParity() {
     for (float fv : got)
       Require(std::isfinite(fv), "Non-finite value in 1024x1024 attention");
   }
+
+  // Multiple batches and a partial query tile exercise the packed QKV input and output strides.
+  {
+    ArenaScope scope(arena);
+    constexpr int B = 2, H = 3, S = 133, D = 64;
+    const auto values = RandomFloats(rng, B * S * 3 * H * D);
+    const auto qkv = UploadAs({B, S, 3 * H * D}, values, DType::F16, stream.Handle());
+    NnTensor q, k, v;
+    SplitQkv(arena, stream.Handle(), qkv.Tensor(), H, D, nullptr, nullptr, q, k, v);
+    const auto ref = Attention(arena, stream.Handle(), q, k, v, nullptr, nullptr, 0.0f, true);
+    const auto ref_tokens = MergeHeads(arena, stream.Handle(), ref);
+    const auto got = SelfAttentionPackedQkv(arena, stream.Handle(), qkv.Tensor(), H);
+    Require(got.shape == ref_tokens.shape, "Packed self-attention output shape mismatch");
+    CheckMaxAbsDiff(DownloadTensorF32(got, stream.Handle()),
+                    ToDouble(DownloadTensorF32(ref_tokens, stream.Handle())), 0.0,
+                    "Packed self-attention matches separate QKV");
+  }
 }
 
 // --- Test 5: Conv2d / ConvTranspose2d / MaxPool2d ---
@@ -795,6 +812,48 @@ void TestNnConv2dTransposeMaxPoolParity() {
             exp[((n * C + c) * Hout + oh) * Wout + ow] = best;
           }
     CheckMaxAbsDiff(got, exp, 0.0, "MaxPool2d");
+  }
+}
+
+void TestNnConv3x3ReplicateNhwcParity() {
+  std::mt19937 rng(618);
+  ComputeStream compute;
+  const StreamHandle stream = compute.Handle();
+  ActivationArena arena;
+  constexpr int n = 2, h = 3, w = 67, cin = 128;
+  const auto input = UploadAs({n, cin, h, w}, RandomFloats(rng, n * cin * h * w, -0.3f, 0.3f),
+                               DType::F16, stream);
+  const auto nhwc = Permute(arena, stream, input.Tensor(), {0, 2, 3, 1});
+
+  for (int cout : {64, 96}) {
+    ArenaScope scope(arena);
+    const auto filters = UploadAs({cout, cin, 3, 3},
+                                   RandomFloats(rng, cout * cin * 9, -0.1f, 0.1f), DType::F16,
+                                   stream);
+    const auto packed = Permute(arena, stream, filters.Tensor(), {2, 3, 0, 1});
+    const auto bias = UploadAs({cout}, RandomFloats(rng, cout, -0.1f, 0.1f), DType::F32, stream);
+    const auto b = bias.Tensor();
+    const std::vector<int64_t> shape{n, h, w, cout};
+    Conv2dConfig cfg{1, 1, 1, 1, 1, 1, 1, PadMode::Replicate, Activation::None};
+
+    const auto residual = RandomFloats(rng, n * h * w * cout);
+    const auto sum = UploadAs(shape, residual, DType::F32, stream);
+    const auto direct = Conv2d(arena, stream, input.Tensor(), filters.Tensor(), &b, cfg);
+    auto expected = ToDouble(DownloadTensorF32(Permute(arena, stream, direct, {0, 2, 3, 1}), stream));
+    for (size_t i = 0; i < expected.size(); ++i)
+      expected[i] += residual[i];
+    Conv3x3ReplicateNhwc(stream, nhwc, packed, b, sum.Tensor(), Activation::None, true);
+    CheckMaxAbsDiff(DownloadTensorF32(sum.Tensor(), stream), expected, 2e-5,
+                    "NHWC conv with FP32 residual");
+
+    cfg.act = Activation::Relu;
+    const auto activated =
+        Conv2d(arena, stream, input.Tensor(), filters.Tensor(), &b, cfg, DType::F16);
+    const auto half = arena.Allocate(shape, DType::F16);
+    Conv3x3ReplicateNhwc(stream, nhwc, packed, b, half, Activation::Relu);
+    CheckMaxAbsDiff(DownloadTensorF32(half, stream),
+                    ToDouble(DownloadTensorF32(Permute(arena, stream, activated, {0, 2, 3, 1}), stream)),
+                    1e-3, "NHWC conv with FP16 ReLU");
   }
 }
 
@@ -1620,6 +1679,7 @@ void RegisterNnTests(std::vector<std::pair<const char*, void (*)()>>& cases) {
   cases.push_back({"Nn_GemmLinearBmmParity", TestNnGemmLinearBmmParity});
   cases.push_back({"Nn_AttentionParity", TestNnAttentionParity});
   cases.push_back({"Nn_Conv2dTransposeMaxPoolParity", TestNnConv2dTransposeMaxPoolParity});
+  cases.push_back({"Nn_Conv3x3ReplicateNhwcParity", TestNnConv3x3ReplicateNhwcParity});
   cases.push_back({"Nn_ElementwiseNormResizeGridSampleRopeMatchParity",
                    TestNnElementwiseNormResizeGridSampleRopeMatchParity});
   cases.push_back({"Nn_FastKernelsParity", TestNnFastKernelsParity});

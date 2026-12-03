@@ -162,40 +162,42 @@ __device__ __forceinline__ void CpAsyncWaitAllAttn() {
 #endif
 }
 
+template <int Threads>
 __device__ __forceinline__ void LoadTileRowMajorAsyncF16(__half* dst, int dst_stride,
                                                          const void* src_base, int row_start,
-                                                         int max_rows, int cols, int tid,
-                                                         int block_rows) {
+                                                         int max_rows, int cols, int src_stride,
+                                                         int tid, int block_rows) {
   const int chunks = cols >> 3;
   const int total = block_rows * chunks;
   const __half* src_h = static_cast<const __half*>(src_base);
-  for (int idx = tid; idx < total; idx += 128) {
+  for (int idx = tid; idx < total; idx += Threads) {
     const int r = idx / chunks;
     const int c8 = idx - r * chunks;
     const int gr = row_start + r;
     CpAsync16OrZeroAttn(dst + r * dst_stride + c8 * 8,
-                        src_h + static_cast<int64_t>(gr) * cols + c8 * 8, gr < max_rows);
+                        src_h + static_cast<int64_t>(gr) * src_stride + c8 * 8, gr < max_rows);
   }
   CpAsyncCommitAttn();
 }
 
+template <int Threads>
 __device__ __forceinline__ void LoadTileRowMajor(__half* dst, int dst_stride, const void* src_base,
-                                                 int row_start, int max_rows, int cols, DType dt,
-                                                 bool vec16_f16, bool vec16_f32, int tid,
-                                                 int block_rows) {
+                                                 int row_start, int max_rows, int cols,
+                                                 int src_stride, DType dt, bool vec16_f16,
+                                                 bool vec16_f32, int tid, int block_rows) {
   const __half zero_h = __float2half_rn(0.0f);
   if (vec16_f16) {
     const int chunks = cols >> 3;
     const int total = block_rows * chunks;
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
     const __half* src_h = static_cast<const __half*>(src_base);
-    for (int idx = tid; idx < total; idx += 128) {
+    for (int idx = tid; idx < total; idx += Threads) {
       const int r = idx / chunks;
       const int c8 = idx - r * chunks;
       const int gr = row_start + r;
       uint4 v = zero4;
       if (gr < max_rows)
-        v = *reinterpret_cast<const uint4*>(src_h + static_cast<int64_t>(gr) * cols + c8 * 8);
+        v = *reinterpret_cast<const uint4*>(src_h + static_cast<int64_t>(gr) * src_stride + c8 * 8);
       *reinterpret_cast<uint4*>(dst + r * dst_stride + c8 * 8) = v;
     }
     return;
@@ -204,7 +206,7 @@ __device__ __forceinline__ void LoadTileRowMajor(__half* dst, int dst_stride, co
     const int chunks = cols >> 2;
     const int total = block_rows * chunks;
     const float* src_f = static_cast<const float*>(src_base);
-    for (int idx = tid; idx < total; idx += 128) {
+    for (int idx = tid; idx < total; idx += Threads) {
       const int r = idx / chunks;
       const int c4 = idx - r * chunks;
       const int gr = row_start + r;
@@ -212,7 +214,7 @@ __device__ __forceinline__ void LoadTileRowMajor(__half* dst, int dst_stride, co
       __half2 h1 = make_half2(zero_h, zero_h);
       if (gr < max_rows) {
         const float4 f =
-            *reinterpret_cast<const float4*>(src_f + static_cast<int64_t>(gr) * cols + c4 * 4);
+            *reinterpret_cast<const float4*>(src_f + static_cast<int64_t>(gr) * src_stride + c4 * 4);
         h0 = __floats2half2_rn(f.x, f.y);
         h1 = __floats2half2_rn(f.z, f.w);
       }
@@ -222,26 +224,30 @@ __device__ __forceinline__ void LoadTileRowMajor(__half* dst, int dst_stride, co
     return;
   }
   const int total = block_rows * cols;
-  for (int idx = tid; idx < total; idx += 128) {
+  for (int idx = tid; idx < total; idx += Threads) {
     const int r = idx / cols;
     const int c = idx - r * cols;
     const int gr = row_start + r;
-    dst[r * dst_stride + c] =
-        (gr < max_rows) ? ReadElemHalf(src_base, static_cast<int64_t>(gr) * cols + c, dt) : zero_h;
+    const int64_t src = static_cast<int64_t>(gr) * src_stride + c;
+    dst[r * dst_stride + c] = gr < max_rows ? ReadElemHalf(src_base, src, dt) : zero_h;
   }
 }
 
-// Register-resident FlashAttention-2 (Br=64, Bc=64, D in {32,64,96,128}):
+constexpr int kPackedQueryRows = 128;
+
+// Register-resident FlashAttention-2 (Bc=64, D in {32,64,96,128}):
 // - No shared P buffer (probabilities pack from registers straight into mma.sync A fragments)
 // - Row-major sK/sV loaded via uint4/float4 + ldmatrix.trans for V
-// - exp2f online softmax + early K-tile skip when key_padding_mask masks all 64 keys
-template <int kD>
+// - Online softmax with an early skip for completely masked key tiles
+// - Packed QKV shares each K/V tile across 128 queries and writes token-major results
+template <int kD, bool PackedQkv = false>
 __global__ void FlashAttentionTensorCoreKernel(
     const void* __restrict__ Q, const void* __restrict__ K, const void* __restrict__ V,
     void* __restrict__ O, const void* __restrict__ attn_mask,
     const void* __restrict__ key_padding_mask, int H, int Nq, int Nk, float scale, DType q_dt,
     DType k_dt, DType v_dt, DType o_dt, DType mask_dt, DType kpm_dt, BroadcastStrides4D ms) {
-  constexpr int kBr = 64;
+  constexpr int kBr = PackedQkv ? kPackedQueryRows : 64;
+  constexpr int kThreads = kBr / 16 * 32;
   constexpr int kBc = 64;
   constexpr int kPad = 8;
   constexpr int kRowStride = kD + kPad;
@@ -265,8 +271,14 @@ __global__ void FlashAttentionTensorCoreKernel(
   const int h = head_idx % H;
   const int block_m = static_cast<int>(blockIdx.x) * kBr;
 
-  const int64_t q_head_off = static_cast<int64_t>(head_idx) * Nq * kD;
-  const int64_t kv_head_off = static_cast<int64_t>(head_idx) * Nk * kD;
+  const int row_stride = PackedQkv ? 3 * H * kD : kD;
+  const int64_t q_head_off = PackedQkv ? static_cast<int64_t>(b) * Nq * row_stride + h * kD
+                                      : static_cast<int64_t>(head_idx) * Nq * kD;
+  const int64_t kv_head_off = PackedQkv ? q_head_off : static_cast<int64_t>(head_idx) * Nk * kD;
+  if constexpr (PackedQkv) {
+    q_dt = k_dt = v_dt = o_dt = DType::F16;
+    attn_mask = key_padding_mask = nullptr;
+  }
   const void* q_base =
       static_cast<const uint8_t*>(Q) + static_cast<size_t>(q_head_off) * (q_dt == DType::F16 ? 2 : 4);
   const void* k_base =
@@ -284,10 +296,11 @@ __global__ void FlashAttentionTensorCoreKernel(
   const bool use_async_kv = (kNumBufs == 2) && k_vec_f16 && v_vec_f16;
   const int v_buf_idx = use_async_kv ? 1 : 0;
 
-  LoadTileRowMajor(&sQ[0][0], kRowStride, q_base, block_m, Nq, kD, q_dt, q_vec_f16, q_vec_f32, tid,
-                   kBr);
+  LoadTileRowMajor<kThreads>(&sQ[0][0], kRowStride, q_base, block_m, Nq, kD, row_stride, q_dt,
+                            q_vec_f16, q_vec_f32, tid, kBr);
   if (use_async_kv && !key_padding_mask && Nk > 0) {
-    LoadTileRowMajorAsyncF16(&sKV[0][0][0], kRowStride, k_base, 0, Nk, kD, tid, kBc);
+    LoadTileRowMajorAsyncF16<kThreads>(&sKV[0][0][0], kRowStride, k_base, 0, Nk, kD, row_stride,
+                                    tid, kBc);
     CpAsyncWaitAllAttn();
   }
   __syncthreads();
@@ -325,14 +338,16 @@ __global__ void FlashAttentionTensorCoreKernel(
 
     if (use_async_kv) {
       if (key_padding_mask) {
-        LoadTileRowMajorAsyncF16(&sKV[0][0][0], kRowStride, k_base, k0, Nk, kD, tid, kBc);
+        LoadTileRowMajorAsyncF16<kThreads>(&sKV[0][0][0], kRowStride, k_base, k0, Nk, kD,
+                                        row_stride, tid, kBc);
         CpAsyncWaitAllAttn();
         __syncthreads();
       }
-      LoadTileRowMajorAsyncF16(&sKV[1][0][0], kRowStride, v_base, k0, Nk, kD, tid, kBc);
+      LoadTileRowMajorAsyncF16<kThreads>(&sKV[1][0][0], kRowStride, v_base, k0, Nk, kD, row_stride,
+                                      tid, kBc);
     } else {
-      LoadTileRowMajor(&sKV[0][0][0], kRowStride, k_base, k0, Nk, kD, k_dt, k_vec_f16, k_vec_f32,
-                       tid, kBc);
+      LoadTileRowMajor<kThreads>(&sKV[0][0][0], kRowStride, k_base, k0, Nk, kD, row_stride, k_dt,
+                                k_vec_f16, k_vec_f32, tid, kBc);
       __syncthreads();
     }
 
@@ -361,8 +376,8 @@ __global__ void FlashAttentionTensorCoreKernel(
     }
     if (!use_async_kv) {
       __syncthreads();
-      LoadTileRowMajor(&sKV[0][0][0], kRowStride, v_base, k0, Nk, kD, v_dt, v_vec_f16, v_vec_f32,
-                       tid, kBc);
+      LoadTileRowMajor<kThreads>(&sKV[0][0][0], kRowStride, v_base, k0, Nk, kD, row_stride, v_dt,
+                                v_vec_f16, v_vec_f32, tid, kBc);
     }
 
     uint32_t p_reg[2][4][2];
@@ -441,7 +456,8 @@ __global__ void FlashAttentionTensorCoreKernel(
 
     const bool prefetch_k_next = use_async_kv && !key_padding_mask && (k0 + kBc < Nk);
     if (prefetch_k_next)
-      LoadTileRowMajorAsyncF16(&sKV[0][0][0], kRowStride, k_base, k0 + kBc, Nk, kD, tid, kBc);
+      LoadTileRowMajorAsyncF16<kThreads>(&sKV[0][0][0], kRowStride, k_base, k0 + kBc, Nk, kD,
+                                      row_stride, tid, kBc);
 
     // O_acc += P_warp @ V_tile -> [16, kD] (4 k-steps of 16)
 #pragma unroll
@@ -477,7 +493,8 @@ __global__ void FlashAttentionTensorCoreKernel(
     if (gm >= Nq)
       continue;
     const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
-    const int64_t row_base = q_head_off + static_cast<int64_t>(gm) * kD;
+    const int64_t row_base = PackedQkv ? ((static_cast<int64_t>(b) * Nq + gm) * H + h) * kD
+                                      : q_head_off + static_cast<int64_t>(gm) * kD;
 #pragma unroll
     for (int wn = 0; wn < kDBlocks; ++wn) {
       const int d0 = wn * 8 + tid_in_grp * 2;
@@ -652,6 +669,160 @@ __global__ void FlashAttentionKernel(const void* __restrict__ Q, const void* __r
   }
 }
 
+constexpr int kAttnSplits = 32;
+
+__global__ void FlashAttentionSplitKKernel(const void* __restrict__ Q, const void* __restrict__ K,
+                                           const void* __restrict__ V,
+                                           const void* __restrict__ key_padding_mask,
+                                           float* __restrict__ part_m, float* __restrict__ part_l,
+                                           float* __restrict__ part_o, int H, int Nq, int Nk,
+                                           int D, float scale, DType q_dt, DType k_dt, DType v_dt,
+                                           DType kpm_dt, bool fp16_compute) {
+  const int split = static_cast<int>(blockIdx.x);
+  const int hq_idx = static_cast<int>(blockIdx.y);
+  const int head_idx = hq_idx / Nq;
+  const int q_row = hq_idx - head_idx * Nq;
+  const int b = head_idx / H;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  const int64_t q_head_base = (static_cast<int64_t>(head_idx) * Nq + q_row) * D;
+  const int64_t kv_head_base = static_cast<int64_t>(head_idx) * Nk * D;
+
+  float q_reg[8] = {};
+  float o_w[8] = {};
+  for (int i = 0; i < 8; ++i) {
+    const int d = lane + i * 32;
+    if (d < D)
+      q_reg[i] = ReadElem(Q, q_head_base + d, q_dt, fp16_compute);
+  }
+
+  const int k_per = (Nk + kAttnSplits - 1) / kAttnSplits;
+  const int k_start = split * k_per;
+  const int k_end = (k_start + k_per < Nk) ? (k_start + k_per) : Nk;
+
+  float m_w = -CUDART_INF_F;
+  float l_w = 0.0f;
+
+  for (int k = k_start + warp_id; k < k_end; k += 4) {
+    if (key_padding_mask) {
+      const float kv =
+          ReadElem(key_padding_mask, static_cast<int64_t>(b) * Nk + k, kpm_dt, false);
+      if (!(kv > 0.0f))
+        continue;
+    }
+    const int64_t kv_row = kv_head_base + static_cast<int64_t>(k) * D;
+    float dot = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+      const int d = lane + i * 32;
+      if (d < D)
+        dot += q_reg[i] * ReadElem(K, kv_row + d, k_dt, fp16_compute);
+    }
+    dot = WarpReduceSum(dot) * scale;
+    if (isfinite(dot)) {
+      const float m_prev = m_w;
+      const float m_new = fmaxf(m_prev, dot);
+      const float rescale = isfinite(m_prev) ? expf(m_prev - m_new) : 0.0f;
+      const float p = expf(dot - m_new);
+      l_w = l_w * rescale + p;
+      for (int i = 0; i < 8; ++i) {
+        const int d = lane + i * 32;
+        if (d < D)
+          o_w[i] = o_w[i] * rescale + p * ReadElem(V, kv_row + d, v_dt, fp16_compute);
+      }
+      m_w = m_new;
+    }
+  }
+
+  __shared__ float sM[4];
+  __shared__ float sL[4];
+  __shared__ float sO[4][256];
+  if (lane == 0) {
+    sM[warp_id] = m_w;
+    sL[warp_id] = l_w;
+  }
+  for (int i = 0; i < 8; ++i) {
+    const int d = lane + i * 32;
+    if (d < D)
+      sO[warp_id][d] = o_w[i];
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    float m_split = -CUDART_INF_F;
+    for (int w = 0; w < 4; ++w)
+      m_split = fmaxf(m_split, sM[w]);
+    float l_split = 0.0f;
+    float o_split[8] = {};
+    if (isfinite(m_split)) {
+      float w_scale[4];
+      for (int w = 0; w < 4; ++w) {
+        const float ws = (sL[w] > 0.0f && isfinite(sM[w])) ? expf(sM[w] - m_split) : 0.0f;
+        w_scale[w] = ws;
+        l_split += ws * sL[w];
+      }
+      for (int i = 0; i < 8; ++i) {
+        const int d = lane + i * 32;
+        if (d < D) {
+          float acc = 0.0f;
+          for (int w = 0; w < 4; ++w)
+            acc += w_scale[w] * sO[w][d];
+          o_split[i] = acc;
+        }
+      }
+    }
+    const int64_t split_idx = static_cast<int64_t>(hq_idx) * kAttnSplits + split;
+    if (lane == 0) {
+      part_m[split_idx] = m_split;
+      part_l[split_idx] = l_split;
+    }
+    const int64_t o_base = split_idx * D;
+    for (int i = 0; i < 8; ++i) {
+      const int d = lane + i * 32;
+      if (d < D)
+        part_o[o_base + d] = o_split[i];
+    }
+  }
+}
+
+__global__ void FlashAttentionSplitKCombineKernel(const float* __restrict__ part_m,
+                                                  const float* __restrict__ part_l,
+                                                  const float* __restrict__ part_o,
+                                                  void* __restrict__ O, int D, DType o_dt) {
+  const int hq_idx = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int64_t base_ml = static_cast<int64_t>(hq_idx) * kAttnSplits;
+
+  const float m_s = part_m[base_ml + lane];
+  const float l_s = part_l[base_ml + lane];
+  float m_global = m_s;
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1)
+    m_global = fmaxf(m_global, __shfl_xor_sync(0xFFFFFFFFu, m_global, mask));
+
+  const float w_s =
+      (isfinite(m_global) && l_s > 0.0f && isfinite(m_s)) ? expf(m_s - m_global) : 0.0f;
+  const float l_global = WarpReduceSum(w_s * l_s);
+  const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+  __shared__ float sW[kAttnSplits];
+  sW[lane] = w_s;
+  __syncwarp();
+
+  const int64_t q_head_base = static_cast<int64_t>(hq_idx) * D;
+  for (int d = lane; d < D; d += 32) {
+    float acc = 0.0f;
+    for (int s = 0; s < kAttnSplits; ++s) {
+      const float ws = sW[s];
+      if (ws > 0.0f)
+        acc += ws * part_o[(base_ml + s) * D + d];
+    }
+    WriteElem(O, q_head_base + d, acc * inv_l, o_dt);
+  }
+}
+
 }  // namespace
 
 NnTensor Attention(ActivationArena& arena, StreamHandle stream, NnTensor q, NnTensor k, NnTensor v,
@@ -728,6 +899,25 @@ NnTensor Attention(ActivationArena& arena, StreamHandle stream, NnTensor q, NnTe
     return out;
   }
 
+  if (!fp16_compute && Nq <= 4 && Nk >= 512 && !attn_mask) {
+    ArenaScope split_scope(arena);
+    const int64_t hq = B * H * Nq;
+    NnTensor part_m = arena.Allocate({hq, kAttnSplits}, DType::F32);
+    NnTensor part_l = arena.Allocate({hq, kAttnSplits}, DType::F32);
+    NnTensor part_o = arena.Allocate({hq, kAttnSplits, D}, DType::F32);
+    const dim3 split_grid(static_cast<unsigned>(kAttnSplits), static_cast<unsigned>(hq), 1);
+    FlashAttentionSplitKKernel<<<split_grid, 128, 0, cu_stream>>>(
+        q.data, k.data, v.data, kpm_ptr, part_m.Ptr<float>(), part_l.Ptr<float>(),
+        part_o.Ptr<float>(), static_cast<int>(H), static_cast<int>(Nq), static_cast<int>(Nk),
+        static_cast<int>(D), eff_scale, q.dtype, k.dtype, v.dtype, kpm_dt, fp16_compute);
+    CudaCheck(cudaGetLastError());
+    FlashAttentionSplitKCombineKernel<<<static_cast<unsigned>(hq), 32, 0, cu_stream>>>(
+        part_m.Ptr<float>(), part_l.Ptr<float>(), part_o.Ptr<float>(), out.data,
+        static_cast<int>(D), out.dtype);
+    CudaCheck(cudaGetLastError());
+    return out;
+  }
+
   const dim3 grid(static_cast<unsigned>((Nq + 3) / 4), static_cast<unsigned>(B * H), 1);
   const size_t smem_bytes = static_cast<size_t>(32) * static_cast<size_t>(D + 1) * sizeof(float);
 
@@ -735,6 +925,30 @@ NnTensor Attention(ActivationArena& arena, StreamHandle stream, NnTensor q, NnTe
       q.data, k.data, v.data, out.data, mask_ptr, kpm_ptr, static_cast<int>(B),
       static_cast<int>(H), static_cast<int>(Nq), static_cast<int>(Nk), static_cast<int>(D),
       eff_scale, q.dtype, k.dtype, v.dtype, out.dtype, mask_dt, kpm_dt, ms, fp16_compute);
+  CudaCheck(cudaGetLastError());
+  return out;
+}
+
+NnTensor SelfAttentionPackedQkv(ActivationArena& arena, StreamHandle stream, NnTensor qkv,
+                                int num_heads) {
+  constexpr int kHeadDim = 64;
+  const int64_t channels = static_cast<int64_t>(num_heads) * kHeadDim;
+  if (qkv.Rank() != 3 || qkv.dtype != DType::F16 || num_heads <= 0 ||
+      qkv.shape[2] != 3 * channels)
+    throw std::runtime_error("SelfAttentionPackedQkv expects F16 [B, S, 3*H*64] projections");
+  const int64_t batch = qkv.shape[0], tokens = qkv.shape[1];
+  NnTensor out = arena.Allocate({batch, tokens, channels}, DType::F16);
+  if (out.Empty())
+    return out;
+
+  const __half* q = qkv.Ptr<__half>();
+  const dim3 grid(static_cast<unsigned>((tokens + kPackedQueryRows - 1) / kPackedQueryRows),
+                  static_cast<unsigned>(batch * num_heads));
+  constexpr int kThreads = kPackedQueryRows / 16 * 32;
+  FlashAttentionTensorCoreKernel<kHeadDim, true><<<grid, kThreads, 0, ToCudaStream(stream)>>>(
+      q, q + channels, q + 2 * channels, out.data, nullptr, nullptr, num_heads,
+      static_cast<int>(tokens), static_cast<int>(tokens), 0.125f, DType::F16, DType::F16, DType::F16,
+      DType::F16, DType::F32, DType::F32, {});
   CudaCheck(cudaGetLastError());
   return out;
 }

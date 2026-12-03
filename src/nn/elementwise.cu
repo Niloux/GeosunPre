@@ -109,6 +109,31 @@ __global__ void CastKernel(const void* __restrict__ src, void* __restrict__ dst,
   WriteF(dst, idx, ReadF(src, idx, src_dt), dst_dt);
 }
 
+__global__ void CastF32ToF16Vec4Kernel(const float4* __restrict__ src, uint2* __restrict__ dst,
+                                       int64_t n4) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n4)
+    return;
+  const float4 f = src[idx];
+  const __half2 lo = __floats2half2_rn(f.x, f.y);
+  const __half2 hi = __floats2half2_rn(f.z, f.w);
+  uint2 u;
+  u.x = *reinterpret_cast<const unsigned int*>(&lo);
+  u.y = *reinterpret_cast<const unsigned int*>(&hi);
+  dst[idx] = u;
+}
+
+__global__ void CastF16ToF32Vec4Kernel(const uint2* __restrict__ src, float4* __restrict__ dst,
+                                       int64_t n4) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n4)
+    return;
+  const uint2 u = src[idx];
+  const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+  const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+  dst[idx] = make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
 // --- Broadcast binary ops (up to 6D) ---
 
 struct BroadcastPlan6D {
@@ -175,6 +200,51 @@ __global__ void BroadcastBinaryKernel(const void* __restrict__ a, const void* __
   WriteF(out, idx, res, out_dt);
 }
 
+__global__ void ContiguousBinaryScalarKernel(const void* __restrict__ a, const void* __restrict__ b,
+                                             void* __restrict__ out, int64_t n, DType a_dt,
+                                             DType b_dt, DType out_dt, int op) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n)
+    return;
+  const float va = ReadF(a, idx, a_dt);
+  const float vb = ReadF(b, idx, b_dt);
+  WriteF(out, idx, (op == 0) ? (va + vb) : (va * vb), out_dt);
+}
+
+__global__ void ContiguousBinaryF32Vec4Kernel(const float4* __restrict__ a,
+                                              const float4* __restrict__ b,
+                                              float4* __restrict__ out, int64_t n4, int op) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n4)
+    return;
+  const float4 va = a[idx];
+  const float4 vb = b[idx];
+  out[idx] = (op == 0) ? make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w)
+                       : make_float4(va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w);
+}
+
+__global__ void ContiguousBinaryF16Vec4Kernel(const uint2* __restrict__ a,
+                                              const uint2* __restrict__ b,
+                                              uint2* __restrict__ out, int64_t n4, int op) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n4)
+    return;
+  const uint2 ua = a[idx];
+  const uint2 ub = b[idx];
+  const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&ua.x));
+  const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&ua.y));
+  const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&ub.x));
+  const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&ub.y));
+  const __half2 o0 = (op == 0) ? __floats2half2_rn(a0.x + b0.x, a0.y + b0.y)
+                               : __floats2half2_rn(a0.x * b0.x, a0.y * b0.y);
+  const __half2 o1 = (op == 0) ? __floats2half2_rn(a1.x + b1.x, a1.y + b1.y)
+                               : __floats2half2_rn(a1.x * b1.x, a1.y * b1.y);
+  uint2 res;
+  res.x = *reinterpret_cast<const unsigned int*>(&o0);
+  res.y = *reinterpret_cast<const unsigned int*>(&o1);
+  out[idx] = res;
+}
+
 __global__ void ScaleBiasKernel(const void* __restrict__ x, void* __restrict__ out, int64_t n,
                                 float scale, float bias, DType dt) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -184,11 +254,11 @@ __global__ void ScaleBiasKernel(const void* __restrict__ x, void* __restrict__ o
 }
 
 __global__ void ActivationKernel(const void* __restrict__ x, void* __restrict__ out, int64_t n,
-                                 int act, DType dt) {
+                                 int act, DType in_dt, DType out_dt) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= n)
     return;
-  WriteF(out, idx, ActElemDevice(ReadF(x, idx, dt), act), dt);
+  WriteF(out, idx, ActElemDevice(ReadF(x, idx, in_dt), act), out_dt);
 }
 
 // --- LayerNorm / LayerNorm2d / GroupNorm / Softmax ---
@@ -377,6 +447,112 @@ __global__ void GroupNormKernel(const void* __restrict__ x, const void* __restri
   }
 }
 
+__global__ void GroupNormSumKernel(const void* __restrict__ x, float* __restrict__ stats, int C,
+                                   int spatial, int num_groups, DType x_dt) {
+  const int tile = static_cast<int>(blockIdx.x);
+  const int ng = static_cast<int>(blockIdx.y);
+  const int n = ng / num_groups;
+  const int g = ng - n * num_groups;
+  const int c_per_g = C / num_groups;
+  const int64_t group_elems = static_cast<int64_t>(c_per_g) * spatial;
+  const int64_t base = (static_cast<int64_t>(n) * C + g * c_per_g) * spatial;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  const int64_t start = static_cast<int64_t>(tile) * blockDim.x + tid;
+  __shared__ float smem[32];
+
+  float sum = 0.0f;
+  const bool vec4_f32 = (x_dt == DType::F32) && ((group_elems & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(x) & 15) == 0) && ((base & 3) == 0);
+  if (vec4_f32) {
+    const float4* xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base);
+    const int64_t n4 = group_elems >> 2;
+    for (int64_t i4 = start; i4 < n4; i4 += stride) {
+      const float4 v = xf[i4];
+      sum += v.x + v.y + v.z + v.w;
+    }
+  } else {
+    for (int64_t i = start; i < group_elems; i += stride)
+      sum += ReadF(x, base + i, x_dt);
+  }
+  const float bsum = BlockReduceSum(sum, smem);
+  if (tid == 0)
+    atomicAdd(&stats[ng * 2 + 0], bsum);
+}
+
+__global__ void GroupNormVarKernel(const void* __restrict__ x, float* __restrict__ stats, int C,
+                                   int spatial, int num_groups, DType x_dt) {
+  const int tile = static_cast<int>(blockIdx.x);
+  const int ng = static_cast<int>(blockIdx.y);
+  const int n = ng / num_groups;
+  const int g = ng - n * num_groups;
+  const int c_per_g = C / num_groups;
+  const int64_t group_elems = static_cast<int64_t>(c_per_g) * spatial;
+  const int64_t base = (static_cast<int64_t>(n) * C + g * c_per_g) * spatial;
+
+  const float mean = stats[ng * 2 + 0] / static_cast<float>(group_elems);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  const int64_t start = static_cast<int64_t>(tile) * blockDim.x + tid;
+  __shared__ float smem[32];
+
+  float sq = 0.0f;
+  const bool vec4_f32 = (x_dt == DType::F32) && ((group_elems & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(x) & 15) == 0) && ((base & 3) == 0);
+  if (vec4_f32) {
+    const float4* xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base);
+    const int64_t n4 = group_elems >> 2;
+    for (int64_t i4 = start; i4 < n4; i4 += stride) {
+      const float4 v = xf[i4];
+      const float d0 = v.x - mean;
+      const float d1 = v.y - mean;
+      const float d2 = v.z - mean;
+      const float d3 = v.w - mean;
+      sq += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+    }
+  } else {
+    for (int64_t i = start; i < group_elems; i += stride) {
+      const float d = ReadF(x, base + i, x_dt) - mean;
+      sq += d * d;
+    }
+  }
+  const float bsq = BlockReduceSum(sq, smem);
+  if (tid == 0)
+    atomicAdd(&stats[ng * 2 + 1], bsq);
+}
+
+__global__ void GroupNormApplyKernel(const void* __restrict__ x, const float* __restrict__ stats,
+                                     const void* __restrict__ weight, const void* __restrict__ bias,
+                                     void* __restrict__ out, int C, int spatial, int num_groups,
+                                     float eps, DType x_dt, DType w_dt, DType b_dt) {
+  const int tile = static_cast<int>(blockIdx.x);
+  const int ng = static_cast<int>(blockIdx.y);
+  const int n = ng / num_groups;
+  const int g = ng - n * num_groups;
+  const int c_per_g = C / num_groups;
+  const int64_t group_elems = static_cast<int64_t>(c_per_g) * spatial;
+  const int64_t base = (static_cast<int64_t>(n) * C + g * c_per_g) * spatial;
+
+  const float mean = stats[ng * 2 + 0] / static_cast<float>(group_elems);
+  const float var = stats[ng * 2 + 1] / static_cast<float>(group_elems);
+  const float inv_std = rsqrtf(var + eps);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  const int64_t start = static_cast<int64_t>(tile) * blockDim.x + tid;
+
+  for (int64_t i = start; i < group_elems; i += stride) {
+    const int c = g * c_per_g + static_cast<int>(i / spatial);
+    float norm = (ReadF(x, base + i, x_dt) - mean) * inv_std;
+    if (weight)
+      norm *= ReadF(weight, c, w_dt);
+    if (bias)
+      norm += ReadF(bias, c, b_dt);
+    WriteF(out, base + i, norm, x_dt);
+  }
+}
+
 __global__ void SoftmaxKernel(const void* __restrict__ x, void* __restrict__ out, int rows, int D,
                               DType dt) {
   const int row = static_cast<int>(blockIdx.x);
@@ -424,6 +600,55 @@ __global__ void PermuteKernel(const void* __restrict__ src, void* __restrict__ d
     src_idx += coord * plan.in_strides_for_out[d];
   }
   WriteF(dst, idx, ReadF(src, src_idx, dt), dt);
+}
+
+template <typename T>
+__global__ void Permute0213Kernel(const T* __restrict__ src, T* __restrict__ dst, int B, int N,
+                                  int H, int D) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int total_rows = B * H * N;
+  if (row >= total_rows)
+    return;
+
+  const int n = row % N;
+  const int rem = row / N;
+  const int h = rem % H;
+  const int b = rem / H;
+
+  const int64_t src_row = ((static_cast<int64_t>(b) * N + n) * H + h) * D;
+  const int64_t dst_row = static_cast<int64_t>(row) * D;
+  for (int d = lane; d < D; d += 32)
+    dst[dst_row + d] = src[src_row + d];
+}
+
+template <typename T>
+__global__ void TransposeLast2DTiledKernel(const T* __restrict__ src, T* __restrict__ dst, int M,
+                                           int N) {
+  __shared__ T tile[32][33];
+  const int b = static_cast<int>(blockIdx.z);
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const int x = static_cast<int>(blockIdx.x) * 32 + tx;
+  const int y0 = static_cast<int>(blockIdx.y) * 32 + ty;
+  const int64_t base = static_cast<int64_t>(b) * M * N;
+
+#pragma unroll
+  for (int k = 0; k < 32; k += 8) {
+    if (x < N && (y0 + k) < M)
+      tile[ty + k][tx] = src[base + static_cast<int64_t>(y0 + k) * N + x];
+  }
+  __syncthreads();
+
+  const int ox = static_cast<int>(blockIdx.y) * 32 + tx;
+  const int oy0 = static_cast<int>(blockIdx.x) * 32 + ty;
+#pragma unroll
+  for (int k = 0; k < 32; k += 8) {
+    if (ox < M && (oy0 + k) < N)
+      dst[base + static_cast<int64_t>(oy0 + k) * M + ox] = tile[tx][ty + k];
+  }
 }
 
 __global__ void PermuteI32Kernel(const int32_t* __restrict__ src, int32_t* __restrict__ dst,
@@ -479,28 +704,32 @@ __device__ __forceinline__ int ClampIdx(int i, int hi) {
   return i < 0 ? 0 : (i > hi ? hi : i);
 }
 
+template <bool ChannelsLast>
 __global__ void Resize2dKernel(const void* __restrict__ input, void* __restrict__ output, int N,
                                int C, int H, int W, int Hout, int Wout, int mode,
-                               bool align_corners, DType dt) {
+                               bool align_corners, DType in_dt, DType out_dt) {
   const int64_t total = static_cast<int64_t>(N) * C * Hout * Wout;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total)
     return;
 
-  const int ow = static_cast<int>(idx % Wout);
-  int64_t t = idx / Wout;
-  const int oh = static_cast<int>(t % Hout);
-  t /= Hout;
-  const int c = static_cast<int>(t % C);
-  const int n = static_cast<int>(t / C);
-  const int64_t base = (static_cast<int64_t>(n) * C + c) * H * W;
+  const int64_t pixel = ChannelsLast ? idx / C : idx;
+  const int ow = static_cast<int>(pixel % Wout);
+  const int64_t row = pixel / Wout;
+  const int oh = static_cast<int>(row % Hout);
+  const int64_t plane = row / Hout;
+  const int64_t base = ChannelsLast ? plane * H * W * C + idx % C : plane * H * W;
+  auto read = [&](int y, int x) {
+    const int64_t src = static_cast<int64_t>(y) * W + x;
+    return ReadF(input, base + src * (ChannelsLast ? C : 1), in_dt);
+  };
 
   if (mode == 0) {  // Nearest
     const float sy = static_cast<float>(H) / static_cast<float>(Hout);
     const float sx = static_cast<float>(W) / static_cast<float>(Wout);
     const int iy = min(static_cast<int>(floorf(static_cast<float>(oh) * sy)), H - 1);
     const int ix = min(static_cast<int>(floorf(static_cast<float>(ow) * sx)), W - 1);
-    WriteF(output, idx, ReadF(input, base + static_cast<int64_t>(iy) * W + ix, dt), dt);
+    WriteF(output, idx, read(iy, ix), out_dt);
     return;
   }
 
@@ -529,12 +758,12 @@ __global__ void Resize2dKernel(const void* __restrict__ input, void* __restrict_
     const float wy0 = 1.0f - wy1;
     const float wx0 = 1.0f - wx1;
 
-    const float v00 = ReadF(input, base + static_cast<int64_t>(y0) * W + x0, dt);
-    const float v01 = ReadF(input, base + static_cast<int64_t>(y0) * W + x1, dt);
-    const float v10 = ReadF(input, base + static_cast<int64_t>(y1) * W + x0, dt);
-    const float v11 = ReadF(input, base + static_cast<int64_t>(y1) * W + x1, dt);
+    const float v00 = read(y0, x0);
+    const float v01 = read(y0, x1);
+    const float v10 = read(y1, x0);
+    const float v11 = read(y1, x1);
     const float out_v = wy0 * (wx0 * v00 + wx1 * v01) + wy1 * (wx0 * v10 + wx1 * v11);
-    WriteF(output, idx, out_v, dt);
+    WriteF(output, idx, out_v, out_dt);
     return;
   }
 
@@ -555,11 +784,11 @@ __global__ void Resize2dKernel(const void* __restrict__ input, void* __restrict_
     float row_sum = 0.0f;
     for (int i = 0; i < 4; ++i) {
       const int ix = ClampIdx(bx - 1 + i, W - 1);
-      row_sum += wx[i] * ReadF(input, base + static_cast<int64_t>(iy) * W + ix, dt);
+      row_sum += wx[i] * read(iy, ix);
     }
     sum += wy[j] * row_sum;
   }
-  WriteF(output, idx, sum, dt);
+  WriteF(output, idx, sum, out_dt);
 }
 
 __global__ void GridSample2dKernel(const void* __restrict__ input, const void* __restrict__ grid,
@@ -1152,8 +1381,22 @@ void CastInto(StreamHandle stream, NnTensor src, NnTensor dst) {
     return;
   }
   const cudaStream_t cu_stream = ToCudaStream(stream);
-  CastKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, cu_stream>>>(
-      src.data, dst.data, n, src.dtype, dst.dtype);
+  if ((n & 3) == 0 && src.dtype == DType::F32 && dst.dtype == DType::F16 &&
+      ((reinterpret_cast<uintptr_t>(src.data) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(dst.data) & 7) == 0)) {
+    const int64_t n4 = n >> 2;
+    CastF32ToF16Vec4Kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, cu_stream>>>(
+        static_cast<const float4*>(src.data), static_cast<uint2*>(dst.data), n4);
+  } else if ((n & 3) == 0 && src.dtype == DType::F16 && dst.dtype == DType::F32 &&
+             ((reinterpret_cast<uintptr_t>(src.data) & 7) == 0) &&
+             ((reinterpret_cast<uintptr_t>(dst.data) & 15) == 0)) {
+    const int64_t n4 = n >> 2;
+    CastF16ToF32Vec4Kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, cu_stream>>>(
+        static_cast<const uint2*>(src.data), static_cast<float4*>(dst.data), n4);
+  } else {
+    CastKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, cu_stream>>>(
+        src.data, dst.data, n, src.dtype, dst.dtype);
+  }
   CudaCheck(cudaGetLastError());
 }
 
@@ -1165,36 +1408,79 @@ NnTensor Cast(ActivationArena& arena, StreamHandle stream, NnTensor x, DType dst
   return out;
 }
 
-NnTensor Add(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b) {
+namespace {
+
+void LaunchContiguousBinary(cudaStream_t cu_stream, const NnTensor& a, const NnTensor& b,
+                            const NnTensor& out, int op) {
+  const int64_t n = static_cast<int64_t>(out.Numel());
+  if (n == 0)
+    return;
+  if ((n & 3) == 0 && a.dtype == b.dtype && b.dtype == out.dtype) {
+    if (out.dtype == DType::F32 && ((reinterpret_cast<uintptr_t>(a.data) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(b.data) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(out.data) & 15) == 0)) {
+      const int64_t n4 = n >> 2;
+      ContiguousBinaryF32Vec4Kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, cu_stream>>>(
+          static_cast<const float4*>(a.data), static_cast<const float4*>(b.data),
+          static_cast<float4*>(out.data), n4, op);
+      CudaCheck(cudaGetLastError());
+      return;
+    }
+    if (out.dtype == DType::F16 && ((reinterpret_cast<uintptr_t>(a.data) & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(b.data) & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(out.data) & 7) == 0)) {
+      const int64_t n4 = n >> 2;
+      ContiguousBinaryF16Vec4Kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, cu_stream>>>(
+          static_cast<const uint2*>(a.data), static_cast<const uint2*>(b.data),
+          static_cast<uint2*>(out.data), n4, op);
+      CudaCheck(cudaGetLastError());
+      return;
+    }
+  }
+  ContiguousBinaryScalarKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, cu_stream>>>(
+      a.data, b.data, out.data, n, a.dtype, b.dtype, out.dtype, op);
+  CudaCheck(cudaGetLastError());
+}
+
+NnTensor RunBinaryOp(ActivationArena& arena, StreamHandle stream, const NnTensor& a,
+                     const NnTensor& b, int op) {
   if ((a.dtype != DType::F32 && a.dtype != DType::F16) ||
       (b.dtype != DType::F32 && b.dtype != DType::F16))
-    throw std::runtime_error("Add expects F32 or F16 operands");
-  const BroadcastPlan6D plan = MakeBroadcastPlan(a, b);
+    throw std::runtime_error("Binary op expects F32 or F16 operands");
   const DType out_dt = (a.dtype == DType::F32 || b.dtype == DType::F32) ? DType::F32 : DType::F16;
+  if (a.shape == b.shape) {
+    NnTensor out = arena.Allocate(a.shape, out_dt);
+    LaunchContiguousBinary(ToCudaStream(stream), a, b, out, op);
+    return out;
+  }
+  const BroadcastPlan6D plan = MakeBroadcastPlan(a, b);
   NnTensor out = arena.Allocate(plan.out_shape, out_dt);
   if (out.Empty())
     return out;
   const int64_t n = static_cast<int64_t>(out.Numel());
   BroadcastBinaryKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
-      a.data, b.data, out.data, n, plan, a.dtype, b.dtype, out_dt, 0);
+      a.data, b.data, out.data, n, plan, a.dtype, b.dtype, out_dt, op);
   CudaCheck(cudaGetLastError());
   return out;
 }
 
+}  // namespace
+
+NnTensor Add(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b) {
+  return RunBinaryOp(arena, stream, a, b, 0);
+}
+
+void AddInPlace(StreamHandle stream, NnTensor dst, NnTensor src) {
+  if ((dst.dtype != DType::F32 && dst.dtype != DType::F16) ||
+      (src.dtype != DType::F32 && src.dtype != DType::F16))
+    throw std::runtime_error("AddInPlace expects F32 or F16 operands");
+  if (dst.shape != src.shape)
+    throw std::runtime_error("AddInPlace requires identical tensor shapes");
+  LaunchContiguousBinary(ToCudaStream(stream), dst, src, dst, 0);
+}
+
 NnTensor Mul(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b) {
-  if ((a.dtype != DType::F32 && a.dtype != DType::F16) ||
-      (b.dtype != DType::F32 && b.dtype != DType::F16))
-    throw std::runtime_error("Mul expects F32 or F16 operands");
-  const BroadcastPlan6D plan = MakeBroadcastPlan(a, b);
-  const DType out_dt = (a.dtype == DType::F32 || b.dtype == DType::F32) ? DType::F32 : DType::F16;
-  NnTensor out = arena.Allocate(plan.out_shape, out_dt);
-  if (out.Empty())
-    return out;
-  const int64_t n = static_cast<int64_t>(out.Numel());
-  BroadcastBinaryKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
-      a.data, b.data, out.data, n, plan, a.dtype, b.dtype, out_dt, 1);
-  CudaCheck(cudaGetLastError());
-  return out;
+  return RunBinaryOp(arena, stream, a, b, 1);
 }
 
 NnTensor ScaleBias(ActivationArena& arena, StreamHandle stream, NnTensor x, float scale,
@@ -1212,14 +1498,20 @@ NnTensor ScaleBias(ActivationArena& arena, StreamHandle stream, NnTensor x, floa
 }
 
 NnTensor ApplyActivation(ActivationArena& arena, StreamHandle stream, NnTensor x, Activation act) {
-  if (x.dtype != DType::F32 && x.dtype != DType::F16)
+  return ApplyActivation(arena, stream, x, act, x.dtype);
+}
+
+NnTensor ApplyActivation(ActivationArena& arena, StreamHandle stream, NnTensor x, Activation act,
+                         DType out_dtype) {
+  if ((x.dtype != DType::F32 && x.dtype != DType::F16) ||
+      (out_dtype != DType::F32 && out_dtype != DType::F16))
     throw std::runtime_error("ApplyActivation expects F32 or F16 tensor");
-  NnTensor out = arena.Allocate(x.shape, x.dtype);
+  NnTensor out = arena.Allocate(x.shape, out_dtype);
   if (out.Empty())
     return out;
   const int64_t n = static_cast<int64_t>(out.Numel());
   ActivationKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
-      x.data, out.data, n, static_cast<int>(act), x.dtype);
+      x.data, out.data, n, static_cast<int>(act), x.dtype, out_dtype);
   CudaCheck(cudaGetLastError());
   return out;
 }
@@ -1310,7 +1602,34 @@ NnTensor GroupNorm(ActivationArena& arena, StreamHandle stream, NnTensor x, cons
   NnTensor out = arena.Allocate(x.shape, x.dtype);
   if (out.Empty())
     return out;
-  GroupNormKernel<<<static_cast<unsigned>(N * num_groups), 256, 0, ToCudaStream(stream)>>>(
+  const int64_t group_elems = (C / num_groups) * spatial;
+  const cudaStream_t cu_stream = ToCudaStream(stream);
+  if (group_elems >= 8192 && (N * num_groups) <= 65535) {
+    ArenaScope stat_scope(arena);
+    NnTensor stats = arena.Allocate({N * num_groups, 2}, DType::F32);
+    MemsetDeviceAsync(stats.data, 0, stats.Bytes(), stream);
+    const int tiles_per_group =
+        static_cast<int>(std::clamp<int64_t>((group_elems + 1023) / 1024, 1, 64));
+    const dim3 grid(static_cast<unsigned>(tiles_per_group), static_cast<unsigned>(N * num_groups),
+                    1);
+    const void* w_ptr = weight ? weight->data : nullptr;
+    const void* b_ptr = bias ? bias->data : nullptr;
+    const DType w_dt = weight ? weight->dtype : DType::F32;
+    const DType b_dt = bias ? bias->dtype : DType::F32;
+    GroupNormSumKernel<<<grid, 256, 0, cu_stream>>>(x.data, stats.Ptr<float>(), static_cast<int>(C),
+                                                    static_cast<int>(spatial), num_groups, x.dtype);
+    CudaCheck(cudaGetLastError());
+    GroupNormVarKernel<<<grid, 256, 0, cu_stream>>>(x.data, stats.Ptr<float>(), static_cast<int>(C),
+                                                    static_cast<int>(spatial), num_groups, x.dtype);
+    CudaCheck(cudaGetLastError());
+    GroupNormApplyKernel<<<grid, 256, 0, cu_stream>>>(
+        x.data, stats.Ptr<float>(), w_ptr, b_ptr, out.data, static_cast<int>(C),
+        static_cast<int>(spatial), num_groups, eps, x.dtype, w_dt, b_dt);
+    CudaCheck(cudaGetLastError());
+    return out;
+  }
+
+  GroupNormKernel<<<static_cast<unsigned>(N * num_groups), 256, 0, cu_stream>>>(
       x.data, weight ? weight->data : nullptr, bias ? bias->data : nullptr, out.data,
       static_cast<int>(N), static_cast<int>(C), static_cast<int>(spatial), num_groups, eps,
       x.dtype, weight ? weight->dtype : DType::F32, bias ? bias->dtype : DType::F32);
@@ -1370,14 +1689,65 @@ NnTensor Permute(ActivationArena& arena, StreamHandle stream, NnTensor x,
     return out;
   const int64_t n = static_cast<int64_t>(out.Numel());
   const cudaStream_t cu_stream = ToCudaStream(stream);
+  if (x.dtype != DType::I32 && x.dtype != DType::F32 && x.dtype != DType::F16)
+    throw std::runtime_error("Permute unsupported dtype");
+
+  if (r == 4 && order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3) {
+    const int B = static_cast<int>(x.shape[0]);
+    const int N_seq = static_cast<int>(x.shape[1]);
+    const int H_heads = static_cast<int>(x.shape[2]);
+    const int D_head = static_cast<int>(x.shape[3]);
+    const unsigned grid_rows = static_cast<unsigned>((static_cast<int64_t>(B) * H_heads * N_seq + 7) / 8);
+    if (x.dtype == DType::F16) {
+      Permute0213Kernel<uint16_t><<<grid_rows, 256, 0, cu_stream>>>(
+          static_cast<const uint16_t*>(x.data), static_cast<uint16_t*>(out.data), B, N_seq,
+          H_heads, D_head);
+    } else {
+      Permute0213Kernel<uint32_t><<<grid_rows, 256, 0, cu_stream>>>(
+          static_cast<const uint32_t*>(x.data), static_cast<uint32_t*>(out.data), B, N_seq,
+          H_heads, D_head);
+    }
+    CudaCheck(cudaGetLastError());
+    return out;
+  }
+
+  int64_t t_batch = 0, t_m = 0, t_n = 0;
+  if (r == 3 && order[0] == 0 && order[1] == 2 && order[2] == 1) {
+    t_batch = x.shape[0];
+    t_m = x.shape[1];
+    t_n = x.shape[2];
+  } else if (r == 4 && order[0] == 0 && order[1] == 3 && order[2] == 1 && order[3] == 2) {
+    t_batch = x.shape[0];
+    t_m = x.shape[1] * x.shape[2];
+    t_n = x.shape[3];
+  } else if (r == 4 && order[0] == 0 && order[1] == 2 && order[2] == 3 && order[3] == 1) {
+    t_batch = x.shape[0];
+    t_m = x.shape[1];
+    t_n = x.shape[2] * x.shape[3];
+  }
+  if (t_batch > 0 && t_batch <= 65535 && t_m > 0 && t_n > 0) {
+    const dim3 tgrid(static_cast<unsigned>((t_n + 31) / 32),
+                     static_cast<unsigned>((t_m + 31) / 32), static_cast<unsigned>(t_batch));
+    const dim3 tblock(32, 8, 1);
+    if (x.dtype == DType::F16) {
+      TransposeLast2DTiledKernel<uint16_t><<<tgrid, tblock, 0, cu_stream>>>(
+          static_cast<const uint16_t*>(x.data), static_cast<uint16_t*>(out.data),
+          static_cast<int>(t_m), static_cast<int>(t_n));
+    } else {
+      TransposeLast2DTiledKernel<uint32_t><<<tgrid, tblock, 0, cu_stream>>>(
+          static_cast<const uint32_t*>(x.data), static_cast<uint32_t*>(out.data),
+          static_cast<int>(t_m), static_cast<int>(t_n));
+    }
+    CudaCheck(cudaGetLastError());
+    return out;
+  }
+
   if (x.dtype == DType::I32) {
     PermuteI32Kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, cu_stream>>>(
         x.Ptr<int32_t>(), out.Ptr<int32_t>(), n, plan);
-  } else if (x.dtype == DType::F32 || x.dtype == DType::F16) {
+  } else {
     PermuteKernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, cu_stream>>>(
         x.data, out.data, n, plan, x.dtype);
-  } else {
-    throw std::runtime_error("Permute unsupported dtype");
   }
   CudaCheck(cudaGetLastError());
   return out;
@@ -1451,9 +1821,27 @@ NnTensor Resize2d(ActivationArena& arena, StreamHandle stream, NnTensor x, int o
   if (out.Empty())
     return out;
   const int64_t total = static_cast<int64_t>(out.Numel());
-  Resize2dKernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
+  Resize2dKernel<false><<<static_cast<unsigned>((total + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
       x.data, out.data, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H),
-      static_cast<int>(W), out_h, out_w, static_cast<int>(mode), align_corners, x.dtype);
+      static_cast<int>(W), out_h, out_w, static_cast<int>(mode), align_corners, x.dtype, out.dtype);
+  CudaCheck(cudaGetLastError());
+  return out;
+}
+
+NnTensor ResizeBilinearNhwc(ActivationArena& arena, StreamHandle stream, NnTensor x, int out_h,
+                            int out_w, DType out_dtype) {
+  if (x.Rank() != 4 || (x.dtype != DType::F32 && x.dtype != DType::F16) ||
+      (out_dtype != DType::F32 && out_dtype != DType::F16) || out_h <= 0 || out_w <= 0)
+    throw std::runtime_error("Invalid NHWC bilinear resize operands");
+
+  NnTensor out = arena.Allocate({x.shape[0], out_h, out_w, x.shape[3]}, out_dtype);
+  if (out.Empty())
+    return out;
+  const int64_t total = static_cast<int64_t>(out.Numel());
+  Resize2dKernel<true><<<static_cast<unsigned>((total + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
+      x.data, out.data, static_cast<int>(x.shape[0]), static_cast<int>(x.shape[3]),
+      static_cast<int>(x.shape[1]), static_cast<int>(x.shape[2]), out_h, out_w,
+      static_cast<int>(ResizeMode::Bilinear), false, x.dtype, out_dtype);
   CudaCheck(cudaGetLastError());
   return out;
 }

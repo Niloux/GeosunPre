@@ -32,7 +32,6 @@ class MoGeGeometry {
     std::array<ConvWeights, 3> up_deconv;
     std::array<ConvWeights, 4> up_conv;
     std::array<std::vector<ResConvBlockWeights>, 5> res_blocks;
-    bool has_out_conv = false;
     ConvWeights out_conv;
   };
 

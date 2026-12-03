@@ -2,7 +2,7 @@
 
 Windows x64，需算力 ≥ 8.0 的 NVIDIA GPU（RTX 30/40/50、RTX A 系列等）、建议显存 ≥ 12 GB（推荐 16 GB+），建议驱动 R570 及以上（开发机验证驱动 610.88）。`package.json` 记录版本、提交、`models.runtime`（`native_cuda_gsw_v1`）、`models.min_compute_capability`（`[8, 0]`）和全部文件 SHA256。无需安装 Python、CUDA Toolkit、Visual Studio 或联网。
 
-项目的 `package.ps1` 会编译程序，打包通用 `sm_80+` 原生 `.gsw` 权重包（`models/manifest.json` 与 `models/weights/*.gsw`），并收集所需运行库和文档（零 TensorRT / `nvinfer_10.dll` 依赖）。将整个运行包复制到目标机器，在包目录打开 PowerShell：
+项目的 `package.ps1` 会编译程序（原生 CUDA 算子层仅链接 `CUDA::cudart` 与 `CUDA::cublasLt`，`cublas64_12.dll` / `cublasLt64_12.dll` 已随 Ceres 依赖一并收集，零新增运行库），打包通用 `sm_80+` 原生 `.gsw` 权重包（`models/manifest.json` 与 `models/weights/*.gsw`），并收集所需运行库和文档（零 TensorRT / `nvinfer_10.dll` 依赖）。将整个运行包复制到目标机器，在包目录打开 PowerShell：
 
 ```powershell
 .\geosunpre.exe info

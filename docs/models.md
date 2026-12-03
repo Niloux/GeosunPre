@@ -1,6 +1,6 @@
 # GPU 模型契约
 
-主程序使用自研原生 C++17/CUDA 算子层（`src/nn/`，仅链接 `CUDA::cudart`，要求 NVIDIA GPU 算力 ≥ 8.0 / `sm_80+`），按阶段在 GPU 0 上加载并释放自定义 64 字节对齐二进制权重文件 `.gsw`（魔数 `"GSW1"`）。运行包不包含 TensorRT、`nvinfer_10.dll`、ONNX、Python 或原始 PyTorch 检查点，也不再按 GPU 型号单独编译引擎——同一套 `.gsw` 权重包可在任意算力 ≥ 8.0 的显卡上直接运行。
+主程序使用自研原生 C++17/CUDA 算子层（`src/nn/`，链接 `CUDA::cudart` 和 `CUDA::cublasLt`，要求 NVIDIA GPU 算力 ≥ 8.0 / `sm_80+`），按阶段在 GPU 0 上加载并释放自定义 64 字节对齐二进制权重文件 `.gsw`（魔数 `"GSW1"`）。运行包不包含 TensorRT、`nvinfer_10.dll`、ONNX、Python 或原始 PyTorch 检查点，也不再按 GPU 型号单独编译引擎——同一套 `.gsw` 权重包可在任意算力 ≥ 8.0 的显卡上直接运行。
 
 ## 默认准备流程
 
@@ -14,7 +14,8 @@
 
 - **统一精度策略**：主干卷积、线性层与 FlashAttention 在 `sm_80+` 上以 FP16 Tensor Core（`mma.sync`）执行；Softmax、LayerNorm/GroupNorm、RoPE、双 Softmax 匹配/评分、MoGe 单位法向归一化与尺度/深度重映射、SAM3 相对位置偏置（box RPB）/框精修/语义头及全部模型对外 float32 输入输出保持 FP32。
 - **检测器动态分辨率**：`detector` 原生支持动态宽高，无需针对原图分辨率重建模型。
-- **MoGe-2 geometry**：固定 560×560 方形透视图、1600 个 ViT token，仅含前向输出；偏移恢复与 LAS 尺度/法向协同对齐由原生监督导出完成。
+- **DINOv2 自注意力**。MoGe-2 和 DeDoDe-G 的骨干直接读取按 token 排列的 FP16 QKV。每个线程块的 128 个查询共享同一组 K/V 分块，结果按 token 写入，供下一次线性投影直接读取。
+- **MoGe-2 geometry**：固定 560×560 方形透视图和 1600 个 ViT token。解码器在加载时重排 3×3 和转置卷积权重，neck 与三个输出头之间传递 NHWC 特征。3×3 复制边界卷积在共享内存中复用输入窗口，以 FP16 操作数做 FP32 累加，并在写出时完成偏置、ReLU 或残差相加。偏移恢复与 LAS 尺度和法向协同对齐由原生监督导出完成。
 - **SAM3 grounding**：掩码阶段检测 `["person","shadow","robot","sky"]` 四类前景；检查点 [facebook/sam3](https://huggingface.co/facebook/sam3) 需在 Hugging Face 登录申请。首次准备时传入 `sam3.pt` 路径，按 SHA256 校验后复制到 `.cache/model-prepare/source/sam3.pt`，后续可省略。
 
 首次准备下载固定上游权重并离线打包为 `.gsw`；导出目标已存在时明确拒绝覆盖。更换显卡型号、调整输入照片分辨率、横竖方向或宽高比均无需重新准备模型；修改模型协议、权重格式或固定提示词时须指定新的输出目录。

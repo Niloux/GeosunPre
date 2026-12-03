@@ -6,10 +6,11 @@
 namespace geosun::nn::models {
 namespace {
 
-NnTensor RunFfnResidual(ActivationArena& arena, StreamHandle stream, NnTensor x, NnTensor x_src,
+void RunFfnResidualInto(ActivationArena& arena, StreamHandle stream, NnTensor x, NnTensor x_src,
                         NnTensor msg, const OwnedTensor& ffn0_w, const OwnedTensor& ffn0_b,
                         const OwnedTensor& ln_w, const OwnedTensor& ln_b,
-                        const OwnedTensor& ffn1_w, const OwnedTensor& ffn1_b, DType act_dt) {
+                        const OwnedTensor& ffn1_w, const OwnedTensor& ffn1_b, DType act_dt,
+                        NnTensor out) {
   const NnTensor cat = Concat(arena, stream, {x_src, msg}, -1);
   const NnTensor b0 = ffn0_b.Tensor();
   const NnTensor h0 =
@@ -19,7 +20,7 @@ NnTensor RunFfnResidual(ActivationArena& arena, StreamHandle stream, NnTensor x,
   const NnTensor act =
       LayerNorm(arena, stream, h0, &lw, &lb, 1e-5f, nullptr, act_dt, Activation::GeluErf);
   const NnTensor b1 = ffn1_b.Tensor();
-  return Linear(arena, stream, act, ffn1_w.Tensor(), &b1, Activation::None, &x, DType::F32);
+  LinearInto(arena, stream, act, ffn1_w.Tensor(), &b1, Activation::None, &x, out);
 }
 
 NnTensor RunSelfBlock(ActivationArena& arena, StreamHandle stream,
@@ -40,14 +41,16 @@ NnTensor RunSelfBlock(ActivationArena& arena, StreamHandle stream,
   const NnTensor out_b = w.out_b.Tensor();
   const NnTensor msg = Linear(arena, stream, ctx_flat, w.out_w.Tensor(), &out_b, Activation::None,
                               nullptr, act_dt);
-  return RunFfnResidual(arena, stream, x, x_src, msg, w.ffn0_w, w.ffn0_b, w.ffn_ln_w, w.ffn_ln_b,
-                        w.ffn1_w, w.ffn1_b, act_dt);
+  NnTensor out = arena.Allocate(x.shape, DType::F32);
+  RunFfnResidualInto(arena, stream, x, x_src, msg, w.ffn0_w, w.ffn0_b, w.ffn_ln_w, w.ffn_ln_b,
+                     w.ffn1_w, w.ffn1_b, act_dt, out);
+  return out;
 }
 
 void RunCrossBlock(ActivationArena& arena, StreamHandle stream,
                    const LoMaMatcher::CrossBlockWeights& w, NnTensor a, NnTensor b,
-                   const NnTensor* mask_a, const NnTensor* mask_b, bool fp16_act, NnTensor& out_a,
-                   NnTensor& out_b) {
+                   const NnTensor* mask_a, const NnTensor* mask_b, bool fp16_act, NnTensor out_a,
+                   NnTensor out_b) {
   const int64_t B = a.shape[0];
   const int64_t Na = a.shape[1];
   const int64_t Nb = b.shape[1];
@@ -93,10 +96,10 @@ void RunCrossBlock(ActivationArena& arena, StreamHandle stream,
   const NnTensor mb_msg = Linear(arena, stream, MergeHeads(arena, stream, cb), w.out_w.Tensor(),
                                  &out_bias, Activation::None, nullptr, act_dt);
 
-  out_a = RunFfnResidual(arena, stream, a, a_src, ma_msg, w.ffn0_w, w.ffn0_b, w.ffn_ln_w,
-                         w.ffn_ln_b, w.ffn1_w, w.ffn1_b, act_dt);
-  out_b = RunFfnResidual(arena, stream, b, b_src, mb_msg, w.ffn0_w, w.ffn0_b, w.ffn_ln_w,
-                         w.ffn_ln_b, w.ffn1_w, w.ffn1_b, act_dt);
+  RunFfnResidualInto(arena, stream, a, a_src, ma_msg, w.ffn0_w, w.ffn0_b, w.ffn_ln_w, w.ffn_ln_b,
+                     w.ffn1_w, w.ffn1_b, act_dt, out_a);
+  RunFfnResidualInto(arena, stream, b, b_src, mb_msg, w.ffn0_w, w.ffn0_b, w.ffn_ln_w, w.ffn_ln_b,
+                     w.ffn1_w, w.ffn1_b, act_dt, out_b);
 }
 
 }  // namespace
@@ -171,29 +174,32 @@ void LoMaMatcher::Forward(ActivationArena& arena, StreamHandle stream, NnTensor 
     CosSinInterleave(arena, stream, proj_b, cos_b, sin_b);
   }
 
-  NnTensor a_cur = arena.Allocate({B, Na, kEmbedDim}, DType::F32);
-  NnTensor b_cur = arena.Allocate({B, Nb, kEmbedDim}, DType::F32);
-  CopyD2DAsync(a_cur.data, da.data, a_cur.Bytes(), stream);
-  CopyD2DAsync(b_cur.data, db.data, b_cur.Bytes(), stream);
+  NnTensor a_buf[2] = {arena.Allocate({B, Na, kEmbedDim}, DType::F32),
+                       arena.Allocate({B, Na, kEmbedDim}, DType::F32)};
+  NnTensor b_buf[2] = {arena.Allocate({B, Nb, kEmbedDim}, DType::F32),
+                       arena.Allocate({B, Nb, kEmbedDim}, DType::F32)};
+  CopyD2DAsync(a_buf[0].data, da.data, a_buf[0].Bytes(), stream);
+  CopyD2DAsync(b_buf[0].data, db.data, b_buf[0].Bytes(), stream);
+  int ping = 0;
 
   for (int i = 0; i < kNumLayers; ++i) {
-    ArenaScope layer_scope(arena);
-    const bool fp16_act = false;
-    const auto& layer = layers_[static_cast<size_t>(i)];
-    const NnTensor a_sa =
-        RunSelfBlock(arena, stream, layer.self_attn, a_cur, cos_a, sin_a, mask_a, fp16_act);
-    const NnTensor b_sa =
-        RunSelfBlock(arena, stream, layer.self_attn, b_cur, cos_b, sin_b, mask_b, fp16_act);
-    NnTensor a_ca, b_ca;
-    RunCrossBlock(arena, stream, layer.cross_attn, a_sa, b_sa, mask_a, mask_b, fp16_act, a_ca,
-                  b_ca);
-    CopyD2DAsync(a_cur.data, a_ca.data, a_cur.Bytes(), stream);
-    CopyD2DAsync(b_cur.data, b_ca.data, b_cur.Bytes(), stream);
+    {
+      ArenaScope layer_scope(arena);
+      const bool fp16_act = false;
+      const auto& layer = layers_[static_cast<size_t>(i)];
+      const NnTensor a_sa = RunSelfBlock(arena, stream, layer.self_attn, a_buf[ping], cos_a, sin_a,
+                                         mask_a, fp16_act);
+      const NnTensor b_sa = RunSelfBlock(arena, stream, layer.self_attn, b_buf[ping], cos_b, sin_b,
+                                         mask_b, fp16_act);
+      RunCrossBlock(arena, stream, layer.cross_attn, a_sa, b_sa, mask_a, mask_b, fp16_act,
+                    a_buf[1 - ping], b_buf[1 - ping]);
+    }
+    ping ^= 1;
   }
 
   const NnTensor fp_b = final_proj_b_.Tensor();
-  const NnTensor pa = Linear(arena, stream, a_cur, final_proj_w_.Tensor(), &fp_b);
-  const NnTensor pb = Linear(arena, stream, b_cur, final_proj_w_.Tensor(), &fp_b);
+  const NnTensor pa = Linear(arena, stream, a_buf[ping], final_proj_w_.Tensor(), &fp_b);
+  const NnTensor pb = Linear(arena, stream, b_buf[ping], final_proj_w_.Tensor(), &fp_b);
   const NnTensor sim = Bmm(arena, stream, pa, pb, false, true, 1.0f / 16.0f, DType::F32);
   DualSoftmaxMatch(arena, stream, sim, mask_a, mask_b, kMinConfidence, out_matches_i32,
                    out_confidence_f32);

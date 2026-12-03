@@ -1,13 +1,101 @@
 #include "nn/ops.h"
 #include "gpu/device_cuda.h"
+#include <cublasLt.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace geosun::nn {
 namespace {
+
+constexpr size_t kCublasLtWorkspaceBytes = 32ull << 20;
+
+void CublasLtCheck(cublasStatus_t status, const char* what) {
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string(what) + " failed (cublasStatus_t=" +
+                             std::to_string(static_cast<int>(status)) + ")");
+  }
+}
+
+cudaDataType_t ToCudaDataType(DType dt) {
+  if (dt == DType::F16)
+    return CUDA_R_16F;
+  if (dt == DType::F32)
+    return CUDA_R_32F;
+  throw std::runtime_error("Unsupported cuBLASLt dtype");
+}
+
+struct LtAlgoKey {
+  int batch = 1;
+  int m = 0;
+  int n = 0;
+  int k = 0;
+  int64_t ldc = 0;
+  int64_t stride_a = 0;
+  int64_t stride_b = 0;
+  int64_t stride_c = 0;
+  int64_t stride_res = 0;
+  int a_dt = 0;
+  int b_dt = 0;
+  int c_dt = 0;
+  int bias_dt = 0;
+  int epilogue = 0;
+  uint8_t flags = 0;  // bit0: trans_a, bit1: trans_b, bit2: has_beta, bits3-6: align16
+
+  bool operator==(const LtAlgoKey& o) const {
+    return batch == o.batch && m == o.m && n == o.n && k == o.k && ldc == o.ldc &&
+           stride_a == o.stride_a && stride_b == o.stride_b && stride_c == o.stride_c &&
+           stride_res == o.stride_res && a_dt == o.a_dt && b_dt == o.b_dt && c_dt == o.c_dt &&
+           bias_dt == o.bias_dt && epilogue == o.epilogue && flags == o.flags;
+  }
+};
+
+struct LtAlgoKeyHash {
+  size_t operator()(const LtAlgoKey& k) const {
+    auto mix = [](size_t h, uint64_t v) {
+      h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h;
+    };
+    size_t h = 0;
+    h = mix(h, static_cast<uint64_t>(k.batch));
+    h = mix(h, static_cast<uint64_t>(k.m));
+    h = mix(h, static_cast<uint64_t>(k.n));
+    h = mix(h, static_cast<uint64_t>(k.k));
+    h = mix(h, static_cast<uint64_t>(k.ldc));
+    h = mix(h, static_cast<uint64_t>(k.stride_a));
+    h = mix(h, static_cast<uint64_t>(k.stride_b));
+    h = mix(h, static_cast<uint64_t>(k.stride_c));
+    h = mix(h, static_cast<uint64_t>(k.stride_res));
+    h = mix(h, static_cast<uint64_t>((k.a_dt << 24) | (k.b_dt << 16) | (k.c_dt << 8) | k.bias_dt));
+    h = mix(h, static_cast<uint64_t>((k.epilogue << 8) | k.flags));
+    return h;
+  }
+};
+
+struct CublasLtContext {
+  cublasLtHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  std::mutex mu;
+  std::unordered_map<LtAlgoKey, cublasLtMatmulAlgo_t, LtAlgoKeyHash> algo_cache;
+
+  static CublasLtContext& Instance() {
+    static auto* ctx = new CublasLtContext();
+    return *ctx;
+  }
+
+ private:
+  CublasLtContext() {
+    CublasLtCheck(cublasLtCreate(&handle), "cublasLtCreate");
+    CudaCheck(cudaMalloc(&workspace, kCublasLtWorkspaceBytes));
+  }
+};
 
 __device__ __forceinline__ float ApplyActDevice(float x, int act) {
   switch (act) {
@@ -35,12 +123,6 @@ __device__ __forceinline__ float ReadScalarAsFloat(const void* ptr, int64_t idx,
   return static_cast<const float*>(ptr)[idx];
 }
 
-__device__ __forceinline__ __half ReadElemAsHalf(const void* ptr, int64_t idx, DType dt) {
-  if (dt == DType::F16)
-    return static_cast<const __half*>(ptr)[idx];
-  return __float2half_rn(static_cast<const float*>(ptr)[idx]);
-}
-
 __device__ __forceinline__ void WriteScalarFromFloat(void* ptr, int64_t idx, float val, DType dt) {
   if (dt == DType::F16)
     static_cast<__half*>(ptr)[idx] = __float2half_rn(val);
@@ -48,701 +130,234 @@ __device__ __forceinline__ void WriteScalarFromFloat(void* ptr, int64_t idx, flo
     static_cast<float*>(ptr)[idx] = val;
 }
 
-__device__ __forceinline__ void MmaM16N8K16(float& d0, float& d1, float& d2, float& d3,
-                                            uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                            uint32_t b0, uint32_t b1, float c0, float c1, float c2,
-                                            float c3) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0, %1, %2, %3}, "
-      "{%4, %5, %6, %7}, "
-      "{%8, %9}, "
-      "{%10, %11, %12, %13};\n"
-      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(c0), "f"(c1), "f"(c2),
-        "f"(c3));
-#else
-  (void)a0;
-  (void)a1;
-  (void)a2;
-  (void)a3;
-  (void)b0;
-  (void)b1;
-  d0 = c0;
-  d1 = c1;
-  d2 = c2;
-  d3 = c3;
-#endif
+__global__ void GemmPostEpilogueKernel(void* __restrict__ C, const void* __restrict__ bias,
+                                        const void* __restrict__ residual, int batch, int M, int N,
+                                        int64_t stride_c, int64_t stride_res, int64_t ldc,
+                                        DType c_dt, DType bias_dt, DType res_dt, bool row_bias,
+                                        int act) {
+  const int64_t per_batch = static_cast<int64_t>(M) * N;
+  const int64_t total = static_cast<int64_t>(batch) * per_batch;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total)
+    return;
+
+  const int b = static_cast<int>(idx / per_batch);
+  const int64_t rem = idx - static_cast<int64_t>(b) * per_batch;
+  const int gm = static_cast<int>(rem / N);
+  const int gn = static_cast<int>(rem - static_cast<int64_t>(gm) * N);
+
+  const int64_t row_off = static_cast<int64_t>(gm) * ldc + gn;
+  const int64_t c_idx = static_cast<int64_t>(b) * stride_c + row_off;
+  float v = ReadScalarAsFloat(C, c_idx, c_dt);
+  if (bias)
+    v += ReadScalarAsFloat(bias, row_bias ? gm : gn, bias_dt);
+  if (act != 0)
+    v = ApplyActDevice(v, act);
+  if (residual)
+    v += ReadScalarAsFloat(residual, static_cast<int64_t>(b) * stride_res + row_off, res_dt);
+  WriteScalarFromFloat(C, c_idx, v, c_dt);
 }
 
-__device__ __forceinline__ void CpAsync16OrZero(void* smem_ptr, const void* gmem_ptr, bool valid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  if (valid) {
-    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr));
-  } else {
-    *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0, 0, 0, 0);
-  }
-#else
-  (void)smem_ptr;
-  (void)gmem_ptr;
-  (void)valid;
-#endif
+__global__ void GemmAddResidualVec2F32Kernel(float* __restrict__ C,
+                                             const float* __restrict__ residual, int64_t n2) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n2)
+    return;
+  const float2 c2 = reinterpret_cast<const float2*>(C)[idx];
+  const float2 r2 = reinterpret_cast<const float2*>(residual)[idx];
+  reinterpret_cast<float2*>(C)[idx] = make_float2(c2.x + r2.x, c2.y + r2.y);
 }
 
-__device__ __forceinline__ void CpAsyncCommit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.commit_group;\n" ::);
-#endif
+__global__ void GemmAddResidualVec2F16Kernel(__half* __restrict__ C,
+                                             const __half* __restrict__ residual, int64_t n2) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n2)
+    return;
+  const __half2 c2 = reinterpret_cast<const __half2*>(C)[idx];
+  const __half2 r2 = reinterpret_cast<const __half2*>(residual)[idx];
+  const float2 cf = __half22float2(c2);
+  const float2 rf = __half22float2(r2);
+  reinterpret_cast<__half2*>(C)[idx] = __floats2half2_rn(cf.x + rf.x, cf.y + rf.y);
 }
 
-__device__ __forceinline__ void CpAsyncWaitAll() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_group 0;\n" ::);
-#endif
-}
+bool TryRunCublasLt(cudaStream_t stream, const void* a_ptr, const void* b_ptr, void* c_ptr,
+                    const void* bias_ptr, const void* res_ptr, int batch, int M, int N, int K,
+                    int64_t stride_a, int64_t stride_b, int64_t stride_c, int64_t stride_res,
+                    int64_t ldc, DType a_dt, DType b_dt, DType c_dt, DType bias_dt, DType res_dt,
+                    bool trans_a, bool trans_b, float alpha, float beta,
+                    cublasLtEpilogue_t epilogue) {
+  auto& ctx = CublasLtContext::Instance();
 
-__device__ __forceinline__ void LdMatrixX4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
-                                           const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(addr));
-#else
-  (void)smem_ptr;
-  r0 = r1 = r2 = r3 = 0;
-#endif
-}
+  const cudaDataType_t lt_a_type = ToCudaDataType(b_dt);
+  const cudaDataType_t lt_b_type = ToCudaDataType(a_dt);
+  const cudaDataType_t lt_c_type = ToCudaDataType(res_ptr ? res_dt : c_dt);
+  const cudaDataType_t lt_d_type = ToCudaDataType(c_dt);
 
-__device__ __forceinline__ void LdMatrixX4Trans(uint32_t& r0, uint32_t& r1, uint32_t& r2,
-                                                uint32_t& r3, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(addr));
-#else
-  (void)smem_ptr;
-  r0 = r1 = r2 = r3 = 0;
-#endif
-}
+  const cublasOperation_t op_a = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+  const cublasOperation_t op_b = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+  const uint64_t lt_m = static_cast<uint64_t>(N);
+  const uint64_t lt_n = static_cast<uint64_t>(M);
 
-// High-throughput sm_80+ FP16 Tensor Core GEMM:
-// cp.async double-buffered global->shared + XOR-swizzled shared memory + ldmatrix + mma.sync.
-// Preconditions: A and B are F16 and 16-byte aligned; !trans_a; K % 8 == 0;
-// (trans_b ? K % 8 == 0 : N % 8 == 0); stride_a % 8 == 0; stride_b % 8 == 0.
-template <bool kTransB, int kBM, int kBN>
-__global__ void GemmTcF16FastKernel(const __half* __restrict__ A, const __half* __restrict__ B,
-                                    void* __restrict__ C, const void* __restrict__ bias,
-                                    const void* __restrict__ residual, int M, int N, int K,
-                                    int64_t stride_a, int64_t stride_b, int64_t stride_c,
-                                    int64_t stride_res, int64_t ldc, DType c_dt, DType bias_dt,
-                                    DType res_dt, bool row_bias, float alpha, int act) {
-  constexpr int kBK = 32;
-  constexpr int kWarpsM = 2;
-  constexpr int kWarpsN = (kBN == 128) ? 4 : 2;
-  constexpr int kThreads = kWarpsM * kWarpsN * 32;  // 256 for 128x128, 128 for 64x64
-  constexpr int kWarpTileM = kBM / kWarpsM;         // 64 for BM=128, 32 for BM=64
-  constexpr int kWarpTileN = kBN / kWarpsN;         // 32 for BN=128 or BN=64
-  constexpr int kWm = kWarpTileM / 16;              // 4 or 2
-  constexpr int kWn = kWarpTileN / 8;               // 4
-  constexpr int kBHeight = kTransB ? kBN : kBK;
+  const int64_t a_rows = trans_b ? K : N;
+  const int64_t a_cols = trans_b ? N : K;
+  const int64_t lda = a_rows;
+  const int64_t b_rows = trans_a ? M : K;
+  const int64_t b_cols = trans_a ? K : M;
+  const int64_t ldb = b_rows;
 
-  __shared__ __half sA[2][kBM][kBK];
-  __shared__ __half sB[2][kBHeight][kTransB ? kBK : kBN];
+  cublasLtMatmulDesc_t matmul_desc = nullptr;
+  cublasLtMatrixLayout_t a_desc = nullptr;
+  cublasLtMatrixLayout_t b_desc = nullptr;
+  cublasLtMatrixLayout_t c_desc = nullptr;
+  cublasLtMatrixLayout_t d_desc = nullptr;
 
-  const int batch = static_cast<int>(blockIdx.z);
-  const int block_m = static_cast<int>(blockIdx.y) * kBM;
-  const int block_n = static_cast<int>(blockIdx.x) * kBN;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp_id = tid >> 5;
-  const int lane = tid & 31;
-  const int warp_m = (warp_id / kWarpsN) * kWarpTileM;
-  const int warp_n = (warp_id % kWarpsN) * kWarpTileN;
-
-  const __half* A_b = A + static_cast<int64_t>(batch) * stride_a;
-  const __half* B_b = B + static_cast<int64_t>(batch) * stride_b;
-  const int64_t c_base = static_cast<int64_t>(batch) * stride_c;
-  const int64_t r_base = static_cast<int64_t>(batch) * stride_res;
-
-  float acc[kWm][kWn][4];
-#pragma unroll
-  for (int wm = 0; wm < kWm; ++wm)
-#pragma unroll
-    for (int wn = 0; wn < kWn; ++wn)
-#pragma unroll
-      for (int e = 0; e < 4; ++e)
-        acc[wm][wn][e] = 0.0f;
-
-  constexpr int kAChunksTotal = (kBM * kBK) / 8;  // 512 (128x32) or 256 (64x32)
-  constexpr int kAIters = kAChunksTotal / kThreads;
-  constexpr int kBChunksTotal = (kBHeight * (kTransB ? kBK : kBN)) / 8;
-  constexpr int kBIters = kBChunksTotal / kThreads;
-
-  auto issue_tile = [&](int buf, int k0) {
-#pragma unroll
-    for (int i = 0; i < kAIters; ++i) {
-      const int idx = tid + i * kThreads;
-      const int row = idx >> 2;
-      const int c8 = idx & 3;
-      const int sc8 = c8 ^ ((row >> 1) & 3);
-      const int gm = block_m + row;
-      const int gk = k0 + c8 * 8;
-      CpAsync16OrZero(&sA[buf][row][sc8 * 8],
-                      A_b + static_cast<int64_t>(gm) * K + gk, gm < M && gk < K);
-    }
-    if constexpr (kTransB) {
-#pragma unroll
-      for (int i = 0; i < kBIters; ++i) {
-        const int idx = tid + i * kThreads;
-        const int n_row = idx >> 2;
-        const int c8 = idx & 3;
-        const int sc8 = c8 ^ ((n_row >> 1) & 3);
-        const int gn = block_n + n_row;
-        const int gk = k0 + c8 * 8;
-        CpAsync16OrZero(&sB[buf][n_row][sc8 * 8],
-                        B_b + static_cast<int64_t>(gn) * K + gk, gn < N && gk < K);
-      }
-    } else {
-      constexpr int kBChunks = kBN / 8;
-#pragma unroll
-      for (int i = 0; i < kBIters; ++i) {
-        const int idx = tid + i * kThreads;
-        const int k_row = idx / kBChunks;
-        const int c8 = idx % kBChunks;
-        const int sc8 = c8 ^ (k_row & 7);
-        const int gk = k0 + k_row;
-        const int gn = block_n + c8 * 8;
-        CpAsync16OrZero(&sB[buf][k_row][sc8 * 8],
-                        B_b + static_cast<int64_t>(gk) * N + gn, gk < K && gn < N);
-      }
-    }
-    CpAsyncCommit();
+  auto cleanup = [&]() {
+    if (d_desc)
+      cublasLtMatrixLayoutDestroy(d_desc);
+    if (c_desc)
+      cublasLtMatrixLayoutDestroy(c_desc);
+    if (b_desc)
+      cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc)
+      cublasLtMatrixLayoutDestroy(a_desc);
+    if (matmul_desc)
+      cublasLtMatmulDescDestroy(matmul_desc);
   };
 
-  const int total_k_tiles = (K + kBK - 1) / kBK;
-  if (total_k_tiles > 0) {
-    issue_tile(0, 0);
-    CpAsyncWaitAll();
-    __syncthreads();
-  }
-
-  for (int kt = 0; kt < total_k_tiles; ++kt) {
-    const int cur = kt & 1;
-    const int nxt = cur ^ 1;
-    if (kt + 1 < total_k_tiles)
-      issue_tile(nxt, (kt + 1) * kBK);
-
-#pragma unroll
-    for (int kh = 0; kh < 2; ++kh) {
-      const int c8_k0 = kh * 2;
-      uint32_t a_frag[kWm][4];
-#pragma unroll
-      for (int wm = 0; wm < kWm; ++wm) {
-        const int r = warp_m + wm * 16 + (lane & 15);
-        const int c8 = c8_k0 + (lane >> 4);
-        const int sc8 = c8 ^ ((r >> 1) & 3);
-        LdMatrixX4(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2], a_frag[wm][3],
-                   &sA[cur][r][sc8 * 8]);
-      }
-
-      uint32_t b_frag[kWn][2];
-#pragma unroll
-      for (int wn = 0; wn < kWn; wn += 2) {
-        if constexpr (kTransB) {
-          const int n_row = warp_n + wn * 8 + ((lane >> 4) * 8) + (lane & 7);
-          const int c8 = c8_k0 + ((lane >> 3) & 1);
-          const int sc8 = c8 ^ ((n_row >> 1) & 3);
-          LdMatrixX4(b_frag[wn][0], b_frag[wn][1], b_frag[wn + 1][0], b_frag[wn + 1][1],
-                     &sB[cur][n_row][sc8 * 8]);
-        } else {
-          const int k_row = kh * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
-          const int c8 = ((warp_n + wn * 8) >> 3) + (lane >> 4);
-          const int sc8 = c8 ^ (k_row & 7);
-          LdMatrixX4Trans(b_frag[wn][0], b_frag[wn][1], b_frag[wn + 1][0], b_frag[wn + 1][1],
-                          &sB[cur][k_row][sc8 * 8]);
-        }
-      }
-
-#pragma unroll
-      for (int wm = 0; wm < kWm; ++wm) {
-#pragma unroll
-        for (int wn = 0; wn < kWn; ++wn) {
-          MmaM16N8K16(acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                      a_frag[wm][0], a_frag[wm][1], a_frag[wm][2], a_frag[wm][3],
-                      b_frag[wn][0], b_frag[wn][1],
-                      acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3]);
+  try {
+    CublasLtCheck(cublasLtMatmulDescCreate(&matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+                  "cublasLtMatmulDescCreate");
+    CublasLtCheck(
+        cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)),
+        "set TRANSA");
+    CublasLtCheck(
+        cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)),
+        "set TRANSB");
+    if (epilogue != CUBLASLT_EPILOGUE_DEFAULT) {
+      CublasLtCheck(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                                   &epilogue, sizeof(epilogue)),
+                    "set EPILOGUE");
+      if (bias_ptr) {
+        const cudaDataType_t lt_bias_dt = ToCudaDataType(bias_dt);
+        CublasLtCheck(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                                     &bias_ptr, sizeof(bias_ptr)),
+                      "set BIAS_POINTER");
+        CublasLtCheck(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                                     &lt_bias_dt, sizeof(lt_bias_dt)),
+                      "set BIAS_DATA_TYPE");
+        if (batch > 1) {
+          const int64_t zero_stride = 0;
+          CublasLtCheck(
+              cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE,
+                                             &zero_stride, sizeof(zero_stride)),
+              "set BIAS_BATCH_STRIDE");
         }
       }
     }
 
-    if (kt + 1 < total_k_tiles) {
-      CpAsyncWaitAll();
-      __syncthreads();
-    }
-  }
-
-  const int group_id = lane >> 2;
-  const int col_pair = (lane & 3) * 2;
-  const bool vec2_f16 = (c_dt == DType::F16) && ((ldc & 1) == 0) && ((c_base & 1) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(C) & 3) == 0) &&
-                        (!residual || (res_dt == DType::F16 && ((r_base & 1) == 0) &&
-                                       ((reinterpret_cast<uintptr_t>(residual) & 3) == 0)));
-  const bool vec2_f32 = (c_dt == DType::F32) && ((ldc & 1) == 0) && ((c_base & 1) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(C) & 7) == 0) &&
-                        (!residual || (res_dt == DType::F32 && ((r_base & 1) == 0) &&
-                                       ((reinterpret_cast<uintptr_t>(residual) & 7) == 0)));
-
-#pragma unroll
-  for (int wm = 0; wm < kWm; ++wm) {
-    const int row0 = block_m + warp_m + wm * 16 + group_id;
-    const int row1 = row0 + 8;
-    const int rows[2] = {row0, row1};
-    float rbias[2] = {0.0f, 0.0f};
-    if (bias && row_bias) {
-      if (row0 < M)
-        rbias[0] = ReadScalarAsFloat(bias, row0, bias_dt);
-      if (row1 < M)
-        rbias[1] = ReadScalarAsFloat(bias, row1, bias_dt);
-    }
-#pragma unroll
-    for (int wn = 0; wn < kWn; ++wn) {
-      const int col0 = block_n + warp_n + wn * 8 + col_pair;
-      if (col0 >= N)
-        continue;
-      float cbias0 = 0.0f;
-      float cbias1 = 0.0f;
-      if (bias && !row_bias) {
-        cbias0 = ReadScalarAsFloat(bias, col0, bias_dt);
-        if (col0 + 1 < N)
-          cbias1 = ReadScalarAsFloat(bias, col0 + 1, bias_dt);
-      }
-#pragma unroll
-      for (int r = 0; r < 2; ++r) {
-        const int gm = rows[r];
-        if (gm >= M)
-          continue;
-        float v0 = alpha * acc[wm][wn][2 * r + 0];
-        float v1 = alpha * acc[wm][wn][2 * r + 1];
-        if (bias) {
-          v0 += row_bias ? rbias[r] : cbias0;
-          v1 += row_bias ? rbias[r] : cbias1;
-        }
-        if (act != 0) {
-          v0 = ApplyActDevice(v0, act);
-          v1 = ApplyActDevice(v1, act);
-        }
-        const int64_t row_off = static_cast<int64_t>(gm) * ldc + col0;
-        const int64_t out_idx = c_base + row_off;
-        if (col0 + 1 < N) {
-          if (residual) {
-            if (vec2_f16) {
-              const __half2 rh =
-                  *reinterpret_cast<const __half2*>(static_cast<const __half*>(residual) + r_base + row_off);
-              const float2 rf = __half22float2(rh);
-              v0 += rf.x;
-              v1 += rf.y;
-            } else if (vec2_f32) {
-              const float2 rf =
-                  *reinterpret_cast<const float2*>(static_cast<const float*>(residual) + r_base + row_off);
-              v0 += rf.x;
-              v1 += rf.y;
-            } else {
-              v0 += ReadScalarAsFloat(residual, r_base + row_off, res_dt);
-              v1 += ReadScalarAsFloat(residual, r_base + row_off + 1, res_dt);
-            }
-          }
-          if (vec2_f16) {
-            *reinterpret_cast<__half2*>(static_cast<__half*>(C) + out_idx) =
-                __floats2half2_rn(v0, v1);
-          } else if (vec2_f32) {
-            *reinterpret_cast<float2*>(static_cast<float*>(C) + out_idx) = make_float2(v0, v1);
-          } else {
-            WriteScalarFromFloat(C, out_idx, v0, c_dt);
-            WriteScalarFromFloat(C, out_idx + 1, v1, c_dt);
-          }
-        } else {
-          if (residual)
-            v0 += ReadScalarAsFloat(residual, r_base + row_off, res_dt);
-          WriteScalarFromFloat(C, out_idx, v0, c_dt);
-        }
-      }
-    }
-  }
-}
-
-// Fallback Tensor Core GEMM (supports mixed F32/F16, trans_a, unaligned/arbitrary K/N, ldc, row_bias).
-__global__ void GemmTensorCoreKernel(const void* __restrict__ A, const void* __restrict__ B,
-                                     void* __restrict__ C, const void* __restrict__ bias,
-                                     const void* __restrict__ residual, int M, int N, int K,
-                                     int64_t stride_a, int64_t stride_b, int64_t stride_c,
-                                     int64_t stride_res, int64_t ldc, DType a_dt, DType b_dt,
-                                     DType c_dt, DType bias_dt, DType res_dt, bool trans_a,
-                                     bool trans_b, bool row_bias, float alpha, int act) {
-  constexpr int BM = 64;
-  constexpr int BN = 64;
-  constexpr int BK = 16;
-  constexpr int PAD = 8;
-
-  const int batch = static_cast<int>(blockIdx.z);
-  const int block_m = static_cast<int>(blockIdx.y) * BM;
-  const int block_n = static_cast<int>(blockIdx.x) * BN;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp_id = tid >> 5;
-  const int lane = tid & 31;
-  const int warp_m = (warp_id >> 1) * 32;
-  const int warp_n = (warp_id & 1) * 32;
-
-  const int64_t a_base = static_cast<int64_t>(batch) * stride_a;
-  const int64_t b_base = static_cast<int64_t>(batch) * stride_b;
-  const int64_t c_base = static_cast<int64_t>(batch) * stride_c;
-  const int64_t r_base = static_cast<int64_t>(batch) * stride_res;
-
-  __shared__ __half sA[BM][BK + PAD];
-  __shared__ __half sB[BN][BK + PAD];
-
-  float acc[2][4][4];
-#pragma unroll
-  for (int wm = 0; wm < 2; ++wm)
-#pragma unroll
-    for (int wn = 0; wn < 4; ++wn)
-#pragma unroll
-      for (int e = 0; e < 4; ++e)
-        acc[wm][wn][e] = 0.0f;
-
-  const __half zero_h = __float2half_rn(0.0f);
-
-  for (int k0 = 0; k0 < K; k0 += BK) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int flat = tid + i * 128;
-      const int row = flat >> 4;
-      const int col = flat & 15;
-
-      const int gm = block_m + row;
-      const int gk = k0 + col;
-      __half va = zero_h;
-      if (gm < M && gk < K) {
-        const int64_t idx =
-            a_base + (trans_a ? (static_cast<int64_t>(gk) * M + gm)
-                              : (static_cast<int64_t>(gm) * K + gk));
-        va = ReadElemAsHalf(A, idx, a_dt);
-      }
-      sA[row][col] = va;
-
-      const int gn = block_n + row;
-      __half vb = zero_h;
-      if (gn < N && gk < K) {
-        const int64_t idx =
-            b_base + (trans_b ? (static_cast<int64_t>(gn) * K + gk)
-                              : (static_cast<int64_t>(gk) * N + gn));
-        vb = ReadElemAsHalf(B, idx, b_dt);
-      }
-      sB[row][col] = vb;
-    }
-    __syncthreads();
-
-    const int group_id = lane >> 2;
-    const int tid_in_grp = lane & 3;
-    const int k_lo = tid_in_grp * 2;
-    const int k_hi = k_lo + 8;
-
-    uint32_t a_frag[2][4];
-#pragma unroll
-    for (int wm = 0; wm < 2; ++wm) {
-      const int r0 = warp_m + wm * 16 + group_id;
-      const int r1 = r0 + 8;
-      a_frag[wm][0] = *reinterpret_cast<const uint32_t*>(&sA[r0][k_lo]);
-      a_frag[wm][1] = *reinterpret_cast<const uint32_t*>(&sA[r1][k_lo]);
-      a_frag[wm][2] = *reinterpret_cast<const uint32_t*>(&sA[r0][k_hi]);
-      a_frag[wm][3] = *reinterpret_cast<const uint32_t*>(&sA[r1][k_hi]);
+    CublasLtCheck(cublasLtMatrixLayoutCreate(&a_desc, lt_a_type, a_rows, a_cols, lda), "layout A");
+    CublasLtCheck(cublasLtMatrixLayoutCreate(&b_desc, lt_b_type, b_rows, b_cols, ldb), "layout B");
+    CublasLtCheck(cublasLtMatrixLayoutCreate(&c_desc, lt_c_type, lt_m, lt_n, ldc), "layout C");
+    CublasLtCheck(cublasLtMatrixLayoutCreate(&d_desc, lt_d_type, lt_m, lt_n, ldc), "layout D");
+    if (batch > 1) {
+      const int32_t b32 = static_cast<int32_t>(batch);
+      CublasLtCheck(cublasLtMatrixLayoutSetAttribute(a_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                                                     &b32, sizeof(b32)),
+                    "A batch");
+      CublasLtCheck(
+          cublasLtMatrixLayoutSetAttribute(a_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride_b, sizeof(stride_b)),
+          "A stride");
+      CublasLtCheck(cublasLtMatrixLayoutSetAttribute(b_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                                                     &b32, sizeof(b32)),
+                    "B batch");
+      CublasLtCheck(
+          cublasLtMatrixLayoutSetAttribute(b_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride_a, sizeof(stride_a)),
+          "B stride");
+      CublasLtCheck(cublasLtMatrixLayoutSetAttribute(c_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                                                     &b32, sizeof(b32)),
+                    "C batch");
+      const int64_t eff_res_stride = res_ptr ? stride_res : stride_c;
+      CublasLtCheck(
+          cublasLtMatrixLayoutSetAttribute(c_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &eff_res_stride, sizeof(eff_res_stride)),
+          "C stride");
+      CublasLtCheck(cublasLtMatrixLayoutSetAttribute(d_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
+                                                     &b32, sizeof(b32)),
+                    "D batch");
+      CublasLtCheck(
+          cublasLtMatrixLayoutSetAttribute(d_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride_c, sizeof(stride_c)),
+          "D stride");
     }
 
-    uint32_t b_frag[4][2];
-#pragma unroll
-    for (int wn = 0; wn < 4; ++wn) {
-      const int n_idx = warp_n + wn * 8 + group_id;
-      b_frag[wn][0] = *reinterpret_cast<const uint32_t*>(&sB[n_idx][k_lo]);
-      b_frag[wn][1] = *reinterpret_cast<const uint32_t*>(&sB[n_idx][k_hi]);
-    }
+    const uint8_t align_bits =
+        static_cast<uint8_t>((((reinterpret_cast<uintptr_t>(a_ptr) & 15) == 0) ? 8 : 0) |
+                             (((reinterpret_cast<uintptr_t>(b_ptr) & 15) == 0) ? 16 : 0) |
+                             (((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0) ? 32 : 0) |
+                             (((reinterpret_cast<uintptr_t>(res_ptr ? res_ptr : c_ptr) & 15) == 0)
+                                  ? 64
+                                  : 0));
+    const LtAlgoKey key{
+        batch,
+        M,
+        N,
+        K,
+        ldc,
+        stride_a,
+        stride_b,
+        stride_c,
+        res_ptr ? stride_res : 0,
+        static_cast<int>(a_dt),
+        static_cast<int>(b_dt),
+        static_cast<int>(c_dt),
+        bias_ptr ? static_cast<int>(bias_dt) : -1,
+        static_cast<int>(epilogue),
+        static_cast<uint8_t>((trans_a ? 1 : 0) | (trans_b ? 2 : 0) | (beta != 0.0f ? 4 : 0) |
+                             align_bits),
+    };
 
-#pragma unroll
-    for (int wm = 0; wm < 2; ++wm) {
-#pragma unroll
-      for (int wn = 0; wn < 4; ++wn) {
-        MmaM16N8K16(acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                    a_frag[wm][0], a_frag[wm][1], a_frag[wm][2], a_frag[wm][3],
-                    b_frag[wn][0], b_frag[wn][1],
-                    acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3]);
-      }
-    }
-    __syncthreads();
-  }
-
-  const int group_id = lane >> 2;
-  const int col_pair = (lane & 3) * 2;
-
-#pragma unroll
-  for (int wm = 0; wm < 2; ++wm) {
-    const int row0 = block_m + warp_m + wm * 16 + group_id;
-    const int row1 = row0 + 8;
-    const int rows[2] = {row0, row1};
-    float rbias[2] = {0.0f, 0.0f};
-    if (bias && row_bias) {
-      if (row0 < M)
-        rbias[0] = ReadScalarAsFloat(bias, row0, bias_dt);
-      if (row1 < M)
-        rbias[1] = ReadScalarAsFloat(bias, row1, bias_dt);
-    }
-#pragma unroll
-    for (int wn = 0; wn < 4; ++wn) {
-      const int col0 = block_n + warp_n + wn * 8 + col_pair;
-      const int col1 = col0 + 1;
-      const int cols[2] = {col0, col1};
-      const float vals[2][2] = {
-          {acc[wm][wn][0], acc[wm][wn][1]},
-          {acc[wm][wn][2], acc[wm][wn][3]},
-      };
-#pragma unroll
-      for (int r = 0; r < 2; ++r) {
-        const int gm = rows[r];
-        if (gm >= M)
-          continue;
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-          const int gn = cols[c];
-          if (gn >= N)
-            continue;
-          float v = alpha * vals[r][c];
-          if (bias)
-            v += row_bias ? rbias[r] : ReadScalarAsFloat(bias, gn, bias_dt);
-          if (act != 0)
-            v = ApplyActDevice(v, act);
-          const int64_t row_off = static_cast<int64_t>(gm) * ldc + gn;
-          if (residual)
-            v += ReadScalarAsFloat(residual, r_base + row_off, res_dt);
-          WriteScalarFromFloat(C, c_base + row_off, v, c_dt);
-        }
-      }
-    }
-  }
-}
-
-// Fast 128x128x8 exact FP32 GEMM (float4 global loads, 8x8 register tile per thread).
-// Preconditions: !trans_a, 16-byte aligned A & B, K % 4 == 0,
-// (trans_b ? K % 4 == 0 : N % 4 == 0), stride_a % 4 == 0, stride_b % 4 == 0.
-template <bool kTransB>
-__global__ void GemmFp32FastKernel(const float* __restrict__ A, const float* __restrict__ B,
-                                   void* __restrict__ C, const void* __restrict__ bias,
-                                   const void* __restrict__ residual, int M, int N, int K,
-                                   int64_t stride_a, int64_t stride_b, int64_t stride_c,
-                                   int64_t stride_res, int64_t ldc, DType c_dt, DType bias_dt,
-                                   DType res_dt, bool row_bias, float alpha, int act) {
-  constexpr int kBM = 128;
-  constexpr int kBN = 128;
-  constexpr int kBK = 8;
-
-  const int batch = static_cast<int>(blockIdx.z);
-  const int block_m = static_cast<int>(blockIdx.y) * kBM;
-  const int block_n = static_cast<int>(blockIdx.x) * kBN;
-  const int tid = static_cast<int>(threadIdx.x);  // 256 threads
-  const int ty = tid >> 4;                        // 0..15 -> rows {0..3, 64..67}
-  const int tx = tid & 15;                        // 0..15 -> cols {0..3, 64..67}
-
-  const float* A_b = A + static_cast<int64_t>(batch) * stride_a;
-  const float* B_b = B + static_cast<int64_t>(batch) * stride_b;
-  const int64_t c_base = static_cast<int64_t>(batch) * stride_c;
-  const int64_t r_base = static_cast<int64_t>(batch) * stride_res;
-
-  __shared__ float sA[kBK][kBM + 4];
-  __shared__ float sB[kBK][kBN + 4];
-
-  float acc[8][8] = {};
-
-  for (int k0 = 0; k0 < K; k0 += kBK) {
-    // Load 128x8 of A -> 256 float4s (1 per thread), stored transposed into sA[k][m].
+    cublasLtMatmulAlgo_t algo{};
+    bool found = false;
     {
-      const int row = tid >> 1;          // 0..127
-      const int col = (tid & 1) * 4;     // 0 or 4
-      const int gm = block_m + row;
-      const int gk = k0 + col;
-      float4 va = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (gm < M && gk < K)
-        va = *reinterpret_cast<const float4*>(A_b + static_cast<int64_t>(gm) * K + gk);
-      sA[col + 0][row] = va.x;
-      sA[col + 1][row] = va.y;
-      sA[col + 2][row] = va.z;
-      sA[col + 3][row] = va.w;
-    }
-
-    if constexpr (kTransB) {
-      const int row = tid >> 1;          // 0..127
-      const int col = (tid & 1) * 4;     // 0 or 4
-      const int gn = block_n + row;
-      const int gk = k0 + col;
-      float4 vb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (gn < N && gk < K)
-        vb = *reinterpret_cast<const float4*>(B_b + static_cast<int64_t>(gn) * K + gk);
-      sB[col + 0][row] = vb.x;
-      sB[col + 1][row] = vb.y;
-      sB[col + 2][row] = vb.z;
-      sB[col + 3][row] = vb.w;
-    } else {
-      const int k_row = tid >> 5;        // 0..7
-      const int n_col = (tid & 31) * 4;  // 0..124
-      const int gk = k0 + k_row;
-      const int gn = block_n + n_col;
-      float4 vb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (gk < K && gn < N)
-        vb = *reinterpret_cast<const float4*>(B_b + static_cast<int64_t>(gk) * N + gn);
-      *reinterpret_cast<float4*>(&sB[k_row][n_col]) = vb;
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int k = 0; k < kBK; ++k) {
-      const float4 a0 = *reinterpret_cast<const float4*>(&sA[k][ty * 4]);
-      const float4 a1 = *reinterpret_cast<const float4*>(&sA[k][64 + ty * 4]);
-      const float4 b0 = *reinterpret_cast<const float4*>(&sB[k][tx * 4]);
-      const float4 b1 = *reinterpret_cast<const float4*>(&sB[k][64 + tx * 4]);
-      const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-      const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
-#pragma unroll
-      for (int rm = 0; rm < 8; ++rm)
-#pragma unroll
-        for (int rn = 0; rn < 8; ++rn)
-          acc[rm][rn] += av[rm] * bv[rn];
-    }
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int rm = 0; rm < 8; ++rm) {
-    const int gm = block_m + ((rm >> 2) * 64) + ty * 4 + (rm & 3);
-    if (gm >= M)
-      continue;
-    const float rbias = (bias && row_bias) ? ReadScalarAsFloat(bias, gm, bias_dt) : 0.0f;
-#pragma unroll
-    for (int rn = 0; rn < 8; ++rn) {
-      const int gn = block_n + ((rn >> 2) * 64) + tx * 4 + (rn & 3);
-      if (gn >= N)
-        continue;
-      float v = alpha * acc[rm][rn];
-      if (bias)
-        v += row_bias ? rbias : ReadScalarAsFloat(bias, gn, bias_dt);
-      if (act != 0)
-        v = ApplyActDevice(v, act);
-      const int64_t row_off = static_cast<int64_t>(gm) * ldc + gn;
-      if (residual)
-        v += ReadScalarAsFloat(residual, r_base + row_off, res_dt);
-      WriteScalarFromFloat(C, c_base + row_off, v, c_dt);
-    }
-  }
-}
-
-// Pure FP32 tiled GEMM fallback: 64x64x16 tile, 256 threads.
-__global__ void GemmFp32Kernel(const float* __restrict__ A, const float* __restrict__ B,
-                               void* __restrict__ C, const void* __restrict__ bias,
-                               const void* __restrict__ residual, int M, int N, int K,
-                               int64_t stride_a, int64_t stride_b, int64_t stride_c,
-                               int64_t stride_res, int64_t ldc, DType c_dt, DType bias_dt,
-                               DType res_dt, bool trans_a, bool trans_b, bool row_bias,
-                               float alpha, int act) {
-  constexpr int BM = 64;
-  constexpr int BN = 64;
-  constexpr int BK = 16;
-
-  const int batch = static_cast<int>(blockIdx.z);
-  const int block_m = static_cast<int>(blockIdx.y) * BM;
-  const int block_n = static_cast<int>(blockIdx.x) * BN;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int ty = tid >> 4;
-  const int tx = tid & 15;
-
-  const int64_t a_base = static_cast<int64_t>(batch) * stride_a;
-  const int64_t b_base = static_cast<int64_t>(batch) * stride_b;
-  const int64_t c_base = static_cast<int64_t>(batch) * stride_c;
-  const int64_t r_base = static_cast<int64_t>(batch) * stride_res;
-
-  __shared__ float sA[BM][BK + 1];
-  __shared__ float sB[BK][BN + 1];
-
-  float acc[4][4] = {};
-
-  for (int k0 = 0; k0 < K; k0 += BK) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int flat = tid + i * 256;
-      const int a_row = flat >> 4;
-      const int a_col = flat & 15;
-      const int gm = block_m + a_row;
-      const int gk_a = k0 + a_col;
-      float va = 0.0f;
-      if (gm < M && gk_a < K) {
-        const int64_t idx =
-            a_base + (trans_a ? (static_cast<int64_t>(gk_a) * M + gm)
-                              : (static_cast<int64_t>(gm) * K + gk_a));
-        va = A[idx];
+      std::lock_guard<std::mutex> lock(ctx.mu);
+      const auto it = ctx.algo_cache.find(key);
+      if (it != ctx.algo_cache.end()) {
+        algo = it->second;
+        found = true;
       }
-      sA[a_row][a_col] = va;
+    }
 
-      const int b_row = flat >> 6;
-      const int b_col = flat & 63;
-      const int gk_b = k0 + b_row;
-      const int gn = block_n + b_col;
-      float vb = 0.0f;
-      if (gk_b < K && gn < N) {
-        const int64_t idx =
-            b_base + (trans_b ? (static_cast<int64_t>(gn) * K + gk_b)
-                              : (static_cast<int64_t>(gk_b) * N + gn));
-        vb = B[idx];
+    if (!found) {
+      cublasLtMatmulPreference_t pref = nullptr;
+      CublasLtCheck(cublasLtMatmulPreferenceCreate(&pref), "cublasLtMatmulPreferenceCreate");
+      const size_t max_ws = kCublasLtWorkspaceBytes;
+      cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+                                           sizeof(max_ws));
+      cublasLtMatmulHeuristicResult_t heur[1] = {};
+      int returned = 0;
+      const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+          ctx.handle, matmul_desc, a_desc, b_desc, c_desc, d_desc, pref, 1, heur, &returned);
+      cublasLtMatmulPreferenceDestroy(pref);
+      if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        cleanup();
+        return false;
       }
-      sB[b_row][b_col] = vb;
+      algo = heur[0].algo;
+      std::lock_guard<std::mutex> lock(ctx.mu);
+      ctx.algo_cache.emplace(key, algo);
     }
-    __syncthreads();
 
-#pragma unroll
-    for (int k = 0; k < BK; ++k) {
-      float a_reg[4];
-      float b_reg[4];
-#pragma unroll
-      for (int rm = 0; rm < 4; ++rm)
-        a_reg[rm] = sA[ty * 4 + rm][k];
-#pragma unroll
-      for (int rn = 0; rn < 4; ++rn)
-        b_reg[rn] = sB[k][tx * 4 + rn];
-#pragma unroll
-      for (int rm = 0; rm < 4; ++rm)
-#pragma unroll
-        for (int rn = 0; rn < 4; ++rn)
-          acc[rm][rn] += a_reg[rm] * b_reg[rn];
-    }
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int rm = 0; rm < 4; ++rm) {
-    const int gm = block_m + ty * 4 + rm;
-    if (gm >= M)
-      continue;
-    const float rbias = (bias && row_bias) ? ReadScalarAsFloat(bias, gm, bias_dt) : 0.0f;
-#pragma unroll
-    for (int rn = 0; rn < 4; ++rn) {
-      const int gn = block_n + tx * 4 + rn;
-      if (gn >= N)
-        continue;
-      float v = alpha * acc[rm][rn];
-      if (bias)
-        v += row_bias ? rbias : ReadScalarAsFloat(bias, gn, bias_dt);
-      if (act != 0)
-        v = ApplyActDevice(v, act);
-      const int64_t row_off = static_cast<int64_t>(gm) * ldc + gn;
-      if (residual)
-        v += ReadScalarAsFloat(residual, r_base + row_off, res_dt);
-      WriteScalarFromFloat(C, c_base + row_off, v, c_dt);
-    }
+    const void* c_in = res_ptr ? res_ptr : c_ptr;
+    const cublasStatus_t ms = cublasLtMatmul(ctx.handle, matmul_desc, &alpha, b_ptr, a_desc, a_ptr,
+                                             b_desc, &beta, c_in, c_desc, c_ptr, d_desc, &algo,
+                                             ctx.workspace, kCublasLtWorkspaceBytes, stream);
+    cleanup();
+    return ms == CUBLAS_STATUS_SUCCESS;
+  } catch (...) {
+    cleanup();
+    throw;
   }
 }
 
@@ -757,85 +372,148 @@ void LaunchBatchedGemm(StreamHandle stream_handle, const void* a_ptr, const void
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const int act_code = static_cast<int>(act);
 
-  if (a_dt == DType::F32 && b_dt == DType::F32) {
-    const bool aligned_a = (reinterpret_cast<uintptr_t>(a_ptr) & 15) == 0;
-    const bool aligned_b = (reinterpret_cast<uintptr_t>(b_ptr) & 15) == 0;
-    const bool f32_fast_ok = !trans_a && aligned_a && aligned_b && (K % 4 == 0) &&
-                             (stride_a % 4 == 0) && (stride_b % 4 == 0) &&
-                             (trans_b ? (K % 4 == 0) : (N % 4 == 0)) &&
-                             (M >= 64 || N >= 128);
-    if (f32_fast_ok) {
-      const dim3 grid(static_cast<unsigned>((N + 127) / 128),
-                      static_cast<unsigned>((M + 127) / 128), static_cast<unsigned>(batch));
-      if (trans_b) {
-        GemmFp32FastKernel<true><<<grid, 256, 0, stream>>>(
-            static_cast<const float*>(a_ptr), static_cast<const float*>(b_ptr), c_ptr, bias_ptr,
-            res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-            res_dt, row_bias, alpha, act_code);
-      } else {
-        GemmFp32FastKernel<false><<<grid, 256, 0, stream>>>(
-            static_cast<const float*>(a_ptr), static_cast<const float*>(b_ptr), c_ptr, bias_ptr,
-            res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-            res_dt, row_bias, alpha, act_code);
-      }
-    } else {
-      const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64),
-                      static_cast<unsigned>(batch));
-      GemmFp32Kernel<<<grid, 256, 0, stream>>>(
-          static_cast<const float*>(a_ptr), static_cast<const float*>(b_ptr), c_ptr, bias_ptr,
-          res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-          res_dt, trans_a, trans_b, row_bias, alpha, act_code);
-    }
-    CudaCheck(cudaGetLastError());
-    return;
+  const bool epilogue_eligible =
+      !row_bias && (act == Activation::None || act == Activation::Relu || act == Activation::GeluTanh) &&
+      (!res_ptr || (act == Activation::None && res_dt == c_dt));
+
+  bool fused_done = false;
+  if (epilogue_eligible) {
+    cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_DEFAULT;
+    if (act == Activation::Relu)
+      epi = bias_ptr ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_RELU;
+    else if (act == Activation::GeluTanh)
+      epi = bias_ptr ? CUBLASLT_EPILOGUE_GELU_BIAS : CUBLASLT_EPILOGUE_GELU;
+    else
+      epi = bias_ptr ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
+
+    const float beta = res_ptr ? 1.0f : 0.0f;
+    fused_done = TryRunCublasLt(stream, a_ptr, b_ptr, c_ptr, bias_ptr, res_ptr, batch, M, N, K,
+                                stride_a, stride_b, stride_c, stride_res, ldc, a_dt, b_dt, c_dt,
+                                bias_dt, res_dt, trans_a, trans_b, alpha, beta, epi);
   }
 
-  const bool aligned_a = (reinterpret_cast<uintptr_t>(a_ptr) & 15) == 0;
-  const bool aligned_b = (reinterpret_cast<uintptr_t>(b_ptr) & 15) == 0;
-  const bool tc_fast_ok = a_dt == DType::F16 && b_dt == DType::F16 && !trans_a && aligned_a &&
-                          aligned_b && (K > 0) && (K % 8 == 0) && (stride_a % 8 == 0) &&
-                          (stride_b % 8 == 0) && (trans_b ? true : (N % 8 == 0));
-
-  if (tc_fast_ok) {
-    if (M >= 96 && N >= 96) {
-      const dim3 grid(static_cast<unsigned>((N + 127) / 128),
-                      static_cast<unsigned>((M + 127) / 128), static_cast<unsigned>(batch));
-      if (trans_b) {
-        GemmTcF16FastKernel<true, 128, 128><<<grid, 256, 0, stream>>>(
-            static_cast<const __half*>(a_ptr), static_cast<const __half*>(b_ptr), c_ptr, bias_ptr,
-            res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-            res_dt, row_bias, alpha, act_code);
-      } else {
-        GemmTcF16FastKernel<false, 128, 128><<<grid, 256, 0, stream>>>(
-            static_cast<const __half*>(a_ptr), static_cast<const __half*>(b_ptr), c_ptr, bias_ptr,
-            res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-            res_dt, row_bias, alpha, act_code);
-      }
-    } else {
-      const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64),
-                      static_cast<unsigned>(batch));
-      if (trans_b) {
-        GemmTcF16FastKernel<true, 64, 64><<<grid, 128, 0, stream>>>(
-            static_cast<const __half*>(a_ptr), static_cast<const __half*>(b_ptr), c_ptr, bias_ptr,
-            res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-            res_dt, row_bias, alpha, act_code);
-      } else {
-        GemmTcF16FastKernel<false, 64, 64><<<grid, 128, 0, stream>>>(
-            static_cast<const __half*>(a_ptr), static_cast<const __half*>(b_ptr), c_ptr, bias_ptr,
-            res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res, ldc, c_dt, bias_dt,
-            res_dt, row_bias, alpha, act_code);
-      }
-    }
-    CudaCheck(cudaGetLastError());
+  if (fused_done)
     return;
+
+  if (!TryRunCublasLt(stream, a_ptr, b_ptr, c_ptr, nullptr, nullptr, batch, M, N, K, stride_a,
+                      stride_b, stride_c, 0, ldc, a_dt, b_dt, c_dt, DType::F32, c_dt, trans_a,
+                      trans_b, alpha, 0.0f, CUBLASLT_EPILOGUE_DEFAULT)) {
+    throw std::runtime_error("cublasLtMatmul failed for requested GEMM configuration");
   }
 
-  const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64),
-                  static_cast<unsigned>(batch));
-  GemmTensorCoreKernel<<<grid, 128, 0, stream>>>(
-      a_ptr, b_ptr, c_ptr, bias_ptr, res_ptr, M, N, K, stride_a, stride_b, stride_c, stride_res,
-      ldc, a_dt, b_dt, c_dt, bias_dt, res_dt, trans_a, trans_b, row_bias, alpha, act_code);
+  if (!bias_ptr && act_code == 0 && !res_ptr)
+    return;
+
+  // Fast vectorized residual add when residual matches contiguous output buffer.
+  if (!bias_ptr && act_code == 0 && res_ptr && res_dt == c_dt && ldc == N &&
+      (batch == 1 || (stride_c == static_cast<int64_t>(M) * N && stride_res == stride_c))) {
+    const int64_t n = static_cast<int64_t>(batch) * M * N;
+    if ((n & 1) == 0 && ((reinterpret_cast<uintptr_t>(c_ptr) & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(res_ptr) & 7) == 0)) {
+      const int64_t n2 = n >> 1;
+      if (c_dt == DType::F32) {
+        GemmAddResidualVec2F32Kernel<<<static_cast<unsigned>((n2 + 255) / 256), 256, 0, stream>>>(
+            static_cast<float*>(c_ptr), static_cast<const float*>(res_ptr), n2);
+      } else {
+        GemmAddResidualVec2F16Kernel<<<static_cast<unsigned>((n2 + 255) / 256), 256, 0, stream>>>(
+            static_cast<__half*>(c_ptr), static_cast<const __half*>(res_ptr), n2);
+      }
+      CudaCheck(cudaGetLastError());
+      return;
+    }
+  }
+
+  const int64_t total = static_cast<int64_t>(batch) * M * N;
+  GemmPostEpilogueKernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+      c_ptr, bias_ptr, res_ptr, batch, M, N, stride_c, stride_res, ldc, c_dt, bias_dt, res_dt,
+      row_bias, act_code);
   CudaCheck(cudaGetLastError());
+}
+
+void RunGemmInto(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b, bool trans_a,
+                 bool trans_b, const NnTensor* bias, Activation act, const NnTensor* residual,
+                 NnTensor out, float alpha) {
+  if (a.Rank() < 2 || b.Rank() != 2)
+    throw std::runtime_error("Gemm expects rank >= 2 for A and rank == 2 for B");
+  if ((a.dtype != DType::F32 && a.dtype != DType::F16) ||
+      (b.dtype != DType::F32 && b.dtype != DType::F16))
+    throw std::runtime_error("Gemm expects F32 or F16 operands");
+  if (out.dtype != DType::F32 && out.dtype != DType::F16)
+    throw std::runtime_error("Gemm output dtype must be F32 or F16");
+
+  const int r = a.Rank();
+  const int64_t a_rows = a.shape[static_cast<size_t>(r - 2)];
+  const int64_t a_cols = a.shape[static_cast<size_t>(r - 1)];
+  const int64_t M_local = trans_a ? a_cols : a_rows;
+  const int64_t K_a = trans_a ? a_rows : a_cols;
+  const int64_t K_b = trans_b ? b.shape[1] : b.shape[0];
+  const int64_t N = trans_b ? b.shape[0] : b.shape[1];
+  if (K_a != K_b)
+    throw std::runtime_error("Gemm inner dimension K mismatch");
+
+  std::vector<int64_t> expected_shape = a.shape;
+  expected_shape[static_cast<size_t>(r - 2)] = M_local;
+  expected_shape[static_cast<size_t>(r - 1)] = N;
+  if (out.shape != expected_shape)
+    throw std::runtime_error("Gemm output shape mismatch");
+
+  if (bias) {
+    if (bias->Numel() != static_cast<size_t>(N))
+      throw std::runtime_error("Gemm bias size mismatch with N");
+    if (bias->dtype != DType::F32 && bias->dtype != DType::F16)
+      throw std::runtime_error("Gemm bias must be F32 or F16");
+  }
+  if (residual) {
+    if (residual->shape != expected_shape)
+      throw std::runtime_error("Gemm residual shape mismatch");
+    if (residual->dtype != DType::F32 && residual->dtype != DType::F16)
+      throw std::runtime_error("Gemm residual must be F32 or F16");
+  }
+
+  if (out.Empty())
+    return;
+
+  int64_t leading = 1;
+  for (int i = 0; i < r - 2; ++i)
+    leading *= a.shape[static_cast<size_t>(i)];
+
+  const void* bias_ptr = bias ? bias->data : nullptr;
+  const DType bias_dt = bias ? bias->dtype : DType::F32;
+  const void* res_ptr = residual ? residual->data : nullptr;
+  const DType res_dt = residual ? residual->dtype : DType::F32;
+
+  ArenaScope cast_scope(arena);
+  NnTensor a_eff = a;
+  NnTensor b_eff = b;
+  if (a_eff.dtype != b_eff.dtype) {
+    if (a_eff.dtype == DType::F32)
+      a_eff = Cast(arena, stream, a_eff, DType::F16);
+    else
+      b_eff = Cast(arena, stream, b_eff, DType::F16);
+  }
+
+  // cublasLt does not natively support F32xF32 -> F16; compute into F32 scratch and cast.
+  const bool need_f32_tmp =
+      (a_eff.dtype == DType::F32 && b_eff.dtype == DType::F32 && out.dtype == DType::F16);
+  NnTensor c_target = need_f32_tmp ? arena.Allocate(out.shape, DType::F32) : out;
+
+  if (!trans_a) {
+    const int64_t M_total = leading * M_local;
+    LaunchBatchedGemm(stream, a_eff.data, b_eff.data, c_target.data, bias_ptr, res_ptr, 1,
+                      static_cast<int>(M_total), static_cast<int>(N), static_cast<int>(K_a), 0, 0,
+                      0, 0, N, a_eff.dtype, b_eff.dtype, c_target.dtype, bias_dt, res_dt, false,
+                      trans_b, false, alpha, act);
+  } else {
+    const int64_t stride_a = M_local * K_a;
+    const int64_t stride_c = M_local * N;
+    LaunchBatchedGemm(stream, a_eff.data, b_eff.data, c_target.data, bias_ptr, res_ptr,
+                      static_cast<int>(leading), static_cast<int>(M_local), static_cast<int>(N),
+                      static_cast<int>(K_a), stride_a, 0, stride_c, stride_c, N, a_eff.dtype,
+                      b_eff.dtype, c_target.dtype, bias_dt, res_dt, true, trans_b, false, alpha,
+                      act);
+  }
+  if (need_f32_tmp)
+    CastInto(stream, c_target, out);
 }
 
 }  // namespace
@@ -858,75 +536,16 @@ NnTensor Gemm(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor 
               DType out_dtype, float alpha) {
   if (a.Rank() < 2 || b.Rank() != 2)
     throw std::runtime_error("Gemm expects rank >= 2 for A and rank == 2 for B");
-  if ((a.dtype != DType::F32 && a.dtype != DType::F16) ||
-      (b.dtype != DType::F32 && b.dtype != DType::F16))
-    throw std::runtime_error("Gemm expects F32 or F16 operands");
   if (out_dtype != DType::F32 && out_dtype != DType::F16)
     throw std::runtime_error("Gemm output dtype must be F32 or F16");
-
   const int r = a.Rank();
-  const int64_t a_rows = a.shape[static_cast<size_t>(r - 2)];
-  const int64_t a_cols = a.shape[static_cast<size_t>(r - 1)];
-  const int64_t M_local = trans_a ? a_cols : a_rows;
-  const int64_t K_a = trans_a ? a_rows : a_cols;
-  const int64_t K_b = trans_b ? b.shape[1] : b.shape[0];
-  const int64_t N = trans_b ? b.shape[0] : b.shape[1];
-  if (K_a != K_b)
-    throw std::runtime_error("Gemm inner dimension K mismatch");
-
   std::vector<int64_t> out_shape = a.shape;
-  out_shape[static_cast<size_t>(r - 2)] = M_local;
-  out_shape[static_cast<size_t>(r - 1)] = N;
-
-  int64_t leading = 1;
-  for (int i = 0; i < r - 2; ++i)
-    leading *= a.shape[static_cast<size_t>(i)];
-
-  if (bias) {
-    if (bias->Numel() != static_cast<size_t>(N))
-      throw std::runtime_error("Gemm bias size mismatch with N");
-    if (bias->dtype != DType::F32 && bias->dtype != DType::F16)
-      throw std::runtime_error("Gemm bias must be F32 or F16");
-  }
-  if (residual) {
-    if (residual->shape != out_shape)
-      throw std::runtime_error("Gemm residual shape mismatch");
-    if (residual->dtype != DType::F32 && residual->dtype != DType::F16)
-      throw std::runtime_error("Gemm residual must be F32 or F16");
-  }
-
+  out_shape[static_cast<size_t>(r - 2)] =
+      trans_a ? a.shape[static_cast<size_t>(r - 1)] : a.shape[static_cast<size_t>(r - 2)];
+  out_shape[static_cast<size_t>(r - 1)] = trans_b ? b.shape[0] : b.shape[1];
   NnTensor out = arena.Allocate(out_shape, out_dtype);
-  if (out.Empty())
-    return out;
-
-  const void* bias_ptr = bias ? bias->data : nullptr;
-  const DType bias_dt = bias ? bias->dtype : DType::F32;
-  const void* res_ptr = residual ? residual->data : nullptr;
-  const DType res_dt = residual ? residual->dtype : DType::F32;
-
-  if (!trans_a) {
-    ArenaScope cast_scope(arena);
-    NnTensor a_eff = a;
-    NnTensor b_eff = b;
-    if (a_eff.dtype != b_eff.dtype && K_a > 0 && (K_a % 8 == 0) && (trans_b || (N % 8 == 0))) {
-      if (a_eff.dtype == DType::F32)
-        a_eff = Cast(arena, stream, a_eff, DType::F16);
-      else
-        b_eff = Cast(arena, stream, b_eff, DType::F16);
-    }
-    const int64_t M_total = leading * M_local;
-    LaunchBatchedGemm(stream, a_eff.data, b_eff.data, out.data, bias_ptr, res_ptr, 1,
-                      static_cast<int>(M_total), static_cast<int>(N), static_cast<int>(K_a), 0, 0,
-                      0, 0, N, a_eff.dtype, b_eff.dtype, out_dtype, bias_dt, res_dt, false, trans_b,
-                      false, alpha, act);
-  } else {
-    const int64_t stride_a = M_local * K_a;
-    const int64_t stride_c = M_local * N;
-    LaunchBatchedGemm(stream, a.data, b.data, out.data, bias_ptr, res_ptr,
-                      static_cast<int>(leading), static_cast<int>(M_local), static_cast<int>(N),
-                      static_cast<int>(K_a), stride_a, 0, stride_c, stride_c, N, a.dtype, b.dtype,
-                      out_dtype, bias_dt, res_dt, true, trans_b, false, alpha, act);
-  }
+  RunGemmInto(arena, stream, std::move(a), std::move(b), trans_a, trans_b, bias, act, residual, out,
+              alpha);
   return out;
 }
 
@@ -934,6 +553,12 @@ NnTensor Linear(ActivationArena& arena, StreamHandle stream, NnTensor x, NnTenso
                 const NnTensor* bias, Activation act, const NnTensor* residual, DType out_dtype) {
   return Gemm(arena, stream, std::move(x), std::move(weight), false, true, bias, act, residual,
               out_dtype, 1.0f);
+}
+
+void LinearInto(ActivationArena& arena, StreamHandle stream, NnTensor x, NnTensor weight,
+                const NnTensor* bias, Activation act, const NnTensor* residual, NnTensor out) {
+  RunGemmInto(arena, stream, std::move(x), std::move(weight), false, true, bias, act, residual, out,
+              1.0f);
 }
 
 NnTensor Bmm(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b, bool trans_a,
@@ -960,10 +585,26 @@ NnTensor Bmm(ActivationArena& arena, StreamHandle stream, NnTensor a, NnTensor b
   if (out.Empty())
     return out;
 
-  LaunchBatchedGemm(stream, a.data, b.data, out.data, nullptr, nullptr, static_cast<int>(B),
-                    static_cast<int>(M), static_cast<int>(N), static_cast<int>(K_a), M * K_a,
-                    K_b * N, M * N, 0, N, a.dtype, b.dtype, out_dtype, DType::F32, DType::F32,
-                    trans_a, trans_b, false, alpha, Activation::None);
+  ArenaScope scope(arena);
+  NnTensor a_eff = a;
+  NnTensor b_eff = b;
+  if (a_eff.dtype != b_eff.dtype) {
+    if (a_eff.dtype == DType::F32)
+      a_eff = Cast(arena, stream, a_eff, DType::F16);
+    else
+      b_eff = Cast(arena, stream, b_eff, DType::F16);
+  }
+  const bool need_f32_tmp =
+      (a_eff.dtype == DType::F32 && b_eff.dtype == DType::F32 && out_dtype == DType::F16);
+  NnTensor c_target = need_f32_tmp ? arena.Allocate({B, M, N}, DType::F32) : out;
+
+  LaunchBatchedGemm(stream, a_eff.data, b_eff.data, c_target.data, nullptr, nullptr,
+                    static_cast<int>(B), static_cast<int>(M), static_cast<int>(N),
+                    static_cast<int>(K_a), M * K_a, K_b * N, M * N, 0, N, a_eff.dtype, b_eff.dtype,
+                    c_target.dtype, DType::F32, DType::F32, trans_a, trans_b, false, alpha,
+                    Activation::None);
+  if (need_f32_tmp)
+    CastInto(stream, c_target, out);
   return out;
 }
 

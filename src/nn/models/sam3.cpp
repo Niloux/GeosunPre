@@ -253,7 +253,9 @@ Sam3Grounding::Output Sam3Grounding::Forward(ActivationArena& arena, StreamHandl
     NnTensor fpn2 = arena.Allocate({1, kDim, kGridSize, kGridSize}, DType::F32);
     {
       ArenaScope vision_scope(arena);
-      NnTensor x_cur = arena.Allocate({1, kGridSize, kGridSize, kTrunkDim}, DType::F32);
+      NnTensor x_buf[2] = {arena.Allocate({1, kGridSize, kGridSize, kTrunkDim}, DType::F32),
+                           arena.Allocate({1, kGridSize, kGridSize, kTrunkDim}, DType::F32)};
+      int trunk_ping = 0;
       {
         ArenaScope patch_scope(arena);
         const Conv2dConfig patch_cfg{14, 14, 0, 0, 1, 1, 1, PadMode::Zeros, Activation::None};
@@ -264,63 +266,67 @@ Sam3Grounding::Output Sam3Grounding::Forward(ActivationArena& arena, StreamHandl
         const NnTensor lnw = ln_pre_.w.Tensor();
         const NnTensor lnb = ln_pre_.b.Tensor();
         const NnTensor x_ln = LayerNorm(arena, stream, x_pos, &lnw, &lnb, 1e-5f);
-        CopyD2DAsync(x_cur.data, x_ln.data, x_cur.Bytes(), stream);
+        CopyD2DAsync(x_buf[0].data, x_ln.data, x_buf[0].Bytes(), stream);
       }
 
       for (int i = 0; i < 32; ++i) {
-        ArenaScope blk_scope(arena);
-        const auto& b = trunk_blocks_[static_cast<size_t>(i)];
-        const bool is_global = (i == 7 || i == 15 || i == 23 || i == 31);
-        const int64_t Bw = is_global ? 1 : 9;
-        const int64_t S = is_global ? kHw : 576;
+        {
+          ArenaScope blk_scope(arena);
+          const auto& b = trunk_blocks_[static_cast<size_t>(i)];
+          const NnTensor x_cur = x_buf[trunk_ping];
+          const bool is_global = (i == 7 || i == 15 || i == 23 || i == 31);
+          const int64_t Bw = is_global ? 1 : 9;
+          const int64_t S = is_global ? kHw : 576;
 
-        const NnTensor n1w = b.norm1.w.Tensor(), n1b = b.norm1.b.Tensor();
-        const NnTensor h1 =
-            LayerNorm(arena, stream, x_cur, &n1w, &n1b, 1e-5f, nullptr, DType::F16);
-        NnTensor win;
-        if (!is_global) {
-          win = Permute(arena, stream, h1.View({3, 24, 3, 24, kTrunkDim}), {0, 2, 1, 3, 4})
-                    .View({Bw, S, kTrunkDim});
-        } else {
-          win = h1.View({1, kHw, kTrunkDim});
+          const NnTensor n1w = b.norm1.w.Tensor(), n1b = b.norm1.b.Tensor();
+          const NnTensor h1 =
+              LayerNorm(arena, stream, x_cur, &n1w, &n1b, 1e-5f, nullptr, DType::F16);
+          NnTensor win;
+          if (!is_global) {
+            win = Permute(arena, stream, h1.View({3, 24, 3, 24, kTrunkDim}), {0, 2, 1, 3, 4})
+                      .View({Bw, S, kTrunkDim});
+          } else {
+            win = h1.View({1, kHw, kTrunkDim});
+          }
+
+          const NnTensor qkv_b = b.qkv.b.Tensor();
+          const NnTensor qkv = Linear(arena, stream, win, b.qkv.w.Tensor(), &qkv_b,
+                                      Activation::None, nullptr, DType::F16);
+          const NnTensor cos_t = is_global ? rope_glb_cos_.Tensor() : rope_win_cos_.Tensor();
+          const NnTensor sin_t = is_global ? rope_glb_sin_.Tensor() : rope_win_sin_.Tensor();
+          NnTensor q, k, v;
+          SplitQkv(arena, stream, qkv, 16, 64, &cos_t, &sin_t, q, k, v);
+
+          const NnTensor ctx =
+              Attention(arena, stream, q, k, v, nullptr, nullptr, 0.0f, /*fp16_compute=*/true);
+          const NnTensor ctx_flat = MergeHeads(arena, stream, ctx);
+          const NnTensor proj_b = b.proj.b.Tensor();
+          const NnTensor proj = Linear(arena, stream, ctx_flat, b.proj.w.Tensor(), &proj_b,
+                                       Activation::None, nullptr,
+                                       is_global ? DType::F32 : DType::F16);
+
+          NnTensor attn_out;
+          if (!is_global) {
+            attn_out =
+                Permute(arena, stream, proj.View({3, 3, 24, 24, kTrunkDim}), {0, 2, 1, 3, 4})
+                    .View({1, kGridSize, kGridSize, kTrunkDim});
+          } else {
+            attn_out = proj.View({1, kGridSize, kGridSize, kTrunkDim});
+          }
+          const NnTensor x_mid = Add(arena, stream, x_cur, attn_out);
+          const NnTensor n2w = b.norm2.w.Tensor(), n2b = b.norm2.b.Tensor();
+          const NnTensor h2 =
+              LayerNorm(arena, stream, x_mid, &n2w, &n2b, 1e-5f, nullptr, DType::F16);
+          const NnTensor fc1_b = b.fc1.b.Tensor(), fc2_b = b.fc2.b.Tensor();
+          const NnTensor mlp = Linear(arena, stream, h2, b.fc1.w.Tensor(), &fc1_b,
+                                      Activation::GeluErf, nullptr, DType::F16);
+          LinearInto(arena, stream, mlp, b.fc2.w.Tensor(), &fc2_b, Activation::None, &x_mid,
+                     x_buf[1 - trunk_ping]);
         }
-
-        const NnTensor qkv_b = b.qkv.b.Tensor();
-        const NnTensor qkv = Linear(arena, stream, win, b.qkv.w.Tensor(), &qkv_b, Activation::None,
-                                    nullptr, DType::F16);
-        const NnTensor cos_t = is_global ? rope_glb_cos_.Tensor() : rope_win_cos_.Tensor();
-        const NnTensor sin_t = is_global ? rope_glb_sin_.Tensor() : rope_win_sin_.Tensor();
-        NnTensor q, k, v;
-        SplitQkv(arena, stream, qkv, 16, 64, &cos_t, &sin_t, q, k, v);
-
-        const NnTensor ctx =
-            Attention(arena, stream, q, k, v, nullptr, nullptr, 0.0f, /*fp16_compute=*/true);
-        const NnTensor ctx_flat = MergeHeads(arena, stream, ctx);
-        const NnTensor proj_b = b.proj.b.Tensor();
-        const NnTensor proj = Linear(arena, stream, ctx_flat, b.proj.w.Tensor(), &proj_b,
-                                     Activation::None, nullptr,
-                                     is_global ? DType::F32 : DType::F16);
-
-        NnTensor attn_out;
-        if (!is_global) {
-          attn_out = Permute(arena, stream, proj.View({3, 3, 24, 24, kTrunkDim}), {0, 2, 1, 3, 4})
-                         .View({1, kGridSize, kGridSize, kTrunkDim});
-        } else {
-          attn_out = proj.View({1, kGridSize, kGridSize, kTrunkDim});
-        }
-        const NnTensor x_mid = Add(arena, stream, x_cur, attn_out);
-        const NnTensor n2w = b.norm2.w.Tensor(), n2b = b.norm2.b.Tensor();
-        const NnTensor h2 =
-            LayerNorm(arena, stream, x_mid, &n2w, &n2b, 1e-5f, nullptr, DType::F16);
-        const NnTensor fc1_b = b.fc1.b.Tensor(), fc2_b = b.fc2.b.Tensor();
-        const NnTensor mlp = Linear(arena, stream, h2, b.fc1.w.Tensor(), &fc1_b,
-                                    Activation::GeluErf, nullptr, DType::F16);
-        const NnTensor x_next = Linear(arena, stream, mlp, b.fc2.w.Tensor(), &fc2_b,
-                                       Activation::None, &x_mid, DType::F32);
-        CopyD2DAsync(x_cur.data, x_next.data, x_cur.Bytes(), stream);
+        trunk_ping ^= 1;
       }
 
-      const NnTensor trunk_nchw = Permute(arena, stream, x_cur, {0, 3, 1, 2});
+      const NnTensor trunk_nchw = Permute(arena, stream, x_buf[trunk_ping], {0, 3, 1, 2});
       const Conv2dConfig conv1x1{1, 1, 0, 0, 1, 1, 1, PadMode::Zeros, Activation::None};
       const Conv2dConfig conv3x3{1, 1, 1, 1, 1, 1, 1, PadMode::Zeros, Activation::None};
 
@@ -391,29 +397,40 @@ Sam3Grounding::Output Sam3Grounding::Forward(ActivationArena& arena, StreamHandl
     }
 
     // Stage 4: DETR Transformer Encoder (6 pre-norm layers on [4, 5184, 256])
-    NnTensor mem_cur = RepeatBatch0(arena, stream, img_flat1, kNumPrompts);
+    NnTensor mem_buf[2] = {RepeatBatch0(arena, stream, img_flat1, kNumPrompts),
+                           arena.Allocate({kNumPrompts, kHw, kDim}, DType::F32)};
+    int mem_ping = 0;
     const NnTensor prompt_kpm = prompt_valid_mask_.Tensor();
     for (const auto& el : enc_layers_) {
-      ArenaScope enc_scope(arena);
-      const NnTensor n1w = el.norm1.w.Tensor(), n1b = el.norm1.b.Tensor();
-      const NnTensor h1 = LayerNorm(arena, stream, mem_cur, &n1w, &n1b, 1e-5f, nullptr, DType::F16);
-      const NnTensor qp = Cast(arena, stream, Add(arena, stream, h1, fpn_pos_72_.Tensor()), DType::F16);
-      NnTensor mem =
-          RunMha(arena, stream, el.sa, qp, qp, h1, 8, nullptr, nullptr, /*fp16_compute=*/true,
-                 &mem_cur);
+      {
+        ArenaScope enc_scope(arena);
+        const NnTensor cur = mem_buf[mem_ping];
+        const NnTensor n1w = el.norm1.w.Tensor(), n1b = el.norm1.b.Tensor();
+        const NnTensor h1 =
+            LayerNorm(arena, stream, cur, &n1w, &n1b, 1e-5f, nullptr, DType::F16);
+        const NnTensor qp =
+            Cast(arena, stream, Add(arena, stream, h1, fpn_pos_72_.Tensor()), DType::F16);
+        NnTensor mem =
+            RunMha(arena, stream, el.sa, qp, qp, h1, 8, nullptr, nullptr, /*fp16_compute=*/true,
+                   &cur);
 
-      const NnTensor n2w = el.norm2.w.Tensor(), n2b = el.norm2.b.Tensor();
-      const NnTensor h2 = LayerNorm(arena, stream, mem, &n2w, &n2b, 1e-5f);
-      mem = RunMha(arena, stream, el.ca, h2, prompt, prompt, 8, nullptr, &prompt_kpm, true, &mem);
+        const NnTensor n2w = el.norm2.w.Tensor(), n2b = el.norm2.b.Tensor();
+        const NnTensor h2 = LayerNorm(arena, stream, mem, &n2w, &n2b, 1e-5f);
+        mem = RunMha(arena, stream, el.ca, h2, prompt, prompt, 8, nullptr, &prompt_kpm, true, &mem);
 
-      const NnTensor n3w = el.norm3.w.Tensor(), n3b = el.norm3.b.Tensor();
-      const NnTensor h3 = LayerNorm(arena, stream, mem, &n3w, &n3b, 1e-5f, nullptr, DType::F16);
-      const NnTensor fc1b = el.fc1.b.Tensor(), fc2b = el.fc2.b.Tensor();
-      const NnTensor ffn =
-          Linear(arena, stream, h3, el.fc1.w.Tensor(), &fc1b, Activation::Relu, nullptr, DType::F16);
-      mem = Linear(arena, stream, ffn, el.fc2.w.Tensor(), &fc2b, Activation::None, &mem, DType::F32);
-      CopyD2DAsync(mem_cur.data, mem.data, mem_cur.Bytes(), stream);
+        const NnTensor n3w = el.norm3.w.Tensor(), n3b = el.norm3.b.Tensor();
+        const NnTensor h3 =
+            LayerNorm(arena, stream, mem, &n3w, &n3b, 1e-5f, nullptr, DType::F16);
+        const NnTensor fc1b = el.fc1.b.Tensor(), fc2b = el.fc2.b.Tensor();
+        const NnTensor ffn =
+            Linear(arena, stream, h3, el.fc1.w.Tensor(), &fc1b, Activation::Relu, nullptr,
+                   DType::F16);
+        LinearInto(arena, stream, ffn, el.fc2.w.Tensor(), &fc2b, Activation::None, &mem,
+                   mem_buf[1 - mem_ping]);
+      }
+      mem_ping ^= 1;
     }
+    const NnTensor mem_cur = mem_buf[mem_ping];
 
     // Stage 5: DETR Transformer Decoder (6 post-norm layers) + DotProductScoring + Top-20
     NnTensor top_queries = arena.Allocate({kNumPrompts, kTopK, kDim}, DType::F32);
