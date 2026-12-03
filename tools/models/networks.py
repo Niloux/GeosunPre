@@ -150,7 +150,7 @@ def freeze_grounding_rotary(model, vitdet):
 
 
 def plain_attention(q, k, v):
-    """Unblocked 4D (B, H, S, D) SDPA structured for TensorRT Myelin FMHA fusion."""
+    """Unblocked 4D (B, H, S, D) scaled dot-product attention."""
     scale = q.shape[-1] ** -0.25
     return torch.softmax((q * scale) @ (k * scale).transpose(-2, -1), dim=-1) @ v
 
@@ -162,7 +162,7 @@ def plain_sdpa(q, k, v, **options):
 
 
 class PlainSelfAttention(nn.Module):
-    """nn.MultiheadAttention without masks, lowered to 4D SDPA for TensorRT FMHA fusion."""
+    """nn.MultiheadAttention without masks, lowered to explicit Q/K/V 4D SDPA."""
     def __init__(self, attention):
         super().__init__()
         if (not attention._qkv_same_embed_dim or attention.in_proj_bias is None or
@@ -186,7 +186,7 @@ class PlainSelfAttention(nn.Module):
 
 
 def fuse_grounding_attention(model, vitdet, encoder, model_misc):
-    """Route SAM3 trunk and DETR encoder self-attention through 4D SDPA for TensorRT FMHA."""
+    """Route SAM3 trunk and DETR encoder self-attention through explicit 4D SDPA."""
     class Functional:
         scaled_dot_product_attention = staticmethod(plain_sdpa)
 

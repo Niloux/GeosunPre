@@ -32,35 +32,19 @@ if ($info.revision -like '*-dirty' -or $info.revision -eq 'unknown') {
     throw "Executable was built from uncommitted sources ($($info.revision)). Commit your changes and rerun package.ps1."
 }
 if (-not $Models) {
-    $localModels = Join-Path $PSScriptRoot 'models'
-    $localManifest = Join-Path $localModels 'manifest.json'
-    if (-not (Test-Path -LiteralPath $localManifest -PathType Leaf)) {
-        throw 'Run .\run.ps1 prepare-models [path-to-sam3.pt] first so delivery can reuse the ONNX graphs.'
-    }
-    # Keep a separate delivery model directory for each set of local models and export recipe.
-    $recipePaths = @('prepare.py', 'networks.py', 'resources.py', 'requirements.txt') |
-        ForEach-Object { Join-Path $PSScriptRoot "tools\models\$_" }
-    $combined = ((@($localManifest) + $recipePaths) |
-        ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant() }) -join ''
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try {
-        $key = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($combined))).Replace('-', '').ToLowerInvariant()
-    } finally {
-        $sha256.Dispose()
-    }
-    $Models = Join-Path $PSScriptRoot ".cache\delivery-models\$key"
-    if (-not (Test-Path -LiteralPath (Join-Path $Models 'manifest.json') -PathType Leaf)) {
-        & (Join-Path $tools 'prepare-models.ps1') -Models $Models -OnnxFrom $localModels -HardwareCompatibility ampere_plus
-    }
+    $Models = Join-Path $PSScriptRoot 'models'
 }
 $Models = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Models).TrimEnd([char[]]'\/')
 $manifestPath = Join-Path $Models 'manifest.json'
-if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Model package has no manifest: $Models" }
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    throw "Run .\run.ps1 prepare-models [path-to-sam3.pt] first (missing $manifestPath)."
+}
 $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifestPath | ConvertFrom-Json
-$hardware = $manifest.hardware_compatibility
-if ($hardware -ne 'ampere_plus') { throw "Delivery requires ampere_plus models: $Models" }
+if ($manifest.runtime -ne 'native_cuda_gsw_v1') {
+    throw "Delivery requires native_cuda_gsw_v1 models: $Models"
+}
 if (-not $Output) {
-    $Output = Join-Path $PSScriptRoot "packages\GeosunPre-$($info.version)-$($info.revision)-$hardware"
+    $Output = Join-Path $PSScriptRoot "packages\GeosunPre-$($info.version)-$($info.revision)-sm80"
 }
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output).TrimEnd([char[]]'\/')
 if (Test-Path -LiteralPath $destination) { throw 'Output already exists. Choose a new -Output directory.' }
@@ -86,7 +70,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dependencies\licenses') -Destin
 $modelOutput = Join-Path $pending 'models'
 New-Item -ItemType Directory -Path $modelOutput | Out-Null
 Copy-Item -LiteralPath $manifestPath -Destination $modelOutput
-Copy-Item -LiteralPath (Join-Path $Models 'engines'),(Join-Path $Models 'runtime') -Destination $modelOutput -Recurse
+Copy-Item -LiteralPath (Join-Path $Models 'weights') -Destination $modelOutput -Recurse
 
 function Get-PackageFiles([string]$Root) {
     $files = [ordered]@{}
@@ -100,7 +84,7 @@ function Get-PackageFiles([string]$Root) {
 $files = Get-PackageFiles $pending
 $record = [ordered]@{
     version = $info.version; revision = $info.revision; built_utc = $info.built_utc
-    models = [ordered]@{ hardware_compatibility = $hardware; build_gpu = $manifest.gpu; tensorrt = $manifest.tensorrt }
+    models = [ordered]@{ runtime = $manifest.runtime; min_compute_capability = $manifest.min_compute_capability }
     files = $files
 }
 [IO.File]::WriteAllText((Join-Path $pending 'package.json'), ($record | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))

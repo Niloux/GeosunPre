@@ -56,8 +56,8 @@ $Preprocess = Resolve-Dir $Preprocess
 $Trainer = Resolve-Dir $Trainer
 $pre = Read-Record $Preprocess
 $train = Read-Record $Trainer
-if ($pre.models.hardware_compatibility -ne 'ampere_plus') {
-    throw 'Delivery requires an ampere_plus preprocess package. Create it with package.ps1.'
+if ($pre.models.runtime -ne 'native_cuda_gsw_v1') {
+    throw 'Delivery requires native_cuda_gsw_v1 models. Create the preprocess package with package.ps1.'
 }
 if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'geosunpre.exe') -PathType Leaf)) { throw "Not a GeosunPre package: $Preprocess" }
 if (-not (Test-Path -LiteralPath (Join-Path $Trainer 'bin/geosun_3dgs_train.exe') -PathType Leaf)) { throw "Not a trainer package: $Trainer" }
@@ -109,8 +109,8 @@ $record = [ordered]@{
     version = $BundleVersion
     preprocess = [ordered]@{
         version = $pre.version; revision = $pre.revision
-        hardware_compatibility = $pre.models.hardware_compatibility
-        build_gpu = $pre.models.build_gpu
+        runtime = $pre.models.runtime
+        min_compute_capability = $pre.models.min_compute_capability
         package_json_sha256 = Get-Sha256 (Join-Path $pending 'preprocess/package.json')
     }
     trainer = [ordered]@{

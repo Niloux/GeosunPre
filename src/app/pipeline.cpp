@@ -223,7 +223,7 @@ void RecordModels(WorkState& state, const fs::path& root) {
   Json identity = {{"manifest", FileMetadata(root / "manifest.json")}};
   const auto manifest = ReadJson(root / "manifest.json");
   for (const auto& [key, value] : manifest.at("models").items())
-    identity[key] = FileMetadata(root / "engines" / (key + ".engine"));
+    identity[key] = FileMetadata(root / "weights" / (key + ".gsw"));
   if (state.value.contains("model_identity") && state.value.at("model_identity") != identity)
     throw std::runtime_error("Models changed; choose a new work directory");
   state.value["model_identity"] = identity;
@@ -297,7 +297,7 @@ std::vector<fs::path> AlignVisual(const Scene& scene, const fs::path& work, cons
   result["sfm"] = ReadJson(work / "cache/sfm.json");
   for (const auto& name : {"masks", "features", "matches"})
     result["frontend"][name] = ReadJson(work / "cache" / (std::string(name) + "_profile.json"));
-  result["runtime"] = "C++/CUDA/TensorRT";
+  result["runtime"] = "C++/CUDA";
   result["build"] = BuildInfo();
   result["inputs"] = scene.SceneInputs::ToJson();
   WriteModel(work / "cache/aligned.bin", model);

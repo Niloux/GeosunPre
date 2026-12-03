@@ -15,8 +15,13 @@ include(dependencies/dependencies.cmake)
 find_package(CUDAToolkit REQUIRED)
 set(GEOSUN_CORE_SOURCES
   src/core/runtime.cpp src/core/image.cpp src/core/image_ops.cpp
-  src/gpu/device_cuda.cpp src/gpu/inference_trt.cpp src/gpu/keypoints_cuda.cu
+  src/gpu/device_cuda.cpp src/gpu/inference_cuda.cpp src/gpu/keypoints_cuda.cu
   src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
+  src/nn/tensor.cpp src/nn/weight_file.cpp src/nn/gemm.cu src/nn/attention.cu
+  src/nn/conv.cu src/nn/elementwise.cu
+  src/nn/models/conv_refiner.cpp src/nn/models/dinov2.cpp src/nn/models/dad.cpp
+  src/nn/models/dedode_g.cpp src/nn/models/loma.cpp src/nn/models/moge.cpp
+  src/nn/models/sam3.cpp
   src/app/pipeline.cpp
   src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp
   src/io/trainer_config.cpp
@@ -73,14 +78,14 @@ extern const char DefaultTrainerConfig[] = R"json(@GEOSUN_DEFAULT_TRAINER_CONFIG
 add_library(geosunpre_core STATIC ${GEOSUN_CORE_SOURCES} "${GEOSUN_BUILD_INFO}"
   "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
   "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp")
-target_include_directories(geosunpre_core PUBLIC src ${tensorrt_SOURCE_DIR}/include)
+target_include_directories(geosunpre_core PUBLIC src)
 target_include_directories(geosunpre_core SYSTEM PUBLIC ${CMAKE_BINARY_DIR}
   "${GEOSUN_JPEG_INSTALL}/include"
   ${libpng_SOURCE_DIR} ${libpng_BINARY_DIR}
   ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
 target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
   nanoflann::nanoflann jpeg-static png_static zlibstatic CUDA::cudart
-  $<$<PLATFORM_ID:Windows>:psapi> $<$<PLATFORM_ID:Linux>:dl>)
+  $<$<PLATFORM_ID:Windows>:psapi>)
 if(WIN32)
   target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
@@ -111,7 +116,7 @@ if(WIN32)
 endif()
 
 enable_testing()
-add_executable(geosunpre_tests tests/unit_tests.cpp)
+add_executable(geosunpre_tests tests/unit_tests.cpp tests/nn_tests.cpp)
 target_link_libraries(geosunpre_tests PRIVATE geosunpre_core)
 if(MSVC)
   target_compile_options(geosunpre_tests PRIVATE /utf-8 /W4)
@@ -120,6 +125,15 @@ else()
 endif()
 set_target_properties(geosunpre_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+add_executable(geosunpre_nn_parity tests/nn_model_parity.cpp)
+target_link_libraries(geosunpre_nn_parity PRIVATE geosunpre_core)
+if(MSVC)
+  target_compile_options(geosunpre_nn_parity PRIVATE /utf-8 /W4)
+else()
+  target_compile_options(geosunpre_nn_parity PRIVATE -Wall -Wextra)
+endif()
+set_target_properties(geosunpre_nn_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 install(TARGETS geosunpre RUNTIME DESTINATION .)
 install(DIRECTORY docs DESTINATION .)

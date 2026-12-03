@@ -97,3 +97,47 @@
   - **`align` 指标**：`similarity_rank = 7`，`las_supported_fit_fraction = 0.9484`（`41,381 / 43,632`，`234` 瓦片），`supported_fit_fraction = 0.2239`（`9,769 / 43,632`，`119` 瓦片），`nearest_distance med/p90 = 0.0616 / 0.2002 m`，`point_to_plane_m med/p90 = 0.0204 / 0.0663 m`；`las_surface_check` `min_hit_rate = 0.8448`（零误删）；`joint.used = true`（`2,838` 相干约束，重投影 P90 `2.8407 -> 2.8344 px`）。
   - **后续阶段与 `check` 回读**：`shutter` 因 `rows` 尝试未过 `per_image_validation`、全局 rig 回退未过 `per_image_stability` 而保守保留 `aligned` 模型（`shutter.used = false`）；`cleanup.used = true`（`343,168 -> 168,344` 点、`500,218` 观测，重投影 `0.9233 / 1.9724 px`，`plane_after med/p90 = 17.70 / 50.46 mm`）；漫反射 PLY 重着色 `79.64%`（`1,990,939 / 2,500,000`）；`geosunpre check` **`passed: true`**（`635` 图、监督有效像素 `419,106,983`）。
 - **未验证项**：本轮未对既有 `小场景` / `展厅` / `篮球场` 重跑回归，亦未对 `debug-las-accept` 跑下游 3DGS 训练。
+
+---
+
+## 5. 彻底移除 TensorRT 与自研原生 CUDA 算子层及内核微优化（`feat/native-cuda-nn`，2026-12-03）
+
+- **改动概要**：
+  1. **自研 `sm_80+` CUDA 算子层与 `.gsw` 权重格式**（[src/nn/](../src/nn/)，仅链接 `CUDA::cudart`）：实现 `mma.sync` Tensor Core GEMM、FlashAttention、Conv2d/ConvTranspose2d、Norm/Resize/GridSample/RoPE/DualSoftmaxMatch/TopKRows 及 SAM3 框相对位置偏置/正弦编码/精修算子；自定义 64 字节对齐二进制权重格式 `.gsw`（魔数 `"GSW1"`）。
+  2. **5 模型原生前向与完全去 TensorRT**：原生 C++ 实现 `DaD`、`DeDoDe-G`、`LoMa`、`MoGe-2 ViT-L` 与 `SAM 3` 前向，以 [inference_cuda.cpp](../src/gpu/inference_cuda.cpp) 替换并删除 `inference_trt.cpp`；删除 `tools/models/prepare.py`、TensorRT 头文件依赖与 `DynamicLibrary`，新增 [export_gsw.py](../tools/models/export_gsw.py) 并更新打包与契约文档（5 模型 `.gsw` 总计约 `2,256 MiB`）。
+  3. **Pass 1 + Pass 2 原生 CUDA 内核与混合精度流水优化**：
+     - [gemm.cu](../src/nn/gemm.cu)：双缓冲 `cp.async` + XOR-swizzle `ldmatrix` `GemmTcF16FastKernel`（`128×128×32` / `64×64×32`，融合 `row_bias`/`ldc`/向量化写回）、`128×128×8` `GemmFp32FastKernel`，以及 `Gemm()` 中混合 `F32`/`F16` 输入自动转 `F16` 进入 Tensor Core 路径。
+     - [attention.cu](../src/nn/attention.cu)：寄存器常驻 `FlashAttention-2`（零共享内存 `P` 矩阵、`sKpm` 早跳、对 `kD <= 96` 启用 `cp.async` 双缓冲预取 `K/V`）与 `expf` 在线 softmax。
+     - [conv.cu](../src/nn/conv.cu) / [elementwise.cu](../src/nn/elementwise.cu)：SMEM 切片 `DepthwiseConv5x5Kernel`、`1×1` 混合 `F32`/`F16` batched `GemmIntoStrided`、`Im2ColChunk3DKernel`（去 64 位除法）、`256 MiB` scratch 上限、`ConvTranspose2d` 转置权重 + 非重叠直写融合 `Col2ImNonOverlapBiasActKernel`；256 线程单遍 `LayerNormFastKernel`、`SplitQkv`（含 RoPE）、`MergeHeads` 与 32 列合并访存 `DualSoftmaxMatch`。
+     - 模型激活流水：DINOv2、SAM 3（含 trunk、FPN、DETR enc/dec `ca_img`/`el.ca`/`seg_ca_`）、DaD、DeDoDe-G、ConvRefiner 与 MoGe 卷积/反卷积内部特征采用 `FP16`，残差流与关键几何/匹配头保持 `FP32`（`LoMa` 保持 `F32` 线性与 FFN 中间层以保证与 PyTorch `idx_diffs=0/3072`）。
+- **零 TensorRT 审计、构建、并发与单测**：
+  - **残留审计**：扫描 `src/`、`tests/`、`CMakeLists.txt`、`dependencies/dependencies.cmake`、`tools/`、`package.ps1`，`NvInfer|nvinfer|tensorrt|inference_trt|\.engine` 匹配 **`0`**。
+  - **构建与单测**：`.\tools\windows\build.ps1 -Tests`（Ninja Release `/W4` + nvcc）**0 错误、0 新增警告**；`ctest` `geosunpre_unit_tests` **`1/1 Passed (4.83 sec)`**（含 `Nn_FastKernelsParity`）。
+  - **共享内存并发校验**：`compute-sanitizer --tool racecheck --print-level error .\build\ninja\bin\geosunpre_tests.exe` 返回 **`RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)`**。
+- **5 模型 PyTorch FP32 对齐与空载 RTX 4090 优化前后实测**（`geosunpre_nn_parity.exe --models .cache\models-gsw`，`ALL PHASE 2 + 3 PARITY CHECKS PASSED`）：
+
+| 模型 | 权重大小 | 优化后实测精度对齐指标 | 优化前耗时 / 峰值 Arena | 优化后耗时 / 峰值 Arena |
+| --- | :---: | --- | --- | --- |
+| `detector` | `12.71 MiB` | `1536×1152` `rel_l2=0.000190`；`1152×1536` `0.000188`；`1536×1536` `0.000197` | `87.06` / `86.02` / `116.71 ms`；`3066.61 MiB` | **`30.56` / `30.03` / `40.09 ms`**（`2.85–2.91×`）；`1541.11 MiB`（`1536²` `2054.81 MiB`） |
+| `descriptor` | `628.41 MiB` | `N=3072` `rel_l2=0.001654`；动态 `N=32/127` `max_abs_diff=0` | `204.77 ms`；`2949.81 MiB` | **`70.20 ms`**（**`2.92×`**）；`2479.43 MiB` |
+| `matcher` | `21.83 MiB` | `idx_diffs=0/3072`，`conf_rel_l2=0.002157`（`full`: `0.002431`），padding/identity/B=2 通过 | `35.28 ms`（`B=2`: `50.71 ms`）；`225.75 MiB` | **`14.79 ms`**（`full`: `20.01 ms`，`B=2`: **`26.04 ms`**，**`1.95–2.39×`**）；`192.75 MiB` |
+| `geometry` | `639.32 MiB` | `A/B`：`log_depth_p99=0.000384 / 0.000178`，`normal_deg_p99=0.0739° / 0.0785°`，`mask_p99=8.25e-5 / 0.000136`，`scale=0.000223 / 0.000554` | `118.31 / 117.37 ms`（`B=2`: `231.41 ms`，`B=7`: `831.31 ms` / `3356.99 MiB`） | **`46.30 / 46.83 ms`**（`B=2`: **`86.79 ms`**，`B=7`: **`297.01 ms`** / `3927.44 MiB`，**`2.56–2.80×`**） |
+| `grounding` | `954.09 MiB` | `A/B`：`score_max=0.001758 / 0.001270`，`mask_iou_min=0.999957 / 0.999954`，`detections=21 / 16`，`sem_rel_l2=0.003734 / 0.001397` | `509.04 / 530.72 ms`；`2731.94 MiB` | **`170.21 / 169.77 ms`**（**`2.99–3.13×`**）；`2635.73 MiB` |
+
+- **CLI 与运行时自检**：`geosunpre.exe check-models --models .cache\models-gsw --image ...0015_A.jpg` 返回 **`"passed": true`**（RTX 4090 CC `[8, 9]`、`identity_matches: 3072`、`geometry_valid_pixels: 220683`、`grounding_detections: {"person": 20, "robot": 0, "shadow": 0, "sky": 1}`）。
+- **从零全流程实景对照（`D:\Data\小场景`：`work/小场景-noopencv-v2` TRT 基线 vs `work/小场景-native-cuda-v1` 初版 vs `work/小场景-native-cuda-v3` Pass 2 优化）**：
+  - `v3` 阶段耗时明细：`prepare 0.20 s`、`masks 53.50 s`（`grounding` GPU **`48.86 s`** vs `v1` `150.02 s`，`write 72s`）、`features 59.93 s`（`detector 12.03 s` + `descriptor 21.20 s` vs `v1` `34.93 + 60.90 s`）、`matches 55.26 s`（`461` 批 GPU **`52.41 s`** vs `v1` `84.58 s`）、`sfm 41.30 s`、`align 13.39 s`、`shutter 27.83 s`、`cleanup 4.37 s`、`export 178.90 s`（含 `Export static masks 57.12 s`、`supervision 106.87 s` / `moge_estimate` **`96.46 s`** vs `v1` `251.21 s`）。（注：Pass 1 中间态 `work/小场景-native-cuda-v2` 总耗时 `472.33 s`，`check` 通过，本地保留。）
+
+| 指标 | `work/小场景-noopencv-v2` (TensorRT 基线) | `work/小场景-native-cuda-v1` (初版原生 CUDA) | `work/小场景-native-cuda-v3` (优化后原生 CUDA) |
+| --- | :---: | :---: | :---: |
+| 从零总耗时 | `257.23 s` | `807.00 s` | **`434.71 s`**（相对初版 **`1.86×`**） |
+| 4 模型推理主要耗时（GPU/阶段） | — | `grounding 150.0 s` / `det+desc 95.8 s` / `matcher 84.6 s` / `moge 251.2 s` | **`48.9 s`** / **`33.2 s`** / **`52.4 s`** / **`96.5 s`** |
+| 注册图像数 / `geosunpre check` | `296/296` / `passed: true` | `296/296` / `passed: true` | **`296/296` / `passed: true`** |
+| SAM3 语义统计 (`persons / rim / shadows / clipped / skies / bridges / pockets`) | `539 / 117 / 90 / 30 / 131 / 4124 / 23` | `537 / 113 / 89 / 30 / 131 / 4143 / 24` | `537 / 113 / 89 / 30 / 131 / 4141 / 24` |
+| 交付稀疏点数 / 观测数 | `119,908` / `415,614` | `117,729` / `402,445` | **`119,876` / `417,690`** |
+| 交付重投影 `median / p90 (px)` | `0.68949 / 1.73262` | **`0.67713 / 1.71473`** | `0.69201 / 1.73787` |
+| `align` LAS `point_to_plane_m` `med / p90 (mm)` / `joint` | `6.09 / 20.56` / `accepted` | `6.88 / 21.67` / `accepted` | **`6.00 / 19.51` / `accepted`**（`nearest 19.01 / 54.52 mm`） |
+| `shutter` `val (before -> after px)` / `plane_after_m` (`mm`) | `3.88 / 14.25` (`cleanup`) | `1.1080 -> 0.8757` / `3.82 / 13.03` | `1.1333 -> 0.8955` / **`3.83 / 13.18`**（`readout=[-0.04070, 0.03664] s`） |
+| PLY 漫反射重着色 / 监督有效深度像素 / `sky_promoted` | `207,573,134` / `550` | `91.38%` / `207,615,939` / `542` | **`91.46%`** (`1,714,883/1.875M`) / **`207,733,733`** / `733` |
+
+- **结论与未验证项**：两轮 CUDA 内核与半精度流水优化使 5 模型单次前向相对初版提速 `1.95–3.13×`，`D:\Data\小场景` 从零端到端耗时由 `807.00 s` 降至 **`434.71 s`**（`-372.29 s`，`grounding`/`detector`/`descriptor`/`moge` GPU 阶段降幅均达 `2.6–3.1×`，剩余占比以图像解码/磁盘写盘/`Export static masks`/`SfM+Shutter BA` 为主），全部 296/296 注册、LAS 对齐精度与 `check` 回读与 TRT 基线持平甚至局部更优。尚未验证 `展厅` / `电力` 实景全流程、`小场景-native-cuda-v3` 下游 3DGS 训练、`package.ps1` 实包产出与 Linux 原生编译。

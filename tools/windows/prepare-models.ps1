@@ -1,21 +1,12 @@
 [CmdletBinding()]
 param(
     [string]$Models,
-    [ValidateSet('fp32', 'tf32', 'fp16')][string]$MatcherPrecision = 'fp16',
-    [ValidateSet('none', 'ampere_plus')][string]$HardwareCompatibility = 'none',
-    [string]$OnnxFrom,
-    [string]$OnnxBundle,
-    [string[]]$Images,
     [string]$Sam3,
-    [ValidateSet('fp16', 'fp32')][string]$GeometryPrecision = 'fp16'
+    [switch]$ExportRefs
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Models) { $Models = Join-Path $projectRoot 'models' }
-if ($Images -and $Images.Count -ne 2) { throw '-Images requires two real image paths.' }
-if ($OnnxBundle -and ($Sam3 -or $OnnxFrom -or $PSBoundParameters.ContainsKey('Models') -or $PSBoundParameters.ContainsKey('MatcherPrecision') -or $PSBoundParameters.ContainsKey('GeometryPrecision') -or $PSBoundParameters.ContainsKey('HardwareCompatibility'))) {
-    throw '-OnnxBundle exports GPU-independent ONNX only; it cannot be combined with -Models, -OnnxFrom, -Sam3, -MatcherPrecision, -GeometryPrecision or -HardwareCompatibility.'
-}
 
 function Invoke-Tool([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
@@ -55,38 +46,33 @@ try {
     $stamp = Join-Path $cache 'environment.sha256'
     $identity = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash
     if (-not (Test-Path -LiteralPath $stamp) -or (Get-Content -Raw -LiteralPath $stamp).Trim() -ne $identity) {
-        Write-Host 'Installing the isolated model export/build environment (first run only)...'
+        Write-Host 'Installing the isolated model export environment (first run only)...'
         Invoke-Tool $uvPath @('pip', 'install', '--python', $python, 'torch==2.8.0', 'torchvision==0.23.0', '--index-url', 'https://download.pytorch.org/whl/cu128')
-        Invoke-Tool $uvPath @('pip', 'install', '--python', $python, '-r', $requirements, '--extra-index-url', 'https://pypi.nvidia.com')
+        Invoke-Tool $uvPath @('pip', 'install', '--python', $python, '-r', $requirements)
         Invoke-Tool $uvPath @('pip', 'uninstall', '--python', $python, 'ultralytics', 'clip')
         Set-Content -LiteralPath $stamp -Value $identity -Encoding ASCII
     }
-    $target = if ($OnnxBundle) { $OnnxBundle } else { $Models }
-    $modelRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target).TrimEnd([char[]]'\/')
-    $arguments = @('-B', '-X', 'utf8', (Join-Path $projectRoot 'tools\models\prepare.py'))
-    if ($OnnxBundle) { $arguments += @('--bundle', $modelRoot) }
-    else { $arguments += @('--models', $modelRoot, '--matcher-precision', $MatcherPrecision, '--geometry-precision', $GeometryPrecision, '--hardware-compatibility', $HardwareCompatibility) }
-    if ($OnnxFrom) { $arguments += @('--onnx-from', $OnnxFrom) }
+
+    $modelRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Models).TrimEnd([char[]]'\/')
+    if (Test-Path -LiteralPath $modelRoot) { throw "Choose a new -Models directory. Already exists: $modelRoot" }
+    $pending = $modelRoot + '.pending'
+    $arguments = @('-B', '-X', 'utf8', (Join-Path $projectRoot 'tools\models\export_gsw.py'), '--out', $pending, '--write-manifest')
     if ($Sam3) { $arguments += @('--sam3', $Sam3) }
-    if ($Images) {
-        $arguments += @('--images') + $Images
-    }
+    if ($ExportRefs) { $arguments += '--export-refs' }
     Invoke-Tool $python $arguments
-    if (-not (Test-Path -LiteralPath $modelRoot)) {
-        $pending = $modelRoot + '.pending'
-        for ($attempt = 0; ; $attempt++) {
-            try {
-                [IO.Directory]::Move($pending, $modelRoot)
-                break
-            } catch [IO.IOException], [UnauthorizedAccessException] {
-                if ($attempt -ge 49) {
-                    throw "Cannot publish: $($_.Exception.Message) Verified files remain in '$pending'. Close programs using this directory and retry the same command."
-                }
-                Start-Sleep -Milliseconds 100
+
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [IO.Directory]::Move($pending, $modelRoot)
+            break
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 49) {
+                throw "Cannot publish: $($_.Exception.Message) Verified files remain in '$pending'. Close programs using this directory and retry."
             }
+            Start-Sleep -Milliseconds 100
         }
-        Write-Host $(if ($OnnxBundle) { "ONNX bundle ready: $modelRoot" } else { "Models ready: $modelRoot" })
     }
+    Write-Host "Models ready: $modelRoot"
 } finally {
     foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process') }
     Pop-Location

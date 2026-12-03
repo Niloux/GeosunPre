@@ -19,7 +19,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+namespace geosun::nn::tests {
+void RegisterNnTests(std::vector<std::pair<const char*, void (*)()>>& cases);
+}  // namespace geosun::nn::tests
 
 namespace geosun {
 namespace {
@@ -623,13 +628,6 @@ void TestCorePlatformPathContainsAndSrgbToLin() {
   RequireNearScalar(SrgbToLin(0.04045f), 0.04045 / 12.92, 1e-6, "SrgbToLin hinge value");
   RequireNearScalar(SrgbToLin(0.5f), std::pow((0.5 + 0.055) / 1.055, 2.4), 1e-6,
                     "SrgbToLin gamma branch");
-
-  const fs::path lib = PlatformLibraryPath("rt_dir", "nvinfer_10.dll", "libnvinfer.so.10");
-#ifdef _WIN32
-  Require(lib.filename() == "nvinfer_10.dll", "PlatformLibraryPath Windows mismatch");
-#else
-  Require(lib.filename() == "libnvinfer.so.10", "PlatformLibraryPath POSIX mismatch");
-#endif
 }
 
 void TestGpuDeviceBufferStreamCopyRoundtrip() {
@@ -823,11 +821,7 @@ void TestAlignmentAcceptanceDecoupledSupport() {
 }  // namespace geosun
 
 int main() {
-  struct Case {
-    const char* name;
-    void (*fn)();
-  };
-  const std::vector<Case> cases = {
+  std::vector<std::pair<const char*, void (*)()>> cases = {
       {"CameraKB8_ProjectRayAndJacobian", geosun::TestCameraKB8ProjectRayAndJacobian},
       {"SO3_RodriguesAndLeftJacobian", geosun::TestSO3RodriguesAndLeftJacobian},
       {"ShutterMotion_RoundtripAndSyntheticBA", geosun::TestShutterMotionRoundtripAndSyntheticBA},
@@ -844,12 +838,13 @@ int main() {
       {"CameraMask_PureCoreImageOutput", geosun::TestCameraMaskPureCoreImageOutput},
       {"Alignment_AcceptanceDecoupledSupport", geosun::TestAlignmentAcceptanceDecoupledSupport},
   };
+  geosun::nn::tests::RegisterNnTests(cases);
   for (const auto& c : cases) {
     try {
-      c.fn();
-      std::cout << "[PASS] " << c.name << '\n';
+      c.second();
+      std::cout << "[PASS] " << c.first << '\n';
     } catch (const std::exception& e) {
-      std::cerr << "[FAIL] " << c.name << ": " << e.what() << '\n';
+      std::cerr << "[FAIL] " << c.first << ": " << e.what() << '\n';
       return 1;
     }
   }

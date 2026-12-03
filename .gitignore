@@ -10,3 +10,5 @@
 *.user
 /packages/
 /models-ampere-plus-blocked/
+__pycache__/
+*.pyc

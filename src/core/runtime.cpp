@@ -15,7 +15,6 @@
 #include <Windows.h>
 #include <psapi.h>
 #else
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/resource.h>
@@ -45,51 +44,6 @@ void MoveFileRetry(const fs::path& temporary, const fs::path& path, const char* 
 }
 #endif
 }  // namespace
-
-DynamicLibrary::DynamicLibrary(const fs::path& path) {
-#ifdef _WIN32
-  handle_ = static_cast<void*>(LoadLibraryExW(
-      path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
-#else
-  handle_ = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-#endif
-}
-
-DynamicLibrary::~DynamicLibrary() {
-  if (!handle_)
-    return;
-#ifdef _WIN32
-  FreeLibrary(static_cast<HMODULE>(handle_));
-#else
-  dlclose(handle_);
-#endif
-  handle_ = nullptr;
-}
-
-DynamicLibrary& DynamicLibrary::operator=(DynamicLibrary&& other) noexcept {
-  if (this != &other) {
-    if (handle_) {
-#ifdef _WIN32
-      FreeLibrary(static_cast<HMODULE>(handle_));
-#else
-      dlclose(handle_);
-#endif
-    }
-    handle_ = other.handle_;
-    other.handle_ = nullptr;
-  }
-  return *this;
-}
-
-void* DynamicLibrary::Symbol(const char* name) const {
-  if (!handle_)
-    return nullptr;
-#ifdef _WIN32
-  return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle_), name));
-#else
-  return dlsym(handle_, name);
-#endif
-}
 
 struct WorkLock::Implementation {
 #ifdef _WIN32
@@ -141,16 +95,6 @@ bool PathContains(const fs::path& parent, const fs::path& child) {
 #endif
   }
   return true;
-}
-
-fs::path PlatformLibraryPath(const fs::path& dir, const char* windows_name, const char* posix_name) {
-#ifdef _WIN32
-  (void)posix_name;
-  return dir / windows_name;
-#else
-  (void)windows_name;
-  return dir / posix_name;
-#endif
 }
 
 fs::path ExecutablePath() {

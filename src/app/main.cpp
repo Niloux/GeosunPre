@@ -55,7 +55,7 @@ const Command Commands[] = {
      [](const Arguments& args) {
        args.Validate({});
        auto info = BuildInfo();
-       info["runtime"] = "C++17/CUDA/TensorRT 10.13";
+       info["runtime"] = "C++17/CUDA (native sm_80+)";
        info["gpu"] = GpuInfo();
        info["default_models"] = DefaultModels().u8string();
        std::cout << info.dump(2) << '\n';

@@ -516,10 +516,10 @@ std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
 Json GeometryIdentity(const fs::path& root) {
   const auto manifest = ReadJson(root / "manifest.json");
   if (!manifest.at("models").contains("geometry"))
-    throw std::runtime_error("Supervision models have no geometry engine");
+    throw std::runtime_error("Supervision models have no geometry model");
   return {{"models", root.u8string()},
           {"manifest", FileMetadata(root / "manifest.json")},
-          {"engine", FileMetadata(root / "engines/geometry.engine")},
+          {"weights", FileMetadata(root / "weights/geometry.gsw")},
           {"sha256", manifest.at("models").at("geometry").at("sha256")},
           {"source", manifest.at("geometry_source")},
           {"face_size", manifest.at("geometry_size")},
@@ -862,7 +862,7 @@ void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& packa
     options.geometry_models = package;
   if (!ReadJson(options.geometry_models / "manifest.json").at("models").contains("geometry"))
     throw std::runtime_error(
-        "Supervision needs the geometry engine: " + options.geometry_models.u8string() +
+        "Supervision needs the geometry model: " + options.geometry_models.u8string() +
         "; prepare it with run.ps1 prepare-models or pass --supervision-models");
 }
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
@@ -1128,7 +1128,7 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
   if (!out)
     throw std::runtime_error("Incomplete temporary LAS projection cache write");
   proj.seconds = Seconds(las_started);
-  // Release LAS GPU buffers and temporary files before TensorRT loads the geometry engine.
+  // Release LAS GPU buffers and temporary files before loading the MoGe-2 geometry model.
   active_cache->Finish();
   owned_cache.reset();
   Log("Supervision LAS depths and normals projected in " + std::to_string(proj.seconds) + " s");

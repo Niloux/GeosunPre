@@ -31,7 +31,6 @@ void RemoveAll(const fs::path& path);
 // Keeps a .pending directory left by an interrupted run under a timestamped name.
 void ArchiveInterrupted(const fs::path& pending);
 bool PathContains(const fs::path& parent, const fs::path& child);
-fs::path PlatformLibraryPath(const fs::path& dir, const char* windows_name, const char* posix_name);
 void Log(const std::string& message);
 
 // IEC 61966-2-1 sRGB to linear transfer for normalized [0, 1] channel values.
@@ -39,25 +38,6 @@ inline float SrgbToLin(float c) {
   const float x = std::clamp(c, 0.0f, 1.0f);
   return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
 }
-
-// Cross-platform RAII loader for dynamically loaded runtime libraries (e.g. TensorRT).
-class DynamicLibrary {
-  void* handle_ = nullptr;
-
- public:
-  DynamicLibrary() = default;
-  explicit DynamicLibrary(const fs::path& path);
-  ~DynamicLibrary();
-  DynamicLibrary(const DynamicLibrary&) = delete;
-  DynamicLibrary& operator=(const DynamicLibrary&) = delete;
-  DynamicLibrary(DynamicLibrary&& other) noexcept : handle_(other.handle_) {
-    other.handle_ = nullptr;
-  }
-  DynamicLibrary& operator=(DynamicLibrary&& other) noexcept;
-
-  explicit operator bool() const { return handle_ != nullptr; }
-  void* Symbol(const char* name) const;
-};
 
 // Cross-platform advisory/exclusive directory lock via <work>/.lock.
 class WorkLock {
