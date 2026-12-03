@@ -1,3 +1,4 @@
+#include "alignment/alignment.h"
 #include "core/image.h"
 #include "core/image_ops.h"
 #include "core/runtime.h"
@@ -679,6 +680,145 @@ void TestCameraMaskPureCoreImageOutput() {
   Require(mask.At<uint8_t>(0, 0) == 0, "Camera::Mask corner pixel beyond 90 deg FOV must be 0");
 }
 
+void TestAlignmentAcceptanceDecoupledSupport() {
+  const AlignmentLimits limits;  // support_fraction=0.25, median_m=0.1, p90_m=0.3
+  auto has_failure = [](const Json& report, const std::string& msg) {
+    for (const auto& f : report.at("failures"))
+      if (f.get<std::string>() == msg)
+        return true;
+    return false;
+  };
+  auto make_tiles = [](size_t count, int64_t num_tiles) {
+    std::vector<std::array<int64_t, 3>> tiles(count);
+    for (size_t i = 0; i < count; ++i)
+      tiles[i] = {int64_t(i % size_t(num_tiles)), 0, 0};
+    return tiles;
+  };
+
+  // 1. Forest/vegetated scene: 90% close to LAS, 20% (< 25%) on valid planar surfaces across 10 tiles.
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i) {
+      if (i < 200)
+        rows[i] = {i, 0.03, 0.02, true};
+      else if (i < 900)
+        rows[i] = {i, 0.12, 0.45, false};  // close to non-planar vegetation LAS
+      else
+        rows[i] = {i, 0.80, 0.80, false};
+    }
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(r.at("passed").get<bool>(), "Vegetated scene with 90% LAS and 20% planar support should pass");
+    RequireNearScalar(r.at("las_supported_fit_fraction").get<double>(), 0.9, 1e-12,
+                      "las_supported_fit_fraction");
+    RequireNearScalar(r.at("supported_fit_fraction").get<double>(), 0.2, 1e-12,
+                      "supported_fit_fraction");
+    Require(r.at("las_supported_fit_points").get<size_t>() == 900, "las_supported_fit_points");
+    Require(r.at("supported_fit_points").get<size_t>() == 200, "supported_fit_points");
+    Require(r.at("las_supported_fit_tiles").get<size_t>() == 10, "las_supported_fit_tiles");
+    Require(r.at("supported_fit_tiles").get<size_t>() == 10, "supported_fit_tiles");
+  }
+
+  // 2. Misaligned scene: only 20% close to LAS (even if all 200 are planar).
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i)
+      rows[i] = i < 200 ? AlignmentResidual{i, 0.03, 0.02, true}
+                        : AlignmentResidual{i, 0.60, 0.60, false};
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(!r.at("passed").get<bool>(), "Misaligned scene with 20% LAS support must fail");
+    Require(has_failure(r, "LAS support fraction below minimum"),
+            "Expected LAS support fraction below minimum failure");
+  }
+
+  // 3a. Under-constrained planar count: 90% close to LAS, only 80 (< 100) planar points.
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i) {
+      if (i < 80)
+        rows[i] = {i, 0.03, 0.02, true};
+      else if (i < 900)
+        rows[i] = {i, 0.10, 0.10, false};
+      else
+        rows[i] = {i, 0.80, 0.80, false};
+    }
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(!r.at("passed").get<bool>(), "Scene with < 100 planar points must fail");
+    Require(has_failure(r, "Insufficient stable surface support or spatial coverage"),
+            "Expected insufficient planar support failure");
+  }
+
+  // 3b. Under-constrained planar spatial coverage: 150 planar points confined to 3 (< 5) tiles.
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i) {
+      const bool planar_tile = (i % 10) < 3;
+      if (planar_tile && i < 500)
+        rows[i] = {i, 0.03, 0.02, true};
+      else if (i < 900)
+        rows[i] = {i, 0.10, 0.10, false};
+      else
+        rows[i] = {i, 0.80, 0.80, false};
+    }
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(!r.at("passed").get<bool>(), "Scene with planar points in < 5 tiles must fail");
+    Require(has_failure(r, "Insufficient stable surface support or spatial coverage"),
+            "Expected insufficient spatial coverage failure");
+  }
+
+  // 4a. Excessive median plane error (> 0.10 m).
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i)
+      rows[i] = i < 400 ? AlignmentResidual{i, 0.15, 0.12, true}
+                        : AlignmentResidual{i, 0.15, 0.15, false};
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(!r.at("passed").get<bool>(), "Scene with median plane error > 0.10 m must fail");
+    Require(has_failure(r, "Supported plane error exceeds delivery limits"),
+            "Expected plane median delivery limit failure");
+  }
+
+  // 4b. Excessive P90 plane error (> 0.30 m).
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i) {
+      if (i < 300)
+        rows[i] = {i, 0.05, 0.02, true};
+      else if (i < 400)
+        rows[i] = {i, 0.25, 0.35, true};
+      else
+        rows[i] = {i, 0.15, 0.15, false};
+    }
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(!r.at("passed").get<bool>(), "Scene with P90 plane error > 0.30 m must fail");
+    Require(has_failure(r, "Supported plane error exceeds delivery limits"),
+            "Expected plane P90 delivery limit failure");
+  }
+
+  // 4c. Regional tile (>= 30 planar points) P90 > 0.50 m even when global median/P90 pass.
+  {
+    std::vector<AlignmentResidual> rows(1000);
+    const auto tiles = make_tiles(1000, 10);
+    for (size_t i = 0; i < 1000; ++i) {
+      if (i < 900) {
+        const double plane = (i % 10 == 0 && i < 350) ? 0.60 : 0.02;
+        rows[i] = {i, 0.05, plane, true};
+      } else {
+        rows[i] = {i, 0.10, 0.10, false};
+      }
+    }
+    const Json r = EvaluateAlignmentAcceptance(rows, tiles, limits);
+    Require(!r.at("passed").get<bool>(), "Scene with regional tile P90 > 0.50 m must fail");
+    Require(has_failure(r, "Regional plane P90 exceeds limit"),
+            "Expected regional plane P90 failure");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -702,6 +842,7 @@ int main() {
       {"CorePlatform_PathContainsAndSrgbToLin", geosun::TestCorePlatformPathContainsAndSrgbToLin},
       {"GpuDevice_BufferStreamCopyRoundtrip", geosun::TestGpuDeviceBufferStreamCopyRoundtrip},
       {"CameraMask_PureCoreImageOutput", geosun::TestCameraMaskPureCoreImageOutput},
+      {"Alignment_AcceptanceDecoupledSupport", geosun::TestAlignmentAcceptanceDecoupledSupport},
   };
   for (const auto& c : cases) {
     try {

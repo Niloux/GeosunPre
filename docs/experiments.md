@@ -85,3 +85,15 @@
 
 - 对比 `sb_lobes=0` 基线（`25.0505 dB`，法向 `15.3736°`）：`sb_lobes=2`（`sb_min_beta=0.0`，`sb_color_reg=0.03`）全量渲染 `PSNR` **`25.1930 dB`**（`+0.1425 dB`，`63/74` 胜）、法向误差 **`14.4383°`**（`-0.9353°`）、强高光区（`|Full - Diffuse| > 15/255`，3.47M 像素）提升 **`+1.977 dB`**。
 - **遗留调参观察（对应 Batch 7.1）**：`Eval Diffuse`（`24.0368 dB`）相对基线偏暗 `1.01 dB`、`|Full - Diffuse| > 5/255` 占有效区 `22.10%`，主因 `sb_min_beta = 0.0` 允许较宽的 $\cos^4$ 波瓣分摊大角度缓变明暗；后续独立调参批次可验证收紧 `sb_min_beta`（如 `0.5`~`1.0`）或微调 `sb_color_reg`。
+
+---
+
+## 4. LAS 对齐验收解耦（纯自然林地 `debug` 场景验证，2026-12-03）
+
+- **问题根因与改动**：原 `Acceptance()`（[src/alignment/alignment.cpp](../src/alignment/alignment.cpp)）用要求严格局部平面的 `supported_fit_fraction` 核验 `las_support_fraction = 0.25`，导致纯松林植被场景 `D:\Data\debug`（635 图）在 93.7% 近邻拟合点距 LAS `<= 0.30 m`、7-DoF 满秩收敛且平面残差 `2.22 cm / 6.59 cm` 的情况下，仅因 72% 拟合点落在非平面树冠/灌草上（`supported_fit_fraction = 0.2242`）被误拒。改为在 `EvaluateAlignmentAcceptance()`（[src/alignment/alignment.h](../src/alignment/alignment.h)）中将**几何无关 LAS 近邻贴合率**（`distance <= las_p90_m` 满足 `las_support_fraction`，`las_supported_fit_*`）与**稳定平面约束支撑**（`>= 100` 点、空间瓦片覆盖、平面残差 `las_median_m / las_p90_m` 与分区 P90 门限）解耦核验；新增 `Alignment_AcceptanceDecoupledSupport` 单测。
+- **构建与单测**：`.\tools\windows\build.ps1 -Tests` Ninja Release `/W4` **0 错误、0 新增警告**；`geosunpre_tests.exe` **14/14 `[PASS]`**（`ctest` `2.79 sec`）。
+- **`D:\Data\debug` 从零全流程实景验证**（`work/debug-las-accept` + `work/debug-las-accept.work`）：
+  - **总耗时 / 阶段**：`1018.40 s`（`prepare 0.54 s`、`masks 85.37 s`、`features 151.58 s`、`matches 48.29 s`、`sfm 147.95 s`、`align 17.62 s`、`shutter 80.06 s`、`cleanup 8.41 s`、`export 477.75 s`），`635/635` 全量注册。
+  - **`align` 指标**：`similarity_rank = 7`，`las_supported_fit_fraction = 0.9484`（`41,381 / 43,632`，`234` 瓦片），`supported_fit_fraction = 0.2239`（`9,769 / 43,632`，`119` 瓦片），`nearest_distance med/p90 = 0.0616 / 0.2002 m`，`point_to_plane_m med/p90 = 0.0204 / 0.0663 m`；`las_surface_check` `min_hit_rate = 0.8448`（零误删）；`joint.used = true`（`2,838` 相干约束，重投影 P90 `2.8407 -> 2.8344 px`）。
+  - **后续阶段与 `check` 回读**：`shutter` 因 `rows` 尝试未过 `per_image_validation`、全局 rig 回退未过 `per_image_stability` 而保守保留 `aligned` 模型（`shutter.used = false`）；`cleanup.used = true`（`343,168 -> 168,344` 点、`500,218` 观测，重投影 `0.9233 / 1.9724 px`，`plane_after med/p90 = 17.70 / 50.46 mm`）；漫反射 PLY 重着色 `79.64%`（`1,990,939 / 2,500,000`）；`geosunpre check` **`passed: true`**（`635` 图、监督有效像素 `419,106,983`）。
+- **未验证项**：本轮未对既有 `小场景` / `展厅` / `篮球场` 重跑回归，亦未对 `debug-las-accept` 跑下游 3DGS 训练。

@@ -40,11 +40,6 @@ struct Regions {
   std::vector<Tile> tiles;
   Json report;
 };
-struct Residual {
-  size_t nearest;
-  double distance, plane;
-  bool supported;
-};
 double Huber(double value, double cutoff) {
   const double a = std::abs(value);
   return a <= cutoff ? .5 * value * value : cutoff * (a - .5 * cutoff);
@@ -130,8 +125,9 @@ std::unique_ptr<Surface> CoherentSurfaces(const Points& points, double voxel, in
   });
   return fine;
 }
-std::vector<Residual> Residuals(const Points& points, const Surface& surface, double maximum) {
-  std::vector<Residual> result;
+std::vector<AlignmentResidual> Residuals(const Points& points, const Surface& surface,
+                                         double maximum) {
+  std::vector<AlignmentResidual> result;
   result.reserve(points.size());
   for (const auto& p : points) {
     size_t id;
@@ -321,49 +317,6 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
                   {"pose_residuals_used_for_refinement", false}};
   return transform;
 }
-Json Acceptance(const std::vector<Residual>& rows, const Regions& regions, double minimum_fraction,
-                double max_median, double max_p90) {
-  std::vector<double> plane, distance;
-  std::map<Tile, std::vector<double>> tiles;
-  std::set<Tile> all_tiles(regions.tiles.begin(), regions.tiles.end());
-  for (size_t i = 0; i < rows.size(); ++i) {
-    const auto& r = rows[i];
-    if (!std::isfinite(r.plane) || !std::isfinite(r.distance))
-      throw std::runtime_error("Nonfinite registration residuals");
-    distance.push_back(r.distance);
-    if (r.supported) {
-      plane.push_back(std::abs(r.plane));
-      tiles[regions.tiles[i]].push_back(std::abs(r.plane));
-    }
-  }
-  Json failures = Json::array(), regional = Json::array();
-  const double fraction = double(plane.size()) / rows.size();
-  if (plane.size() < 100 || tiles.size() < std::min<size_t>(5, all_tiles.size()))
-    failures.push_back("Insufficient stable surface support or spatial coverage");
-  if (fraction < minimum_fraction)
-    failures.push_back("Stable surface support fraction below minimum");
-  if (plane.empty() || Quantile(plane, .5) > max_median || Quantile(plane, .9) > max_p90)
-    failures.push_back("Supported plane error exceeds delivery limits");
-  for (const auto& [tile, values] : tiles)
-    if (values.size() >= 30) {
-      auto stats = Statistics(values);
-      stats["tile"] = tile;
-      regional.push_back(stats);
-      if (Quantile(values, .9) > .5)
-        failures.push_back("Regional plane P90 exceeds limit");
-    }
-  return {{"passed", failures.empty()},
-          {"failures", failures},
-          {"fit_points", rows.size()},
-          {"supported_fit_points", plane.size()},
-          {"supported_fit_fraction", fraction},
-          {"supported_fit_tiles", tiles.size()},
-          {"point_to_plane_m", Statistics(plane)},
-          {"nearest_distance", Statistics(distance)},
-          {"regions", regional},
-          {"limits",
-           {{"support_fraction", minimum_fraction}, {"median_m", max_median}, {"p90_m", max_p90}}}};
-}
 
 }  // namespace
 
@@ -487,6 +440,64 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
   return distances;
 }
 }  // namespace
+Json EvaluateAlignmentAcceptance(const std::vector<AlignmentResidual>& rows,
+                                 const std::vector<Tile>& region_tiles,
+                                 const AlignmentLimits& limits) {
+  if (rows.size() != region_tiles.size())
+    throw std::invalid_argument("Alignment residual and tile counts differ");
+  std::vector<double> plane, distance;
+  std::map<Tile, std::vector<double>> tiles;
+  std::set<Tile> las_tiles;
+  std::set<Tile> all_tiles(region_tiles.begin(), region_tiles.end());
+  size_t las_supported = 0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    if (!std::isfinite(r.plane) || !std::isfinite(r.distance))
+      throw std::runtime_error("Nonfinite registration residuals");
+    distance.push_back(r.distance);
+    if (r.distance <= limits.p90_m) {
+      ++las_supported;
+      las_tiles.insert(region_tiles[i]);
+    }
+    if (r.supported) {
+      plane.push_back(std::abs(r.plane));
+      tiles[region_tiles[i]].push_back(std::abs(r.plane));
+    }
+  }
+  Json failures = Json::array(), regional = Json::array();
+  const double las_fraction = rows.empty() ? 0.0 : double(las_supported) / double(rows.size());
+  const double planar_fraction = rows.empty() ? 0.0 : double(plane.size()) / double(rows.size());
+  if (plane.size() < 100 || tiles.size() < std::min<size_t>(5, all_tiles.size()))
+    failures.push_back("Insufficient stable surface support or spatial coverage");
+  if (las_fraction < limits.support_fraction)
+    failures.push_back("LAS support fraction below minimum");
+  if (plane.empty() || Quantile(plane, .5) > limits.median_m || Quantile(plane, .9) > limits.p90_m)
+    failures.push_back("Supported plane error exceeds delivery limits");
+  for (const auto& [tile, values] : tiles)
+    if (values.size() >= 30) {
+      auto stats = Statistics(values);
+      stats["tile"] = tile;
+      regional.push_back(stats);
+      if (Quantile(values, .9) > .5)
+        failures.push_back("Regional plane P90 exceeds limit");
+    }
+  return {{"passed", failures.empty()},
+          {"failures", failures},
+          {"fit_points", rows.size()},
+          {"las_supported_fit_points", las_supported},
+          {"las_supported_fit_fraction", las_fraction},
+          {"las_supported_fit_tiles", las_tiles.size()},
+          {"supported_fit_points", plane.size()},
+          {"supported_fit_fraction", planar_fraction},
+          {"supported_fit_tiles", tiles.size()},
+          {"point_to_plane_m", Statistics(plane)},
+          {"nearest_distance", Statistics(distance)},
+          {"regions", regional},
+          {"limits",
+           {{"support_fraction", limits.support_fraction},
+            {"median_m", limits.median_m},
+            {"p90_m", limits.p90_m}}}};
+}
 Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>& planes) {
   std::vector<double> errors;
   for (const auto& plane : planes)
@@ -684,8 +695,9 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
     candidate_points.push_back(candidate.points[id].xyz - origin);
     displacement.push_back((candidate.points[id].xyz - model.points[id].xyz).norm());
   }
-  const auto proposed = Acceptance(Residuals(candidate_points, surface, limits.p90_m), regions,
-                                   limits.support_fraction, limits.median_m, limits.p90_m);
+  const auto proposed =
+      EvaluateAlignmentAcceptance(Residuals(candidate_points, surface, limits.p90_m),
+                                  regions.tiles, limits);
   const double before = base_quality.at("reprojection_px").at("p90"),
                after = quality.at("reprojection_px").at("p90");
   bool image_stable = true;
@@ -1037,14 +1049,20 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
   Points aligned;
   for (const auto& p : source)
     aligned.push_back(transform.Apply(p));
-  auto acceptance = Acceptance(Residuals(aligned, *surface, limits.p90_m), regions,
-                               limits.support_fraction, limits.median_m, limits.p90_m);
+  auto acceptance = EvaluateAlignmentAcceptance(Residuals(aligned, *surface, limits.p90_m),
+                                                regions.tiles, limits);
   if (!acceptance.at("passed").get<bool>())
     throw std::runtime_error(
         "LAS alignment rejected: " + acceptance.at("failures").dump() +
-        " (support=" + std::to_string(acceptance.at("supported_fit_fraction").get<double>()) +
-        ", supported=" + std::to_string(acceptance.at("supported_fit_points").get<size_t>()) +
-        "/" + std::to_string(acceptance.at("fit_points").get<size_t>()) +
+        " (las_support=" +
+        std::to_string(acceptance.at("las_supported_fit_fraction").get<double>()) +
+        ", las_supported=" +
+        std::to_string(acceptance.at("las_supported_fit_points").get<size_t>()) + "/" +
+        std::to_string(acceptance.at("fit_points").get<size_t>()) +
+        ", planar_support=" +
+        std::to_string(acceptance.at("supported_fit_fraction").get<double>()) +
+        ", planar_supported=" +
+        std::to_string(acceptance.at("supported_fit_points").get<size_t>()) +
         ", plane_m=" + acceptance.at("point_to_plane_m").dump() + ")");
   transform.translation += origin;
   model.Apply(transform);
