@@ -97,3 +97,24 @@
   - **`align` 指标**：`similarity_rank = 7`，`las_supported_fit_fraction = 0.9484`（`41,381 / 43,632`，`234` 瓦片），`supported_fit_fraction = 0.2239`（`9,769 / 43,632`，`119` 瓦片），`nearest_distance med/p90 = 0.0616 / 0.2002 m`，`point_to_plane_m med/p90 = 0.0204 / 0.0663 m`；`las_surface_check` `min_hit_rate = 0.8448`（零误删）；`joint.used = true`（`2,838` 相干约束，重投影 P90 `2.8407 -> 2.8344 px`）。
   - **后续阶段与 `check` 回读**：`shutter` 因 `rows` 尝试未过 `per_image_validation`、全局 rig 回退未过 `per_image_stability` 而保守保留 `aligned` 模型（`shutter.used = false`）；`cleanup.used = true`（`343,168 -> 168,344` 点、`500,218` 观测，重投影 `0.9233 / 1.9724 px`，`plane_after med/p90 = 17.70 / 50.46 mm`）；漫反射 PLY 重着色 `79.64%`（`1,990,939 / 2,500,000`）；`geosunpre check` **`passed: true`**（`635` 图、监督有效像素 `419,106,983`）。
 - **未验证项**：本轮未对既有 `小场景` / `展厅` / `篮球场` 重跑回归，亦未对 `debug-las-accept` 跑下游 3DGS 训练。
+
+---
+
+## 5. 光度标定独立镜片 EXIF 与无锚定帧修复验证（`D:\Data\国外` 实景，2026-12-04）
+
+- **改动概要**：[src/geometry/photometric.cpp](../src/geometry/photometric.cpp) 与 [docs/output.md](../docs/output.md) 将 EXIF 先验验证改为按镜头独立拟合线性响应斜率 `alpha_c`（过滤复制/失配副镜头 EXIF 的否决与干扰）、新增同镜头短时距（`<= 2.5 s`）Huber 平滑与无 EXIF 镜头的全局弱阻尼（`1e-2`）、Pass 1 修剪后重算连通分量并将无约束孤立帧按同镜头时序插值桥接（移至 `vig_order` 降阶后避免被覆盖），同时修正零初始差异场景下 `holdout_ok` 的严格 `<` 阈值；[tests/unit_tests.cpp](../tests/unit_tests.cpp) 新增 `Photometric_UntiedAndPerLensExif` 单测（15/15 `[PASS]`）。
+- **`D:\Data\国外` 从零全流程实景对比**（`work/国外` 基线 vs `work/国外-expfix` + `work/国外-expfix.work`，总耗时 `2514.14 s`，`geosunpre check` **`passed: true`**）：
+
+| 指标 | `work/国外` (基线) | `work/国外-expfix` (修复后) | 变化 |
+| --- | :---: | :---: | :---: |
+| 注册图像 / 稀疏点 / 观测数 | `1813/2035` / — / — | `1891/2035` / `413,122` / `1,554,207` | `+78` 图，`reproj 0.9507 / 2.0594 px` |
+| `exif_prior.active` / `per_camera_active` | `false` / — | **`true` / `[true, false]`**（`alpha=[0.7256, 0.5]`） | 主镜 `L` 激活（`raw 0.1781 -> exif 0.1494 EV`），副镜 `R` 正确拒收 |
+| `raw_relative_ev` 范围 / 跨度 (`EV`) | `[-5.253, +3.972]` / `9.225` | **`[-3.922, +3.420]` / `7.341`** | 跨度收窄 **`-1.884 EV`** |
+| 无约束 `+3.562 EV` 重复尖峰帧数 | `6`（`00069-L` / `00228-L` / `00247-L` / `00271-L` 等） | **`0`** | 尖峰完全消除 |
+| 同帧 `\|L - R\|` (`raw_relative_ev`) `p50 / p95 / max` | `0.585 / 1.834 / 7.099` (`>2 EV`: `29/903`) | **`0.522 / 1.530 / 2.401`** (`>2 EV`: `10/935`) | 最大 `\|L-R\|` 由 `7.10` 降至 `2.40 EV`（剩余匹配实拍 AE 亮度差） |
+| 关键问题帧 `calibrated_ev` 残差 (`00029-R`, `00069-L`, `00228-L`, `00247-L`) | `-4.155`, `+3.405`, `+3.405`, `+3.405` | **`-0.463`**, **`+0.273`**, **`+0.422`**, **`-0.638`** | `00029-R` 收敛近零，`L` 孤立帧不再跳变 |
+| `holdout` `lum_after p50 / p90 / edge (EV)` | `0.1178 / 0.6869 / 0.0818` | **`0.1148 / 0.6723 / 0.0768`** | 全项改善 |
+| `homogenization.new_clip_rate` / 最坏帧过曝率 | `0.001345` / `0.0251` | **`0.000550` / `0.0153`** | 新过曝像素率降低 **`-59%`** |
+| 零残差帧数 (`exact_zero_residual_images`) | `182` (`10.0%`) | **`405`** (`21.4%`) | `+122%` |
+
+- **未验证项**：尚未用新导出的 `work/国外-expfix` 与重编后的 `LichtFeld-Studio.exe` 重新执行下游 3DGS 训练及 GT Compare 画面核验。

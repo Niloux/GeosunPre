@@ -5,6 +5,7 @@
 #include "gpu/device.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
+#include "geometry/photometric.h"
 #include "geometry/solvers.h"
 #include "io/scene.h"
 #include "io/trainer_config.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -819,6 +821,336 @@ void TestAlignmentAcceptanceDecoupledSupport() {
   }
 }
 
+void WriteTestExifJpeg(const fs::path& path, double relative_ev) {
+  const double t_i = 0.01 * std::exp2(std::clamp(relative_ev, -12.0, 12.0));
+  uint32_t num = 1, den = 100;
+  if (t_i >= 0.01) {
+    den = 1000000;
+    num = static_cast<uint32_t>(std::clamp<long long>(std::llround(t_i * 1000000.0), 1LL, 4000000000LL));
+  } else {
+    num = 1000;
+    den = static_cast<uint32_t>(std::clamp<long long>(std::llround(1000.0 / t_i), 1LL, 4000000000LL));
+  }
+  std::vector<uint8_t> app1(102, 0);
+  std::memcpy(app1.data(), "Exif\0\0", 6);
+  uint8_t* t = app1.data() + 6;
+  t[0] = 'I';
+  t[1] = 'I';
+  auto put_u16 = [&](size_t off, uint16_t v) {
+    t[off] = uint8_t(v & 0xffu);
+    t[off + 1] = uint8_t((v >> 8) & 0xffu);
+  };
+  auto put_u32 = [&](size_t off, uint32_t v) {
+    t[off] = uint8_t(v & 0xffu);
+    t[off + 1] = uint8_t((v >> 8) & 0xffu);
+    t[off + 2] = uint8_t((v >> 16) & 0xffu);
+    t[off + 3] = uint8_t((v >> 24) & 0xffu);
+  };
+  auto put_entry = [&](size_t off, uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
+    put_u16(off, tag);
+    put_u16(off + 2, type);
+    put_u32(off + 4, count);
+    put_u32(off + 8, value);
+  };
+  put_u16(2, 42);
+  put_u32(4, 8);
+  put_u16(8, 2);
+  put_entry(10, 0x0112, 3, 1, 1);
+  put_entry(22, 0x8769, 4, 1, 38);
+  put_u32(34, 0);
+  put_u16(38, 3);
+  put_entry(40, 0x829A, 5, 1, 80);
+  put_entry(52, 0x829D, 5, 1, 88);
+  put_entry(64, 0x8827, 3, 1, 100);
+  put_u32(76, 0);
+  put_u32(80, num);
+  put_u32(84, den);
+  put_u32(88, 1);
+  put_u32(92, 1);
+
+  std::ofstream out(path, std::ios::binary);
+  Require(bool(out), "Failed to write test EXIF JPEG");
+  const uint16_t seg_len = static_cast<uint16_t>(app1.size() + 2);
+  const uint8_t soi_app1[4] = {0xFF, 0xD8, 0xFF, 0xE1};
+  const uint8_t len_be[2] = {uint8_t((seg_len >> 8) & 0xffu), uint8_t(seg_len & 0xffu)};
+  const uint8_t eoi[2] = {0xFF, 0xD9};
+  out.write(reinterpret_cast<const char*>(soi_app1), 4);
+  out.write(reinterpret_cast<const char*>(len_be), 2);
+  out.write(reinterpret_cast<const char*>(app1.data()), static_cast<std::streamsize>(app1.size()));
+  out.write(reinterpret_cast<const char*>(eoi), 2);
+}
+
+struct PhotometricFixture {
+  Scene scene;
+  Reconstruction model;
+  std::vector<uint32_t> written;
+  std::vector<Eigen::Matrix3d> rotations;
+  std::vector<Eigen::Vector3d> translations;
+  std::vector<Eigen::Vector3d> centers;
+  std::vector<double> seconds;
+  std::array<PhotometricCamGrid, 2> grids;
+  std::vector<PhotometricViewData> views;
+};
+
+PhotometricFixture BuildPhotometricFixture(int n_frames, const std::vector<double>& ev_l,
+                                           const std::vector<double>& ev_r,
+                                           const std::vector<double>& frame_times,
+                                           int outlier_img = -1, double outlier_ev_bias = 0.0) {
+  PhotometricFixture fx;
+  const Camera cam0 = MakeFisheyeCamera(0);
+  const Camera cam1 = MakeFisheyeCamera(1);
+  fx.model.cameras = {cam0, cam1};
+  fx.scene.cameras = {cam0, cam1};
+
+  constexpr int kGrid = 64;
+  const double scale = double(kGrid) / double(cam0.width);
+  for (int c = 0; c < 2; ++c) {
+    auto& g = fx.grids[size_t(c)];
+    g.width = kGrid;
+    g.height = kGrid;
+    g.scale_x = scale;
+    g.scale_y = scale;
+    g.grid_cam = fx.model.cameras[size_t(c)];
+    g.rays.resize(size_t(kGrid) * size_t(kGrid));
+    g.rho.resize(size_t(kGrid) * size_t(kGrid));
+    g.domain = Image::Create(kGrid, kGrid, 1, PixelType::U8, false);
+    std::memset(g.domain.bytes.data(), 255, g.domain.bytes.size());
+    for (int y = 0; y < kGrid; ++y) {
+      for (int x = 0; x < kGrid; ++x) {
+        const size_t idx = size_t(y) * size_t(kGrid) + size_t(x);
+        const double px = (x + 0.5) / scale;
+        const double py = (y + 0.5) / scale;
+        const auto& cam = fx.model.cameras[size_t(c)];
+        const double dx = (px - cam.params[2]) / cam.params[0];
+        const double dy = (py - cam.params[3]) / cam.params[1];
+        const double r = std::hypot(dx, dy);
+        if (r >= cam.Radius(160.0)) {
+          g.rays[idx] = Eigen::Vector3d::UnitZ();
+          g.rho[idx] = 2.0f;
+          g.domain.bytes[idx] = 0;
+          continue;
+        }
+        const Eigen::Vector3d ray = cam.Ray({px, py}).normalized();
+        g.rays[idx] = ray;
+        const double theta = std::acos(std::clamp(ray.z(), -1.0, 1.0));
+        g.rho[idx] = float(theta / (80.0 * Pi / 180.0));
+      }
+    }
+  }
+
+  const uint32_t n_imgs = uint32_t(n_frames * 2);
+  fx.model.images.resize(n_imgs);
+  fx.scene.images.resize(n_imgs);
+  fx.written.resize(n_imgs);
+  fx.rotations.resize(n_imgs, Eigen::Matrix3d::Identity());
+  fx.translations.resize(n_imgs);
+  fx.centers.resize(n_imgs);
+  fx.seconds.resize(n_imgs);
+  fx.views.resize(n_imgs);
+
+  for (int f = 0; f < n_frames; ++f) {
+    const double t = frame_times[size_t(f)];
+    const Eigen::Vector3d center_l(0.0, 0.0, double(f) * 1.2);
+    const Eigen::Vector3d center_r(0.1, 0.0, double(f) * 1.2);
+    for (int side = 0; side < 2; ++side) {
+      const uint32_t id = uint32_t(2 * f + side);
+      const Eigen::Vector3d cpos = (side == 0) ? center_l : center_r;
+      fx.written[id] = id;
+      fx.model.images[id].camera = uint32_t(side);
+      fx.model.images[id].registered = true;
+      fx.model.images[id].pose.Set(Eigen::Quaterniond::Identity(), -cpos);
+      fx.scene.images[id].id = id;
+      fx.scene.images[id].camera = uint32_t(side);
+      fx.scene.images[id].seconds = t;
+      fx.centers[id] = cpos;
+      fx.translations[id] = -cpos;
+      fx.seconds[id] = t;
+
+      const double ev = (side == 0) ? ev_l[size_t(f)] : ev_r[size_t(f)];
+      const bool is_outlier = (int(id) == outlier_img);
+      auto& v = fx.views[id];
+      v.rgb_lin = Image::Create(kGrid, kGrid, 3, PixelType::F32, false);
+      v.lum_srgb = Image::Create(kGrid, kGrid, 1, PixelType::F32, false);
+      v.max_srgb = Image::Create(kGrid, kGrid, 1, PixelType::F32, false);
+      v.grad_srgb = Image::Create(kGrid, kGrid, 1, PixelType::F32, true);
+      v.depth = Image::Create(kGrid, kGrid, 1, PixelType::F32, true);
+      v.depth_smooth = Image::Create(kGrid, kGrid, 1, PixelType::U8, true);
+      v.static_mask = Image::Create(kGrid, kGrid, 1, PixelType::U8, false);
+      std::memset(v.static_mask.bytes.data(), 255, v.static_mask.bytes.size());
+      for (int y = 0; y < kGrid; ++y) {
+        float* rp = v.rgb_lin.Row<float>(y);
+        float* lp = v.lum_srgb.Row<float>(y);
+        float* mp = v.max_srgb.Row<float>(y);
+        for (int x = 0; x < kGrid; ++x) {
+          const double px_ev =
+              is_outlier ? (y < kGrid / 2 ? ev + outlier_ev_bias : ev - outlier_ev_bias) : ev;
+          const float val = float(0.10 * std::exp2(px_ev));
+          rp[3 * x + 0] = val;
+          rp[3 * x + 1] = val;
+          rp[3 * x + 2] = val;
+          const float sr = std::clamp(std::pow(val, 1.0f / 2.2f), 0.0f, 1.0f);
+          lp[x] = sr;
+          mp[x] = sr;
+        }
+      }
+    }
+  }
+
+  // Create dense static SfM 3D points along the corridor visible from consecutive L/R frames.
+  std::mt19937 rng(123);
+  std::uniform_real_distribution<double> u_lat(-1.6, 1.6);
+  for (int f = 0; f < n_frames; ++f) {
+    for (int k = 0; k < 6; ++k) {
+      ModelPoint pt;
+      const double xw = (k % 2 == 0 ? -1.2 : 1.2) + 0.3 * u_lat(rng);
+      const double yw = u_lat(rng);
+      const double zw = double(f) * 1.2 + 4.5 + 0.3 * double(k);
+      pt.xyz = {xw, yw, zw};
+      pt.error = 0.25;
+      for (uint32_t id = 0; id < n_imgs; ++id) {
+        const Eigen::Vector3d p_cam = pt.xyz - fx.centers[id];
+        if (p_cam.z() <= 1.2 || p_cam.z() >= 11.0)
+          continue;
+        const auto& cam = fx.model.cameras[fx.model.images[id].camera];
+        const Eigen::Vector2d px = cam.Project(p_cam);
+        const double u = px.x() * scale - 0.5;
+        const double v = px.y() * scale - 0.5;
+        if (u < 2.0 || u >= kGrid - 3.0 || v < 2.0 || v >= kGrid - 3.0)
+          continue;
+        if (int(id) == outlier_img && std::abs(v - (kGrid * 0.5 - 0.5)) < 2.0)
+          continue;
+        const uint32_t fid = uint32_t(fx.model.images[id].pixels.size());
+        fx.model.images[id].pixels.push_back(px);
+        fx.model.images[id].points.push_back(fx.model.points.size());
+        pt.track.push_back({id, fid});
+      }
+      if (pt.track.size() >= 3)
+        fx.model.points.push_back(std::move(pt));
+      else
+        for (const auto& o : pt.track)
+          fx.model.images[o.image].pixels.pop_back(), fx.model.images[o.image].points.pop_back();
+    }
+  }
+  if (outlier_img >= 0 && uint32_t(outlier_img) < n_imgs) {
+    std::vector<size_t> hi_pts, lo_pts;
+    for (size_t pi = 0; pi < fx.model.points.size(); ++pi) {
+      const auto& pt = fx.model.points[pi];
+      if (pt.track.size() < 4)
+        continue;
+      for (const auto& o : pt.track) {
+        if (int(o.image) != outlier_img)
+          continue;
+        const double v = fx.model.images[o.image].pixels[o.feature].y() * scale - 0.5;
+        if (v < kGrid * 0.5 - 0.5)
+          hi_pts.push_back(pi);
+        else
+          lo_pts.push_back(pi);
+        break;
+      }
+    }
+    const size_t keep = std::min(hi_pts.size(), lo_pts.size());
+    auto drop_excess = [&](const std::vector<size_t>& pts) {
+      for (size_t i = keep; i < pts.size(); ++i) {
+        auto& tr = fx.model.points[pts[i]].track;
+        tr.erase(std::remove_if(tr.begin(), tr.end(),
+                                [&](const auto& e) {
+                                  return int(e.image) == outlier_img;
+                                }),
+                 tr.end());
+      }
+    };
+    drop_excess(hi_pts);
+    drop_excess(lo_pts);
+  }
+  return fx;
+}
+
+void TestPhotometricCalibrationUntiedAndPerLensExif() {
+  // 1. Untied post-trim frame should bridge smoothly from same-lens neighbors instead of spiking to -med.
+  {
+    constexpr int n_frames = 20;
+    std::vector<double> ev_l(n_frames), ev_r(n_frames), times(n_frames);
+    for (int f = 0; f < n_frames; ++f) {
+      const double ev = -1.2 + 2.0 * (double(f) / double(n_frames - 1));
+      ev_l[size_t(f)] = ev;
+      ev_r[size_t(f)] = ev;
+      times[size_t(f)] = (f < 10) ? double(f) * 0.5 : (f == 10 ? 9.0 : 13.0 + double(f - 11) * 0.5);
+    }
+    constexpr int outlier_id = 20;  // frame 10, lens L (isolated by >2.5s time gap + 2.5 EV outlier)
+    auto fx = BuildPhotometricFixture(n_frames, ev_l, ev_r, times, outlier_id, 2.5);
+    const PhotometricCalibration cal = SolvePhotometricCalibration(
+        fx.scene, fx.model, nullptr, fx.written, fx.rotations, fx.translations, fx.centers,
+        fx.seconds, fx.grids, fx.views, 2);
+    Require(cal.calibrated, "Untied-frame fixture failed photometric calibration");
+    Require(cal.exposure_valid[outlier_id] == 1, "Bridged untied frame should remain valid");
+    const double neighbor_avg =
+        0.5 * (cal.exposure_ev[outlier_id - 2] + cal.exposure_ev[outlier_id + 2]);
+    RequireNearScalar(cal.exposure_ev[outlier_id], neighbor_avg, 0.15,
+                      "Untied post-trim frame spiked instead of bridging from same-lens neighbors");
+  }
+
+  // 2. Per-lens EXIF verification: L matches EXIF (alpha=0.8), R copies L's EXIF while staying flat.
+  {
+    constexpr int n_frames = 24;
+    std::vector<double> ev_l(n_frames), ev_r(n_frames), times(n_frames);
+    for (int f = 0; f < n_frames; ++f) {
+      ev_l[size_t(f)] = -1.5 + 3.0 * (double(f) / double(n_frames - 1));
+      ev_r[size_t(f)] = 0.08 * std::sin(0.4 * double(f));
+      times[size_t(f)] = double(f) * 0.5;
+    }
+    auto fx = BuildPhotometricFixture(n_frames, ev_l, ev_r, times);
+    const fs::path tmp_dir = fs::temp_directory_path() / "geosun_photometric_exif_test";
+    fs::create_directories(tmp_dir);
+    for (int f = 0; f < n_frames; ++f) {
+      const double exif_ev = ev_l[size_t(f)] / 0.8;
+      for (int side = 0; side < 2; ++side) {
+        const uint32_t id = uint32_t(2 * f + side);
+        const fs::path jpg = tmp_dir / ("img_" + std::to_string(id) + ".jpg");
+        WriteTestExifJpeg(jpg, exif_ev);
+        fx.scene.images[id].source = jpg;
+      }
+    }
+    const PhotometricCalibration cal = SolvePhotometricCalibration(
+        fx.scene, fx.model, nullptr, fx.written, fx.rotations, fx.translations, fx.centers,
+        fx.seconds, fx.grids, fx.views, 2);
+    RemoveAll(tmp_dir);
+    Require(cal.calibrated, "Per-lens EXIF fixture failed photometric calibration");
+    const auto& exif_rep = cal.report.at("exif_prior");
+    Require(exif_rep.at("per_camera_active").at(0).get<bool>(),
+            "Primary lens L should activate EXIF prior");
+    Require(!exif_rep.at("per_camera_active").at(1).get<bool>(),
+            "Secondary lens R with copied wrong EXIF must reject EXIF prior");
+    std::vector<double> diffs;
+    for (int f = 0; f < n_frames; ++f) {
+      diffs.push_back(cal.exposure_ev[size_t(2 * f)] - ev_l[size_t(f)]);
+      diffs.push_back(cal.exposure_ev[size_t(2 * f + 1)] - ev_r[size_t(f)]);
+    }
+    std::sort(diffs.begin(), diffs.end());
+    const double med_diff = diffs[diffs.size() / 2];
+    for (double d : diffs) {
+      RequireNearScalar(d, med_diff, 0.15,
+                        "Per-lens EXIF calibration drifted from ground-truth relative exposure");
+    }
+  }
+
+  // 3. No-EXIF corridor with constant exposure stays bounded without drifting.
+  {
+    constexpr int n_frames = 30;
+    std::vector<double> ev_l(n_frames, 0.0), ev_r(n_frames, 0.0), times(n_frames);
+    for (int f = 0; f < n_frames; ++f)
+      times[size_t(f)] = double(f) * 0.5;
+    auto fx = BuildPhotometricFixture(n_frames, ev_l, ev_r, times);
+    const PhotometricCalibration cal = SolvePhotometricCalibration(
+        fx.scene, fx.model, nullptr, fx.written, fx.rotations, fx.translations, fx.centers,
+        fx.seconds, fx.grids, fx.views, 2);
+    Require(cal.calibrated, "No-EXIF corridor fixture failed photometric calibration");
+    for (size_t id = 0; id < fx.written.size(); ++id) {
+      RequireNearScalar(cal.exposure_ev[id], 0.0, 0.15,
+                        "No-EXIF constant corridor drifted unexpectedly");
+    }
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -843,6 +1175,7 @@ int main() {
       {"GpuDevice_BufferStreamCopyRoundtrip", geosun::TestGpuDeviceBufferStreamCopyRoundtrip},
       {"CameraMask_PureCoreImageOutput", geosun::TestCameraMaskPureCoreImageOutput},
       {"Alignment_AcceptanceDecoupledSupport", geosun::TestAlignmentAcceptanceDecoupledSupport},
+      {"Photometric_UntiedAndPerLensExif", geosun::TestPhotometricCalibrationUntiedAndPerLensExif},
   };
   for (const auto& c : cases) {
     try {

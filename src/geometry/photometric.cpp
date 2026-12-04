@@ -52,6 +52,13 @@ constexpr double kExifMinValidShare = 0.90;
 constexpr double kExifMinSpanEv = 0.25;
 constexpr double kExifVerifyTrackMinSpanEv = 0.20;
 constexpr size_t kExifVerifyMinTracks = 30;
+constexpr double kExifPriorMinImproveRatio = 0.95;
+constexpr double kExifResponseAlphaMin = 0.50;
+constexpr double kExifResponseAlphaMax = 1.20;
+constexpr double kExpSmoothMaxDtS = 2.5;
+constexpr double kExpSmoothWeight = 0.25;
+constexpr double kExpSmoothHuberEv = 0.15;
+constexpr double kExpGlobalPrior = 1e-2;
 constexpr int kWbSmoothIters = 5;
 constexpr double kWbSmoothMaxDtS = 2.5;
 constexpr double kWbSmoothWeight = 2.0;
@@ -487,8 +494,131 @@ struct ChannelSolution {
   std::array<std::array<double, 3>, 2> vig{};
 };
 
+std::vector<std::pair<int, int>> BuildTemporalExposureEdges(const Reconstruction& model,
+                                                            const std::vector<uint32_t>& written,
+                                                            const std::vector<double>& seconds) {
+  const size_t n = written.size();
+  std::vector<std::pair<int, int>> edges;
+  for (uint32_t cid = 0; cid < 2; ++cid) {
+    std::vector<size_t> seq;
+    seq.reserve(n);
+    for (size_t s = 0; s < n; ++s) {
+      if (model.images[written[s]].camera == cid)
+        seq.push_back(s);
+    }
+    std::sort(seq.begin(), seq.end(), [&](size_t a, size_t b) {
+      const double sa = seconds[written[a]];
+      const double sb = seconds[written[b]];
+      if (sa != sb)
+        return sa < sb;
+      return written[a] != written[b] ? written[a] < written[b] : a < b;
+    });
+    for (size_t i = 0; i + 1 < seq.size(); ++i) {
+      const double dt = std::abs(seconds[written[seq[i + 1]]] - seconds[written[seq[i]]]);
+      if (dt <= kExpSmoothMaxDtS)
+        edges.emplace_back(int(seq[i]), int(seq[i + 1]));
+    }
+  }
+  return edges;
+}
+
+void ComputeExposureComponents(size_t n, const std::vector<PhotometricTrack>& tracks,
+                               const std::vector<std::pair<int, int>>* temporal_edges,
+                               std::vector<int>& out_obs_per_img,
+                               std::vector<int>& out_comp_id,
+                               std::vector<std::vector<int>>& out_components,
+                               size_t& out_largest_idx,
+                               std::vector<int>& out_comp_anchors) {
+  std::vector<std::vector<int>> adj(n);
+  out_obs_per_img.assign(n, 0);
+  for (const auto& tr : tracks) {
+    if (tr.holdout)
+      continue;
+    std::vector<uint32_t> active_slots;
+    active_slots.reserve(tr.obs.size());
+    for (const auto& o : tr.obs) {
+      if (o.active)
+        active_slots.push_back(o.slot);
+    }
+    if (active_slots.size() < 2)
+      continue;
+    for (size_t a = 0; a < active_slots.size(); ++a) {
+      const uint32_t sa = active_slots[a];
+      ++out_obs_per_img[sa];
+      for (size_t b = a + 1; b < active_slots.size(); ++b) {
+        const uint32_t sb = active_slots[b];
+        if (sa != sb) {
+          adj[sa].push_back(int(sb));
+          adj[sb].push_back(int(sa));
+        }
+      }
+    }
+  }
+  if (temporal_edges) {
+    for (const auto& [u, v] : *temporal_edges) {
+      adj[size_t(u)].push_back(v);
+      adj[size_t(v)].push_back(u);
+    }
+  }
+
+  out_comp_id.assign(n, -1);
+  out_components.clear();
+  std::vector<int> queue;
+  for (size_t s = 0; s < n; ++s) {
+    if (out_comp_id[s] >= 0)
+      continue;
+    const int cid = int(out_components.size());
+    out_comp_id[s] = cid;
+    queue.clear();
+    queue.push_back(int(s));
+    for (size_t head = 0; head < queue.size(); ++head) {
+      const int u = queue[head];
+      for (const int v : adj[size_t(u)]) {
+        if (out_comp_id[size_t(v)] < 0) {
+          out_comp_id[size_t(v)] = cid;
+          queue.push_back(v);
+        }
+      }
+    }
+    out_components.push_back(queue);
+  }
+  out_largest_idx = 0;
+  for (size_t c = 1; c < out_components.size(); ++c) {
+    if (out_components[c].size() > out_components[out_largest_idx].size())
+      out_largest_idx = c;
+  }
+  out_comp_anchors.clear();
+  out_comp_anchors.reserve(out_components.size());
+  for (const auto& comp : out_components) {
+    int best = comp[0];
+    for (const int s : comp) {
+      if (out_obs_per_img[size_t(s)] > out_obs_per_img[size_t(best)])
+        best = s;
+    }
+    out_comp_anchors.push_back(best);
+  }
+}
+
+std::vector<int> FilterComponentAnchorsForExif(const std::vector<std::vector<int>>& components,
+                                               const std::vector<int>& comp_anchors,
+                                               bool exif_prior_active,
+                                               const std::vector<uint8_t>& exif_valid) {
+  std::vector<int> active_anchors;
+  active_anchors.reserve(comp_anchors.size());
+  for (size_t c = 0; c < components.size(); ++c) {
+    const bool comp_has_exif =
+        exif_prior_active &&
+        std::any_of(components[c].begin(), components[c].end(),
+                    [&](int s) { return exif_valid[size_t(s)] != 0; });
+    if (!comp_has_exif)
+      active_anchors.push_back(comp_anchors[c]);
+  }
+  return active_anchors;
+}
+
 // Solves log2(I_ch) = L_t + e_i + vig_c(rho) via exact per-track Schur complement Huber IRLS.
 bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack>& tracks,
+                       const std::vector<std::pair<int, int>>& temporal_edges,
                        const std::vector<int>& comp_anchors, const std::vector<int>& largest_comp,
                        const std::array<int, 2>& vig_order, bool exif_prior_active,
                        const std::vector<double>& exif_rel,
@@ -506,6 +636,7 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
   std::vector<std::vector<double>> obs_weights(tracks.size());
   for (size_t ti = 0; ti < tracks.size(); ++ti)
     obs_weights[ti].assign(tracks[ti].obs.size(), 1.0);
+  std::vector<double> temp_weights(temporal_edges.size(), 1.0);
 
   auto vig_eval = [&](uint8_t cam, float rho) -> double {
     const int ord = vig_order[cam];
@@ -550,6 +681,12 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
         obs_weights[ti][oi] = res < huber_delta ? 1.0 : huber_delta / std::max(res, 1e-6);
       }
     }
+    for (size_t ei = 0; ei < temporal_edges.size(); ++ei) {
+      const auto [u, v] = temporal_edges[ei];
+      const double diff = std::abs(sol.e[size_t(u)] - sol.e[size_t(v)]);
+      temp_weights[ei] =
+          diff < kExpSmoothHuberEv ? 1.0 : kExpSmoothHuberEv / std::max(diff, 1e-6);
+    }
   };
   // If we already have a warm start (e.g., Pass 2), initialize Huber weights from it.
   bool warm = false;
@@ -575,7 +712,7 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
       rhs_dense.setZero(p_dim);
     } else {
       triplets.clear();
-      triplets.reserve(tracks.size() * 64);
+      triplets.reserve(tracks.size() * 64 + temporal_edges.size() * 4);
       rhs_dense.setZero(p_dim);
     }
 
@@ -651,20 +788,30 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
       }
     }
 
-    auto add_diag = [&](int col, double v) {
+    auto add_entry = [&](int r, int c, double v) {
       if (use_dense)
-        H_dense(col, col) += v;
+        H_dense(r, c) += v;
       else
-        triplets.emplace_back(col, col, v);
+        triplets.emplace_back(r, c, v);
     };
+    auto add_diag = [&](int col, double v) { add_entry(col, col, v); };
+    for (size_t ei = 0; ei < temporal_edges.size(); ++ei) {
+      const double sw = kExpSmoothWeight * temp_weights[ei];
+      const int u = temporal_edges[ei].first;
+      const int v = temporal_edges[ei].second;
+      add_entry(u, u, sw);
+      add_entry(v, v, sw);
+      add_entry(u, v, -sw);
+      add_entry(v, u, -sw);
+    }
     for (const int anchor : comp_anchors)
       add_diag(anchor, 1.0);
-    if (exif_prior_active) {
-      for (size_t s = 0; s < n_imgs; ++s) {
-        if (exif_valid[s]) {
-          add_diag(int(s), kExifPriorWeight);
-          rhs_dense[int(s)] += kExifPriorWeight * exif_rel[s];
-        }
+    for (size_t s = 0; s < n_imgs; ++s) {
+      if (exif_prior_active && exif_valid[s]) {
+        add_diag(int(s), kExifPriorWeight);
+        rhs_dense[int(s)] += kExifPriorWeight * exif_rel[s];
+      } else {
+        add_diag(int(s), kExpGlobalPrior);
       }
     }
     for (int d = 0; d < p_dim; ++d)
@@ -950,8 +1097,6 @@ PhotometricCalibration SolvePhotometricCalibration(
                              centers, grids, views, workers, las_track_count, sfm_track_count);
 
   // Count train/holdout, per-camera radial coverage, and build connectivity graph on train tracks.
-  std::vector<std::vector<size_t>> adj(n);
-  std::vector<int> train_obs_per_img(n, 0);
   std::array<std::array<int, 3>, 2> radial_counts{};
   size_t train_track_count = 0, holdout_track_count = 0;
   for (const auto& tr : tracks) {
@@ -960,55 +1105,17 @@ PhotometricCalibration SolvePhotometricCalibration(
       continue;
     }
     ++train_track_count;
-    for (size_t a = 0; a < tr.obs.size(); ++a) {
-      const auto& oa = tr.obs[a];
-      ++train_obs_per_img[oa.slot];
+    for (const auto& oa : tr.obs) {
       const int band = oa.rho < 0.5f ? 0 : (oa.rho < 0.8f ? 1 : 2);
       ++radial_counts[oa.cam][band];
-      for (size_t b = a + 1; b < tr.obs.size(); ++b) {
-        const auto& ob = tr.obs[b];
-        if (oa.slot != ob.slot) {
-          adj[oa.slot].push_back(ob.slot);
-          adj[ob.slot].push_back(oa.slot);
-        }
-      }
     }
   }
 
-  std::vector<int> comp_id(n, -1);
+  std::vector<int> train_obs_per_img, comp_id, comp_anchors;
   std::vector<std::vector<int>> components;
-  std::vector<int> queue;
-  for (size_t s = 0; s < n; ++s) {
-    if (comp_id[s] >= 0)
-      continue;
-    const int cid = int(components.size());
-    comp_id[s] = cid;
-    queue.clear();
-    queue.push_back(int(s));
-    for (size_t head = 0; head < queue.size(); ++head) {
-      const int u = queue[head];
-      for (const size_t v : adj[size_t(u)]) {
-        if (comp_id[v] < 0) {
-          comp_id[v] = cid;
-          queue.push_back(int(v));
-        }
-      }
-    }
-    components.push_back(queue);
-  }
   size_t largest_idx = 0;
-  for (size_t c = 1; c < components.size(); ++c)
-    if (components[c].size() > components[largest_idx].size())
-      largest_idx = c;
-  std::vector<int> comp_anchors;
-  comp_anchors.reserve(components.size());
-  for (const auto& comp : components) {
-    int best = comp[0];
-    for (const int s : comp)
-      if (train_obs_per_img[size_t(s)] > train_obs_per_img[size_t(best)])
-        best = s;
-    comp_anchors.push_back(best);
-  }
+  ComputeExposureComponents(n, tracks, nullptr, train_obs_per_img, comp_id, components, largest_idx,
+                            comp_anchors);
 
   cal.report["connectivity"] = {{"total_images", n},
                                 {"components", components.size()},
@@ -1038,7 +1145,13 @@ PhotometricCalibration SolvePhotometricCalibration(
       vig_order[c] = 3;
   }
 
-  std::vector<double> exif_ev(n, 0.0), exif_rel(n, 0.0);
+  std::vector<uint8_t> cam_of_slot(n, 0);
+  for (size_t s = 0; s < n; ++s)
+    cam_of_slot[s] = uint8_t(model.images[written[s]].camera);
+  const std::vector<std::pair<int, int>> temporal_edges =
+      BuildTemporalExposureEdges(model, written, seconds);
+
+  std::vector<double> exif_ev(n, 0.0);
   std::vector<uint8_t> exif_valid(n, 0);
   ParallelFor(n, workers, 1, [&](size_t s) {
     if (const auto ev = ReadJpegExifEv(scene.images[written[s]].source)) {
@@ -1055,70 +1168,138 @@ PhotometricCalibration SolvePhotometricCalibration(
   const double exif_span =
       valid_exif_cnt >= 2 ? PercentileOf(valid_exif_vals, 0.95) - PercentileOf(valid_exif_vals, 0.05)
                           : 0.0;
-  const double exif_med = MedianOf(valid_exif_vals);
-  for (size_t s = 0; s < n; ++s)
-    if (exif_valid[s])
-      exif_rel[s] = exif_ev[s] - exif_med;
 
-  size_t exif_verify_tracks = 0;
-  double exif_raw_p50 = 0.0, exif_cor_p50 = 0.0;
-  bool exif_prior_active = false;
-  if (valid_exif_cnt >= size_t(std::ceil(kExifMinValidShare * double(n))) &&
-      exif_span >= kExifMinSpanEv) {
-    std::vector<double> raw_errs, exif_errs;
+  // Verify EXIF independently per lens so a copied/uncalibrated second-lens EXIF never vetoes or
+  // corrupts a valid primary lens, and estimate linear-brightness vs EXIF slope per lens.
+  std::array<bool, 2> exif_prior_cam{false, false};
+  std::array<double, 2> exif_med_cam{0.0, 0.0};
+  std::array<double, 2> exif_alpha_cam{1.0, 1.0};
+  std::array<size_t, 2> exif_verify_tracks_cam{0, 0};
+  std::array<double, 2> exif_raw_p50_cam{0.0, 0.0};
+  std::array<double, 2> exif_cor_p50_cam{0.0, 0.0};
+  std::vector<double> all_raw_errs, all_exif_errs;
+  for (int c = 0; c < 2; ++c) {
+    size_t total_c = 0;
+    std::vector<double> vals_c;
+    for (size_t s = 0; s < n; ++s) {
+      if (cam_of_slot[s] != uint8_t(c))
+        continue;
+      ++total_c;
+      if (exif_valid[s])
+        vals_c.push_back(exif_ev[s]);
+    }
+    if (total_c == 0 || vals_c.size() < size_t(std::ceil(kExifMinValidShare * double(total_c))))
+      continue;
+    const double span_c =
+        vals_c.size() >= 2 ? PercentileOf(vals_c, 0.95) - PercentileOf(vals_c, 0.05) : 0.0;
+    if (span_c < kExifMinSpanEv)
+      continue;
+    exif_med_cam[c] = MedianOf(vals_c);
+
+    std::vector<double> pair_slopes;
+    struct CamVerifySample {
+      std::vector<double> ry;
+      std::vector<double> ex;
+    };
+    std::vector<CamVerifySample> samples_c;
     for (const auto& tr : tracks) {
       if (tr.holdout || tr.obs.size() < 2)
         continue;
-      std::vector<double> raw_y, exif_y;
+      CamVerifySample smp;
       double mn = 1e30, mx = -1e30;
       for (const auto& o : tr.obs) {
-        if (!exif_valid[o.slot])
+        if (o.cam != uint8_t(c) || !exif_valid[o.slot])
           continue;
         const double lr = std::exp2(double(o.log2_rgb[0]));
         const double lg = std::exp2(double(o.log2_rgb[1]));
         const double lb = std::exp2(double(o.log2_rgb[2]));
         const double ry = std::log2(std::max(0.2126 * lr + 0.7152 * lg + 0.0722 * lb, 1e-6));
-        raw_y.push_back(ry);
-        exif_y.push_back(ry - exif_rel[o.slot]);
-        mn = std::min(mn, exif_ev[o.slot]);
-        mx = std::max(mx, exif_ev[o.slot]);
+        const double ex = exif_ev[o.slot] - exif_med_cam[c];
+        smp.ry.push_back(ry);
+        smp.ex.push_back(ex);
+        mn = std::min(mn, ex);
+        mx = std::max(mx, ex);
       }
-      if (raw_y.size() < 2 || mx - mn < kExifVerifyTrackMinSpanEv)
+      if (smp.ry.size() < 2 || mx - mn < kExifVerifyTrackMinSpanEv)
         continue;
-      const double rm = MedianOf(raw_y), em = MedianOf(exif_y);
-      for (size_t k = 0; k < raw_y.size(); ++k) {
-        raw_errs.push_back(std::abs(raw_y[k] - rm));
-        exif_errs.push_back(std::abs(exif_y[k] - em));
+      for (size_t a = 0; a < smp.ry.size(); ++a) {
+        for (size_t b = a + 1; b < smp.ry.size(); ++b) {
+          const double dex = smp.ex[b] - smp.ex[a];
+          if (std::abs(dex) >= kExifVerifyTrackMinSpanEv)
+            pair_slopes.push_back((smp.ry[b] - smp.ry[a]) / dex);
+        }
       }
-      ++exif_verify_tracks;
+      samples_c.push_back(std::move(smp));
     }
-    exif_raw_p50 = PercentileOf(raw_errs, 0.50);
-    exif_cor_p50 = PercentileOf(exif_errs, 0.50);
-    exif_prior_active =
-        (exif_verify_tracks >= kExifVerifyMinTracks && exif_cor_p50 < exif_raw_p50);
+    if (!pair_slopes.empty()) {
+      exif_alpha_cam[c] =
+          std::clamp(MedianOf(std::move(pair_slopes)), kExifResponseAlphaMin, kExifResponseAlphaMax);
+    }
+    exif_verify_tracks_cam[c] = samples_c.size();
+    if (samples_c.empty())
+      continue;
+    std::vector<double> raw_errs_c, exif_errs_c;
+    for (const auto& smp : samples_c) {
+      std::vector<double> exif_y(smp.ry.size());
+      for (size_t k = 0; k < smp.ry.size(); ++k)
+        exif_y[k] = smp.ry[k] - exif_alpha_cam[c] * smp.ex[k];
+      const double rm = MedianOf(smp.ry), em = MedianOf(exif_y);
+      for (size_t k = 0; k < smp.ry.size(); ++k) {
+        const double re = std::abs(smp.ry[k] - rm);
+        const double ee = std::abs(exif_y[k] - em);
+        raw_errs_c.push_back(re);
+        exif_errs_c.push_back(ee);
+        all_raw_errs.push_back(re);
+        all_exif_errs.push_back(ee);
+      }
+    }
+    exif_raw_p50_cam[c] = PercentileOf(raw_errs_c, 0.50);
+    exif_cor_p50_cam[c] = PercentileOf(exif_errs_c, 0.50);
+    exif_prior_cam[c] = (exif_verify_tracks_cam[c] >= kExifVerifyMinTracks &&
+                         exif_cor_p50_cam[c] < kExifPriorMinImproveRatio * exif_raw_p50_cam[c]);
   }
-  std::vector<int> active_comp_anchors;
-  active_comp_anchors.reserve(comp_anchors.size());
-  for (size_t c = 0; c < components.size(); ++c) {
-    const bool comp_has_exif =
-        exif_prior_active &&
-        std::any_of(components[c].begin(), components[c].end(),
-                    [&](int s) { return exif_valid[size_t(s)] != 0; });
-    if (!comp_has_exif)
-      active_comp_anchors.push_back(comp_anchors[c]);
+
+  std::vector<double> exif_prior_rel(n, 0.0);
+  std::vector<uint8_t> exif_prior_valid(n, 0);
+  for (size_t s = 0; s < n; ++s) {
+    const uint8_t c = cam_of_slot[s];
+    if (c < 2 && exif_valid[s] && exif_prior_cam[c]) {
+      exif_prior_rel[s] = exif_alpha_cam[c] * (exif_ev[s] - exif_med_cam[c]);
+      exif_prior_valid[s] = 1;
+    }
   }
-  cal.report["exif_prior"] = {{"valid_images", valid_exif_cnt},
-                              {"span_p5_p95_ev", exif_span},
-                              {"verify_tracks", exif_verify_tracks},
-                              {"raw_p50_ev", exif_raw_p50},
-                              {"exif_p50_ev", exif_cor_p50},
-                              {"active", exif_prior_active},
-                              {"weight", kExifPriorWeight}};
+  const bool exif_prior_active = exif_prior_cam[0] || exif_prior_cam[1];
+  const size_t exif_verify_tracks = exif_verify_tracks_cam[0] + exif_verify_tracks_cam[1];
+  const double exif_raw_p50 = all_raw_errs.empty() ? 0.0 : PercentileOf(all_raw_errs, 0.50);
+  const double exif_cor_p50 = all_exif_errs.empty() ? 0.0 : PercentileOf(all_exif_errs, 0.50);
+
+  // Include temporal edges in solver connectivity so Pass 1/2 match the actual graph.
+  std::vector<int> pass_obs_per_img, pass_comp_id, pass_comp_anchors;
+  std::vector<std::vector<int>> pass_components;
+  size_t pass_largest_idx = 0;
+  ComputeExposureComponents(n, tracks, &temporal_edges, pass_obs_per_img, pass_comp_id,
+                            pass_components, pass_largest_idx, pass_comp_anchors);
+  std::vector<int> active_comp_anchors = FilterComponentAnchorsForExif(
+      pass_components, pass_comp_anchors, exif_prior_active, exif_prior_valid);
+  cal.report["exif_prior"] = {
+      {"valid_images", valid_exif_cnt},
+      {"span_p5_p95_ev", exif_span},
+      {"verify_tracks", exif_verify_tracks},
+      {"raw_p50_ev", exif_raw_p50},
+      {"exif_p50_ev", exif_cor_p50},
+      {"active", exif_prior_active},
+      {"weight", kExifPriorWeight},
+      {"per_camera_active", {exif_prior_cam[0], exif_prior_cam[1]}},
+      {"per_camera_alpha", {exif_alpha_cam[0], exif_alpha_cam[1]}},
+      {"per_camera_verify_tracks", {exif_verify_tracks_cam[0], exif_verify_tracks_cam[1]}},
+      {"per_camera_raw_p50_ev", {exif_raw_p50_cam[0], exif_raw_p50_cam[1]}},
+      {"per_camera_exif_p50_ev", {exif_cor_p50_cam[0], exif_cor_p50_cam[1]}}};
 
   std::array<ChannelSolution, 3> ch_sol;
   for (int ch = 0; ch < 3; ++ch) {
-    if (!SolveChannelSchur(ch, n, tracks, active_comp_anchors, components[largest_idx], vig_order,
-                           exif_prior_active, exif_rel, exif_valid, kPass1Iters, kPass1HuberEv,
+    if (!SolveChannelSchur(ch, n, tracks, temporal_edges, active_comp_anchors,
+                           pass_components[pass_largest_idx], vig_order, exif_prior_active,
+                           exif_prior_rel, exif_prior_valid, kPass1Iters, kPass1HuberEv,
                            ch_sol[ch])) {
       Log("Photometric calibration Pass 1 failed on channel " + std::to_string(ch));
       return cal;
@@ -1166,10 +1347,19 @@ PhotometricCalibration SolvePhotometricCalibration(
     }
   }
 
+  std::vector<int> post_obs_per_img, post_comp_id, post_comp_anchors;
+  std::vector<std::vector<int>> post_components;
+  size_t post_largest_idx = 0;
+  ComputeExposureComponents(n, tracks, &temporal_edges, post_obs_per_img, post_comp_id,
+                            post_components, post_largest_idx, post_comp_anchors);
+  const std::vector<int> post_active_anchors = FilterComponentAnchorsForExif(
+      post_components, post_comp_anchors, exif_prior_active, exif_prior_valid);
+
   auto run_pass2 = [&](const std::array<int, 2>& orders, std::array<ChannelSolution, 3>& out_sol) {
     for (int ch = 0; ch < 3; ++ch) {
-      if (!SolveChannelSchur(ch, n, tracks, active_comp_anchors, components[largest_idx], orders,
-                             exif_prior_active, exif_rel, exif_valid, kPass2Iters, kPass2HuberEv,
+      if (!SolveChannelSchur(ch, n, tracks, temporal_edges, post_active_anchors,
+                             post_components[post_largest_idx], orders, exif_prior_active,
+                             exif_prior_rel, exif_prior_valid, kPass2Iters, kPass2HuberEv,
                              out_sol[ch]))
         return false;
     }
@@ -1217,6 +1407,7 @@ PhotometricCalibration SolvePhotometricCalibration(
   std::vector<double> ev_slot, rg_slot, bg_slot;
   std::vector<std::array<double, 3>> wb_slot;
   build_ev_wb(ch_sol, ev_slot, wb_slot, rg_slot, bg_slot);
+
   HoldoutMetrics holdout = EvaluateHoldout(tracks, ch_sol, ev_slot, wb_slot, vig_order);
 
   // Check physical vignetting bounds and holdout-guided downgrade from order 3 -> 2 if needed.
@@ -1266,6 +1457,79 @@ PhotometricCalibration SolvePhotometricCalibration(
     }
   }
 
+  // Bridge any post-trim untied slots from same-lens temporal neighbors rather than keeping unanchored 0-med.
+  std::vector<uint8_t> slot_tied(n, 0), slot_valid(n, 0);
+  for (size_t s = 0; s < n; ++s) {
+    const bool tied =
+        (post_comp_id[s] == int(post_largest_idx)) || (exif_prior_valid[s] != 0);
+    if (tied) {
+      slot_tied[s] = 1;
+      slot_valid[s] = 1;
+    }
+  }
+  for (uint32_t cid = 0; cid < 2; ++cid) {
+    std::vector<size_t> seq;
+    for (size_t s = 0; s < n; ++s) {
+      if (cam_of_slot[s] == uint8_t(cid))
+        seq.push_back(s);
+    }
+    std::sort(seq.begin(), seq.end(), [&](size_t a, size_t b) {
+      const double sa = seconds[written[a]];
+      const double sb = seconds[written[b]];
+      if (sa != sb)
+        return sa < sb;
+      return written[a] != written[b] ? written[a] < written[b] : a < b;
+    });
+    for (size_t i = 0; i < seq.size(); ++i) {
+      const size_t s = seq[i];
+      if (slot_tied[s])
+        continue;
+      int left = -1, right = -1;
+      for (size_t l = i; l-- > 0;) {
+        if (slot_tied[seq[l]]) {
+          left = int(seq[l]);
+          break;
+        }
+      }
+      for (size_t r = i + 1; r < seq.size(); ++r) {
+        if (slot_tied[seq[r]]) {
+          right = int(seq[r]);
+          break;
+        }
+      }
+      if (left >= 0 && right >= 0) {
+        const double tl = seconds[written[size_t(left)]];
+        const double tr = seconds[written[size_t(right)]];
+        const double ts = seconds[written[s]];
+        const double alpha = (tr > tl + 1e-6) ? std::clamp((ts - tl) / (tr - tl), 0.0, 1.0) : 0.5;
+        ev_slot[s] = (1.0 - alpha) * ev_slot[size_t(left)] + alpha * ev_slot[size_t(right)];
+        slot_valid[s] = 1;
+      } else if (left >= 0) {
+        ev_slot[s] = ev_slot[size_t(left)];
+        slot_valid[s] = 1;
+      } else if (right >= 0) {
+        ev_slot[s] = ev_slot[size_t(right)];
+        slot_valid[s] = 1;
+      } else {
+        ev_slot[s] = 0.0;
+        slot_valid[s] = 0;
+      }
+    }
+  }
+  {
+    std::vector<double> valid_center;
+    valid_center.reserve(n);
+    for (size_t s = 0; s < n; ++s) {
+      if (slot_valid[s])
+        valid_center.push_back(ev_slot[s]);
+    }
+    const double center_med = MedianOf(std::move(valid_center));
+    for (size_t s = 0; s < n; ++s) {
+      if (slot_valid[s])
+        ev_slot[s] -= center_med;
+    }
+  }
+
   for (int c = 0; c < 2; ++c) {
     for (int ch = 0; ch < 3; ++ch) {
       if (!VignettingInBounds(ch_sol[ch].vig[c], vig_order[c])) {
@@ -1283,14 +1547,13 @@ PhotometricCalibration SolvePhotometricCalibration(
         cal.vig_coeffs_rgb[c][ch][a] = ch_sol[ch].vig[c][a];
   cal.vig_order = vig_order;
 
-  const int lc_id = int(largest_idx);
   std::vector<double> valid_evs;
   double ev_min = 0.0, ev_max = 0.0;
   double max_abs_rg = 0.0, max_abs_bg = 0.0;
   std::array<std::vector<double>, 2> rg_by_cam, bg_by_cam;
   for (size_t s = 0; s < n; ++s) {
     const uint32_t img_id = written[s];
-    if (comp_id[s] != lc_id && train_obs_per_img[s] == 0)
+    if (!slot_valid[s])
       continue;
     cal.exposure_ev[img_id] = ev_slot[s];
     cal.exposure_valid[img_id] = 1;
@@ -1313,7 +1576,9 @@ PhotometricCalibration SolvePhotometricCalibration(
   const bool holdout_ok =
       holdout.lum_samples == 0 ||
       (holdout.lum_after_p50 <= kMaxHoldoutMedianEv &&
-       holdout.lum_after_p50 < holdout.lum_before_p50);
+       (holdout.lum_after_p50 < holdout.lum_before_p50 ||
+        (holdout.lum_before_p50 <= 0.02 &&
+         holdout.lum_after_p50 <= holdout.lum_before_p50 + 0.005)));
   cal.calibrated = !valid_evs.empty() && holdout_ok;
   cal.wb_calibrated = cal.calibrated;
 
@@ -1563,7 +1828,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
 }
 
 Json PhotometricRules() {
-  return {{"photometric_version", 4},
+  return {{"photometric_version", 5},
           {"min_srgb", kMinSrgb},
           {"max_srgb", kMaxSrgb},
           {"max_seed_grad", kMaxSeedGrad},
@@ -1586,6 +1851,13 @@ Json PhotometricRules() {
           {"exif_min_span_ev", kExifMinSpanEv},
           {"exif_verify_track_min_span_ev", kExifVerifyTrackMinSpanEv},
           {"exif_verify_min_tracks", kExifVerifyMinTracks},
+          {"exif_prior_min_improve_ratio", kExifPriorMinImproveRatio},
+          {"exif_response_alpha_min", kExifResponseAlphaMin},
+          {"exif_response_alpha_max", kExifResponseAlphaMax},
+          {"exp_smooth_max_dt_s", kExpSmoothMaxDtS},
+          {"exp_smooth_weight", kExpSmoothWeight},
+          {"exp_smooth_huber_ev", kExpSmoothHuberEv},
+          {"exp_global_prior", kExpGlobalPrior},
           {"wb_smooth_max_dt_s", kWbSmoothMaxDtS},
           {"wb_smooth_weight", kWbSmoothWeight},
           {"wb_max_abs_ev", kWbMaxAbsEv},
