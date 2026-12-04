@@ -69,7 +69,7 @@
             7000,
             30000
         ],
-        "exposure_correction_grid_start_iter": -1,
+        "exposure_correction_grid_start_iter": 1000,
         "gradient_loss_weight": 1.7999999523162842,
         "grow_fraction": -1.0,
         "grow_until_iter": 27500,
@@ -133,7 +133,7 @@
         "pose_opt": false,
         "ppisp_controller_activation_step": -1,
         "ppisp_controller_lr": 0.0020000000949949026,
-        "ppisp_exposure_from_exif": true,
+        "ppisp_exposure_from_exif": false,
         "ppisp_freeze_from_sidecar": false,
         "ppisp_freeze_gaussians_on_distill": true,
         "ppisp_holdout_appearance": "nearest",

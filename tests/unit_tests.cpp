@@ -336,6 +336,10 @@ void TestAdaptiveTrainerConfigScalingAndVramCap() {
   Require(opt.at("iterations").get<uint64_t>() == 20000ULL, "296-image iterations should be 20k");
   Require(opt.at("max_cap").get<uint64_t>() == 2400000ULL, "24 GB small-scene cap_geom mismatch");
   Require(res_24g.ply_cap == 1800000ULL, "Small-scene ply_cap should be 0.75 * max_cap");
+  Require(!opt.at("ppisp_exposure_from_exif").get<bool>(),
+          "Default trainer config should keep ppisp_exposure_from_exif disabled for SDR");
+  Require(opt.at("exposure_correction_grid_start_iter").get<int>() > 0,
+          "Default trainer config should enable residual grid warmup schedule");
 }
 
 void TestShutterMotionJsonRoundtrip() {
