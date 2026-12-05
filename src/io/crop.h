@@ -34,7 +34,6 @@ struct PhotometricCorrection {
   std::array<std::array<double, 3>, 3> vig_coeffs_rgb{};
   std::array<double, 3> wb_gains{1.0, 1.0, 1.0};
   double pixel_ev_shift = 0.0;
-  double residual_ev = 0.0;
 };
 struct VignettingLut {
   static constexpr int kSize = 4096;
@@ -46,8 +45,8 @@ VignettingLut BuildVignettingLut(const Camera& camera,
                                   const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb);
 // Decodes source JPEG, optionally crops on pixel coordinates, applies 3-channel linear
 // de-vignetting, 3-channel white-balance gains, bounded exposure shift, and per-channel soft
-// highlight roll-off, re-encodes at jpeg_quality, and writes residual_ev into EXIF APP1 while
-// preserving non-EXIF markers (e.g. ICC/XMP).
+// highlight roll-off, re-encodes at jpeg_quality, and strips EXIF APP1 markers while preserving
+// non-EXIF markers (e.g. ICC/XMP).
 void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const std::optional<CropWindow>& window,
                           const PhotometricCorrection& correction, int jpeg_quality = 97,

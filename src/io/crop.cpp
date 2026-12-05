@@ -47,57 +47,6 @@ struct Extent {
 bool IsExifApp1(const uint8_t* data, size_t size) {
   return size >= 6 && !std::memcmp(data, "Exif\0\0", 6);
 }
-std::vector<uint8_t> BuildCalibratedExifApp1(double relative_ev) {
-  const double ev = std::clamp(relative_ev, -12.0, 12.0);
-  const double t_i = 0.01 * std::exp2(ev);
-  uint32_t num = 1, den = 100;
-  if (t_i >= 0.01) {
-    den = 1000000;
-    num = static_cast<uint32_t>(std::clamp<long long>(std::llround(t_i * 1000000.0), 1LL, 4000000000LL));
-  } else {
-    num = 1000;
-    den = static_cast<uint32_t>(std::clamp<long long>(std::llround(1000.0 / t_i), 1LL, 4000000000LL));
-  }
-  std::vector<uint8_t> payload(102, 0);
-  std::memcpy(payload.data(), "Exif\0\0", 6);
-  uint8_t* t = payload.data() + 6;
-  t[0] = 'I';
-  t[1] = 'I';
-  auto put_u16 = [&](size_t off, uint16_t v) {
-    t[off] = uint8_t(v & 0xffu);
-    t[off + 1] = uint8_t((v >> 8) & 0xffu);
-  };
-  auto put_u32 = [&](size_t off, uint32_t v) {
-    t[off] = uint8_t(v & 0xffu);
-    t[off + 1] = uint8_t((v >> 8) & 0xffu);
-    t[off + 2] = uint8_t((v >> 16) & 0xffu);
-    t[off + 3] = uint8_t((v >> 24) & 0xffu);
-  };
-  auto put_entry = [&](size_t off, uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
-    put_u16(off, tag);
-    put_u16(off + 2, type);
-    put_u32(off + 4, count);
-    put_u32(off + 8, value);
-  };
-  put_u16(2, 42);
-  put_u32(4, 8);
-  // IFD0 at 8: Orientation = 1, ExifIFD = 38.
-  put_u16(8, 2);
-  put_entry(10, 0x0112, 3, 1, 1);
-  put_entry(22, 0x8769, 4, 1, 38);
-  put_u32(34, 0);
-  // ExifIFD at 38: ExposureTime at 80, FNumber at 88, ISOSpeedRatings = 100.
-  put_u16(38, 3);
-  put_entry(40, 0x829A, 5, 1, 80);
-  put_entry(52, 0x829D, 5, 1, 88);
-  put_entry(64, 0x8827, 3, 1, 100);
-  put_u32(76, 0);
-  put_u32(80, num);
-  put_u32(84, den);
-  put_u32(88, 1);
-  put_u32(92, 1);
-  return payload;
-}
 std::optional<double> ParseTiffExifEv(const uint8_t* tiff, size_t size) {
   if (size < 8)
     return std::nullopt;
@@ -647,7 +596,6 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   unsigned long buffer_size = 0;
   std::vector<uint8_t> decoded_rgb;
   std::vector<uint8_t> out_rgb;
-  std::vector<uint8_t> calibrated_exif;
   in.err = out.err = jpeg_std_error(&error.manager);
   error.manager.error_exit = JpegExit;
   if (setjmp(error.jump)) {
@@ -741,9 +689,6 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
     out.comp_info[ci].v_samp_factor = 1;
   }
   jpeg_start_compress(&out, TRUE);
-  calibrated_exif = BuildCalibratedExifApp1(correction.residual_ev);
-  jpeg_write_marker(&out, JPEG_APP0 + 1, calibrated_exif.data(),
-                    static_cast<unsigned int>(calibrated_exif.size()));
   for (auto* marker = in.marker_list; marker; marker = marker->next) {
     if (out.write_JFIF_header && marker->marker == JPEG_APP0 && marker->data_length >= 5 &&
         !std::memcmp(marker->data, "JFIF", 5))

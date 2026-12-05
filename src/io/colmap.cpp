@@ -418,7 +418,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                        {"windows", {(*windows)[0].ToJson(), (*windows)[1].ToJson()}}};
   if (photometric_calibrated)
     request["photometric_normalization"] = {{"enabled", true},
-                                            {"version", 4},
+                                            {"version", 5},
                                             {"mode", homog_mode},
                                             {"jpeg_quality", 97},
                                             {"vignetting_corrected", true},
@@ -538,7 +538,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       corr.vig_coeffs_rgb = vig_coeffs_rgb[e.camera];
       corr.wb_gains = cp.wb_gains;
       corr.pixel_ev_shift = cp.pixel_ev_shift;
-      corr.residual_ev = cp.residual_ev;
       const std::optional<CropWindow> win =
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
       ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera]);
@@ -609,7 +608,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     }
     if (cal_it != calibrated_photos.end()) {
       const auto& cp = cal_it->second;
-      rows[i]["calibrated_ev"] = cp.residual_ev;
+      rows[i]["residual_ev"] = cp.residual_ev;
       rows[i]["raw_relative_ev"] = cp.ev;
       rows[i]["pixel_ev_shift"] = cp.pixel_ev_shift;
       rows[i]["wb_gains"] = {cp.wb_gains[0], cp.wb_gains[1], cp.wb_gains[2]};
@@ -782,6 +781,9 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   const bool expect_weights =
       manifest.at("request").contains("photometric_normalization") &&
       manifest.at("request").at("photometric_normalization").value("version", 0) >= 3;
+  const bool photometric_normalized =
+      manifest.at("request").contains("photometric_normalization") &&
+      manifest.at("request").at("photometric_normalization").value("enabled", false);
   const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   ParallelFor(scene.images.size(), check_workers, 4, [&](size_t idx) {
     const uint32_t i = uint32_t(idx);
@@ -813,12 +815,8 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
       if (wh.at("width") != exp_w || wh.at("height") != exp_h || wh.at("mode") != "L")
         throw std::runtime_error("Photometric weight geometry differs for " + e.name);
     }
-    if (saved.contains("calibrated_ev")) {
-      const auto ev = ReadJpegExifEv(image);
-      const double expected_ev = saved.at("calibrated_ev").get<double>();
-      if (!ev || !std::isfinite(*ev) || std::abs(*ev - expected_ev) > 0.01)
-        throw std::runtime_error("Calibrated EXIF EV differs for " + e.name);
-    }
+    if (photometric_normalized && ReadJpegExifEv(image).has_value())
+      throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);
   });
   if (!manifest.at("initialization").is_null())
     VerifyInitializationPly(sparse / "points3D.ply", manifest.at("initialization").at("points"));

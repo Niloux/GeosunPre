@@ -7,6 +7,7 @@
 #include "geometry/model.h"
 #include "geometry/photometric.h"
 #include "geometry/solvers.h"
+#include "io/crop.h"
 #include "io/scene.h"
 #include "io/trainer_config.h"
 #include "sfm/optimization.h"
@@ -340,6 +341,16 @@ void TestAdaptiveTrainerConfigScalingAndVramCap() {
           "Default trainer config should keep ppisp_exposure_from_exif disabled for SDR");
   Require(opt.at("exposure_correction_grid_start_iter").get<int>() > 0,
           "Default trainer config should enable residual grid warmup schedule");
+  Require(opt.at("sh_degree").get<int>() == 0,
+          "Pure diffuse default trainer config should keep sh_degree == 0");
+  Require(opt.at("sb_lobes").get<int>() == 2,
+          "Pure diffuse default trainer config should enable sb_lobes == 2");
+  Require(opt.at("sb_strip_on_export").get<bool>(),
+          "Pure diffuse default trainer config should strip SB lobes on export");
+  Require(opt.at("bg_mode").get<std::string>() == "skybox",
+          "Default trainer config should use bg_mode == skybox");
+  Require(opt.at("use_exposure_correction").get<bool>(),
+          "Default trainer config should enable use_exposure_correction");
 }
 
 void TestShutterMotionJsonRoundtrip() {
@@ -884,6 +895,65 @@ void WriteTestExifJpeg(const fs::path& path, double relative_ev) {
   out.write(reinterpret_cast<const char*>(eoi), 2);
 }
 
+void TestExportNormalizedJpegStripsExif() {
+  TempDirGuard tmp("norm_jpeg_exif_strip");
+  const fs::path raw_jpg = tmp.path / "raw.jpg";
+  const fs::path exif_stub = tmp.path / "stub.jpg";
+  const fs::path src_jpg = tmp.path / "src_with_exif.jpg";
+  const fs::path dst_jpg = tmp.path / "dst_normalized.jpg";
+
+  Image img = Image::Create(16, 16, 3, PixelType::U8, false);
+  for (int y = 0; y < img.height; ++y)
+    for (int x = 0; x < img.width; ++x) {
+      img.At<uint8_t>(y, x, 0) = uint8_t(64 + x * 4);
+      img.At<uint8_t>(y, x, 1) = uint8_t(80 + y * 4);
+      img.At<uint8_t>(y, x, 2) = 128;
+    }
+  WriteImage(raw_jpg, img);
+  WriteTestExifJpeg(exif_stub, 0.5);
+
+  auto read_bytes = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    Require(bool(in), "Failed to read temp JPEG");
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+  const auto raw_bytes = read_bytes(raw_jpg);
+  const auto stub_bytes = read_bytes(exif_stub);
+  Require(raw_bytes.size() > 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xD8,
+          "Invalid raw JPEG SOI");
+  Require(stub_bytes.size() > 4 && stub_bytes[2] == 0xFF && stub_bytes[3] == 0xE1,
+          "Invalid EXIF stub APP1");
+
+  // Splice valid EXIF APP1 segment (from stub without trailing EOI) right after raw SOI.
+  {
+    std::ofstream out(src_jpg, std::ios::binary);
+    Require(bool(out), "Failed to write EXIF-injected JPEG");
+    out.write(reinterpret_cast<const char*>(raw_bytes.data()), 2);
+    out.write(reinterpret_cast<const char*>(stub_bytes.data() + 2),
+              static_cast<std::streamsize>(stub_bytes.size() - 4));
+    out.write(reinterpret_cast<const char*>(raw_bytes.data() + 2),
+              static_cast<std::streamsize>(raw_bytes.size() - 2));
+  }
+  Require(ReadJpegExifEv(src_jpg).has_value(),
+          "Source JPEG for normalization test should carry EXIF exposure");
+
+  PhotometricCorrection corr;
+  corr.source_camera.width = 16;
+  corr.source_camera.height = 16;
+  corr.source_camera.params = {10.0, 10.0, 8.0, 8.0, 0.0, 0.0, 0.0, 0.0};
+  corr.wb_gains = {1.0, 1.0, 1.0};
+  corr.pixel_ev_shift = 0.1;
+  ExportNormalizedJpeg(src_jpg, dst_jpg, std::nullopt, corr, 97, nullptr);
+
+  const Json hdr = ImageHeader(dst_jpg);
+  Require(hdr.at("width").get<int>() == 16 && hdr.at("height").get<int>() == 16 &&
+              hdr.at("orientation").get<int>() == 1,
+          "Normalized JPEG geometry/orientation mismatch");
+  Require(!ReadJpegExifEv(dst_jpg).has_value(),
+          "ExportNormalizedJpeg must strip EXIF exposure tags");
+}
+
 struct PhotometricFixture {
   Scene scene;
   Reconstruction model;
@@ -1180,6 +1250,7 @@ int main() {
       {"CameraMask_PureCoreImageOutput", geosun::TestCameraMaskPureCoreImageOutput},
       {"Alignment_AcceptanceDecoupledSupport", geosun::TestAlignmentAcceptanceDecoupledSupport},
       {"Photometric_UntiedAndPerLensExif", geosun::TestPhotometricCalibrationUntiedAndPerLensExif},
+      {"ExportNormalizedJpeg_StripsExif", geosun::TestExportNormalizedJpegStripsExif},
   };
   for (const auto& c : cases) {
     try {
