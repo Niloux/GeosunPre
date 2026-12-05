@@ -1797,7 +1797,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
 }
 
 Json PhotometricRules() {
-  return {{"photometric_version", 6},
+  return {{"photometric_version", 7},
           {"min_srgb", kMinSrgb},
           {"max_srgb", kMaxSrgb},
           {"max_seed_grad", kMaxSeedGrad},

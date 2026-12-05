@@ -336,6 +336,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     double pixel_ev_shift = 0.0;
     double residual_ev = 0.0;
     std::array<double, 3> wb_gains{1.0, 1.0, 1.0};
+    double blur_weight = 1.0;
   };
   bool photometric_calibrated = false;
   bool wb_calibrated = false;
@@ -343,6 +344,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::string homog_mode = "safe_bounded";
   std::array<std::array<std::array<double, 3>, 3>, 2> vig_coeffs_rgb{};
   std::unordered_map<uint32_t, CalibratedPhoto> calibrated_photos;
+  std::unordered_map<uint32_t, double> blur_weights;
   if (options.enabled && options.static_masks) {
     masks = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
                              options.cache_mb, &surfel_cache);
@@ -366,8 +368,15 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
             for (size_t k = 0; k < 3; ++k)
               vig_coeffs_rgb[c][ch][k] = pm.at("vignetting_coeffs_rgb")[c][ch][k].get<double>();
       }
+      if (static_summary.contains("blur_weights")) {
+        for (const auto& bw_item : static_summary.at("blur_weights")) {
+          blur_weights.emplace(bw_item.at("image_index").get<uint32_t>(),
+                               bw_item.at("blur_weight").get<double>());
+        }
+      }
       for (const auto& item : static_summary.at("exposure_ev")) {
         CalibratedPhoto cp;
+        const uint32_t img_idx = item.at("image_index").get<uint32_t>();
         cp.ev = item.at("ev").get<double>();
         cp.pixel_ev_shift = item.value("pixel_ev_shift", 0.0);
         cp.residual_ev = item.value("residual_ev", cp.ev);
@@ -375,11 +384,15 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           for (int ch = 0; ch < 3; ++ch)
             cp.wb_gains[size_t(ch)] = item.at("wb_gains")[size_t(ch)].get<double>();
         }
-        calibrated_photos.emplace(item.at("image_index").get<uint32_t>(), cp);
+        cp.blur_weight = item.value("blur_weight", 1.0);
+        if (const auto bw_it = blur_weights.find(img_idx); bw_it != blur_weights.end())
+          cp.blur_weight = bw_it->second;
+        calibrated_photos.emplace(img_idx, cp);
       }
     }
     static_summary.erase("component_rows");
     static_summary.erase("exposure_ev");
+    static_summary.erase("blur_weights");
     options.fuse_moge_sky = options.enabled && options.static_masks &&
                             static_summary.contains("sky") &&
                             static_summary.at("sky").value("kept", false);
@@ -418,7 +431,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                        {"windows", {(*windows)[0].ToJson(), (*windows)[1].ToJson()}}};
   if (photometric_calibrated)
     request["photometric_normalization"] = {{"enabled", true},
-                                            {"version", 6},
+                                            {"version", 7},
                                             {"mode", homog_mode},
                                             {"jpeg_quality", 97},
                                             {"vignetting_corrected", true},
@@ -428,8 +441,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                             {"reference_ev", exposure_ref_ev},
                                             {"photometric_weights",
                                              {{"enabled", true},
-                                              {"max_size", 320},
-                                              {"encoding", "uint8_linear_0_255"}}}};
+                                              {"storage", "manifest_scalar"}}}};
   if (include_ply)
     request["ply_filter"] = {{"max_range_m", 50.0},
                              {"max_points", 2500000},
@@ -515,8 +527,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   for (const auto* e : registered) {
     fs::create_directories((pending / "images" / fs::u8path(e->name)).parent_path());
     fs::create_directories((pending / "masks" / fs::u8path(e->name + ".png")).parent_path());
-    if (photometric_calibrated)
-      fs::create_directories((pending / "weights" / fs::u8path(e->name + ".png")).parent_path());
   }
   std::array<VignettingLut, 2> vig_luts;
   if (photometric_calibrated) {
@@ -564,47 +574,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                {"mask_size", fs::file_size(mask)},
                {"image_size", fs::file_size(destination)}};
     if (photometric_calibrated) {
-      const auto weight_src = masks / ("w_" + std::to_string(e.id) + ".png");
-      const Image w_grid = ReadImage(weight_src, ImageReadMode::Gray);
-      if (w_grid.Empty() || w_grid.type != PixelType::U8 || w_grid.channels != 1)
-        throw std::runtime_error("Missing cached diffuse weight map: " + weight_src.u8string());
-      const auto& out_cam = model.cameras[e.camera];
-      const auto& orig_cam = selected.cameras[e.camera];
-      const double win_x = windows ? double((*windows)[e.camera].x) : 0.0;
-      const double win_y = windows ? double((*windows)[e.camera].y) : 0.0;
-      const int max_dim = std::max(out_cam.width, out_cam.height);
-      const double scale = 320.0 / double(std::max(1, max_dim));
-      const int w_out = std::max(1, int(std::lround(double(out_cam.width) * scale)));
-      const int h_out = std::max(1, int(std::lround(double(out_cam.height) * scale)));
-      const double step_x = double(out_cam.width) / double(w_out);
-      const double step_y = double(out_cam.height) / double(h_out);
-      const double grid_sx = double(w_grid.width) / double(orig_cam.width);
-      const double grid_sy = double(w_grid.height) / double(orig_cam.height);
-      Image weight_out = Image::Create(w_out, h_out, 1, PixelType::U8, false);
-      for (int y = 0; y < h_out; ++y) {
-        const double full_y = win_y + (double(y) + 0.5) * step_y;
-        const double gv = std::clamp(full_y * grid_sy - 0.5, 0.0, double(w_grid.height - 1));
-        const int y0 = int(std::floor(gv));
-        const int y1 = std::min(y0 + 1, w_grid.height - 1);
-        const float fy = float(gv - double(y0));
-        const uint8_t* r0 = w_grid.Row<uint8_t>(y0);
-        const uint8_t* r1 = w_grid.Row<uint8_t>(y1);
-        uint8_t* dst = weight_out.Row<uint8_t>(y);
-        for (int x = 0; x < w_out; ++x) {
-          const double full_x = win_x + (double(x) + 0.5) * step_x;
-          const double gu = std::clamp(full_x * grid_sx - 0.5, 0.0, double(w_grid.width - 1));
-          const int x0 = int(std::floor(gu));
-          const int x1 = std::min(x0 + 1, w_grid.width - 1);
-          const float fx = float(gu - double(x0));
-          const float val =
-              (1.0f - fy) * ((1.0f - fx) * float(r0[x0]) + fx * float(r0[x1])) +
-              fy * ((1.0f - fx) * float(r1[x0]) + fx * float(r1[x1]));
-          dst[x] = uint8_t(std::clamp(int(std::lround(val)), 0, 255));
-        }
-      }
-      const auto weight_dest = pending / "weights" / fs::u8path(e.name + ".png");
-      WriteImage(weight_dest, weight_out, 1);
-      rows[i]["weight_size"] = fs::file_size(weight_dest);
+      double bw = 1.0;
+      if (const auto bw_it = blur_weights.find(e.id); bw_it != blur_weights.end())
+        bw = bw_it->second;
+      else if (cal_it != calibrated_photos.end())
+        bw = cal_it->second.blur_weight;
+      rows[i]["blur_weight"] = bw;
     }
     if (cal_it != calibrated_photos.end()) {
       const auto& cp = cal_it->second;
@@ -681,8 +656,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
         [roi_future]() { return roi_future.get(); }, &precomputed_las);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
-                                          {"max_size", 320},
-                                          {"encoding", "uint8_linear_0_255"}};
+                                          {"storage", "manifest_scalar"}};
     WriteJson(pending / "supervision.json", supervision);
   }
   surfel_cache.reset();
@@ -778,9 +752,9 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   const auto model = ReadColmap(sparse, scene, rolling ? &shutter : nullptr, motion);
   if (manifest.at("images").size() != scene.images.size())
     throw std::runtime_error("Bundle exposure count differs");
-  const bool expect_weights =
+  const bool expect_blur_weight =
       manifest.at("request").contains("photometric_normalization") &&
-      manifest.at("request").at("photometric_normalization").value("version", 0) >= 3;
+      manifest.at("request").at("photometric_normalization").value("version", 0) >= 7;
   const bool photometric_normalized =
       manifest.at("request").contains("photometric_normalization") &&
       manifest.at("request").at("photometric_normalization").value("enabled", false);
@@ -802,18 +776,12 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
         ih.at("orientation") != 1 || mh.at("width") != camera.width ||
         mh.at("height") != camera.height || mh.at("mode") != "L")
       throw std::runtime_error("Image/mask geometry differs");
-    if (expect_weights || saved.contains("weight_size")) {
-      const auto weight = output / "weights" / fs::u8path(e.name + ".png");
-      if (!saved.contains("weight_size") || !fs::is_regular_file(weight) ||
-          fs::file_size(weight) != saved.at("weight_size").get<uint64_t>())
-        throw std::runtime_error("Photometric weight file missing or size differs for " + e.name);
-      const auto wh = ImageHeader(weight);
-      const int max_dim = std::max(camera.width, camera.height);
-      const double scale = 320.0 / double(std::max(1, max_dim));
-      const int exp_w = std::max(1, int(std::lround(double(camera.width) * scale)));
-      const int exp_h = std::max(1, int(std::lround(double(camera.height) * scale)));
-      if (wh.at("width") != exp_w || wh.at("height") != exp_h || wh.at("mode") != "L")
-        throw std::runtime_error("Photometric weight geometry differs for " + e.name);
+    if (expect_blur_weight) {
+      if (!saved.contains("blur_weight") || !saved.at("blur_weight").is_number())
+        throw std::runtime_error("Photometric blur_weight missing or invalid for " + e.name);
+      const double bw = saved.at("blur_weight").get<double>();
+      if (!std::isfinite(bw) || bw <= 0.0 || bw > 1.0)
+        throw std::runtime_error("Photometric blur_weight out of range for " + e.name);
     }
     if (photometric_normalized && ReadJpegExifEv(image).has_value())
       throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);

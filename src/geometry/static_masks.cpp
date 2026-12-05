@@ -63,7 +63,7 @@ constexpr double SkyCanopyFoliageBorderShare = .65;
 // Multi-view photometric calibration and motion-blur frame weighting.
 constexpr int PhotoGridSize = 320;
 constexpr double PhotoMinDepthM = 0.35, PhotoMaxDepthM = 12.0, PhotoMaxDepthGrad = 0.35;
-// Motion-blur / camera-shake frame attenuation exported to weights/.
+// Motion-blur / camera-shake frame attenuation exported to manifest.json (blur_weight).
 constexpr int BlurMinEdges = 256;
 constexpr int BlurMinImagesPerLens = 8;
 constexpr double BlurMinMotionDegS = 25.0;
@@ -1753,7 +1753,6 @@ ApplyCounts Apply(Context& context, uint32_t id, Point2i grid) {
     const Image mask_zero_small =
         Resize(EqU8(labelled.mask, 0), diffuse_w.width, diffuse_w.height, ResizeMode::Area);
     SetMaskWhere(diffuse_w, GeU8(mask_zero_small, 128), 0);
-    WriteImage(path.parent_path() / ("w_" + std::to_string(id) + ".png"), diffuse_w, 1);
   }
   return counts;
 }
@@ -1984,15 +1983,19 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     }
   }
   Json exposure_ev = Json::array();
+  Json blur_weights = Json::array();
   if (context.photo_cal.calibrated) {
     for (const auto id : written) {
+      const double bw = double(context.photo_views[id].blur_weight);
+      blur_weights.push_back({{"image_index", id}, {"blur_weight", bw}});
       if (context.photo_cal.exposure_valid[id]) {
         const auto& wb = context.photo_cal.wb_gains[id];
         exposure_ev.push_back({{"image_index", id},
                                {"ev", context.photo_cal.exposure_ev[id]},
                                {"pixel_ev_shift", context.photo_cal.pixel_ev_shift[id]},
                                {"residual_ev", context.photo_cal.residual_ev[id]},
-                               {"wb_gains", {wb[0], wb[1], wb[2]}}});
+                               {"wb_gains", {wb[0], wb[1], wb[2]}},
+                               {"blur_weight", bw}});
       }
     }
   }
@@ -2056,6 +2059,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
           {"rules", StaticMaskRules()},
           {"seconds", Seconds(started)},
           {"exposure_ev", exposure_ev},
+          {"blur_weights", blur_weights},
           {"component_rows", rows}};
 }
 }  // namespace geosun
