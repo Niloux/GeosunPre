@@ -136,3 +136,21 @@
 - 保留补点方案通过了本轮右侧碎石区低 Alpha 占比低于 10% 的门限。相邻右镜头第 465 张同区域由 8.39% 降至 0.92%，第 469 张的重叠左侧碎石区由 10.70% 降至 3.98%。第 467 张路缘深度误差 P90 为 2.43 cm，同期基线为 2.47 cm。新检查点回读保留 251 个冻结高斯与 780 万活跃高斯。
 - 保护方案保存于 [work/电力-lfs-ground-anchored-26403](../work/电力-lfs-ground-anchored-26403)，目录含检查点、重叠视角区域指标、对照图及补点行。两份对照位于 [仅修卷帘](../work/电力-lfs-rolling-fix-26403) 和 [不保护补点](../work/电力-lfs-ground-seeds-26403)。保护范围会触发 LFS 跳过 Morton 重排。本轮验证覆盖抽查的训练视角与 2,000 步续训。
 - RGB 局部复渲中仍能看到碎石细纹理偏软，本轮验收以地面覆盖、深度误差和路缘复核为准。
+
+---
+
+## 7. 光度瘦身（v6：去启发式硬裁切与阴影/肩部降权，仅留运动模糊权重）（2026-12-05）
+
+- **改动动机与范围**：基于电力场景 `00239-L` 掩码与训练日志核查，原 v5 在 `masks/` 中写入启发式 `clip_mask` / `post_clip_masks` 会对高亮白色变电站立柱挖出圆形黑洞，且多视角 `w_dark` / `w_shoulder` 与 `1.5 px` 羽化会把静止阴影和碎石路面压暗为黑斑并导致表面收敛饥饿。本轮将 [photometric.h](../src/geometry/photometric.h)、[photometric.cpp](../src/geometry/photometric.cpp)、[static_masks.cpp](../src/geometry/static_masks.cpp) 与 [colmap.cpp](../src/io/colmap.cpp) 升级为 `version = 6`，保留 3 通道 Schur-Complement 光度标定、有界源头匀光、校准漫反射 `points3D.ply` 重着色与 `weights/` 逐帧 `blur_weight`（`mask == 0` 处同步置 `0`），移除 `clip_mask`、`post_clip_masks`、`w_dark`、`w_shoulder` 与瞬态边界羽化；同步更新 [output.md](output.md)、[cache.md](cache.md)、[supervision.md](supervision.md)。
+- **构建与全流程实景对照**（`.\tools\windows\build.ps1` Ninja Release `/W4` 无新增警告；`input\电力` 全量输出至 [work/电力-blur-weights](../work/电力-blur-weights)，共 `842.44 s`，`740/740` 全注册，`geosunpre check` **`passed: true`**）：
+
+| 指标 | `work/电力` (v5 基线) | `work/电力-blur-weights` (v6 瘦身) | 变化 |
+| --- | :---: | :---: | :---: |
+| `clipped_images` / `clipped_pixels` | `420` / `25,102,509` | **已移除 (`0`)** | 消除白色设备立柱与路面误挖空 |
+| `diffuse_weights.static_grid_pixels` | `21,087,740` | **`21,292,008`** | 静态权重网格恢复 **`+204,268`** 格 |
+| `shadow_attenuated` / `shoulder_attenuated` | `649,426` (`3.08%`) / `18,634` (`0.09%`) | **已移除 (`0`)** | `mean_static_weight` `0.9582 -> 1.0000` |
+| `holdout` `lum_after p50 / p90 (EV)` | `0.0146 / 0.2064` | **`0.0146 / 0.2060`** | 源头匀光一致性保持 |
+| `motion_blur.mean_blur_weight` / `attenuated` | `1.0000` / `0` | **`1.0000` / `0`** | 保留逐帧模糊保护通路 |
+| 光度阶段耗时 (`photometric.seconds`) | `10.23 s` | **`3.01 s`** | **`-70.6%`** |
+
+- **样本复核与未验证项**：目视抽查 [00239-L masks](../work/电力-blur-weights/masks/L/2446-444322-671_00239-L.JPG.png) 与 [00239-L weights](../work/电力-blur-weights/weights/L/2446-444322-671_00239-L.JPG.png)，白色设备立柱与前景路面均完整保留为 `255`，仅有效域外与设备/人员遮挡为 `0`；尚未使用 [work/电力-blur-weights](../work/电力-blur-weights) 重新执行下游 `LichtFeld-Slim.exe` 训练对比。

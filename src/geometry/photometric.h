@@ -55,13 +55,11 @@ PhotometricCalibration SolvePhotometricCalibration(
     const std::vector<double>& seconds, const std::array<PhotometricCamGrid, 2>& grids,
     const std::vector<PhotometricViewData>& views, int workers);
 
-// Plans headroom-safe pixel homogenization and runs a closed-loop forward check to flag any
-// newly clipped or darkened-saturated regions into post_clip_masks.
+// Plans headroom-safe pixel homogenization and records post-correction clipping diagnostics.
 void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint32_t>& written,
                             const std::array<PhotometricCamGrid, 2>& grids,
                             const std::vector<PhotometricViewData>& views,
-                            const std::vector<Image>& clip_masks,
-                            PhotometricCalibration& cal, std::vector<Image>& post_clip_masks);
+                            PhotometricCalibration& cal);
 
 // Decision constants recorded in static_masks.json for cache invalidation.
 Json PhotometricRules();

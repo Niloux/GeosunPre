@@ -60,36 +60,10 @@ constexpr int SkyEdgeGuidedRadius4k = 12;
 constexpr double SkyEdgeAlphaThreshold = .35;
 constexpr int SkyCanopyPoreMaxArea4k = 2500;
 constexpr double SkyCanopyFoliageBorderShare = .65;
-// Multi-view diffuse irradiance weighting and specular/clipping attenuation.
+// Multi-view photometric calibration and motion-blur frame weighting.
 constexpr int PhotoGridSize = 320;
-constexpr int PhotoDiffuseNeighbors = 32;
-constexpr int PhotoDiffuseNearestQuota = 10;
-constexpr double PhotoDiffuseMaxNeighborDistM = 18.0;
-constexpr double PhotoDiffuseMinTimeGapS = 1.5;
-constexpr double PhotoDiffuseMinDirSepCos = 0.965;
-constexpr int PhotoDiffuseMinSeen = 4;
-constexpr double PhotoDiffuseMinNbrSrgb = 0.06;
 constexpr double PhotoMinDepthM = 0.35, PhotoMaxDepthM = 12.0, PhotoMaxDepthGrad = 0.35;
-constexpr double PhotoDiffuseQuantile = 0.42;
-constexpr double PhotoDiffuseMaxNbrSrgb = 0.78;
-constexpr double PhotoDiffuseMaxNbrMaxCh = 0.84;
-constexpr double PhotoShoulderMinSrgb = 0.76;
-constexpr double PhotoShoulderMinMaxCh = 0.82;
-constexpr double PhotoShoulderMinEvDiff = 0.35;
-constexpr int PhotoShoulderMinDarkerSeen = 2;
-constexpr double PhotoShoulderMinDropEv = 0.12;
-constexpr double PhotoShoulderDropC = 0.25;
-constexpr double PhotoShadowMinRefPerceptual = 0.18;
-constexpr double PhotoShadowMinEv = 0.20, PhotoShadowDarkC = 0.65;
-constexpr double PhotoShadowMinPerceptualDiff = 0.075, PhotoShadowPerceptualC = 0.15;
-constexpr int PhotoPersonShadowReach = 24;
-constexpr double PhotoPersonMinEv = 0.10, PhotoPersonDarkC = 0.30;
-constexpr double PhotoPersonMinPerceptualDiff = 0.045, PhotoPersonPerceptualC = 0.08;
-constexpr int PhotoDiffuseCoreMinArea = 4;
-constexpr double PhotoMinDiffuseWeight = 0.02;
-constexpr double PhotoTransientEdgeFeatherPx = 1.5;
-constexpr double PhotoTransientEdgeMinWeight = 0.25;
-// Motion-blur / camera-shake frame attenuation merged into weights/.
+// Motion-blur / camera-shake frame attenuation exported to weights/.
 constexpr int BlurMinEdges = 256;
 constexpr int BlurMinImagesPerLens = 8;
 constexpr double BlurMinMotionDegS = 25.0;
@@ -99,20 +73,6 @@ constexpr double BlurMotionMinWeight = 0.20;
 constexpr double BlurSevereStartRel = 0.55;
 constexpr double BlurSevereFullRel = 0.35;
 constexpr double BlurSevereMinWeight = 0.15;
-// Multi-view overexposure clipping and bloom masking.
-constexpr int PhotoClipNeighbors = 32, PhotoClipNearestQuota = 12;
-constexpr double PhotoClipLargeEvDiff = 1.20, PhotoClipMaxNeighborDistM = 25.0;
-constexpr double PhotoClipMaxDepthM = 30.0;
-constexpr double PhotoClipMinLum = 0.94, PhotoClipMinMaxCh = 0.975, PhotoClipMinEvDiff = 0.35;
-constexpr double PhotoClipRefMaxLum = 0.86, PhotoClipRefMaxCh = 0.92;
-constexpr int PhotoClipMinSeen = 2, PhotoClipMinCompArea = 12;
-constexpr double PhotoClipShare = 0.60, PhotoClipGrowLum = 0.90, PhotoClipGrowMaxCh = 0.95;
-constexpr double PhotoClipHighEvBoost = 2.0, PhotoClipHighEvMinLum = 0.94;
-constexpr double PhotoClipHighEvMinMaxCh = 0.975, PhotoClipHighEvMinDepthM = 7.0;
-constexpr double PhotoClipBloomEvBoost = 1.5;
-constexpr int PhotoClipBloomCloseRadius = 4, PhotoClipHighEvDilateRadius = 3;
-constexpr int PhotoClipDilateRadius = 2;
-constexpr double PhotoMaxClipMaskShare = 0.45;
 
 struct Candidate {
   uint32_t image = 0;
@@ -319,20 +279,12 @@ void SetCropMaskWhere(Image& dst, const Rect& roi, ImageView mask, uint8_t val) 
   }
 }
 struct PhotoView {
-  Image lum_lin;
-  Image env_log2_lum;
   Image diffuse_weight;
   Image srgb_cal;
   Image raw_sky_small;
-  Image person_small;
-  Image transient_mask;
-  bool clip_capped = false;
-  uint64_t shadow_attenuated_grid_px = 0;
-  uint64_t shoulder_attenuated_grid_px = 0;
   uint64_t static_grid_px = 0;
   double weight_sum = 0.0;
   float sharpness_p80 = -1.0f;
-  size_t sharpness_edges = 0;
   float ang_rate_deg_s = 0.0f;
   float blur_weight = 1.0f;
   bool blur_motion_triggered = false;
@@ -553,7 +505,6 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
           std::min(ratios.size() - 1, size_t(std::floor(0.80 * double(ratios.size() - 1))));
       std::nth_element(ratios.begin(), ratios.begin() + std::ptrdiff_t(q80), ratios.end());
       view.sharpness_p80 = ratios[q80];
-      view.sharpness_edges = ratios.size();
     }
   }
 
@@ -576,11 +527,9 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
 
   data.lum_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
   data.rgb_lin = Image::Create(grid.width, grid.height, 3, PixelType::F32, false);
-  view.lum_lin = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
   for (int y = 0; y < grid.height; ++y) {
     const float* sp = rgb_f.Row<float>(y);
     float* ps = data.lum_srgb.Row<float>(y);
-    float* pl = view.lum_lin.Row<float>(y);
     float* rl = data.rgb_lin.Row<float>(y);
     for (int x = 0; x < grid.width; ++x) {
       const float b = std::clamp(sp[3 * x], 0.f, 1.f);
@@ -588,7 +537,6 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
       const float r = std::clamp(sp[3 * x + 2], 0.f, 1.f);
       const float bl = SrgbToLin(b), gl = SrgbToLin(g), rl_v = SrgbToLin(r);
       ps[x] = 0.114f * b + 0.587f * g + 0.299f * r;
-      pl[x] = 0.0722f * bl + 0.7152f * gl + 0.2126f * rl_v;
       rl[3 * x] = rl_v;
       rl[3 * x + 1] = gl;
       rl[3 * x + 2] = bl;  // RGB order
@@ -604,9 +552,6 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
   const Image sky_resized = Resize(AndU8(EqU8(full_mask, 128), full_domain), grid.width,
                                    grid.height, ResizeMode::Area);
   view.raw_sky_small = AndU8(GeU8(sky_resized, 128), grid_domain);
-  const Image person_resized = Resize(AndU8(EqU8(full_mask, 0), context.domains[cid]),
-                                      grid.width, grid.height, ResizeMode::Area);
-  view.person_small = AndU8(GtU8(person_resized, 0), grid_domain);
 
   context.photo_data[id] = std::move(data);
   context.photo_views[id] = std::move(view);
@@ -811,7 +756,6 @@ struct ApplyCounts {
   uint64_t sky_cleared = 0;
   uint64_t sky_edge_to_sky = 0;
   uint64_t sky_edge_to_static = 0;
-  uint64_t photo_clipped = 0;
   int x0 = INT_MAX, y0 = INT_MAX, x1 = 0, y1 = 0;
 };
 
@@ -1388,94 +1332,6 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
   counts.sky_edge_to_sky += uint64_t(CountNonZero(new_pore_sky));
   SetCropMaskWhere(mask, roi, new_pore_sky, 128);
 }
-bool ProjectWorldToPhoto(const Context& context, uint32_t j, const Eigen::Vector3d& world,
-                         double& out_u, double& out_v, double& out_dist, float& out_rho) {
-  const uint32_t cid_j = context.model.images[j].camera;
-  const auto& full_cam = context.model.cameras[cid_j];
-  const auto& grid_j = context.photo_grids[cid_j];
-  const Eigen::Vector3d v = context.rotations[j] * world + context.translations[j];
-  Eigen::Vector3d p = v;
-  Eigen::Vector2d px;
-  if (context.motion) {
-    double s = 0.0;
-    for (int it = 0; it < 2; ++it) {
-      p = context.motion->Apply(j, cid_j, s, v);
-      if (p.norm() <= 0.25)
-        return false;
-      px = full_cam.Project(p);
-      s = context.motion->Fraction(full_cam, px);
-    }
-    p = context.motion->Apply(j, cid_j, s, v);
-  }
-  const double dist = p.norm();
-  if (dist <= 0.25)
-    return false;
-  const double theta = std::acos(std::clamp(p.z() / dist, -1.0, 1.0));
-  if (theta >= 79.0 * Pi / 180.0)
-    return false;
-  px = full_cam.Project(p);
-  out_u = px.x() * grid_j.scale_x - 0.5;
-  out_v = px.y() * grid_j.scale_y - 0.5;
-  if (out_u < 1.5 || out_u >= double(grid_j.width) - 2.5 || out_v < 1.5 ||
-      out_v >= double(grid_j.height) - 2.5)
-    return false;
-  out_dist = dist;
-  out_rho = float(theta / (80.0 * Pi / 180.0));
-  return true;
-}
-inline float SampleBilinear(ImageView img, double u, double v) {
-  const int x0 = int(std::floor(u)), y0 = int(std::floor(v));
-  const float fx = float(u - x0), fy = float(v - y0);
-  const float* r0 = img.Row<float>(y0);
-  const float* r1 = img.Row<float>(y0 + 1);
-  return (1.f - fy) * ((1.f - fx) * r0[x0] + fx * r0[x0 + 1]) +
-         fy * ((1.f - fx) * r1[x0] + fx * r1[x0 + 1]);
-}
-Image FilterComponents(ImageView raw, int min_area) {
-  const ConnectedComponents cc = ConnectedComponentsWithStats(raw, 8);
-  Image out = Image::Create(raw.width, raw.height, 1, PixelType::U8, true);
-  for (int k = 1; k < cc.count; ++k) {
-    if (cc.stats[size_t(k)].area >= min_area)
-      SetMaskWhere(out, LabelEq(cc, k), 255);
-  }
-  return out;
-}
-Image GrowHysteresisMask(ImageView seed, ImageView soft_raw, int grow_radius, int dilate_radius) {
-  if (CountNonZero(seed) == 0)
-    return {};
-  Image allowed = GtU8(soft_raw, 0);
-  if (grow_radius >= 0) {
-    const Image reach =
-        Dilate(seed, 2 * grow_radius + 1, 2 * grow_radius + 1, MorphShape::Ellipse);
-    allowed = AndU8(allowed, GtU8(reach, 0));
-  }
-  Image grown = Image::Create(seed.width, seed.height, 1, PixelType::U8, false);
-  std::memcpy(grown.bytes.data(), seed.data, seed.ByteSize());
-  std::vector<Point2i> queue = FindNonZero(seed);
-  const int h = seed.height, w = seed.width;
-  for (size_t head = 0; head < queue.size(); ++head) {
-    const Point2i pt = queue[head];
-    for (int dy = -1; dy <= 1; ++dy) {
-      const int ny = pt.y + dy;
-      if (ny < 0 || ny >= h)
-        continue;
-      const uint8_t* ap = allowed.Row<uint8_t>(ny);
-      uint8_t* gp = grown.Row<uint8_t>(ny);
-      for (int dx = -1; dx <= 1; ++dx) {
-        if (!dx && !dy)
-          continue;
-        const int nx = pt.x + dx;
-        if (nx >= 0 && nx < w && ap[nx] && !gp[nx]) {
-          gp[nx] = 255;
-          queue.push_back({nx, ny});
-        }
-      }
-    }
-  }
-  if (dilate_radius > 0)
-    return Dilate(grown, 2 * dilate_radius + 1, 2 * dilate_radius + 1, MorphShape::Ellipse);
-  return grown;
-}
 void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& written) {
   for (int c = 0; c < 2; ++c) {
     std::vector<uint32_t> cam_ids;
@@ -1607,11 +1463,6 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     if (context.rig_masks[cid].Empty())
       continue;
     SetMaskWhere(context.photo_data[id].static_mask, context.rig_masks[cid], 0);
-    if (context.photo_views[id].person_small.Empty()) {
-      context.photo_views[id].person_small = context.rig_masks[cid];
-    } else {
-      OrMaskInPlace(context.photo_views[id].person_small, context.rig_masks[cid]);
-    }
   }
 }
 
@@ -1723,7 +1574,7 @@ void ComputeMotionBlurWeights(Context& context, const std::vector<uint32_t>& wri
 void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& written,
                                  int workers) {
   const auto started = Clock::now();
-  if (written.size() < size_t(PhotoDiffuseMinSeen + 1))
+  if (written.size() < 2)
     return;
 
   for (const uint32_t id : written) {
@@ -1742,186 +1593,10 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
     Json blur_report;
     ComputeMotionBlurWeights(context, written, blur_report);
     context.photo_cal.report["motion_blur"] = std::move(blur_report);
-  }
 
-  // 1) Overexposure clipping and bloom masking (must remain 0 in masks/).
-  std::vector<Image> clip_masks(context.model.images.size());
-  if (context.photo_cal.calibrated) {
-    ParallelFor(written.size(), workers, 1, [&](size_t idx) {
-      const uint32_t i = written[idx];
-      if (!context.photo_cal.exposure_valid[i])
-        return;
-      const uint32_t cid_i = context.model.images[i].camera;
-      const auto& cam_i = context.model.cameras[cid_i];
-      const auto& grid_i = context.photo_grids[cid_i];
-      const auto& data_i = context.photo_data[i];
-      const Eigen::Vector3d fwd_i = context.rotations[i].row(2).transpose();
-      const double ev_i = context.photo_cal.exposure_ev[i];
+    PlanSafeHomogenization(context.model, written, context.photo_grids, context.photo_data,
+                           context.photo_cal);
 
-      struct ClipNbrCand {
-        double dist = 0.0, dev = 0.0;
-        uint32_t j = 0;
-      };
-      std::vector<ClipNbrCand> clip_cand;
-      for (const uint32_t j : written) {
-        if (j == i || !context.photo_cal.exposure_valid[j])
-          continue;
-        const double dev = ev_i - context.photo_cal.exposure_ev[j];
-        if (dev < PhotoClipMinEvDiff)
-          continue;
-        const double dist = (context.centers[j] - context.centers[i]).norm();
-        if (dist >= PhotoClipMaxNeighborDistM)
-          continue;
-        const Eigen::Vector3d fwd_j = context.rotations[j].row(2).transpose();
-        if (fwd_i.dot(fwd_j) <= -0.35)
-          continue;
-        clip_cand.push_back({dist, dev, j});
-      }
-      std::sort(clip_cand.begin(), clip_cand.end(), [](const ClipNbrCand& a, const ClipNbrCand& b) {
-        return a.dist != b.dist ? a.dist < b.dist : a.j < b.j;
-      });
-      std::vector<uint32_t> clip_nbrs;
-      clip_nbrs.reserve(size_t(PhotoClipNeighbors));
-      std::vector<uint8_t> clip_used(clip_cand.size(), 0);
-      for (size_t k = 0; k < clip_cand.size() && clip_nbrs.size() < size_t(PhotoClipNearestQuota);
-           ++k) {
-        clip_nbrs.push_back(clip_cand[k].j);
-        clip_used[k] = 1;
-      }
-      for (size_t k = 0; k < clip_cand.size() && clip_nbrs.size() < size_t(PhotoClipNeighbors);
-           ++k) {
-        if (!clip_used[k] && clip_cand[k].dev >= PhotoClipLargeEvDiff) {
-          clip_nbrs.push_back(clip_cand[k].j);
-          clip_used[k] = 1;
-        }
-      }
-      for (size_t k = 0; k < clip_cand.size() && clip_nbrs.size() < size_t(PhotoClipNeighbors);
-           ++k) {
-        if (!clip_used[k])
-          clip_nbrs.push_back(clip_cand[k].j);
-      }
-
-      Image clip_seed_raw = Image::Create(grid_i.width, grid_i.height, 1, PixelType::U8, true);
-      Image clip_soft_map = Image::Create(grid_i.width, grid_i.height, 1, PixelType::U8, true);
-      struct ClipPx {
-        int x = 0, y = 0;
-        Eigen::Vector3d world;
-      };
-      std::vector<ClipPx> clip_cands;
-      const bool high_ev_frame = (ev_i - context.photo_cal.reference_ev) >= PhotoClipHighEvBoost;
-      for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* mp = data_i.static_mask.Row<uint8_t>(y);
-        const float* sr = data_i.lum_srgb.Row<float>(y);
-        const float* msr = data_i.max_srgb.Row<float>(y);
-        const float* dp = data_i.depth.Row<float>(y);
-        uint8_t* csoft = clip_soft_map.Row<uint8_t>(y);
-        uint8_t* cseed = clip_seed_raw.Row<uint8_t>(y);
-        for (int x = 0; x < grid_i.width; ++x) {
-          if (!mp[x])
-            continue;
-          const float lum = sr[x], mx = msr[x], d = dp[x];
-          if (lum >= float(PhotoClipGrowLum) && mx >= float(PhotoClipGrowMaxCh))
-            csoft[x] = 255;
-          if (high_ev_frame &&
-              (lum >= float(PhotoClipHighEvMinLum) && mx >= float(PhotoClipHighEvMinMaxCh)) &&
-              (d <= 0.f || d >= float(PhotoClipHighEvMinDepthM))) {
-            cseed[x] = 255;
-          }
-          if (!clip_nbrs.empty() && d >= 0.30f && d <= float(PhotoClipMaxDepthM) &&
-              (lum >= float(PhotoClipMinLum) && mx >= float(PhotoClipMinMaxCh))) {
-            const size_t gidx = size_t(y) * size_t(grid_i.width) + size_t(x);
-            const Eigen::Vector3d moved = grid_i.rays[gidx] * double(d);
-            const Eigen::Vector3d cam_pt =
-                context.motion
-                    ? context.motion->Reference(
-                          i, cid_i,
-                          context.motion->Fraction(
-                              cam_i, {(x + 0.5) / grid_i.scale_x, (y + 0.5) / grid_i.scale_y}),
-                          moved)
-                    : moved;
-            const Eigen::Vector3d world =
-                context.rotations[i].transpose() * (cam_pt - context.translations[i]);
-            clip_cands.push_back({x, y, world});
-          }
-        }
-      }
-      if (!clip_cands.empty() && !clip_nbrs.empty()) {
-        std::vector<uint16_t> darker_seen(clip_cands.size(), 0), unclipped(clip_cands.size(), 0);
-        for (const uint32_t j : clip_nbrs) {
-          const auto& data_j = context.photo_data[j];
-          for (size_t k = 0; k < clip_cands.size(); ++k) {
-            double u = 0.0, v = 0.0, d_proj = 0.0;
-            float rho_j = 0.f;
-            if (!ProjectWorldToPhoto(context, j, clip_cands[k].world, u, v, d_proj, rho_j))
-              continue;
-            const int ui = int(std::lround(u)), vi = int(std::lround(v));
-            if (!data_j.static_mask.At<uint8_t>(vi, ui))
-              continue;
-            const float d_j = data_j.depth.At<float>(vi, ui);
-            if (d_j <= 0.30f || std::abs(d_proj - double(d_j)) > std::max(0.15, 0.08 * d_proj))
-              continue;
-            ++darker_seen[k];
-            const float s_samp = SampleBilinear(data_j.lum_srgb, u, v);
-            const float max_samp = SampleBilinear(data_j.max_srgb, u, v);
-            if (s_samp < float(PhotoClipRefMaxLum) && max_samp < float(PhotoClipRefMaxCh))
-              ++unclipped[k];
-          }
-        }
-        for (size_t k = 0; k < clip_cands.size(); ++k) {
-          if (darker_seen[k] >= uint16_t(PhotoClipMinSeen) &&
-              double(unclipped[k]) >= PhotoClipShare * double(darker_seen[k])) {
-            clip_seed_raw.At<uint8_t>(clip_cands[k].y, clip_cands[k].x) = 255;
-          }
-        }
-      }
-      Image clip_mask = GrowHysteresisMask(FilterComponents(clip_seed_raw, PhotoClipMinCompArea),
-                                           clip_soft_map, -1, 0);
-      if (!clip_mask.Empty()) {
-        const bool bloom_frame = (ev_i - context.photo_cal.reference_ev) >= PhotoClipBloomEvBoost;
-        if (bloom_frame) {
-          clip_mask = MorphClose(clip_mask, 2 * PhotoClipBloomCloseRadius + 1,
-                                 2 * PhotoClipBloomCloseRadius + 1, MorphShape::Ellipse);
-          AndMaskInPlace(clip_mask, data_i.static_mask);
-        }
-        const int dilate_r = bloom_frame ? PhotoClipHighEvDilateRadius : PhotoClipDilateRadius;
-        if (dilate_r > 0) {
-          clip_mask = Dilate(clip_mask, 2 * dilate_r + 1, 2 * dilate_r + 1, MorphShape::Ellipse);
-        }
-      }
-      clip_masks[i] = std::move(clip_mask);
-    });
-  }
-
-  std::vector<Image> post_clip_masks;
-  PlanSafeHomogenization(context.model, written, context.photo_grids, context.photo_data,
-                         clip_masks, context.photo_cal, post_clip_masks);
-
-  std::vector<Image> final_clip_masks(context.model.images.size());
-  for (const uint32_t i : written) {
-    const auto& data_i = context.photo_data[i];
-    Image clip_mask = std::move(clip_masks[i]);
-    if (!post_clip_masks[i].Empty()) {
-      if (clip_mask.Empty())
-        clip_mask = post_clip_masks[i];
-      else
-        OrMaskInPlace(clip_mask, post_clip_masks[i]);
-    }
-    const int static_count = int(CountNonZero(data_i.static_mask));
-    if (static_count > 0 && !clip_mask.Empty()) {
-      const int clip_count = int(CountNonZero(AndU8(clip_mask, data_i.static_mask)));
-      if (double(clip_count) > PhotoMaxClipMaskShare * double(static_count)) {
-        context.photo_views[i].clip_capped = true;
-        clip_mask = {};
-      }
-    }
-    if (!clip_mask.Empty()) {
-      final_clip_masks[i] = clip_mask;
-      context.photo_views[i].transient_mask = std::move(clip_mask);
-    }
-  }
-
-  // 2) Full reference-EV calibrated linear irradiance + masked 5x5 log2 luminance envelope.
-  if (context.photo_cal.calibrated) {
     auto lin_to_srgb_u8 = [](float lin) -> uint8_t {
       const float c = std::clamp(lin, 0.0f, 1.0f);
       const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
@@ -1942,18 +1617,17 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
               : 1.0;
 
       view.srgb_cal = Image::Create(grid.width, grid.height, 3, PixelType::U8, false);
-      Image log2_lum = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
-      Image valid_mask_f = Image::Create(grid.width, grid.height, 1, PixelType::F32, true);
-      const Image& clip_m = final_clip_masks[id];
+      view.diffuse_weight = Image::Create(grid.width, grid.height, 1, PixelType::U8, false);
+      const uint8_t frame_w = uint8_t(std::clamp(
+          int(std::lround(std::clamp(view.blur_weight, 0.0f, 1.0f) * 255.0f)), 0, 255));
+      const double frame_w_norm = double(frame_w) / 255.0;
 
       for (int y = 0; y < grid.height; ++y) {
         const float* rp = data.rgb_lin.Row<float>(y);
+        const uint8_t* dp = grid.domain.Row<uint8_t>(y);
         const uint8_t* sp = data.static_mask.Row<uint8_t>(y);
-        const uint8_t* cp = clip_m.Empty() ? nullptr : clip_m.Row<uint8_t>(y);
-        float* lp = view.lum_lin.Row<float>(y);
-        float* llp = log2_lum.Row<float>(y);
-        float* vmp = valid_mask_f.Row<float>(y);
         uint8_t* calp = view.srgb_cal.Row<uint8_t>(y);
+        uint8_t* wp = view.diffuse_weight.Row<uint8_t>(y);
         for (int x = 0; x < grid.width; ++x) {
           const float rho = grid.rho[size_t(y) * size_t(grid.width) + size_t(x)];
           const double vr = EvaluateVignettingGain(vc[0], ord, rho);
@@ -1962,384 +1636,17 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           const float cr = float(double(rp[3 * x]) / vr * wb[0] * ev_scale);
           const float cg = float(double(rp[3 * x + 1]) / vg * wb[1] * ev_scale);
           const float cb = float(double(rp[3 * x + 2]) / vb * wb[2] * ev_scale);
-          const float lum = std::max(0.2126f * cr + 0.7152f * cg + 0.0722f * cb, 1e-4f);
-          lp[x] = lum;
-          llp[x] = std::log2(lum);
           calp[3 * x] = lin_to_srgb_u8(cr);
           calp[3 * x + 1] = lin_to_srgb_u8(cg);
           calp[3 * x + 2] = lin_to_srgb_u8(cb);
-          if (sp[x] && (!cp || !cp[x]))
-            vmp[x] = 1.0f;
-        }
-      }
-      const Image weighted_num = GaussianBlurF32(MulF32(log2_lum, valid_mask_f), 5, 5, 1.2);
-      const Image weighted_den = GaussianBlurF32(valid_mask_f, 5, 5, 1.2);
-      view.env_log2_lum = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
-      for (int y = 0; y < grid.height; ++y) {
-        const float* np = weighted_num.Row<float>(y);
-        const float* dp = weighted_den.Row<float>(y);
-        const float* llp = log2_lum.Row<float>(y);
-        float* ep = view.env_log2_lum.Row<float>(y);
-        for (int x = 0; x < grid.width; ++x)
-          ep[x] = dp[x] >= 1e-3f ? np[x] / dp[x] : llp[x];
-      }
-    });
-
-    // 3) Multi-view weighted q=0.42 diffuse weight estimation with directional stratification.
-    const int reach_k = 2 * PhotoPersonShadowReach + 1;
-
-    auto weighted_quantile = [](std::vector<std::pair<float, float>>& samples, float q) -> float {
-      std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) {
-        return a.first != b.first ? a.first < b.first : a.second < b.second;
-      });
-      double total_w = 0.0;
-      for (const auto& s : samples)
-        total_w += double(s.second);
-      if (total_w <= 0.0)
-        return samples[samples.size() / 2].first;
-      const double target = double(q) * total_w;
-      double cum = 0.0;
-      for (size_t k = 0; k < samples.size(); ++k) {
-        cum += double(samples[k].second);
-        if (cum >= target)
-          return samples[k].first;
-      }
-      return samples.back().first;
-    };
-
-    ParallelFor(written.size(), workers, 1, [&](size_t idx) {
-      const uint32_t i = written[idx];
-      const uint32_t cid_i = context.model.images[i].camera;
-      const auto& cam_i = context.model.cameras[cid_i];
-      const auto& grid_i = context.photo_grids[cid_i];
-      const auto& data_i = context.photo_data[i];
-      auto& view_i = context.photo_views[i];
-      const Image& clip_i = final_clip_masks[i];
-
-      Image w_map = Image::Create(grid_i.width, grid_i.height, 1, PixelType::F32, false);
-      std::fill(w_map.Data<float>(), w_map.Data<float>() + w_map.Pixels(), 1.0f);
-      Image shadow_flag = Image::Create(grid_i.width, grid_i.height, 1, PixelType::U8, true);
-      Image shoulder_flag = Image::Create(grid_i.width, grid_i.height, 1, PixelType::U8, true);
-
-      if (context.photo_cal.exposure_valid[i]) {
-        const double ev_i = context.photo_cal.exposure_ev[i];
-        const Eigen::Vector3d fwd_i = context.rotations[i].row(2).transpose();
-        struct DiffuseNbrCand {
-          double dist = 0.0;
-          uint32_t j = 0;
-          Eigen::Vector3d dir = Eigen::Vector3d::Zero();
-        };
-        std::vector<DiffuseNbrCand> cand;
-        for (const uint32_t j : written) {
-          if (j == i || !context.photo_cal.exposure_valid[j])
-            continue;
-          const Eigen::Vector3d offset = context.centers[j] - context.centers[i];
-          const double dist = offset.norm();
-          if (dist < 1e-3 || dist >= PhotoDiffuseMaxNeighborDistM)
-            continue;
-          const Eigen::Vector3d fwd_j = context.rotations[j].row(2).transpose();
-          if (fwd_i.dot(fwd_j) <= -0.35)
-            continue;
-          cand.push_back({dist, j, offset / dist});
-        }
-        std::sort(cand.begin(), cand.end(), [](const DiffuseNbrCand& a, const DiffuseNbrCand& b) {
-          return a.dist != b.dist ? a.dist < b.dist : a.j < b.j;
-        });
-
-        std::vector<uint32_t> nbrs;
-        std::vector<Eigen::Vector3d> chosen_dirs;
-        std::vector<uint8_t> used(cand.size(), 0);
-        nbrs.reserve(size_t(PhotoDiffuseNeighbors));
-        chosen_dirs.reserve(size_t(PhotoDiffuseNeighbors));
-
-        for (size_t k = 0;
-             k < cand.size() && nbrs.size() < size_t(PhotoDiffuseNearestQuota); ++k) {
-          const uint32_t j = cand[k].j;
-          if (context.model.images[j].camera != cid_i ||
-              std::abs(context.seconds[j] - context.seconds[i]) >= PhotoDiffuseMinTimeGapS) {
-            nbrs.push_back(j);
-            chosen_dirs.push_back(cand[k].dir);
-            used[k] = 1;
-          }
-        }
-        for (size_t k = 0; k < cand.size() && nbrs.size() < size_t(PhotoDiffuseNeighbors); ++k) {
-          if (used[k])
-            continue;
-          bool diverse = true;
-          for (const auto& d : chosen_dirs) {
-            if (cand[k].dir.dot(d) >= PhotoDiffuseMinDirSepCos) {
-              diverse = false;
-              break;
+          if (!dp[x]) {
+            wp[x] = 0;
+          } else {
+            wp[x] = frame_w;
+            if (sp[x]) {
+              ++view.static_grid_px;
+              view.weight_sum += frame_w_norm;
             }
-          }
-          if (diverse) {
-            nbrs.push_back(cand[k].j);
-            chosen_dirs.push_back(cand[k].dir);
-            used[k] = 1;
-          }
-        }
-        for (size_t k = 0; k < cand.size() && nbrs.size() < size_t(PhotoDiffuseNeighbors); ++k) {
-          if (!used[k])
-            nbrs.push_back(cand[k].j);
-        }
-
-        if (nbrs.size() >= size_t(PhotoDiffuseMinSeen)) {
-          bool enable_person_near = false;
-          for (const auto& c : context.candidates[i]) {
-            if (c.reason != "static") {
-              enable_person_near = true;
-              break;
-            }
-          }
-          Image person_near;
-          if (enable_person_near && !view_i.person_small.Empty() &&
-              CountNonZero(view_i.person_small) > 0) {
-            person_near = Dilate(view_i.person_small, reach_k, reach_k, MorphShape::Ellipse);
-          }
-
-          struct ValidPx {
-            int x = 0, y = 0;
-            float env_i = 0.0f;
-            float raw_srgb_i = 0.0f, raw_max_i = 0.0f;
-            uint8_t near_person = 0;
-            Eigen::Vector3d world = Eigen::Vector3d::Zero();
-          };
-          std::vector<ValidPx> valid;
-          valid.reserve(size_t(grid_i.width) * size_t(grid_i.height) / 2);
-
-          for (int y = 0; y < grid_i.height; ++y) {
-            const uint8_t* mp = data_i.static_mask.Row<uint8_t>(y);
-            const uint8_t* sp = data_i.depth_smooth.Row<uint8_t>(y);
-            const uint8_t* cp = clip_i.Empty() ? nullptr : clip_i.Row<uint8_t>(y);
-            const uint8_t* np = person_near.Empty() ? nullptr : person_near.Row<uint8_t>(y);
-            const float* ep = view_i.env_log2_lum.Row<float>(y);
-            const float* srp = data_i.lum_srgb.Row<float>(y);
-            const float* mxrp = data_i.max_srgb.Row<float>(y);
-            const float* dp = data_i.depth.Row<float>(y);
-            for (int x = 0; x < grid_i.width; ++x) {
-              if (!mp[x] || !sp[x] || (cp && cp[x]))
-                continue;
-              const size_t gidx = size_t(y) * size_t(grid_i.width) + size_t(x);
-              const Eigen::Vector3d moved = grid_i.rays[gidx] * double(dp[x]);
-              const Eigen::Vector3d cam_pt =
-                  context.motion
-                      ? context.motion->Reference(
-                            i, cid_i,
-                            context.motion->Fraction(
-                                cam_i, {(x + 0.5) / grid_i.scale_x, (y + 0.5) / grid_i.scale_y}),
-                            moved)
-                      : moved;
-              const Eigen::Vector3d world =
-                  context.rotations[i].transpose() * (cam_pt - context.translations[i]);
-              valid.push_back({x, y, ep[x], srp[x], mxrp[x],
-                               uint8_t(np && np[x] ? 1 : 0), world});
-            }
-          }
-
-          if (!valid.empty()) {
-            struct ObsSample {
-              float env_j = 0.0f;
-              float weight = 0.0f;
-              uint8_t is_linear = 0;
-              uint8_t is_darker_linear = 0;
-            };
-            std::vector<uint32_t> counts(valid.size(), 0);
-            std::vector<uint32_t> write_pos(valid.size(), 0);
-
-            struct TempHit {
-              uint32_t px_idx = 0;
-              float env_j = 0.0f;
-              float weight = 0.0f;
-              uint8_t is_linear = 0;
-              uint8_t is_darker_linear = 0;
-            };
-            std::vector<TempHit> all_hits;
-            all_hits.reserve(valid.size() * 6);
-
-            for (const uint32_t j : nbrs) {
-              const auto& data_j = context.photo_data[j];
-              const auto& view_j = context.photo_views[j];
-              const Image& clip_j = final_clip_masks[j];
-              const double ev_j = context.photo_cal.exposure_ev[j];
-              for (size_t k = 0; k < valid.size(); ++k) {
-                double u = 0.0, v = 0.0, d_proj = 0.0;
-                float rho_j = 0.f;
-                if (!ProjectWorldToPhoto(context, j, valid[k].world, u, v, d_proj, rho_j))
-                  continue;
-                const int ui = int(std::lround(u)), vi = int(std::lround(v));
-                if (!data_j.static_mask.At<uint8_t>(vi, ui))
-                  continue;
-                if (!clip_j.Empty() && clip_j.At<uint8_t>(vi, ui))
-                  continue;
-                const float d_j = data_j.depth.At<float>(vi, ui);
-                if (d_j <= 0.30f ||
-                    std::abs(d_proj - double(d_j)) > std::max(0.10, 0.05 * d_proj))
-                  continue;
-                const float s_j = SampleBilinear(data_j.lum_srgb, u, v);
-                if (s_j < float(PhotoDiffuseMinNbrSrgb))
-                  continue;
-                const float mx_j = SampleBilinear(data_j.max_srgb, u, v);
-                const uint8_t is_lin =
-                    (s_j <= float(PhotoDiffuseMaxNbrSrgb) &&
-                     mx_j <= float(PhotoDiffuseMaxNbrMaxCh))
-                        ? 1
-                        : 0;
-                const uint8_t is_darker_lin =
-                    (is_lin && (ev_i - ev_j >= PhotoShoulderMinEvDiff)) ? 1 : 0;
-                const float cos_j = std::max(0.1f, std::cos(rho_j * float(80.0 * Pi / 180.0)));
-                const float w_j = cos_j / float(1.0 + 0.05 * d_proj * d_proj);
-                const float env_j = SampleBilinear(view_j.env_log2_lum, u, v);
-                all_hits.push_back({uint32_t(k), env_j, w_j, is_lin, is_darker_lin});
-                ++counts[k];
-              }
-            }
-
-            std::vector<uint32_t> offsets(valid.size() + 1, 0);
-            for (size_t k = 0; k < valid.size(); ++k) {
-              offsets[k + 1] = offsets[k] + counts[k];
-              write_pos[k] = offsets[k];
-            }
-            std::vector<ObsSample> packed(offsets.back());
-            for (const auto& h : all_hits) {
-              packed[write_pos[h.px_idx]++] = {h.env_j, h.weight, h.is_linear, h.is_darker_linear};
-            }
-            std::vector<TempHit>().swap(all_hits);
-
-            std::vector<std::pair<float, float>> env_buf;
-            env_buf.reserve(nbrs.size());
-
-            const float inv_ev_scale_i = float(std::exp2(
-                context.photo_cal.exposure_ev[i] - context.photo_cal.reference_ev));
-            auto to_perceptual = [](float lin) -> float {
-              return std::pow(std::max(lin, 0.0f), 1.0f / 2.2f);
-            };
-
-            for (size_t k = 0; k < valid.size(); ++k) {
-              const uint32_t begin = offsets[k], end = offsets[k + 1];
-              if (end - begin < uint32_t(PhotoDiffuseMinSeen))
-                continue;
-              uint32_t linear_cnt = 0;
-              uint32_t darker_linear_cnt = 0;
-              for (uint32_t m = begin; m < end; ++m) {
-                linear_cnt += packed[m].is_linear;
-                darker_linear_cnt += packed[m].is_darker_linear;
-              }
-              const bool use_linear_only = linear_cnt >= uint32_t(PhotoDiffuseMinSeen);
-              env_buf.clear();
-              for (uint32_t m = begin; m < end; ++m) {
-                if (use_linear_only && !packed[m].is_linear)
-                  continue;
-                env_buf.emplace_back(packed[m].env_j, packed[m].weight);
-              }
-              const float ref_env = weighted_quantile(env_buf, float(PhotoDiffuseQuantile));
-              const auto& px = valid[k];
-              const float delta_ev = px.env_i - ref_env;
-              const float p_env_i = to_perceptual(std::exp2(px.env_i) * inv_ev_scale_i);
-              const float p_ref_i = to_perceptual(std::exp2(ref_env) * inv_ev_scale_i);
-
-              float w_dark = 1.0f;
-              if (p_ref_i >= float(PhotoShadowMinRefPerceptual)) {
-                const float min_ev =
-                    px.near_person ? float(PhotoPersonMinEv) : float(PhotoShadowMinEv);
-                const float c_ev =
-                    px.near_person ? float(PhotoPersonDarkC) : float(PhotoShadowDarkC);
-                const float min_p = px.near_person ? float(PhotoPersonMinPerceptualDiff)
-                                                   : float(PhotoShadowMinPerceptualDiff);
-                const float c_p = px.near_person ? float(PhotoPersonPerceptualC)
-                                                 : float(PhotoShadowPerceptualC);
-                const float dp_dark = p_ref_i - p_env_i;
-                if (-delta_ev > min_ev && dp_dark > min_p) {
-                  const float ud_ev = std::min(1.0f, (-delta_ev - min_ev) / c_ev);
-                  const float ud_p = std::min(1.0f, (dp_dark - min_p) / c_p);
-                  const float ud = std::min(ud_ev, ud_p);
-                  const float td = 1.0f - ud * ud;
-                  w_dark = std::max(float(PhotoMinDiffuseWeight), td * td);
-                }
-              }
-
-              float w_shoulder = 1.0f;
-              if ((px.raw_srgb_i > float(PhotoShoulderMinSrgb) ||
-                   px.raw_max_i > float(PhotoShoulderMinMaxCh)) &&
-                  darker_linear_cnt >= uint32_t(PhotoShoulderMinDarkerSeen) &&
-                  -delta_ev > float(PhotoShoulderMinDropEv)) {
-                const float us = std::min(
-                    1.0f, (-delta_ev - float(PhotoShoulderMinDropEv)) / float(PhotoShoulderDropC));
-                const float ts = 1.0f - us * us;
-                w_shoulder = std::max(float(PhotoMinDiffuseWeight), ts * ts);
-              }
-
-              w_map.At<float>(px.y, px.x) = std::min(w_dark, w_shoulder);
-              if (w_dark < 0.5f)
-                shadow_flag.At<uint8_t>(px.y, px.x) = 1;
-              if (w_shoulder < 0.5f)
-                shoulder_flag.At<uint8_t>(px.y, px.x) = 1;
-            }
-          }
-        }
-      }
-
-      // 4) Despeckled core halo feathering without bleeding person/domain zeros.
-      Image halo_in = w_map;
-      Image raw_core = Image::Create(grid_i.width, grid_i.height, 1, PixelType::U8, true);
-      for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* dp = grid_i.domain.Row<uint8_t>(y);
-        const uint8_t* cp = clip_i.Empty() ? nullptr : clip_i.Row<uint8_t>(y);
-        const uint8_t* pp = view_i.person_small.Empty() ? nullptr : view_i.person_small.Row<uint8_t>(y);
-        float* hp = halo_in.Row<float>(y);
-        uint8_t* rcp = raw_core.Row<uint8_t>(y);
-        for (int x = 0; x < grid_i.width; ++x) {
-          if (!dp[x] || (cp && cp[x]) || (pp && pp[x])) {
-            hp[x] = 1.0f;
-          } else if (hp[x] < 0.50f) {
-            rcp[x] = 255;
-          }
-        }
-      }
-      const Image clean_core = FilterComponents(raw_core, PhotoDiffuseCoreMinArea);
-      const Image core_halo = Dilate(clean_core, 3, 3, MorphShape::Rect);
-      for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* rcp = raw_core.Row<uint8_t>(y);
-        const uint8_t* ccp = clean_core.Row<uint8_t>(y);
-        const uint8_t* chp = core_halo.Row<uint8_t>(y);
-        float* hp = halo_in.Row<float>(y);
-        uint8_t* sfp = shadow_flag.Row<uint8_t>(y);
-        uint8_t* shfp = shoulder_flag.Row<uint8_t>(y);
-        for (int x = 0; x < grid_i.width; ++x) {
-          if (rcp[x] && !ccp[x]) {
-            hp[x] = std::max(hp[x], 0.80f);
-            sfp[x] = 0;
-            shfp[x] = 0;
-          } else if (chp[x] && !ccp[x]) {
-            hp[x] = std::min(hp[x], 0.50f);
-          }
-        }
-      }
-      const Image w_feathered = GaussianBlurF32(halo_in, 3, 3, 0.85);
-
-      view_i.diffuse_weight = Image::Create(grid_i.width, grid_i.height, 1, PixelType::U8, false);
-      for (int y = 0; y < grid_i.height; ++y) {
-        const uint8_t* dp = grid_i.domain.Row<uint8_t>(y);
-        const uint8_t* sp = data_i.static_mask.Row<uint8_t>(y);
-        const uint8_t* cp = clip_i.Empty() ? nullptr : clip_i.Row<uint8_t>(y);
-        const uint8_t* pp = view_i.person_small.Empty() ? nullptr : view_i.person_small.Row<uint8_t>(y);
-        const uint8_t* sfp = shadow_flag.Row<uint8_t>(y);
-        const uint8_t* shfp = shoulder_flag.Row<uint8_t>(y);
-        const float* wp = w_feathered.Row<float>(y);
-        uint8_t* outp = view_i.diffuse_weight.Row<uint8_t>(y);
-        for (int x = 0; x < grid_i.width; ++x) {
-          if (!dp[x] || (cp && cp[x]) || (pp && pp[x])) {
-            outp[x] = 0;
-            continue;
-          }
-          const float w_clamped = std::clamp(wp[x] * view_i.blur_weight, 0.0f, 1.0f);
-          outp[x] = uint8_t(std::clamp(int(std::lround(w_clamped * 255.0f)), 0, 255));
-          if (sp[x]) {
-            ++view_i.static_grid_px;
-            view_i.weight_sum += double(outp[x]) / 255.0;
-            if (sfp[x])
-              ++view_i.shadow_attenuated_grid_px;
-            if (shfp[x])
-              ++view_i.shoulder_attenuated_grid_px;
           }
         }
       }
@@ -2348,16 +1655,12 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
 
   for (const uint32_t id : written) {
     auto& data = context.photo_data[id];
-    auto& view = context.photo_views[id];
     data.rgb_lin = {};
     data.lum_srgb = {};
     data.max_srgb = {};
     data.grad_srgb = {};
     data.depth_smooth = {};
     data.static_mask = {};
-    view.lum_lin = {};
-    view.env_log2_lum = {};
-    view.person_small = {};
   }
   context.photo_seconds = Seconds(started);
 }
@@ -2430,15 +1733,6 @@ ApplyCounts Apply(Context& context, uint32_t id, Point2i grid) {
   }
   if (context.keep_sky && CountNonZero(EqU8(labelled.mask, 128)) > 0)
     RefineOutdoorSkyBoundary(context, id, labelled.mask, counts);
-  const Image& clip_small = context.photo_views[id].transient_mask;
-  if (!clip_small.Empty() && CountNonZero(clip_small) > 0) {
-    const Image& full_dom = context.full_domains[cam_idx];
-    const Image clip_up = Resize(clip_small, camera.width, camera.height, ResizeMode::Linear);
-    const Image clip_change =
-        AndU8(AndU8(GeU8(clip_up, 128), EqU8(labelled.mask, 255)), full_dom);
-    counts.photo_clipped = uint64_t(CountNonZero(clip_change));
-    SetMaskWhere(labelled.mask, clip_change, 0);
-  }
   const auto cols_max = ReduceMaxCols(labelled.mask);
   const auto rows_max = ReduceMaxRows(labelled.mask);
   for (int x = 0; x < labelled.mask.width; ++x)
@@ -2456,33 +1750,6 @@ ApplyCounts Apply(Context& context, uint32_t id, Point2i grid) {
   WriteImage(path, labelled.mask, 1);
   auto& diffuse_w = context.photo_views[id].diffuse_weight;
   if (!diffuse_w.Empty()) {
-    const Image transient_zero = AndU8(EqU8(labelled.mask, 0), context.full_domains[cam_idx]);
-    const Image tz_small = Resize(transient_zero, diffuse_w.width, diffuse_w.height, ResizeMode::Area);
-    if (CountNonZero(GeU8(tz_small, 13)) > 0) {
-      const Image non_tz = LtU8(tz_small, 13);
-      const Image dist_map = DistanceTransformL2(non_tz);
-      for (int y = 0; y < diffuse_w.height; ++y) {
-        const uint8_t* tzp = tz_small.Row<uint8_t>(y);
-        const float* dp = dist_map.Row<float>(y);
-        uint8_t* wp = diffuse_w.Row<uint8_t>(y);
-        for (int x = 0; x < diffuse_w.width; ++x) {
-          if (!wp[x])
-            continue;
-          const float tz_frac = float(tzp[x]) / 255.0f;
-          const float d = dp[x];
-          float scale = 1.0f - tz_frac;
-          if (d < float(PhotoTransientEdgeFeatherPx)) {
-            const float t = std::clamp(d / float(PhotoTransientEdgeFeatherPx), 0.0f, 1.0f);
-            const float smooth = t * t * (3.0f - 2.0f * t);
-            const float ramp = float(PhotoTransientEdgeMinWeight) +
-                               (1.0f - float(PhotoTransientEdgeMinWeight)) * smooth;
-            scale = std::min(scale, ramp);
-          }
-          if (scale < 0.999f)
-            wp[x] = uint8_t(std::clamp(int(std::lround(float(wp[x]) * scale)), 0, 255));
-        }
-      }
-    }
     const Image mask_zero_small =
         Resize(EqU8(labelled.mask, 0), diffuse_w.width, diffuse_w.height, ResizeMode::Area);
     SetMaskWhere(diffuse_w, GeU8(mask_zero_small, 128), 0);
@@ -2521,39 +1788,9 @@ Json StaticMaskRules() {
           {"sky_canopy_pore_max_area_4k", SkyCanopyPoreMaxArea4k},
           {"sky_canopy_foliage_border_share", SkyCanopyFoliageBorderShare},
           {"photo_grid_size", PhotoGridSize},
-          {"photo_diffuse_neighbors", PhotoDiffuseNeighbors},
-          {"photo_diffuse_nearest_quota", PhotoDiffuseNearestQuota},
-          {"photo_diffuse_max_neighbor_dist_m", PhotoDiffuseMaxNeighborDistM},
-          {"photo_diffuse_min_time_gap_s", PhotoDiffuseMinTimeGapS},
-          {"photo_diffuse_min_dir_sep_cos", PhotoDiffuseMinDirSepCos},
-          {"photo_diffuse_min_seen", PhotoDiffuseMinSeen},
-          {"photo_diffuse_min_nbr_srgb", PhotoDiffuseMinNbrSrgb},
           {"photo_min_depth_m", PhotoMinDepthM},
           {"photo_max_depth_m", PhotoMaxDepthM},
           {"photo_max_depth_grad", PhotoMaxDepthGrad},
-          {"photo_diffuse_quantile", PhotoDiffuseQuantile},
-          {"photo_diffuse_max_nbr_srgb", PhotoDiffuseMaxNbrSrgb},
-          {"photo_diffuse_max_nbr_max_ch", PhotoDiffuseMaxNbrMaxCh},
-          {"photo_shoulder_min_srgb", PhotoShoulderMinSrgb},
-          {"photo_shoulder_min_max_ch", PhotoShoulderMinMaxCh},
-          {"photo_shoulder_min_ev_diff", PhotoShoulderMinEvDiff},
-          {"photo_shoulder_min_darker_seen", PhotoShoulderMinDarkerSeen},
-          {"photo_shoulder_min_drop_ev", PhotoShoulderMinDropEv},
-          {"photo_shoulder_drop_c", PhotoShoulderDropC},
-          {"photo_shadow_min_ref_perceptual", PhotoShadowMinRefPerceptual},
-          {"photo_shadow_min_ev", PhotoShadowMinEv},
-          {"photo_shadow_dark_c", PhotoShadowDarkC},
-          {"photo_shadow_min_perceptual_diff", PhotoShadowMinPerceptualDiff},
-          {"photo_shadow_perceptual_c", PhotoShadowPerceptualC},
-          {"photo_person_shadow_reach", PhotoPersonShadowReach},
-          {"photo_person_min_ev", PhotoPersonMinEv},
-          {"photo_person_dark_c", PhotoPersonDarkC},
-          {"photo_person_min_perceptual_diff", PhotoPersonMinPerceptualDiff},
-          {"photo_person_perceptual_c", PhotoPersonPerceptualC},
-          {"photo_diffuse_core_min_area", PhotoDiffuseCoreMinArea},
-          {"photo_min_diffuse_weight", PhotoMinDiffuseWeight},
-          {"photo_transient_edge_feather_px", PhotoTransientEdgeFeatherPx},
-          {"photo_transient_edge_min_weight", PhotoTransientEdgeMinWeight},
           {"blur_min_edges", BlurMinEdges},
           {"blur_min_images_per_lens", BlurMinImagesPerLens},
           {"blur_min_motion_deg_s", BlurMinMotionDegS},
@@ -2563,31 +1800,7 @@ Json StaticMaskRules() {
           {"blur_severe_start_rel", BlurSevereStartRel},
           {"blur_severe_full_rel", BlurSevereFullRel},
           {"blur_severe_min_weight", BlurSevereMinWeight},
-          {"photometric_calibration", PhotometricRules()},
-          {"photo_clip_neighbors", PhotoClipNeighbors},
-          {"photo_clip_nearest_quota", PhotoClipNearestQuota},
-          {"photo_clip_large_ev_diff", PhotoClipLargeEvDiff},
-          {"photo_clip_max_neighbor_dist_m", PhotoClipMaxNeighborDistM},
-          {"photo_clip_max_depth_m", PhotoClipMaxDepthM},
-          {"photo_clip_min_lum", PhotoClipMinLum},
-          {"photo_clip_min_max_ch", PhotoClipMinMaxCh},
-          {"photo_clip_min_ev_diff", PhotoClipMinEvDiff},
-          {"photo_clip_ref_max_lum", PhotoClipRefMaxLum},
-          {"photo_clip_ref_max_ch", PhotoClipRefMaxCh},
-          {"photo_clip_min_seen", PhotoClipMinSeen},
-          {"photo_clip_share", PhotoClipShare},
-          {"photo_clip_min_comp_area", PhotoClipMinCompArea},
-          {"photo_clip_grow_lum", PhotoClipGrowLum},
-          {"photo_clip_grow_max_ch", PhotoClipGrowMaxCh},
-          {"photo_clip_high_ev_boost", PhotoClipHighEvBoost},
-          {"photo_clip_high_ev_min_lum", PhotoClipHighEvMinLum},
-          {"photo_clip_high_ev_min_max_ch", PhotoClipHighEvMinMaxCh},
-          {"photo_clip_high_ev_min_depth_m", PhotoClipHighEvMinDepthM},
-          {"photo_clip_bloom_ev_boost", PhotoClipBloomEvBoost},
-          {"photo_clip_bloom_close_radius", PhotoClipBloomCloseRadius},
-          {"photo_clip_high_ev_dilate_radius", PhotoClipHighEvDilateRadius},
-          {"photo_clip_dilate_radius", PhotoClipDilateRadius},
-          {"photo_max_clip_mask_share", PhotoMaxClipMaskShare}};
+          {"photometric_calibration", PhotometricRules()}};
 }
 Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterMotion* motion,
                  const LasHeader& header, LasSurfelCache& cache,
@@ -2727,11 +1940,9 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   Json rows = Json::array();
   std::map<std::string, size_t> reasons;
   uint64_t pixels = 0, rig_pixels = 0, sky_pixels = 0, sky_edge_to_sky = 0, sky_edge_to_static = 0;
-  uint64_t photo_clipped_pixels = 0, shadow_atten_px = 0,
-           shoulder_atten_px = 0, static_grid_px = 0;
+  uint64_t static_grid_px = 0;
   double weight_sum = 0.0;
   size_t changed = 0, rig_changed = 0, sky_changed = 0, sky_edge_refined = 0;
-  size_t photo_clipped_images = 0, photo_clip_capped_images = 0;
   std::array<std::array<int, 4>, 2> camera_extents{
       {{INT_MAX, INT_MAX, 0, 0}, {INT_MAX, INT_MAX, 0, 0}}};
   for (const auto id : written) {
@@ -2751,11 +1962,6 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     sky_edge_to_sky += applied[id].sky_edge_to_sky;
     sky_edge_to_static += applied[id].sky_edge_to_static;
     sky_edge_refined += (applied[id].sky_edge_to_sky > 0 || applied[id].sky_edge_to_static > 0);
-    photo_clipped_pixels += applied[id].photo_clipped;
-    photo_clipped_images += applied[id].photo_clipped > 0;
-    photo_clip_capped_images += context.photo_views[id].clip_capped ? 1 : 0;
-    shadow_atten_px += context.photo_views[id].shadow_attenuated_grid_px;
-    shoulder_atten_px += context.photo_views[id].shoulder_attenuated_grid_px;
     static_grid_px += context.photo_views[id].static_grid_px;
     weight_sum += context.photo_views[id].weight_sum;
     for (const auto& c : context.candidates[id]) {
@@ -2798,10 +2004,6 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
                                              : 0.0);
   const double mean_static_weight =
       static_grid_px > 0 ? weight_sum / double(static_grid_px) : 1.0;
-  const double shadow_atten_ratio =
-      static_grid_px > 0 ? double(shadow_atten_px) / double(static_grid_px) : 0.0;
-  const double shoulder_atten_ratio =
-      static_grid_px > 0 ? double(shoulder_atten_px) / double(static_grid_px) : 0.0;
   const size_t blur_attenuated =
       pm.contains("motion_blur") ? pm.at("motion_blur").value("attenuated_images", size_t(0)) : 0;
   Log("Static masks: unmasked " + std::to_string(pixels) + " person pixels (" +
@@ -2818,22 +2020,11 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
       " (holdout_p50=" + std::to_string(holdout_p50) + " EV, new_clip=" +
       std::to_string(new_clip_pct) + "%, wb=" +
       std::string(context.photo_cal.wb_calibrated ? "calibrated" : "off") +
-      ", mean_diffuse_w=" + std::to_string(mean_static_weight) + ", shadow_atten=" +
-      std::to_string(100.0 * shadow_atten_ratio) + "%, shoulder_atten=" +
-      std::to_string(100.0 * shoulder_atten_ratio) + "%, blur_atten=" +
-      std::to_string(blur_attenuated) + "), clipped " +
-      std::to_string(photo_clipped_pixels) + " px (" + std::to_string(photo_clipped_images) +
-      " images, capped " + std::to_string(photo_clip_capped_images) + ") in " +
+      ", mean_blur_w=" + std::to_string(mean_static_weight) + ", blur_atten=" +
+      std::to_string(blur_attenuated) + ") in " +
       std::to_string(context.photo_seconds) + " s");
   Json photometric_report = context.photo_cal.report;
-  photometric_report["clipped_images"] = photo_clipped_images;
-  photometric_report["clipped_pixels"] = photo_clipped_pixels;
-  photometric_report["clip_capped_images"] = photo_clip_capped_images;
   photometric_report["diffuse_weights"] = {{"static_grid_pixels", static_grid_px},
-                                           {"shadow_attenuated_grid_pixels", shadow_atten_px},
-                                           {"shoulder_attenuated_grid_pixels", shoulder_atten_px},
-                                           {"shadow_attenuated_ratio", shadow_atten_ratio},
-                                           {"shoulder_attenuated_ratio", shoulder_atten_ratio},
                                            {"mean_static_weight", mean_static_weight}};
   photometric_report["seconds"] = context.photo_seconds;
   Json camera_extents_json = Json::array();

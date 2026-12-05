@@ -418,7 +418,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                        {"windows", {(*windows)[0].ToJson(), (*windows)[1].ToJson()}}};
   if (photometric_calibrated)
     request["photometric_normalization"] = {{"enabled", true},
-                                            {"version", 5},
+                                            {"version", 6},
                                             {"mode", homog_mode},
                                             {"jpeg_quality", 97},
                                             {"vignetting_corrected", true},

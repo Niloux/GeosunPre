@@ -75,7 +75,6 @@ constexpr double kSafeSatLoShare = 0.005;
 constexpr double kSafeSatHiShare = 0.020;
 constexpr double kPostClipLinThresh = 0.985;
 constexpr double kPostDarkSatShiftEv = 0.25;
-constexpr int kPostClipMinCompArea = 8;
 
 inline double MedianOf(std::vector<double> v) {
   if (v.empty())
@@ -1624,9 +1623,7 @@ PhotometricCalibration SolvePhotometricCalibration(
 void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint32_t>& written,
                             const std::array<PhotometricCamGrid, 2>& grids,
                             const std::vector<PhotometricViewData>& views,
-                            const std::vector<Image>& clip_masks,
-                            PhotometricCalibration& cal, std::vector<Image>& post_clip_masks) {
-  post_clip_masks.assign(model.images.size(), {});
+                            PhotometricCalibration& cal) {
   if (!cal.calibrated)
     return;
 
@@ -1650,7 +1647,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
   size_t homog_cnt = 0, exact_zero_cnt = 0;
   double res_min = 0.0, res_max = 0.0, shift_min = 0.0, shift_max = 0.0;
   bool first = true;
-  uint64_t total_static_px = 0, total_new_clip_px = 0, total_dark_sat_px = 0, total_post_mask_px = 0;
+  uint64_t total_static_px = 0, total_new_clip_px = 0, total_dark_sat_px = 0;
   double worst_new_clip_rate = 0.0;
   std::string worst_new_clip_name;
 
@@ -1661,8 +1658,6 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     const uint32_t cid = model.images[id].camera;
     const auto& g = grids[cid];
     const auto& view = views[id];
-    const Image& clip = clip_masks[id];
-    const bool has_clip = !clip.Empty();
     const auto& wb = cal.wb_gains[id];
 
     lum_vals.clear();
@@ -1670,7 +1665,6 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     size_t static_unmasked = 0, sat_unmasked = 0;
     for (int y = 0; y < g.height; ++y) {
       const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
-      const uint8_t* cp = has_clip ? clip.Row<uint8_t>(y) : nullptr;
       const float* sr = view.lum_srgb.Row<float>(y);
       const float* mr = view.max_srgb.Row<float>(y);
       const float* rp = view.rgb_lin.Row<float>(y);
@@ -1678,7 +1672,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
       const float* iv1 = inv_vig_maps[cid][1].Row<float>(y);
       const float* iv2 = inv_vig_maps[cid][2].Row<float>(y);
       for (int x = 0; x < g.width; ++x) {
-        if (!mp[x] || (cp && cp[x]))
+        if (!mp[x])
           continue;
         ++static_unmasked;
         lum_vals.push_back(double(sr[x]));
@@ -1749,25 +1743,19 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     const float g0 = float(exp_gain * wb[0]);
     const float g1 = float(exp_gain * wb[1]);
     const float g2 = float(exp_gain * wb[2]);
-    Image new_clip_raw = Image::Create(g.width, g.height, 1, PixelType::U8, true);
-    Image dark_sat_raw = Image::Create(g.width, g.height, 1, PixelType::U8, true);
     uint64_t img_static = 0, img_new_clip = 0;
     for (int y = 0; y < g.height; ++y) {
       const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
-      const uint8_t* cp = has_clip ? clip.Row<uint8_t>(y) : nullptr;
       const float* sr = view.lum_srgb.Row<float>(y);
       const float* mr = view.max_srgb.Row<float>(y);
       const float* rp = view.rgb_lin.Row<float>(y);
       const float* iv0 = inv_vig_maps[cid][0].Row<float>(y);
       const float* iv1 = inv_vig_maps[cid][1].Row<float>(y);
       const float* iv2 = inv_vig_maps[cid][2].Row<float>(y);
-      uint8_t* ncp = new_clip_raw.Row<uint8_t>(y);
-      uint8_t* dsp = dark_sat_raw.Row<uint8_t>(y);
       for (int x = 0; x < g.width; ++x) {
         if (!mp[x])
           continue;
         ++img_static;
-        const bool already_clipped = (cp && cp[x] != 0);
         const bool orig_sat = (sr[x] >= 0.94f && mr[x] >= 0.975f);
         if (!orig_sat) {
           const float r_out = rp[3 * x] * iv0[x] * g0;
@@ -1776,14 +1764,10 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
           const float lum_clamped = 0.2126f * std::min(1.0f, r_out) +
                                     0.7152f * std::min(1.0f, g_out) +
                                     0.0722f * std::min(1.0f, b_out);
-          if (lum_clamped >= float(kPostClipLinThresh)) {
+          if (lum_clamped >= float(kPostClipLinThresh))
             ++img_new_clip;
-            if (!already_clipped)
-              ncp[x] = 255;
-          }
-        } else if (shift > kPostDarkSatShiftEv && !already_clipped) {
+        } else if (shift > kPostDarkSatShiftEv) {
           ++total_dark_sat_px;
-          dsp[x] = 255;
         }
       }
     }
@@ -1795,20 +1779,6 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
         worst_new_clip_rate = rate;
         worst_new_clip_name = std::to_string(id);
       }
-    }
-    Image post_mask = std::move(dark_sat_raw);
-    if (CountNonZero(new_clip_raw) >= kPostClipMinCompArea) {
-      const ConnectedComponents cc = ConnectedComponentsWithStats(new_clip_raw, 8);
-      for (size_t idx = 0; idx < cc.labels.size(); ++idx) {
-        const int32_t lbl = cc.labels[idx];
-        if (lbl > 0 && cc.stats[size_t(lbl)].area >= kPostClipMinCompArea)
-          post_mask.bytes[idx] = 255;
-      }
-    }
-    const size_t post_cnt = CountNonZero(post_mask);
-    if (post_cnt > 0) {
-      total_post_mask_px += uint64_t(post_cnt);
-      post_clip_masks[id] = std::move(post_mask);
     }
   }
 
@@ -1823,12 +1793,11 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
       {"new_clip_rate", total_static_px ? double(total_new_clip_px) / double(total_static_px) : 0.0},
       {"worst_frame_new_clip_rate", worst_new_clip_rate},
       {"worst_frame_id", worst_new_clip_name},
-      {"darkened_sat_rate", total_static_px ? double(total_dark_sat_px) / double(total_static_px) : 0.0},
-      {"post_clip_grid_pixels", total_post_mask_px}};
+      {"darkened_sat_rate", total_static_px ? double(total_dark_sat_px) / double(total_static_px) : 0.0}};
 }
 
 Json PhotometricRules() {
-  return {{"photometric_version", 5},
+  return {{"photometric_version", 6},
           {"min_srgb", kMinSrgb},
           {"max_srgb", kMaxSrgb},
           {"max_seed_grad", kMaxSeedGrad},
