@@ -154,3 +154,25 @@
 | 光度阶段耗时 (`photometric.seconds`) | `10.23 s` | **`3.01 s`** | **`-70.6%`** |
 
 - **样本复核与未验证项**：目视抽查 [00239-L masks](../work/电力-blur-weights/masks/L/2446-444322-671_00239-L.JPG.png) 与 [00239-L weights](../work/电力-blur-weights/weights/L/2446-444322-671_00239-L.JPG.png)，白色设备立柱与前景路面均完整保留为 `255`，仅有效域外与设备/人员遮挡为 `0`；尚未使用 [work/电力-blur-weights](../work/电力-blur-weights) 重新执行下游 `LichtFeld-Slim.exe` 训练对比。
+
+---
+
+## 8. `展厅` 3DGS 训练伪影根因定位与 `LichtFeld-Studio` P0/P1 修复验证（2026-12-06）
+
+- **问题现象与根因定位**（对照 `work/展厅/output/checkpoint.resume` iter `10119`、588 帧相机/深度先验及 `spirula-studio` 同数据集无伪影运行 [train_20261206173339.log](../work/展厅/logs/train_20261206173339.log)）：
+  1. **P0 `_step_blend_peak` Use-After-Clear 致命 Bug**：在 89.4% 非回读/非精炼步中，`MRNF::fold_blend_peak()` 先于 `AdamOptimizer::step()` 将 `_step_blend_peak` 原地写零；叠加深度/法向监督触发 `skip_ray_depth_step()` 后，`Means`/`Rotation`/`Scaling` 以 `allow_lazy=1, check_grad_for_active=0` 跳过更新且不触发 `zero_grad()`，导致几何连续 9 步冻结（`checkpoint.resume` 全部 10,157 个 `joint_bounds` 块实测 `means/scaling/rotation` `max(|u|)=2.15–2.17`，精确等于 `sh0/opacity/sb` `4.96–4.97` 衰减 8 步 `0.90045^8=0.4322`），而 `Opacity`/`Sh0`/`SbParams` 以 10 倍频过拟合到旧几何，且 `erank_reg`/`scale_reg` 有效强度衰减 `10×–31.7×`。
+  2. **P0 鱼眼径向排序 vs 针孔 `z_cam` 排序翻转**：`ProjectionUT3DGSFused.cu` 在鱼眼训练中按 `||mean_c||` 排序，使吊顶/墙后拉长高斯（`#2002241`, `#2032899`, `#2223009`）在训练视角下隐藏在白墙后（`0%` 暴露），但在针孔 `z_cam` 查看器下于 `64.4%–74.9%` 视角穿墙弹出；改用与 `spirula-studio` `z^4 + (1/512)(x^2+y^2)^2` 等价的 1 次齐次无溢出公式 `cull_depth * (cz^4 + (1/512)s2^2)^(1/4)` 后与 `z_cam` 一致率达 `99.1%–100%`。
+  3. **P1 `screen_share` 5 重失效 & `keep-covered` 保护过宽 & 缺失 GUT `opacity_reg`**：`LichtFeld-Studio` 已有的 3D 角半径 `gaussian_screen_share` 全仓零调用（GUT 路径误用 2D 框面积）、`mrnf.cpp` 门控在 `grow_until_iter` 后才开启、默认上限 `0.586511` 过松、三轴均匀 Hinge 伤薄轴且 MRNF 缺失硬裁切与超尺寸长轴分裂；同时 `mrnf_covered_factor_kernel` 豁免了死高斯、超角半径及针状高斯（`s1/s2 > 4`）并削弱 `scale_decay`，且 `opacity_reg=0` 无法压制墙后饱和高斯。
+- **代码改动（`LichtFeld-Studio`）与实景验证**（保留 `work/展厅/output` 原封不动，新跑同 10,119 步至 [work/展厅-fix-verify](../work/展厅-fix-verify)，`max_cap=2.6M`, `bg_mode="skybox"`, `max_screen_share=0.30`, `screen_share_penalty=1.0`, `opacity_reg=0.005`，`216.3 s`）：
+
+| 指标（`iter = 10119`，同 588 帧 `work/展厅`） | 基线 (`work/展厅/output`) | 修复后 (`work/展厅-fix-verify`) | 变化 |
+| --- | :---: | :---: | :---: |
+| 全局 `s_max_max` / `s_max_p95` / `s_max_p99` (`m`) | `5.0163 / 0.0839 / 0.1886` | **`0.9935 / 0.0712 / 0.1457`** | 最大尺度 `-80.2%` |
+| 全局 `s1 > 0.3 / 0.5 / 1.0 / 2.0 m` 数量 | `8,956 / 2,170 / 214 / 26` | **`2,458 / 230 / 0 / 0`** | `>0.5m` **`-89.4%`**，`>1m` **归零** |
+| 全局实心巨型高斯 (`s1 > 0.5m & op > 0.35`) | `1,130` | **`55`** | **`-95.1%`** |
+| 左侧伪影白墙区 (`r=2m / 3m`) `s1 > 0.5m` | `21 / 99` | **`0 / 0`** | 彻底清除 |
+| 右侧伪影白墙区 (`r=2m / 3m`) `s1 > 0.5m` / `>1m` | `31 / 83` (`5 / 18`) | **`1 / 6`** (**`0 / 0`**，`op>0.35` 为 `0`) | 彻底清除 |
+| `train_diagnostics` `photo` / 588 帧损失 `p50 / p90 / max` | `0.0792` / `0.1089 / 0.1436 / 0.2661` | **`0.0750` / `0.0996 / 0.1300 / 0.2101`** | 光度拟合同步改善 |
+| 针孔 `z_cam` 同视角白墙渲染对比 | [baseline_pinhole.png](../work/展厅-fix-verify/baseline_pinhole.png)（两处暗斑/条纹） | [fixed_pinhole.png](../work/展厅-fix-verify/fixed_pinhole.png)（白墙洁净无伪影） | 伪影完全消除 |
+
+- **未验证项**：本轮验证跑至 `10,119` 步（未跑满 `29,000` 步与保留测试集 `PSNR/SSIM/LPIPS` 评估）；尚未验证修复后对室外大场景（`小场景` / `电力`）的指标回归；已同步将 `max_screen_share=0.3`、`screen_share_penalty=1.0`、`opacity_reg=0.005` 更新至 [configs/trainer.json](../configs/trainer.json)。
