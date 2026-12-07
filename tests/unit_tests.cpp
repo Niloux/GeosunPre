@@ -1360,6 +1360,126 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
   }
 }
 
+void TestRecolorPlyDiffuseRejectsSkyCorner() {
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / ("geosunpre_recolor_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(tmp_dir);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+  } cleanup{tmp_dir};
+
+  Reconstruction model;
+  for (int c = 0; c < 2; ++c) {
+    Camera cam;
+    cam.label = c == 0 ? "L" : "R";
+    cam.width = 64;
+    cam.height = 64;
+    cam.params = {40.0, 40.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    cam.principal_offset = {0.0, 0.0};
+    model.cameras[c] = cam;
+  }
+
+  std::array<PhotometricCamGrid, 2> grids{};
+  for (int c = 0; c < 2; ++c) {
+    grids[c].width = 32;
+    grids[c].height = 32;
+    grids[c].scale_x = 0.5;
+    grids[c].scale_y = 0.5;
+  }
+
+  // Point X = (0, 0, 5). For a view with world-to-camera translation (x_c, 0, 0) and identity rotation,
+  // camera X in cam0 is x_c, so px.x = 32 + 40*(x_c/5) = 32 + 8*x_c,
+  // and grid u = px.x * 0.5 - 0.5 = 15.5 + 4*x_c.
+  // Set up 4 views at x_c = 0.05 (u=15.7 -> corners x0=15,16):
+  //   views 0..2: pure interior foreground (weight=255, green (20,160,40))
+  //   view 3: same green except corner (16, 15) is masked sky (weight=0, white (255,255,255))
+  // Plus a 4th pure interior view at x_c = -0.35 (u=14.3 -> corners 14,15, pure green)
+  // so 4 total views exist and trimming can never be polluted by view 3.
+  const std::array<double, 4> x_offsets{0.05, 0.15, -0.35, 0.05};
+  std::vector<DiffuseViewRecord> records;
+  model.images.resize(4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(x_offsets[i], 0.0, 0.0));
+
+    DiffuseViewRecord rec;
+    rec.image_id = i;
+    rec.camera_id = 0;
+    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
+    rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        rec.depth.At<float>(y, x) = 5.0f;
+        rec.diffuse_weight.At<uint8_t>(y, x) = 255;
+        uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
+        rgb[0] = 20;
+        rgb[1] = 160;
+        rgb[2] = 40;
+      }
+    }
+    if (i == 3) {
+      // Bright white sky cell at corner (x=16, y=15) right next to u=15.7, v=15.5.
+      rec.diffuse_weight.At<uint8_t>(15, 16) = 0;
+      uint8_t* sky = &rec.srgb_cal.At<uint8_t>(15, 16, 0);
+      sky[0] = 255;
+      sky[1] = 255;
+      sky[2] = 255;
+    }
+    records.push_back(std::move(rec));
+  }
+
+  // Also add one view where all 4 views have sky corner (0) to verify rejection when <3 valid views remain:
+  // First test 3 clean + 1 contaminated-corner view -> recolored_points == 1, color stays green (20,160,40).
+  const fs::path views_path = tmp_dir / "diffuse_views.bin";
+  WriteDiffuseViewsArchive(views_path, grids, records);
+
+  const fs::path ply_path = tmp_dir / "points3D.ply";
+  {
+    std::ofstream out(ply_path, std::ios::binary);
+    out << "ply\nformat binary_little_endian 1.0\nelement vertex 1\n"
+           "property float x\nproperty float y\nproperty float z\n"
+           "property float nx\nproperty float ny\nproperty float nz\n"
+           "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+           "end_header\n";
+    const float xyz_n[6]{0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f};
+    const uint8_t init_rgb[3]{9, 9, 9};
+    out.write(reinterpret_cast<const char*>(xyz_n), sizeof(xyz_n));
+    out.write(reinterpret_cast<const char*>(init_rgb), sizeof(init_rgb));
+  }
+
+  const Json report = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
+  Require(report.at("recolored_points").get<uint64_t>() == 1,
+          "Expected 3 clean interior views to recolor the point");
+
+  // Verify the contaminated view 3 (which would raise R and B) was rejected.
+  std::ifstream in(ply_path, std::ios::binary);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line == "end_header")
+      break;
+  }
+  in.seekg(24, std::ios::cur);
+  uint8_t rgb_out[3]{};
+  in.read(reinterpret_cast<char*>(rgb_out), 3);
+  Require(std::abs(int(rgb_out[0]) - 20) <= 2 &&
+              std::abs(int(rgb_out[1]) - 160) <= 2 &&
+              std::abs(int(rgb_out[2]) - 40) <= 2,
+          "Sky corner cell must not bleed into RecolorPlyDiffuse color");
+
+  // Now taint one more view so only 2 clean views remain -> point must keep fallback color instead of blending sky.
+  records[0].diffuse_weight.At<uint8_t>(15, 16) = 0;
+  records[0].srgb_cal.At<uint8_t>(15, 16, 0) = 255;
+  records[0].srgb_cal.At<uint8_t>(15, 16, 1) = 255;
+  records[0].srgb_cal.At<uint8_t>(15, 16, 2) = 255;
+  WriteDiffuseViewsArchive(views_path, grids, records);
+  const Json report2 = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
+  Require(report2.at("recolored_points").get<uint64_t>() == 0,
+          "Point should not be recolored when <3 views have 4 valid bilinear corners");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -1388,6 +1508,7 @@ int main() {
       {"ExportNormalizedJpeg_StripsExif", geosun::TestExportNormalizedJpegStripsExif},
       {"Monocular_LasNormalFusionAndDepthAlignment",
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
+      {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
   };
   for (const auto& c : cases) {
     try {

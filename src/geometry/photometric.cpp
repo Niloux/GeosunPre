@@ -2174,11 +2174,21 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
 
         const int x0 = int(std::floor(u));
         const int y0 = int(std::floor(v_coord));
+        if (x0 < 0 || y0 < 0 || x0 + 1 >= v.width || y0 + 1 >= v.height)
+          continue;
+        const size_t w00_idx = size_t(y0) * size_t(v.width) + size_t(x0);
+        const size_t w10_idx = w00_idx + 1;
+        const size_t w01_idx = w00_idx + size_t(v.width);
+        const size_t w11_idx = w01_idx + 1;
+        if (v.weight[w00_idx] < 64 || v.weight[w10_idx] < 64 ||
+            v.weight[w01_idx] < 64 || v.weight[w11_idx] < 64)
+          continue;
+
         const float fx = float(u - x0), fy = float(v_coord - y0);
-        const size_t i00 = (size_t(y0) * size_t(v.width) + size_t(x0)) * 3;
-        const size_t i10 = i00 + 3;
-        const size_t i01 = i00 + size_t(v.width) * 3;
-        const size_t i11 = i01 + 3;
+        const size_t i00 = w00_idx * 3;
+        const size_t i10 = w10_idx * 3;
+        const size_t i01 = w01_idx * 3;
+        const size_t i11 = w11_idx * 3;
         const float w00 = (1.0f - fx) * (1.0f - fy);
         const float w10 = fx * (1.0f - fy);
         const float w01 = (1.0f - fx) * fy;

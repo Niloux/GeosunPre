@@ -63,6 +63,8 @@ constexpr double SkyCanopyFoliageBorderShare = .65;
 // Multi-view photometric calibration and motion-blur frame weighting.
 constexpr int PhotoGridSize = 320;
 constexpr double PhotoMinDepthM = 0.35, PhotoMaxDepthM = 12.0, PhotoMaxDepthGrad = 0.35;
+// Reject coarse diffuse recolor grid cells where Ignore (0) or Sky (128) covers >= 12.5% (32/255).
+constexpr int DiffuseNonKeepMaxArea = 32;
 // Motion-blur / camera-shake frame attenuation exported to manifest.json (blur_weight).
 constexpr int BlurMinEdges = 256;
 constexpr int BlurMinImagesPerLens = 8;
@@ -1750,9 +1752,9 @@ ApplyCounts Apply(Context& context, uint32_t id, Point2i grid) {
   WriteImage(path, labelled.mask, 1);
   auto& diffuse_w = context.photo_views[id].diffuse_weight;
   if (!diffuse_w.Empty()) {
-    const Image mask_zero_small =
-        Resize(EqU8(labelled.mask, 0), diffuse_w.width, diffuse_w.height, ResizeMode::Area);
-    SetMaskWhere(diffuse_w, GeU8(mask_zero_small, 128), 0);
+    const Image non_keep_small =
+        Resize(NeqU8(labelled.mask, 255), diffuse_w.width, diffuse_w.height, ResizeMode::Area);
+    SetMaskWhere(diffuse_w, GeU8(non_keep_small, DiffuseNonKeepMaxArea), 0);
   }
   return counts;
 }
@@ -1790,6 +1792,7 @@ Json StaticMaskRules() {
           {"photo_min_depth_m", PhotoMinDepthM},
           {"photo_max_depth_m", PhotoMaxDepthM},
           {"photo_max_depth_grad", PhotoMaxDepthGrad},
+          {"diffuse_non_keep_max_area", DiffuseNonKeepMaxArea},
           {"blur_min_edges", BlurMinEdges},
           {"blur_min_images_per_lens", BlurMinImagesPerLens},
           {"blur_min_motion_deg_s", BlurMinMotionDegS},

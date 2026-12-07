@@ -203,3 +203,32 @@
 | `trainer.json` `train_images` / `iterations` | `514 / 29,000` | **`588 / 31,000`** | 全帧数调度恢复 |
 
 - **观察与下游验证**：`polish.omega_time_offset` 在 `-5.5 ms` 处检出角速率 RMS 改善（`0.1405° -> 0.1230°`，`-12.5%` / `-0.0175°`），因保守触发门限（`-15%` 且 `-0.02°`）未介入；尚未运行 `小场景`/`电力` 回归。随后完成 `GeosunSplat` MRNF 修复（`growth_exchange` 开关与 `blend_peak` + `NEED > 1` 淘汰排序、`use_edge_map` 按覆盖度与单高斯可见视角数归一化），经实景 `work/展厅-prefixed` 联合试训验证效果满意，已将 [configs/trainer.json](../configs/trainer.json) 默认值切回 `"growth_exchange": true`。
+
+---
+
+## 10. 室外 Skybox 前景-天空交界污染根因定位与四层解耦修复（`篮球场` 对照，2026-12-07）
+
+- **回归归因**：非 `refactor(slim)` 瘦身重构失误，而是重构后为解决路面/人行道 alpha 空洞及防自锁（`b4b0dc58d`、`cdbbb9cdc`）在 `SegmentAndIgnore` + `Skybox` 下恢复随机背景与 `keep_unrendered_in_roi = true`，叠加早期 `mask_keep_segment_band = true`、Lanczos-2/最近邻错配、禁用 `sky_nullspace_reg` 及 `GeosunPre` 初始漫反射点云带天色所致的四重耦合；原 2D 窄带 `sky_boundary_radius = 4 px` 在多视角下会被 `d >= 5 px` 随机背景区穿透（`00283-L` 中 `93.7%` 边界天空高斯在他视角暴露于 `d >= 5 px`）。
+- **四层改动概要**：
+  1. **`GeosunSplat` 层 1（仰角+天色似然背景切换与 ROI 门控）**：在 [background_sh.hpp](../../GeosunSplat/src/training/kernels/background_sh.hpp)、[background_sh.cu](../../GeosunSplat/src/training/kernels/background_sh.cu)、[components/background_sh.hpp](../../GeosunSplat/src/training/components/background_sh.hpp) 与 [components/background_sh.cpp](../../GeosunSplat/src/training/components/background_sh.cpp) 新增 `launch_background_sh_apply_kept_mask` / `BackgroundSH::apply_kept_background`，仅对上半球（`el > 0.02`）且贴近当前外观映射后 `Skybox(ray)`（`rms <= 0.18` 或过曝中性亮天空回退）的未渲染 `255` 像素切回 Skybox 并标记 `skybox_sky_like_kept_mask_`，在 [roi_weight_map.hpp](../../GeosunSplat/src/training/kernels/roi_weight_map.hpp)、[roi_weight_map.cu](../../GeosunSplat/src/training/kernels/roi_weight_map.cu) 与 [trainer.cpp](../../GeosunSplat/src/training/trainer.cpp) 中通过 `unrendered_exclude_mask` 对此类像素关闭 `keep_unrendered_in_roi` 20× 放大；下球面路面与近边细枝维持原有保护。
+  2. **`GeosunSplat` 层 2（阻断跨带混色与 `0` 忽略带天色填充）**：在 [lanczos_resize.cu](../../GeosunSplat/src/core/cuda/lanczos_resize/lanczos_resize.cu) `resize_mask_nearest_kernel` 中将降采样时同时包含 `128` 与 `255` 的混合源块降级为 `0`（Ignore）；在 [masked_image_fill.cu](../../GeosunSplat/src/io/cuda/masked_image_fill.cu) 将 `keep` 拆分为前景 `2` 与天空 `1`，`0` 像素优先复制最近 `255` 前景色而非更近的 `128` 天空色。
+  3. **`GeosunSplat` 层 3（恢复 `sky_nullspace_reg`）**：在 [trainer.cpp](../../GeosunSplat/src/training/trainer.cpp) 移除 `!has_segment_sky_mask` 限制，并在 `SegmentAndIgnore` + `Skybox` 下于 `1500..4500` 步斜坡启用 `sky_nullspace_reg`（MRNF 默认 `0.025`）。
+  4. **`GeosunPre` 层 4（清理初始点云边界天色预污染）**：在 [src/geometry/static_masks.cpp](../src/geometry/static_masks.cpp) 回写 `diffuse_weight` 时对任意含非静态（`0` 或 `128`）占 `>= 32/255` 的粗网格单元同步置 `0`（并在 `StaticMaskRules()` 新增 `diffuse_non_keep_max_area`）；在 [src/geometry/photometric.cpp](../src/geometry/photometric.cpp) `RecolorPlyDiffuse` 要求双线性 2×2 四角 `weight >= 64` 才参与采样。
+- **构建与单测**：
+  - `GeosunPre`：`.\tools\windows\build.ps1 -Jobs 4 -Tests` Ninja Release `/W4` **0 新增警告**，`geosunpre_unit_tests` **18/18 `[PASS]`**（含新增 `RecolorPlyDiffuse_RejectsSkyCorner`）。
+  - `GeosunSplat`：`geosunsplat_tests` **23/23 `[PASS]`**（含新增 4 项 `SkyboxBoundaryTest`），`scripts\build-windows-release.cmd` Release 编译 **0 新增警告**且 `--version` 正常。
+- **`work/篮球场` 实景无头对照（复用现有交付，保留基线目录不变，新输出至 [work/篮球场-skyfix-6000](../work/篮球场-skyfix-6000)）**：
+
+| 指标 | 基线（`work/篮球场/output/checkpoint.resume`，`iter=4145` 30k 调度；日志 `6010` 步） | 修复后（`work/篮球场-skyfix-6000`，`iter=6000` 6k 调度） | 变化 |
+| --- | :---: | :---: | :---: |
+| 训练速度 & `sky_nullspace_reg` | ~`20–26 it/s`；禁用 | **`27.8 it/s`**；`iter=1501` 激活 (`0.025`) | 无速度回退 |
+| `mask` loss（`iter 4010 / 4510 / 6000~6010`） | `0.0022 / 0.0022 / 0.0016` | **`0.0006 / 0.0005 / 0.0005`** | **下降 `~3×–4×`** |
+| `pre_crop` `outside_cropbox` / `scale_max max` | `178,463 (2.8%)` / `9.4886 m`（4145） | **`130,128 (2.0%)` / `7.6488 m`** | **`-27.1%` / `-19.4%`** |
+| 盒内高空天空色高斯（`z >= 15 m`，`op>0.15,L>0.80,C<0.18`） | `53,401 / 127,459 (41.90%)` | **`29,961 / 113,698 (26.35%)`** | **总数 `-43.9%`** |
+| `00033-L` 天空色高斯（`sky128 / d1 / d2-4 / d5-8`） | `2.9% / 7.7% / 14.9% / 14.1%` | **`1.1% / 1.5% / 5.1% / 4.3%`** | **`d1..d8` 占比降 `66%–81%`** |
+| `00089-L` 天空色高斯（`sky128 / d1 / d2-4 / d5-8`） | `39.8% / 28.1% / 25.1% / 19.0%` | **`7.7% / 8.5% / 8.7% / 5.4%`** | **全面下降 `65%–81%`** |
+| `00283-L` 天空色高斯（`sky128 / d1 / d2-4 / d5-8`） | `47.8% / 25.6% / 22.4% / 18.8%` | **`19.4% / 7.1% / 5.4% / 4.1%`** | **`d1..d8` 占比降 `72%–78%`** |
+| 回归守卫：下球面路面 4×4 覆盖（`00033 / 00089 / 00283-L`） | `41.0% / 67.8% / 74.4%` | **`45.3% / 71.4% / 80.6%`** | **无路面空洞复发** |
+| 回归守卫：上球面亮墙足迹覆盖（`00033 / 00283-L`） | `60.8% / 77.7%` | **`59.7% / 74.8%`** | 亮建筑壁面保持完整 |
+
+- **未验证项**：本轮 `skyfix-6000` 复用既有 `work/篮球场` 交付（尚未以重编后的 `geosunpre` 重新生成 `points3D.ply` 并跑满 `30,000` 步全调度对比），且 `--iter 6000` 使用 6,000 步学习率退火调度与基线 30,000 步中间断点不完全同学习率曲线；尚未在 `电力` 细线场景进行跨场景回归测试。
