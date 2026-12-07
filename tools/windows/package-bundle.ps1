@@ -60,7 +60,7 @@ if ($pre.models.hardware_compatibility -ne 'ampere_plus') {
     throw 'Delivery requires an ampere_plus preprocess package. Create it with package.ps1.'
 }
 if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'geosunpre.exe') -PathType Leaf)) { throw "Not a GeosunPre package: $Preprocess" }
-if (-not (Test-Path -LiteralPath (Join-Path $Trainer 'bin/geosun_3dgs_train.exe') -PathType Leaf)) { throw "Not a trainer package: $Trainer" }
+if (-not (Test-Path -LiteralPath (Join-Path $Trainer 'bin/GeosunSplat.exe') -PathType Leaf)) { throw "Not a trainer package: $Trainer" }
 
 # Pairing: both from commits, the trainer packaged against this GeosunPre revision.
 if ($pre.revision -notmatch '^[0-9a-f]{7,40}$') { throw "GeosunPre package is not from a commit: $($pre.revision)" }
@@ -149,7 +149,7 @@ $before = Get-Files $pending
 if ($LASTEXITCODE) { throw "Bundled launcher does not start. Files remain in $pending" }
 & (Join-Path $pending 'preprocess\geosunpre.exe') check-models --image $Image
 if ($LASTEXITCODE) { throw "Bundled inference failed. Files remain in $pending" }
-$version = & (Join-Path $pending 'trainer\bin\geosun_3dgs_train.exe') --version
+$version = & (Join-Path $pending 'trainer\bin\GeosunSplat.exe') --version
 if ($LASTEXITCODE) { throw "Bundled trainer does not start. Files remain in $pending" }
 Write-Host ($version -join "`n")
 $after = Get-Files $pending

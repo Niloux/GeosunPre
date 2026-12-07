@@ -1,6 +1,6 @@
 # GeosunPre
 
-原生 C++17/CUDA 双鱼眼与 LAS 输入预处理程序，交付包是定制 LichtFeld Studio（LFS）3DGS 训练的数据目录。单进程完成语义掩码、LoMa 特征与匹配、自有 SfM、共享鱼眼内参优化、LAS 配准、卷帘快门校正、稀疏点清理、3 通道光度校准匀光、连续漫反射权重、漫反射重着色 LAS PLY、LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督导出，以及自动 ROI 裁剪框与自适应训练配置生成。运行不需要 Python、LibTorch、COLMAP、WSL 或联网。
+原生 C++17/CUDA 双鱼眼与 LAS 输入预处理程序，交付包是下游 `GeosunSplat` 3DGS 训练的数据目录。单进程完成语义掩码、LoMa 特征与匹配、自有 SfM、共享鱼眼内参优化、LAS 配准、卷帘快门校正、稀疏点清理、3 通道光度校准匀光、连续漫反射权重、漫反射重着色 LAS PLY、LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督导出，以及自动 ROI 裁剪框与自适应训练配置生成。运行不需要 Python、LibTorch、COLMAP、WSL 或联网。
 
 ## 开始使用
 
@@ -43,7 +43,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出且将残余曝光写入 EXIF；采用卷帘校正时另附读出运动参数）、掩码、连续漫反射光度权重（`weights/`，320 长边单通道）、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限随自适应 `max_cap` 联动且封顶 250 万点）、按场景规模/显存自适应生成并注入水平定向 ROI 裁剪框的训练配置（`trainer.json`），以及 LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `configs/trainer.json` 统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合 MoGe-2 地平线上方无效天空区；`masks/` 仅保留人物、有效域外与真过曝裁切为 `0`，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
 
-监督尺寸、额外几何掩码、显存预算及 LFS 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
+监督尺寸、额外几何掩码、显存预算及 `GeosunSplat` 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
 
 默认阶段为 `prepare → masks → features → matches → sfm → align → shutter → cleanup → export`。配置 `"rolling_shutter": false` 去掉卷帘校正阶段，默认 `true`。这些选择随配置冻结，续跑自动沿用，改变选择须使用新工作目录。
 
@@ -86,10 +86,10 @@ models/
 
 独立部署时，将整个包目录复制到目标 Windows 机器，按包内 README 运行。独立 EXE 默认读取同级 `models/`，详细说明见[部署文档](docs/deployment.md)。
 
-预处理和训练作为整体交付时，`configs/trainer.json` 作为默认训练配置模板（预处理导出时按场景规模与本机显存自适应生成 `<output>/trainer.json`，整包优先加载交付目录中的 `trainer.json`）。提交后在同级 LFS 仓库执行 `scripts\package-windows-trainer.cmd`，它默认读取这份配置模板并记录当前 GeosunPre 提交；再组装整体包：
+预处理和训练作为整体交付时，`configs/trainer.json` 作为默认训练配置模板（预处理导出时按场景规模与本机显存自适应生成 `<output>/trainer.json`，整包优先加载交付目录中的 `trainer.json`）。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它默认读取这份配置模板并记录当前 GeosunPre 提交；再组装整体包：
 
 ```powershell
-.\package.ps1 -BundleVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\LichtFeld-Studio\build-delivery\Geosun-3DGS-Trainer-sm80-时间
+.\package.ps1 -BundleVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
 ```
 
 `-BundleVersion` 指定 Geosun 3DGS 的整包版本。正式版用 `1.1.0` 这类版本号，候选版用 `1.1.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-1.1.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。整包与两个子包各自的版本都记录在 `bundle.json`，发出新包时分配新的整包版本。

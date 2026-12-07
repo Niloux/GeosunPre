@@ -1,6 +1,6 @@
 # GeosunPre 协作约定
 
-个人使用的原生 C++17/CUDA 双鱼眼 + LAS 预处理工程，直接服务下游定制 LichtFeld Studio 3DGS 训练（参考 `configs/trainer.json`）。保持主线单一、简洁可改，算力与产物规模匹配训练器实际需求。
+个人使用的原生 C++17/CUDA 双鱼眼 + LAS 预处理工程，直接服务下游 `GeosunSplat` 3DGS 训练（参考 `configs/trainer.json`）。保持主线单一、简洁可改，算力与产物规模匹配训练器实际需求。
 
 ## 构建、验证与实验记录
 - 编译使用 `tools/windows/build.ps1`（Ninja Release，保持 `/W4` 无新增警告），日常运行使用 `run.ps1`。

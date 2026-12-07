@@ -230,7 +230,7 @@ struct TrainerLogGuard {
 
   ~TrainerLogGuard() {
     if (env_set)
-      SetEnvironmentVariableW(L"LFS_HOME", nullptr);
+      SetEnvironmentVariableW(L"GSPLAT_LOG_DIR", nullptr);
     try {
       std::error_code ec;
       if (!fs::is_regular_file(session_log, ec) || ec)
@@ -264,15 +264,15 @@ struct TrainerLogGuard {
 void RunTrainer(const fs::path& program, Args args, const Args& extra, const char* stage,
                 const LogSink& geosun_log, const fs::path& logs_dir,
                 const fs::path& target_log_path) {
-  const auto runtime_home = logs_dir / L"runtime";
-  const auto session_log = runtime_home / L"logs/geosun-3dgs-trainer.log";
+  const auto runtime_logs = logs_dir / L"runtime" / L"logs";
+  const auto session_log = runtime_logs / L"geosunsplat.log";
   std::error_code ec;
   const auto initial_size = fs::is_regular_file(session_log, ec)
                                 ? static_cast<std::uintmax_t>(fs::file_size(session_log, ec))
                                 : std::uintmax_t{0};
   TrainerLogGuard guard{session_log, target_log_path, stage, ec ? std::uintmax_t{0} : initial_size};
-  if (!SetEnvironmentVariableW(L"LFS_HOME", runtime_home.c_str()))
-    ProcessError("Cannot set LFS_HOME for", program, GetLastError());
+  if (!SetEnvironmentVariableW(L"GSPLAT_LOG_DIR", runtime_logs.c_str()))
+    ProcessError("Cannot set GSPLAT_LOG_DIR for", program, GetLastError());
   guard.env_set = true;
 
   auto command = BuildCommand(program, std::move(args), extra);
@@ -524,7 +524,7 @@ void Pipeline(int argc, wchar_t** argv) {
   const auto root = BundleRoot();
   out = fs::absolute(out).lexically_normal();
   const auto geosunpre = root / L"preprocess/geosunpre.exe";
-  const auto trainer = root / L"trainer/bin/geosun_3dgs_train.exe";
+  const auto trainer = root / L"trainer/bin/GeosunSplat.exe";
   const auto config = root / L"trainer/config/trainer.json";
   const auto delivery = out / L"delivery";
   const auto logs = out / L"logs";

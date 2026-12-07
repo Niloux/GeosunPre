@@ -45,4 +45,4 @@ Windows x64，需算力 ≥ 8.0 的 NVIDIA GPU（RTX 30/40/50、RTX A 系列等�
 本整包采用 GPLv3 第 5 条定义的“聚合体（Aggregate）”架构：
 
 - **独立入口与预处理程序（`Geosun.exe`、`preprocess/`）**：独立专有程序，仅通过操作系统进程调用和磁盘标准数据目录（COLMAP/PLY/PNG/JSON）与训练器交互；所含第三方库及五模型权重（LoMa、DaD、DINOv2、MoGe-2、SAM3）许可证见 `preprocess/licenses/` 与 `preprocess/models/runtime/`。
-- **独立训练与导出程序（`trainer/`）**：基于 LichtFeld Studio 构建的独立无头训练与导出可执行程序，遵循 **GNU General Public License v3.0 or later（GPL-3.0-or-later）** 及 **LichtFeld Studio NVIDIA GPU Library Exception v1.0**。完整许可文本及对应源码（Corresponding Source）获取说明见 `trainer/LICENSE`、`trainer/LICENSE-EXCEPTION.txt`、`trainer/THIRD_PARTY_LICENSES.md`、`trainer/share/LichtFeld-Studio/licenses/` 及 `trainer/README.md`。
+- **独立训练与导出程序（`trainer/`）**：`GeosunSplat`（基于 LichtFeld Studio 衍生的独立无头训练与导出可执行程序），遵循 **GNU General Public License v3.0 or later（GPL-3.0-or-later）** 及 **LichtFeld Studio NVIDIA GPU Library Exception v1.0**。完整许可文本及对应源码（Corresponding Source）获取说明见 `trainer/LICENSE`、`trainer/LICENSE-EXCEPTION.txt`、`trainer/THIRD_PARTY_LICENSES.md`、`trainer/share/GeosunSplat/licenses/` 及 `trainer/README.md`。
