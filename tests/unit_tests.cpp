@@ -5,6 +5,7 @@
 #include "gpu/device.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
+#include "geometry/monocular.h"
 #include "geometry/photometric.h"
 #include "geometry/solvers.h"
 #include "io/crop.h"
@@ -227,6 +228,8 @@ void TestShutterMotionRoundtripAndSyntheticBA() {
                     "Recovered readout[0] drifted");
   RequireNearScalar(solve_motion.readout[1], gt_motion.readout[1], 5e-4,
                     "Recovered readout[1] drifted");
+  RequireNearScalar(std::abs(solve_motion.readout[0]), std::abs(solve_motion.readout[1]), 2e-4,
+                    "Opposite-sign equal readout duration split drifted");
   for (uint32_t i = 0; i < n_images; ++i) {
     RequireNear(solve_motion.rotation[i], gt_motion.rotation[i], 1e-3,
                 "Recovered shutter rotation drifted");
@@ -334,7 +337,10 @@ void TestAdaptiveTrainerConfigScalingAndVramCap() {
   high_vram.vram_gb = 24.0;
   const auto res_24g = BuildAdaptiveTrainerConfig(high_vram);
   const auto& opt = res_24g.config.at("optimization");
-  Require(opt.at("iterations").get<uint64_t>() == 20000ULL, "296-image iterations should be 20k");
+  Require(res_24g.summary.at("train_images").get<size_t>() == 296,
+          "enable_eval == false must train on all registered images");
+  Require(opt.at("iterations").get<uint64_t>() == 21000ULL,
+          "296-image full-train iterations should be 21k");
   Require(opt.at("max_cap").get<uint64_t>() == 2400000ULL, "24 GB small-scene cap_geom mismatch");
   Require(res_24g.ply_cap == 1800000ULL, "Small-scene ply_cap should be 0.75 * max_cap");
   Require(!opt.at("ppisp_exposure_from_exif").get<bool>(),
@@ -351,6 +357,26 @@ void TestAdaptiveTrainerConfigScalingAndVramCap() {
           "Default trainer config should use bg_mode == skybox");
   Require(opt.at("use_exposure_correction").get<bool>(),
           "Default trainer config should enable use_exposure_correction");
+
+  {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tpl_dir = fs::temp_directory_path() / ("geosunpre_ut_tpl_" + std::to_string(tick));
+    fs::create_directories(tpl_dir);
+    const fs::path tpl_path = tpl_dir / "trainer_eval.json";
+    Json eval_tpl = res_24g.config;
+    eval_tpl["optimization"]["iterations"] = 30000;
+    eval_tpl["optimization"]["enable_eval"] = true;
+    WriteJson(tpl_path, eval_tpl);
+    AdaptiveTrainerInput eval_input = high_vram;
+    eval_input.template_path = tpl_path;
+    const auto res_eval = BuildAdaptiveTrainerConfig(eval_input);
+    std::error_code ec;
+    fs::remove_all(tpl_dir, ec);
+    Require(res_eval.summary.at("train_images").get<size_t>() == 259,
+            "enable_eval == true should hold out test_every images");
+    Require(res_eval.config.at("optimization").at("iterations").get<uint64_t>() == 20000ULL,
+            "259-image eval-split iterations should be 20k");
+  }
 }
 
 void TestShutterMotionJsonRoundtrip() {
@@ -1225,6 +1251,115 @@ void TestPhotometricCalibrationUntiedAndPerLensExif() {
   }
 }
 
+void TestMonocularLasNormalFusionAndDepthAlignment() {
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+
+  Camera grid;
+  grid.label = "R";
+  grid.width = 96;
+  grid.height = 96;
+  grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  Require(lens.faces.size() == 1, "Narrow test grid should require a single front face");
+
+  Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+  // 1) Normal fusion with ns.x == 0: previously collapsed to 0% fused or flipped 180 degrees.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    const Eigen::Vector3f nm = Eigen::Vector3f(0.0f, 0.35f, -std::sqrt(1.0f - 0.35f * 0.35f));
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 2.0f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = nm.x();
+        np[1] = nm.y();
+        np[2] = nm.z();
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    const uint32_t las_code = encode_oct({0.0f, 0.0f, -1.0f});
+    std::vector<uint32_t> las_codes(96 * 96, las_code);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = 2.0f;
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const auto& nf = res.report.at("las_normal_fusion");
+    Require(nf.at("fused_pixels").get<size_t>() > 6000,
+            "FuseLasNormals should fuse majority of planar ns.x == 0 pixels");
+    Require(nf.at("median_angle_after_deg").get<double>() <
+                nf.at("median_angle_before_deg").get<double>(),
+            "FuseLasNormals should reduce median normal angle error");
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const uint8_t* rgb = &res.normal_rgb.At<uint8_t>(y, x, 0);
+        const Eigen::Vector3d n(double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
+                                double(rgb[0]) / 127.5 - 1.0);
+        const float* rp = &lens.rays.At<float>(y, x, 0);
+        const Eigen::Vector3d r(rp[0], rp[1], rp[2]);
+        Require(n.dot(r) <= 0.02, "Normal map must not flip away from camera ray");
+      }
+  }
+
+  // 2) Foreground MoGe overshoot recovery + glass see-through protection.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        // MoGe compresses foreground/background ratio: foreground ~1.0 m and background ~3.0 m
+        // both sit near ~1.0-1.5 m in raw MoGe distance.
+        face.distance.At<float>(y, x) = (x < 32) ? 1.0f : 1.5f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.0f;
+        np[1] = 0.0f;
+        np[2] = -1.0f;
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    const uint32_t las_code = encode_oct({0.0f, 0.0f, -1.0f});
+    std::vector<uint32_t> las_codes(96 * 96, las_code);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        // Foreground true 1.0 m (with a 12x12 glass see-through patch at 2.8 m), background 3.0 m.
+        if (x >= 14 && x < 26 && y >= 42 && y < 54)
+          las_depth.At<float>(y, x) = 2.8f;
+        else
+          las_depth.At<float>(y, x) = (x < 48) ? 1.0f : 3.0f;
+      }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const double fg_err = std::abs(double(res.metric_depth.At<float>(20, 20)) - 1.0);
+    const double bg_err = std::abs(double(res.metric_depth.At<float>(20, 76)) - 3.0);
+    const double glass_d = double(res.metric_depth.At<float>(48, 20));
+    Require(fg_err < 0.08, "Dense foreground LAS should recover MoGe overshoot");
+    Require(bg_err < 0.12, "Dense background LAS should align accurately");
+    Require(glass_d < 1.35, "Glass see-through LAS patch must not pull foreground depth to background");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -1251,6 +1386,8 @@ int main() {
       {"Alignment_AcceptanceDecoupledSupport", geosun::TestAlignmentAcceptanceDecoupledSupport},
       {"Photometric_UntiedAndPerLensExif", geosun::TestPhotometricCalibrationUntiedAndPerLensExif},
       {"ExportNormalizedJpeg_StripsExif", geosun::TestExportNormalizedJpegStripsExif},
+      {"Monocular_LasNormalFusionAndDepthAlignment",
+       geosun::TestMonocularLasNormalFusionAndDepthAlignment},
   };
   for (const auto& c : cases) {
     try {

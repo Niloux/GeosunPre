@@ -73,10 +73,11 @@ AdaptiveTrainerResult BuildAdaptiveTrainerConfig(const AdaptiveTrainerInput& inp
   auto& opt = config.at("optimization");
   const auto& ds = config.at("dataset");
 
+  const bool enable_eval = opt.value("enable_eval", false);
   const bool eval_all = opt.value("eval_all", false);
   const int test_every = ds.value("test_every", 8);
   size_t train_images = input.registered_images;
-  if (!eval_all && test_every > 1 && input.registered_images > 1) {
+  if (enable_eval && !eval_all && test_every > 1 && input.registered_images > 1) {
     const size_t step = static_cast<size_t>(test_every);
     const size_t test_count = (input.registered_images + step - 1) / step;
     train_images = std::max<size_t>(1, input.registered_images - test_count);

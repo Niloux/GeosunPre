@@ -565,6 +565,77 @@ std::set<uint64_t> SelectScreenTracks(const Reconstruction& source,
       }
   return selected;
 }
+std::set<uint64_t> SelectShutterBaTracks(const Reconstruction& model,
+                                         const std::set<uint64_t>& candidate_tracks,
+                                         size_t min_obs_per_image = 48) {
+  std::set<uint64_t> selected;
+  std::vector<uint64_t> two_view;
+  two_view.reserve(candidate_tracks.size() / 2);
+  std::vector<size_t> observations(model.images.size(), 0);
+  for (const uint64_t id : candidate_tracks) {
+    if (model.points[id].track.size() >= 3) {
+      selected.insert(id);
+      for (const auto& o : model.points[id].track)
+        ++observations[o.image];
+    } else {
+      two_view.push_back(id);
+    }
+  }
+  if (two_view.empty())
+    return selected;
+  std::sort(two_view.begin(), two_view.end(), [&](uint64_t a, uint64_t b) {
+    const double ea = model.points[a].error;
+    const double eb = model.points[b].error;
+    return ea != eb ? ea < eb : a < b;
+  });
+  for (const uint64_t id : two_view) {
+    const auto& track = model.points[id].track;
+    const bool needed = std::any_of(track.begin(), track.end(), [&](const Observation& o) {
+      return observations[o.image] < min_obs_per_image;
+    });
+    if (!needed)
+      continue;
+    selected.insert(id);
+    for (const auto& o : track)
+      ++observations[o.image];
+  }
+  return selected;
+}
+void RefitExcludedShutterTracks(Reconstruction& model, const ShutterMotion& motion,
+                                const std::set<uint64_t>& candidate_tracks,
+                                const std::set<uint64_t>& ba_tracks, int workers) {
+  std::vector<uint64_t> excluded;
+  if (candidate_tracks.size() > ba_tracks.size())
+    excluded.reserve(candidate_tracks.size() - ba_tracks.size());
+  for (const uint64_t id : candidate_tracks)
+    if (!ba_tracks.count(id))
+      excluded.push_back(id);
+  if (excluded.empty())
+    return;
+  ParallelFor(excluded.size(), workers, 64, [&](size_t k) {
+    auto& p = model.points[excluded[k]];
+    const Eigen::Vector3d old_xyz = p.xyz;
+    const double old_err = ShutterPointError(model, motion, p);
+    Eigen::Vector3d candidate = old_xyz;
+    try {
+      RefineShutterPoint(model, motion, p.track, candidate);
+    } catch (const std::runtime_error&) {
+      return;
+    }
+    if (!candidate.allFinite())
+      return;
+    for (const auto& o : p.track) {
+      if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3 ||
+          Exposed(model, motion, o, candidate).z() <= 1e-3)
+        return;
+    }
+    ModelPoint trial = p;
+    trial.xyz = candidate;
+    const double new_err = ShutterPointError(model, motion, trial);
+    if (std::isfinite(new_err) && (!std::isfinite(old_err) || new_err <= old_err + 1e-9))
+      p.xyz = candidate;
+  });
+}
 AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& source,
                            const ShutterInputs& inputs, const std::set<uint64_t>& screen_tracks,
                            const std::vector<PlaneConstraint>& screen_planes, int axis, int workers,
@@ -622,14 +693,18 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   for (const uint64_t id : inputs.training)
     if (HasPositiveShutterDepth(model, motion, model.points[id]))
       active_training.insert(id);
-  Log(std::string("Rolling-shutter readout along ") + (axis ? "rows" : "columns"));
+  const auto ba_training = SelectShutterBaTracks(model, active_training);
+  Log(std::string("Rolling-shutter readout along ") + (axis ? "rows" : "columns") + " (" +
+      std::to_string(ba_training.size()) + "/" + std::to_string(active_training.size()) +
+      " BA tracks)");
   auto& report = result.report;
   report = {{"readout_axis", axis ? "rows" : "columns"}, {"used", false}};
   // Synchronous L/R reference (middle-line) poses are rigid; this is the only BA given the rig.
   report["optimization"] =
       Optimize(model, scene.cameras, "principal", ba_workers, 150, {}, inputs.training_planes,
-               inputs.navigation, active_training, &motion, inputs.frames, {}, false,
-               inputs.imu_omega);
+               inputs.navigation, ba_training, &motion, inputs.frames, {}, false,
+               inputs.imu_omega, {}, 1e-7);
+  RefitExcludedShutterTracks(model, motion, active_training, ba_training, workers);
   // Held-out reprojection with every camera fixed: the source projection against the
   // rolling-shutter projection, each with its points refit to the same observations.
   auto before = source;
@@ -858,13 +933,16 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
   std::array<double, 2> polish_half_window{0.02, 0.02};
   std::array<double, 2> polish_imu_sigma{ImuShutterRotationSigma, ImuShutterRotationSigma};
   Json polish_time_report = nullptr;
+  Json polish_omega_time_report = nullptr;
   bool refreshed_kinematics = false;
   if (inputs.kinematics.has_attitude && inputs.imu_attitude_verified) {
     const double polish_offset_s = EstimateImuTimeOffset(scene, model, polish_time_report);
     for (size_t c = 0; c < 2; ++c)
       polish_half_window[c] = std::clamp(0.5 * std::abs(motion.readout[c]), 0.005, 0.025);
-    ExposureKinematics candidate_kin =
-        ReadExposureKinematics(scene, polish_offset_s, polish_half_window);
+    const double polish_omega_offset_s = EstimateImuOmegaTimeOffset(
+        scene, model, motion, polish_offset_s, polish_half_window, polish_omega_time_report);
+    ExposureKinematics candidate_kin = ReadExposureKinematics(
+        scene, polish_offset_s, polish_half_window, polish_omega_offset_s);
     bool polish_imu_ok = false;
     VerifyImuAttitude(model, candidate_kin, polish_imu_ok);
     if (polish_imu_ok) {
@@ -924,13 +1002,16 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
     model.points[id].error = ShutterPointError(model, motion, model.points[id]);
   }
   auto& report = accepted_axis.correction.report;
+  const auto polish_ba_tracks = SelectShutterBaTracks(model, all_tracks);
   const auto polish_planes = LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache);
-  Log("Rolling-shutter polish: " + std::to_string(all_tracks.size()) + " tracks, " +
+  Log("Rolling-shutter polish: " + std::to_string(polish_ba_tracks.size()) + "/" +
+      std::to_string(all_tracks.size()) + " BA tracks, " +
       std::to_string(polish_planes.size()) + " LAS planes");
   const auto polish_opt =
       Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, polish_planes,
-               inputs.navigation, all_tracks, &motion, polish_frames, {}, false, polish_omega, {},
-               0., polish_imu_sigma);
+               inputs.navigation, polish_ba_tracks, &motion, polish_frames, {}, false,
+               polish_omega, {}, 1e-7, polish_imu_sigma);
+  RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
   for (uint32_t i = 0; i < model.images.size(); ++i)
     if (model.images[i].registered)
       UpdateImageVelocity(model, polish_kinematics, motion, i);
@@ -962,12 +1043,14 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
         max_rot = std::max(max_rot, motion.rotation[i].cwiseAbs().maxCoeff());
     report["polish"] = {{"used", false},
                         {"tracks", all_tracks.size()},
+                        {"ba_tracks", polish_ba_tracks.size()},
                         {"surface_constraints", polish_planes.size()},
                         {"readout_s", motion.readout},
                         {"max_rotation_rad", max_rot},
                         {"half_window_ms", hw_ms},
                         {"imu_shutter_sigma_deg", sigma_deg},
                         {"time_offset", polish_time_report},
+                        {"omega_time_offset", polish_omega_time_report},
                         {"checks", checks},
                         {"failed_checks", failed},
                         {"seconds", Seconds(started)}};
@@ -990,10 +1073,12 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
   report["candidate_quality"] = quality;
   report["polish"] = {{"used", true},
                       {"tracks", all_tracks.size()},
+                      {"ba_tracks", polish_ba_tracks.size()},
                       {"surface_constraints", polish_planes.size()},
                       {"half_window_ms", hw_ms},
                       {"imu_shutter_sigma_deg", sigma_deg},
                       {"time_offset", polish_time_report},
+                      {"omega_time_offset", polish_omega_time_report},
                       {"plane_after_reassociated_m", polish_plane_fit},
                       {"optimization", polish_opt},
                       {"checks", checks},

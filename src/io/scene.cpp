@@ -883,7 +883,8 @@ std::vector<Eigen::Vector3d> NavigationVelocities(const Scene& scene) {
   return velocities;
 }
 ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset_s,
-                                          std::array<double, 2> half_window_s) {
+                                          std::array<double, 2> half_window_s,
+                                          std::optional<double> omega_time_offset_s) {
   const auto navigation = ReadNavigation(scene);
   const auto& rows = navigation.rows;
   auto at = [&](double time) {
@@ -899,6 +900,7 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
     result.body_rotation.reserve(scene.images.size());
     result.omega_world.reserve(scene.images.size());
   }
+  const double resolved_omega_offset = omega_time_offset_s.value_or(time_offset_s);
   for (const auto& image : scene.images) {
     const size_t cid = image.camera < 2 ? size_t(image.camera) : 0;
     const double hw = std::clamp(half_window_s[cid], 0.005, 0.025);
@@ -916,13 +918,19 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
     result.body_position.push_back(at(t_eff));
     if (result.has_attitude) {
       result.body_rotation.push_back(InterpolateAttitude(rows, t_eff));
-      const Eigen::Quaterniond q_lo = InterpolateAttitude(rows, low);
-      const Eigen::Quaterniond q_hi = InterpolateAttitude(rows, high);
+      const double t_omega =
+          std::clamp(t_pos + resolved_omega_offset, rows.front().time, rows.back().time);
+      const double low_w = std::max(rows.front().time, t_omega - hw),
+                   high_w = std::min(rows.back().time, t_omega + hw);
+      if (high_w - low_w < 0.5 * hw)
+        throw std::runtime_error("Navigation trajectory does not bracket exposure: " + image.name);
+      const Eigen::Quaterniond q_lo = InterpolateAttitude(rows, low_w);
+      const Eigen::Quaterniond q_hi = InterpolateAttitude(rows, high_w);
       Eigen::Quaterniond q_rel = (q_lo * q_hi.conjugate()).normalized();
       if (q_rel.w() < 0)
         q_rel.coeffs() = -q_rel.coeffs();
       const Eigen::AngleAxisd aa(q_rel);
-      result.omega_world.push_back(aa.angle() * aa.axis() / (high - low));
+      result.omega_world.push_back(aa.angle() * aa.axis() / (high_w - low_w));
     }
   }
   return result;
@@ -1065,6 +1073,151 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
             {"per_lens_before_deg", base.per_lens},
             {"per_lens_after_deg", used ? best_res.per_lens : base.per_lens},
             {"per_lens_candidate_deg", best_res.per_lens},
+            {"search_bounds_ms", {min_dt * 1000.0, max_dt * 1000.0}}};
+  return accepted_dt;
+}
+
+double EstimateImuOmegaTimeOffset(const Scene& scene, const Reconstruction& model,
+                                  const ShutterMotion& motion, double base_offset_s,
+                                  std::array<double, 2> half_window_s, Json& report) {
+  constexpr double SearchRadius = 0.020, BoundaryMargin = 0.002;
+  const auto navigation = ReadNavigation(scene);
+  const auto& rows = navigation.rows;
+  const bool has_attitude =
+      std::all_of(rows.begin(), rows.end(), [](const NavigationRow& r) { return r.has_attitude; });
+  if (!has_attitude || motion.rotation.size() != model.images.size()) {
+    report = {{"used", false}, {"offset_s", base_offset_s}, {"reason", "no_attitude"}};
+    return base_offset_s;
+  }
+  double min_t = INFINITY, max_t = -INFINITY;
+  size_t reg_count = 0;
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered) {
+      min_t = std::min(min_t, scene.images[i].pose_seconds);
+      max_t = std::max(max_t, scene.images[i].pose_seconds);
+      ++reg_count;
+    }
+  const double max_hw = std::clamp(std::max(half_window_s[0], half_window_s[1]), 0.005, 0.025);
+  const double min_dt = std::max(base_offset_s - SearchRadius, rows.front().time + max_hw - min_t);
+  const double max_dt = std::min(base_offset_s + SearchRadius, rows.back().time - max_hw - max_t);
+  if (reg_count < 20 || min_dt > base_offset_s || max_dt < base_offset_s || max_dt - min_dt < 0.01) {
+    report = {{"used", false},
+              {"offset_s", base_offset_s},
+              {"reason", "insufficient_trajectory_margin"}};
+    return base_offset_s;
+  }
+  struct EvalResult {
+    bool ok = false;
+    double combined_rms_deg = INFINITY;
+    std::array<double, 2> per_lens_rms_deg{-1.0, -1.0};
+    std::array<double, 2> per_lens_tau_fit{0.0, 0.0};
+  };
+  auto evaluate = [&](double dt) -> EvalResult {
+    EvalResult res;
+    double total_sq_rad = 0.0;
+    size_t total_samples = 0;
+    size_t valid_lenses = 0;
+    for (uint32_t cid = 0; cid < 2; ++cid) {
+      if (std::abs(motion.readout[cid]) <= 1e-4)
+        continue;
+      const double hw = std::clamp(half_window_s[cid], 0.005, 0.025);
+      double wo = 0.0, oo = 0.0;
+      std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> pairs;
+      for (uint32_t i = 0; i < model.images.size(); ++i) {
+        if (!model.images[i].registered || model.images[i].camera != cid ||
+            !motion.rotation[i].allFinite())
+          continue;
+        const double t_w =
+            std::clamp(scene.images[i].pose_seconds + dt, rows.front().time, rows.back().time);
+        const double low_w = std::max(rows.front().time, t_w - hw),
+                     high_w = std::min(rows.back().time, t_w + hw);
+        if (high_w - low_w < 0.5 * hw)
+          continue;
+        const Eigen::Quaterniond q_lo = InterpolateAttitude(rows, low_w);
+        const Eigen::Quaterniond q_hi = InterpolateAttitude(rows, high_w);
+        Eigen::Quaterniond q_rel = (q_lo * q_hi.conjugate()).normalized();
+        if (q_rel.w() < 0)
+          q_rel.coeffs() = -q_rel.coeffs();
+        const Eigen::AngleAxisd aa(q_rel);
+        const Eigen::Vector3d omega_world = aa.angle() * aa.axis() / (high_w - low_w);
+        const Eigen::Vector3d omega_cam = model.images[i].pose.Rotation() * omega_world;
+        const Eigen::Vector3d& w = motion.rotation[i];
+        wo += w.dot(omega_cam);
+        oo += omega_cam.squaredNorm();
+        pairs.emplace_back(w, omega_cam);
+      }
+      if (pairs.size() < 20 || !(oo > 0.0))
+        continue;
+      const double tau_fit = wo / oo;
+      if (!(tau_fit * motion.readout[cid] > 0.0))
+        return {};
+      double lens_sq_rad = 0.0;
+      for (const auto& [w, omega_cam] : pairs)
+        lens_sq_rad += (w - tau_fit * omega_cam).squaredNorm();
+      res.per_lens_tau_fit[cid] = tau_fit;
+      res.per_lens_rms_deg[cid] = std::sqrt(lens_sq_rad / double(pairs.size())) * 180.0 / Pi;
+      total_sq_rad += lens_sq_rad;
+      total_samples += pairs.size();
+      ++valid_lenses;
+    }
+    if (!valid_lenses || total_samples == 0)
+      return {};
+    res.ok = true;
+    res.combined_rms_deg = std::sqrt(total_sq_rad / double(total_samples)) * 180.0 / Pi;
+    return res;
+  };
+  const EvalResult base = evaluate(base_offset_s);
+  if (!base.ok) {
+    report = {{"used", false},
+              {"offset_s", base_offset_s},
+              {"base_offset_ms", base_offset_s * 1000.0},
+              {"reason", "insufficient_valid_samples"}};
+    return base_offset_s;
+  }
+  double coarse_dt = base_offset_s;
+  EvalResult coarse_best = base;
+  for (double dt = min_dt; dt <= max_dt + 1e-9; dt += 0.002) {
+    const EvalResult r = evaluate(dt);
+    if (r.ok && r.combined_rms_deg < coarse_best.combined_rms_deg) {
+      coarse_best = r;
+      coarse_dt = dt;
+    }
+  }
+  double best_dt = coarse_dt;
+  EvalResult best_res = coarse_best;
+  const double fine_lo = std::max(min_dt, coarse_dt - 0.003);
+  const double fine_hi = std::min(max_dt, coarse_dt + 0.003);
+  for (double dt = fine_lo; dt <= fine_hi + 1e-9; dt += 0.0005) {
+    const EvalResult r = evaluate(dt);
+    if (r.ok && r.combined_rms_deg < best_res.combined_rms_deg) {
+      best_res = r;
+      best_dt = dt;
+    }
+  }
+  const bool interior = best_dt > min_dt + BoundaryMargin && best_dt < max_dt - BoundaryMargin;
+  const double abs_gain = base.combined_rms_deg - best_res.combined_rms_deg;
+  const bool improved =
+      best_res.combined_rms_deg <= 0.85 * base.combined_rms_deg && abs_gain >= 0.02;
+  bool lens_ok = true;
+  for (int cid = 0; cid < 2; ++cid)
+    if (base.per_lens_rms_deg[cid] >= 0.0 &&
+        (best_res.per_lens_rms_deg[cid] < 0.0 ||
+         best_res.per_lens_rms_deg[cid] > base.per_lens_rms_deg[cid] + 0.005))
+      lens_ok = false;
+  const bool used = best_res.ok && interior && improved && lens_ok;
+  const double accepted_dt = used ? best_dt : base_offset_s;
+  report = {{"used", used},
+            {"offset_s", accepted_dt},
+            {"offset_ms", accepted_dt * 1000.0},
+            {"base_offset_ms", base_offset_s * 1000.0},
+            {"candidate_offset_ms", best_dt * 1000.0},
+            {"before_rms_deg", base.combined_rms_deg},
+            {"after_rms_deg", used ? best_res.combined_rms_deg : base.combined_rms_deg},
+            {"candidate_rms_deg", best_res.combined_rms_deg},
+            {"per_lens_before_deg", base.per_lens_rms_deg},
+            {"per_lens_after_deg", used ? best_res.per_lens_rms_deg : base.per_lens_rms_deg},
+            {"per_lens_candidate_deg", best_res.per_lens_rms_deg},
+            {"per_lens_tau_fit_s", used ? best_res.per_lens_tau_fit : base.per_lens_tau_fit},
             {"search_bounds_ms", {min_dt * 1000.0, max_dt * 1000.0}}};
   return accepted_dt;
 }

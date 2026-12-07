@@ -333,11 +333,12 @@ struct ImuShutterRotation {
   }
 };
 struct EqualReadoutDuration {
+  double sigma = EqualReadoutSigma;
   template <class T>
   bool operator()(const T* cam_l, const T* cam_r, T* r) const {
     const T tl = cam_l[8], tr = cam_r[8];
     const T scale = ceres::sqrt(tl * tl + T(1e-8)) + ceres::sqrt(tr * tr + T(1e-8));
-    r[0] = (tl * tl - tr * tr) / (scale * T(EqualReadoutSigma));
+    r[0] = (tl * tl - tr * tr) / (scale * T(sigma));
     return true;
   }
 };
@@ -725,10 +726,14 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     }
   }
   if (shutter && !fixed_rig_and_readout && used_cameras.size() == 2 &&
-      m.cameras[0].width == m.cameras[1].width && m.cameras[0].height == m.cameras[1].height)
+      m.cameras[0].width == m.cameras[1].width && m.cameras[0].height == m.cameras[1].height) {
+    const double equal_sigma =
+        EqualReadoutSigma / std::sqrt(double(std::max<size_t>(1, used_images.size())));
     problem.AddResidualBlock(
-        new ceres::AutoDiffCostFunction<EqualReadoutDuration, 1, 9, 9>(new EqualReadoutDuration),
+        new ceres::AutoDiffCostFunction<EqualReadoutDuration, 1, 9, 9>(
+            new EqualReadoutDuration{equal_sigma}),
         nullptr, shutter_cameras[0].data(), shutter_cameras[1].data());
+  }
   size_t relative_rotation_count = 0;
   if (!shutter && !relative_rotations.empty()) {
     ceres::LossFunction* rel_rot_loss = nullptr;
@@ -789,7 +794,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
               rig.params.data());
           if (f.synchronous && m.images[f.left].camera != m.images[f.right].camera) {
             if (!rig_shutter_loss)
-              rig_shutter_loss = new ceres::HuberLoss(4);
+              rig_shutter_loss = new ceres::HuberLoss(10);
             problem.AddResidualBlock(
                 new ceres::AutoDiffCostFunction<RigShutterRotation, 3, 10, 10, 9, 9, 7>(
                     new RigShutterRotation),
@@ -841,7 +846,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
                                           : (iterative ? ceres::ITERATIVE_SCHUR : ceres::SPARSE_SCHUR));
   if (use_cuda_dense) {
     options.dense_linear_algebra_library_type = ceres::CUDA;
-    options.use_mixed_precision_solves = (schur_cols > 5000);
+    options.use_mixed_precision_solves = (schur_cols > 6000);
   } else if (iterative) {
     options.preconditioner_type = ceres::SCHUR_JACOBI;
   }

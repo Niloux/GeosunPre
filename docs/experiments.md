@@ -176,3 +176,30 @@
 | 针孔 `z_cam` 同视角白墙渲染对比 | [baseline_pinhole.png](../work/展厅-fix-verify/baseline_pinhole.png)（两处暗斑/条纹） | [fixed_pinhole.png](../work/展厅-fix-verify/fixed_pinhole.png)（白墙洁净无伪影） | 伪影完全消除 |
 
 - **未验证项**：本轮验证跑至 `10,119` 步（未跑满 `29,000` 步与保留测试集 `PSNR/SSIM/LPIPS` 评估）；尚未验证修复后对室外大场景（`小场景` / `电力`）的指标回归；已同步将 `max_screen_share=0.3`、`screen_share_penalty=1.0`、`opacity_reg=0.005` 更新至 [configs/trainer.json](../configs/trainer.json)。
+
+---
+
+## 9. `展厅` 清晰度根因定位后 `GeosunPre` 四项核心修复与实景对照（2026-12-07）
+
+- **改动概要**：
+  1. **修复 LAS 法向融合索引越界与 180° 翻转**（[src/geometry/monocular.cpp](../src/geometry/monocular.cpp)）：`FuseLasNormals` 将 `rays_ptr[i]` 修正为 3 通道交错索引 `rays_ptr + 3 * i`，消除大面积负方向误判与 `301,276` 像素法向翻转。
+  2. **修复金属板深度清洗、仿射对齐与两遍非对称双边细化**（[src/geometry/monocular.cpp](../src/geometry/monocular.cpp)）：`CleanLasDepth` 收紧为 `d <= mmin * 1.06f + 0.02f` 切除近距镜面穿透尾；`FitFaceToLas` 改用相对误差加权 Cauchy IRLS 并放宽偏移护栏至 `min(2.0, 0.85 * las_p50)`；`ApplyBilateralLasRefinement` 改为两遍校验（正方向玻璃/镜面穿透保持 `0.45` 拦截，首遍允许高置信 `>= 0.25` 密集前景按 `0.85` 拉回 MoGe 偏深过冲，次遍收紧至 `±0.45`）。
+  3. **修复卷帘快门估计偏差与左右劈裂**（[src/sfm/optimization.cpp](../src/sfm/optimization.cpp)、[src/io/scene.h](../src/io/scene.h)、[src/io/scene.cpp](../src/io/scene.cpp)、[src/sfm/shutter.cpp](../src/sfm/shutter.cpp)）：`EqualReadoutDuration` 标准差按 `1/sqrt(N)` 缩放；`rig_shutter_loss` Huber 门限放宽至 `10`；CUDA FP64 Schur 维度阈值提至 `6000`；新增 `SelectShutterBaTracks`（优先 3+ 视图轨迹、仅对不足 `48` 观测图像补充 2-view）与 `RefitExcludedShutterTracks`，且主卷帘 BA 与 `polish` 收敛容差收紧为 `1e-7`；新增 `EstimateImuOmegaTimeOffset` 在 `[offset - 20 ms, offset + 20 ms]` 自标定共享角速率采样时差（`-15%` 与 `-0.02°` 严格门控）。
+  4. **修复 `enable_eval=false` 误扣训练帧数**（[src/io/trainer_config.cpp](../src/io/trainer_config.cpp)）：仅在 `enable_eval && !eval_all` 时扣除 `test_every` 验证帧；同步更新 [docs/supervision.md](supervision.md)、[docs/reconstruction.md](reconstruction.md) 与 [tests/unit_tests.cpp](../tests/unit_tests.cpp)。
+- **构建与单测**：`.\tools\windows\build.ps1 -Tests` Ninja Release `/W4` **0 错误、0 新增警告**；`geosunpre_tests.exe` **17/17 `[PASS]`**（`1.81 sec`）。
+- **`D:\Data\展厅` 从零全流程实景对比**（保留 [work/展厅](../work/展厅) 基线不变，新输出至 [work/展厅-prefixed](../work/展厅-prefixed) + `work/展厅-prefixed.work`，总耗时 `576.77 s`，`588/588` 全量注册，`geosunpre check` **`passed: true`**）：
+
+| 指标 | 基线 (`work/展厅`) | 修复后 (`work/展厅-prefixed`) | 变化 |
+| --- | :---: | :---: | :---: |
+| 全集 `normals/` 180° 翻转像素数（`n·ray > +0.25`） | `301,276 / 408.7M`（`417` 图） | **`0 / 408.7M`** | **彻底归零** |
+| `las_normal_fusion` 融合率 `p50 / p10` | `10.57% / 1.54%` | **`73.05% / 56.52%`** | **`+62.5 pp`** |
+| 融合后法向中位夹角（全集 `p50`） | `3.08°` | **`0.85°`** | **`-72.4%`** |
+| 全集 `las_median_abs_err_m` `p50 / p90` | `18.76 / 33.80 mm` | **`13.51 / 25.81 mm`** | **`-28.0% / -23.6%`** |
+| 主金牌 `118-R` / `119-R` 深度穿透中位 & 法向 | `+11.0 / +15.5 mm`，`10.2° / 8.7°` | **`+5.9 / +9.2 mm`，`4.3° / 6.1°`** | 穿透与法向显著收敛 |
+| 红框牌匾 `273-R` / `274-R` 深度穿透中位（`p90`）& 法向 | `+100.2 (+226.7) / +30.9 (+78.2) mm`，`15.7° / 9.4°` | **`+23.1 (+92.4) / -7.4 (+33.9) mm`，`3.6° / 2.1°`** | `273-R` 穿透降 **`77%`**、法向降 **`77%`** |
+| 卷帘 `readout_s` (`L / R`) 与左右劈裂 | `24.658 / 23.782 ms`（差 `0.876 ms`） | **`24.541 / 24.528 ms`（差 `0.013 ms`）** | 劈裂缩小 **`98.5%`** |
+| 卷帘 `explained_rotation` (`L / R`) | `0.9520 / 0.9420` | **`0.9682 / 0.9641`** | 双镜物理一致性提升 |
+| 留出重投影 `validation_after_px` / LAS `plane_after` | `1.0183 / 2.9744 px` \| `5.48 / 16.07 mm` | **`1.0139 / 2.9758 px` \| `5.44 / 15.74 mm`** | 精度稳中有升 |
+| `trainer.json` `train_images` / `iterations` | `514 / 29,000` | **`588 / 31,000`** | 全帧数调度恢复 |
+
+- **观察与下游验证**：`polish.omega_time_offset` 在 `-5.5 ms` 处检出角速率 RMS 改善（`0.1405° -> 0.1230°`，`-12.5%` / `-0.0175°`），因保守触发门限（`-15%` 且 `-0.02°`）未介入；尚未运行 `小场景`/`电力` 回归。随后完成 `GeosunSplat` MRNF 修复（`growth_exchange` 开关与 `blend_peak` + `NEED > 1` 淘汰排序、`use_edge_map` 按覆盖度与单高斯可见视角数归一化），经实景 `work/展厅-prefixed` 联合试训验证效果满意，已将 [configs/trainer.json](../configs/trainer.json) 默认值切回 `"growth_exchange": true`。

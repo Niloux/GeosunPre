@@ -440,11 +440,15 @@ struct FacePixelSample {
 constexpr size_t MinimumFaceLasSamples = 256;
 constexpr float MinimumFaceFitWeight = 0.1f;
 constexpr size_t MinimumBilateralLasSamples = 256;
-constexpr double BilateralLogGate = 0.45;
-constexpr double BilateralCauchyScale = 0.18;
+constexpr double BilateralPosLogGate = 0.45;
+constexpr double BilateralNegLogGate = 0.85;
+constexpr float BilateralNegGateMinConf = 0.25f;
+constexpr double BilateralCauchyScalePass0 = 0.25;
+constexpr double BilateralCauchyScalePass1 = 0.18;
 constexpr double BilateralSigmaR = 0.25;
 constexpr double BilateralDamping = 2.0;
-constexpr double BilateralMaxLogShift = 0.45;
+constexpr double BilateralMaxPosLogShift = 0.45;
+constexpr double BilateralMaxNegLogShift = 0.85;
 
 Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
   if (las_depth.Empty())
@@ -471,7 +475,7 @@ Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
     float* dst = las_clean.Row<float>(y);
     for (int x = 0; x < w; ++x) {
       const float d = src[x];
-      if (d < 1e8f && d <= mmin[x] * 1.08f + 0.08f)
+      if (d < 1e8f && d <= mmin[x] * 1.06f + 0.02f)
         dst[x] = d;
     }
   }
@@ -568,21 +572,22 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
     return;
 
   double a = a_scale, b = 0.0;
-  std::vector<double> abs_err(inliers.size());
+  std::vector<double> rel_err(inliers.size());
   for (int iter = 0; iter < 8; ++iter) {
     for (size_t k = 0; k < inliers.size(); ++k)
-      abs_err[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las);
-    const double scale = std::max(0.08, 2.0 * Quantile(abs_err, 0.5));
+      rel_err[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
+    const double scale = std::max(0.04, 2.0 * Quantile(rel_err, 0.5));
     double sxx = 0.0, sx1 = 0.0, s11 = 0.0, sxy = 0.0, sy = 0.0;
     for (size_t k = 0; k < inliers.size(); ++k) {
-      const double u = abs_err[k] / scale;
+      const double u = rel_err[k] / scale;
       const double w = inliers[k].conf / (1.0 + u * u);
-      const double x = inliers[k].d_face, y = inliers[k].d_las;
-      sxx += w * x * x;
-      sx1 += w * x;
-      s11 += w;
-      sxy += w * x * y;
-      sy += w * y;
+      const double inv_y = 1.0 / inliers[k].d_las;
+      const double xn = inliers[k].d_face * inv_y;
+      sxx += w * xn * xn;
+      sx1 += w * xn * inv_y;
+      s11 += w * inv_y * inv_y;
+      sxy += w * xn;
+      sy += w * inv_y;
     }
     const double det = sxx * s11 - sx1 * sx1;
     if (!(det > 1e-12))
@@ -595,7 +600,7 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
     errs[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
   const double rel_affine = Quantile(errs, 0.5);
   if (std::isfinite(a) && std::isfinite(b) && a > 0.25 * a_scale && a < 2.5 * a_scale &&
-      std::abs(b) <= std::min(1.5, 0.5 * las_p50) && (a * df_p01 + b) > 0.05 &&
+      std::abs(b) <= std::min(2.0, 0.85 * las_p50) && (a * df_p01 + b) > 0.05 &&
       rel_affine < 0.98 * rel_scale) {
     out_a = a;
     out_b = b;
@@ -657,111 +662,135 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     return stats;
 
   const size_t pixels = size_t(w) * size_t(h);
-  std::vector<double> valid_log_d;
-  std::vector<size_t> las_pixels;
-  valid_log_d.reserve(pixels);
-  for (size_t i = 0; i < pixels; ++i) {
-    if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-        !(merged[i] > 0.05))
-      continue;
-    valid_log_d.push_back(std::log(merged[i]));
-    if (las_clean_ptr[i] > 0.f && (!las_conf_ptr || las_conf_ptr[i] > 0.f))
-      las_pixels.push_back(i);
-  }
-  stats.las_valid_pixels = las_pixels.size();
-  if (las_pixels.size() < MinimumBilateralLasSamples || valid_log_d.size() < MinimumBilateralLasSamples)
-    return stats;
-
-  const double ld_min = Quantile(valid_log_d, 0.005);
-  const double ld_max = std::max(ld_min + 0.25, Quantile(valid_log_d, 0.995));
   const double sigma_s = std::max(16.0, double(std::max(w, h)) / 32.0);
   const int gy = int(std::ceil(double(h) / sigma_s)) + 2;
   const int gx = int(std::ceil(double(w) / sigma_s)) + 2;
-  const int gz = std::clamp(int(std::ceil((ld_max - ld_min) / BilateralSigmaR)) + 3, 4, 48);
-  const double sigma_r = (ld_max - ld_min) / double(std::max(1, gz - 3));
-  const size_t stride_y = size_t(gx) * size_t(gz);
-  const size_t stride_x = size_t(gz);
 
-  std::vector<double> grid_num(size_t(gy) * stride_y, 0.0);
-  std::vector<double> grid_den(size_t(gy) * stride_y, 0.0);
-  std::vector<size_t> inlier_pixels;
-  inlier_pixels.reserve(las_pixels.size());
+  struct PassConfig {
+    double neg_gate;
+    double cauchy_scale;
+    double max_neg_shift;
+    double max_pos_shift;
+  };
+  const std::array<PassConfig, 2> passes{{
+      {BilateralNegLogGate, BilateralCauchyScalePass0, BilateralMaxNegLogShift,
+       BilateralMaxPosLogShift},
+      {BilateralPosLogGate, BilateralCauchyScalePass1, BilateralMaxPosLogShift,
+       BilateralMaxPosLogShift},
+  }};
 
-  for (const size_t i : las_pixels) {
-    const double d_base = merged[i];
-    const double r = std::log(double(las_clean_ptr[i]) / d_base);
-    if (std::abs(r) > BilateralLogGate)
-      continue;
-    inlier_pixels.push_back(i);
-    const double u = r / BilateralCauchyScale;
-    const double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
-    const double w_pix = c_pix / (1.0 + u * u);
-    const int y = int(i / size_t(w)), x = int(i % size_t(w));
-    const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-    const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-    const double fz = std::clamp((std::log(d_base) - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-    const int iy = int(fy), ix = int(fx), iz = int(fz);
-    const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-    const double wy[2] = {1.0 - dy, dy};
-    const double wx[2] = {1.0 - dx, dx};
-    const double wz[2] = {1.0 - dz, dz};
-    for (int oy = 0; oy < 2; ++oy)
-      for (int ox = 0; ox < 2; ++ox) {
-        const size_t base = size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-        const double wxy = w_pix * wy[oy] * wx[ox];
-        for (int oz = 0; oz < 2; ++oz) {
-          const double ww = wxy * wz[oz];
-          grid_num[base + size_t(oz)] += ww * r;
-          grid_den[base + size_t(oz)] += ww;
-        }
-      }
-  }
-  stats.las_inlier_pixels = inlier_pixels.size();
+  std::vector<double> valid_log_d;
+  std::vector<size_t> las_pixels;
+  std::vector<size_t> last_inliers;
+  for (const auto& pass : passes) {
+    valid_log_d.clear();
+    las_pixels.clear();
+    valid_log_d.reserve(pixels);
+    for (size_t i = 0; i < pixels; ++i) {
+      if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
+          !(merged[i] > 0.05))
+        continue;
+      valid_log_d.push_back(std::log(merged[i]));
+      if (las_clean_ptr[i] > 0.f && (!las_conf_ptr || las_conf_ptr[i] > 0.f))
+        las_pixels.push_back(i);
+    }
+    stats.las_valid_pixels = las_pixels.size();
+    if (las_pixels.size() < MinimumBilateralLasSamples ||
+        valid_log_d.size() < MinimumBilateralLasSamples)
+      break;
 
-  if (inlier_pixels.size() >= MinimumBilateralLasSamples) {
-    BlurGrid3D(grid_num, gy, gx, gz, 2);
-    BlurGrid3D(grid_den, gy, gx, gz, 2);
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        const size_t i = size_t(y) * size_t(w) + size_t(x);
-        if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-            !(merged[i] > 0.05))
-          continue;
-        const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-        const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-        const double fz =
-            std::clamp((std::log(merged[i]) - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-        const int iy = int(fy), ix = int(fx), iz = int(fz);
-        const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-        const double wy[2] = {1.0 - dy, dy};
-        const double wx[2] = {1.0 - dx, dx};
-        const double wz[2] = {1.0 - dz, dz};
-        double s_num = 0.0, s_den = 0.0;
-        for (int oy = 0; oy < 2; ++oy)
-          for (int ox = 0; ox < 2; ++ox) {
-            const size_t base =
-                size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-            const double wxy = wy[oy] * wx[ox];
-            for (int oz = 0; oz < 2; ++oz) {
-              const double ww = wxy * wz[oz];
-              s_num += ww * grid_num[base + size_t(oz)];
-              s_den += ww * grid_den[base + size_t(oz)];
-            }
+    const double ld_min = Quantile(valid_log_d, 0.005);
+    const double ld_max = std::max(ld_min + 0.25, Quantile(valid_log_d, 0.995));
+    const int gz = std::clamp(int(std::ceil((ld_max - ld_min) / BilateralSigmaR)) + 3, 4, 48);
+    const double sigma_r = (ld_max - ld_min) / double(std::max(1, gz - 3));
+    const size_t stride_y = size_t(gx) * size_t(gz);
+    const size_t stride_x = size_t(gz);
+
+    std::vector<double> grid_num(size_t(gy) * stride_y, 0.0);
+    std::vector<double> grid_den(size_t(gy) * stride_y, 0.0);
+    std::vector<size_t> inlier_pixels;
+    inlier_pixels.reserve(las_pixels.size());
+
+    for (const size_t i : las_pixels) {
+      const double d_base = merged[i];
+      const double r = std::log(double(las_clean_ptr[i]) / d_base);
+      const double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
+      const double neg_gate =
+          c_pix >= double(BilateralNegGateMinConf) ? pass.neg_gate : BilateralPosLogGate;
+      if (r > BilateralPosLogGate || r < -neg_gate)
+        continue;
+      inlier_pixels.push_back(i);
+      const double u = r / pass.cauchy_scale;
+      const double w_pix = c_pix / (1.0 + u * u);
+      const int y = int(i / size_t(w)), x = int(i % size_t(w));
+      const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
+      const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
+      const double fz = std::clamp((std::log(d_base) - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
+      const int iy = int(fy), ix = int(fx), iz = int(fz);
+      const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
+      const double wy[2] = {1.0 - dy, dy};
+      const double wx[2] = {1.0 - dx, dx};
+      const double wz[2] = {1.0 - dz, dz};
+      for (int oy = 0; oy < 2; ++oy)
+        for (int ox = 0; ox < 2; ++ox) {
+          const size_t base =
+              size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
+          const double wxy = w_pix * wy[oy] * wx[ox];
+          for (int oz = 0; oz < 2; ++oz) {
+            const double ww = wxy * wz[oz];
+            grid_num[base + size_t(oz)] += ww * r;
+            grid_den[base + size_t(oz)] += ww;
           }
-        const double s =
-            s_den > 1e-6
-                ? std::clamp(s_num / (s_den + BilateralDamping), -BilateralMaxLogShift,
-                             BilateralMaxLogShift)
-                : 0.0;
-        merged[i] *= std::exp(s);
-      }
-    stats.bilateral_applied = true;
+        }
+    }
+    stats.las_inlier_pixels = inlier_pixels.size();
+
+    if (inlier_pixels.size() >= MinimumBilateralLasSamples) {
+      BlurGrid3D(grid_num, gy, gx, gz, 2);
+      BlurGrid3D(grid_den, gy, gx, gz, 2);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          const size_t i = size_t(y) * size_t(w) + size_t(x);
+          if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
+              !(merged[i] > 0.05))
+            continue;
+          const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
+          const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
+          const double fz =
+              std::clamp((std::log(merged[i]) - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
+          const int iy = int(fy), ix = int(fx), iz = int(fz);
+          const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
+          const double wy[2] = {1.0 - dy, dy};
+          const double wx[2] = {1.0 - dx, dx};
+          const double wz[2] = {1.0 - dz, dz};
+          double s_num = 0.0, s_den = 0.0;
+          for (int oy = 0; oy < 2; ++oy)
+            for (int ox = 0; ox < 2; ++ox) {
+              const size_t base =
+                  size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
+              const double wxy = wy[oy] * wx[ox];
+              for (int oz = 0; oz < 2; ++oz) {
+                const double ww = wxy * wz[oz];
+                s_num += ww * grid_num[base + size_t(oz)];
+                s_den += ww * grid_den[base + size_t(oz)];
+              }
+            }
+          const double s =
+              s_den > 1e-6
+                  ? std::clamp(s_num / (s_den + BilateralDamping), -pass.max_neg_shift,
+                               pass.max_pos_shift)
+                  : 0.0;
+          merged[i] *= std::exp(s);
+        }
+      stats.bilateral_applied = true;
+    }
+    last_inliers = std::move(inlier_pixels);
   }
 
-  if (!inlier_pixels.empty()) {
-    std::vector<double> abs_errs(inlier_pixels.size());
-    for (size_t k = 0; k < inlier_pixels.size(); ++k) {
-      const size_t i = inlier_pixels[k];
+  if (!last_inliers.empty()) {
+    std::vector<double> abs_errs(last_inliers.size());
+    for (size_t k = 0; k < last_inliers.size(); ++k) {
+      const size_t i = last_inliers[k];
       abs_errs[k] = std::abs(merged[i] - double(las_clean_ptr[i]));
     }
     stats.las_median_abs_err_m = Quantile(abs_errs, 0.5);
@@ -957,7 +986,8 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       if (!(disp_deg < 12.0f) || ni.dot(ns) < Cos12Deg)
         continue;
 
-      const Eigen::Vector3f r_exp(rays_ptr[i], 0.f, 0.f);
+      const float* rp = rays_ptr + 3 * i;
+      const Eigen::Vector3f r_exp(rp[0], rp[1], rp[2]);
       const float cos_inc = -(ns.dot(r_exp));
       if (!(cos_inc > 0.15f))
         continue;
