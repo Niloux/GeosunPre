@@ -48,7 +48,12 @@ inline void ScaleTrainerSchedule(nlohmann::json& config, uint64_t target_iters) 
       return;
     std::set<uint64_t> unique;
     for (const auto& item : opt.at(key)) {
-      if (const uint64_t scaled = scale_step(item.get<uint64_t>()); scaled > 0)
+      if (!item.is_number_integer())
+        continue;
+      const int64_t raw = item.get<int64_t>();
+      if (raw <= 0)
+        continue;
+      if (const uint64_t scaled = scale_step(static_cast<uint64_t>(raw)); scaled > 0)
         unique.insert(scaled);
     }
     nlohmann::json out = nlohmann::json::array();
@@ -68,6 +73,7 @@ inline void ScaleTrainerSchedule(nlohmann::json& config, uint64_t target_iters) 
   scale_field("sb_start_iter", false);
   scale_field("color_variance_warmup_iters", false);
   scale_field("exposure_correction_grid_start_iter", false);
+  scale_field("ppisp_warmup_steps", false);
   scale_list("eval_steps");
   scale_list("save_steps");
   opt["steps_scaler"] = 1.0;

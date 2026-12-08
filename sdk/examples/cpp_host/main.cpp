@@ -168,11 +168,16 @@ int WaitAndPrintResult(geosun::sdk::Client& client, uint32_t cancel_after_iter,
       client.Cancel();
       cancel_sent = true;
     }
-    if (!cancel_sent && !cancel_after_stage.empty() && st.stage == GEOSUN_STAGE_PREPROCESS &&
-        st.stage_name == cancel_after_stage) {
-      std::cout << "[action] Cancelling preprocess at stage " << st.stage_name << "\n";
-      client.Cancel();
-      cancel_sent = true;
+    if (!cancel_sent && !cancel_after_stage.empty() && st.stage == GEOSUN_STAGE_PREPROCESS) {
+      const bool stage_matched =
+          (st.stage_name == cancel_after_stage) ||
+          (cancel_after_stage == "__default__" &&
+           (st.stage_name == "masks" || st.stage_name == "step_2"));
+      if (stage_matched) {
+        std::cout << "[action] Cancelling preprocess at stage " << st.stage_name << "\n";
+        client.Cancel();
+        cancel_sent = true;
+      }
     }
     if (st.state != GEOSUN_STATE_RUNNING && st.state != GEOSUN_STATE_IDLE)
       break;
@@ -265,7 +270,7 @@ int RunMain(const std::vector<std::string>& args) {
     fs::path runtime_root, pro, camera_pos, pos, pos_enh, las, dataset, output;
     std::vector<fs::path> image_dirs;
     uint32_t iterations = 0, cap_max = 0, cancel_after_iter = 50;
-    std::string cancel_after_stage = "masks";
+    std::string cancel_after_stage = "__default__";
     GeosunExportFormat format = GEOSUN_EXPORT_PLY;
 
     for (size_t i = 2; i < args.size(); ++i) {

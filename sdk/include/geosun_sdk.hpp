@@ -16,6 +16,16 @@ inline std::string PathToUtf8(const std::filesystem::path& path) {
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
+inline std::filesystem::path Utf8ToPath(const char* s) {
+  if (!s || *s == '\0')
+    return {};
+#if defined(__cpp_char8_t)
+  return std::filesystem::path(reinterpret_cast<const char8_t*>(s));
+#else
+  return std::filesystem::u8path(s);
+#endif
+}
+
 struct CameraCalibration {
   int32_t photo_width = 0;
   int32_t photo_height = 0;
@@ -207,20 +217,20 @@ class Client {
     out.failed_stage = static_cast<GeosunTaskStage>(c.failed_stage);
     out.failed_stage_name = c.failed_stage_name;
     out.error_message = c.error_message;
-    out.log_dir = std::filesystem::u8path(c.log_dir);
-    out.sdk_log_path = std::filesystem::u8path(c.sdk_log_path);
-    out.preprocess_log_path = std::filesystem::u8path(c.preprocess_log_path);
-    out.train_log_path = std::filesystem::u8path(c.train_log_path);
-    out.dataset_dir = std::filesystem::u8path(c.dataset_dir);
+    out.log_dir = Utf8ToPath(c.log_dir);
+    out.sdk_log_path = Utf8ToPath(c.sdk_log_path);
+    out.preprocess_log_path = Utf8ToPath(c.preprocess_log_path);
+    out.train_log_path = Utf8ToPath(c.train_log_path);
+    out.dataset_dir = Utf8ToPath(c.dataset_dir);
     out.completed_iterations = c.completed_iterations;
     out.has_background = c.has_background != 0;
-    out.foreground_ply_path = std::filesystem::u8path(c.foreground_ply_path);
+    out.foreground_ply_path = Utf8ToPath(c.foreground_ply_path);
     out.foreground_ply_gaussians = c.foreground_ply_gaussians;
-    out.background_ply_path = std::filesystem::u8path(c.background_ply_path);
+    out.background_ply_path = Utf8ToPath(c.background_ply_path);
     out.background_ply_gaussians = c.background_ply_gaussians;
-    out.foreground_sog_path = std::filesystem::u8path(c.foreground_sog_path);
+    out.foreground_sog_path = Utf8ToPath(c.foreground_sog_path);
     out.foreground_sog_gaussians = c.foreground_sog_gaussians;
-    out.background_sog_path = std::filesystem::u8path(c.background_sog_path);
+    out.background_sog_path = Utf8ToPath(c.background_sog_path);
     out.background_sog_gaussians = c.background_sog_gaussians;
     return GEOSUN_OK;
   }

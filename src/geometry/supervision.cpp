@@ -648,7 +648,11 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   const int w = lens.grid.width, h = lens.grid.height;
   if (moge_invalid.type != PixelType::U8 || moge_invalid.channels != 1 ||
       moge_invalid.width != w || moge_invalid.height != h)
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Invalid mask differs from supervision grid");
+#else
     throw std::runtime_error("MoGe invalid mask differs from supervision grid");
+#endif
   Image full_mask = ReadImage(src_mask_path, ImageReadMode::Gray);
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)

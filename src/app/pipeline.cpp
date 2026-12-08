@@ -91,14 +91,18 @@ std::optional<SceneInputs> ParseInputs(const Arguments& args) {
 void WriteProgressLine(const fs::path& file, const Json& payload) {
   if (file.empty())
     return;
-  if (const auto parent = file.parent_path(); !parent.empty())
-    fs::create_directories(parent);
-  std::ofstream out(file, std::ios::app | std::ios::binary);
-  if (!out)
-    return;
-  const std::string line = payload.dump() + "\n";
-  out.write(line.data(), static_cast<std::streamsize>(line.size()));
-  out.flush();
+  try {
+    std::error_code ec;
+    if (const auto parent = file.parent_path(); !parent.empty())
+      fs::create_directories(parent, ec);
+    std::ofstream out(file, std::ios::app | std::ios::binary);
+    if (!out)
+      return;
+    const std::string line = payload.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
+    out.write(line.data(), static_cast<std::streamsize>(line.size()));
+    out.flush();
+  } catch (...) {
+  }
 }
 Json Settings(const fs::path& file) {
   Json result = Json::parse(DefaultSettingsJson());
@@ -513,6 +517,22 @@ void Run(const Arguments& args) {
     }
   }
   bool debug = false, finished = false;
+#ifdef GEOSUN_DELIVERY_MODE
+  struct DeliveryScratchCleanup {
+    const fs::path& work;
+    const fs::path& output;
+    bool& finished;
+    ~DeliveryScratchCleanup() {
+      if (!finished) {
+        std::error_code ec;
+        fs::remove_all(work, ec);
+        fs::path pend = output;
+        pend += ".pending";
+        fs::remove_all(pend, ec);
+      }
+    }
+  } delivery_cleanup{work, output, finished};
+#endif
   Json summary;
   const auto started = Clock::now();
 #ifdef GEOSUN_DELIVERY_MODE

@@ -167,6 +167,7 @@ fs::path ExecutablePath() {
 }
 
 fs::path DefaultModels() {
+#ifndef GEOSUN_DELIVERY_MODE
 #ifdef _WIN32
   std::wstring configured(32768, L'\0');
   const auto length =
@@ -181,6 +182,7 @@ fs::path DefaultModels() {
   const auto* configured = std::getenv("GEOSUNPRE_MODELS");
   if (configured && *configured)
     return fs::absolute(fs::u8path(configured));
+#endif
 #endif
   return ExecutablePath().parent_path() / "models";
 }

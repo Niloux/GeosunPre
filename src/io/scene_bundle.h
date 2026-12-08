@@ -10,6 +10,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace geosun {
 
@@ -80,8 +89,8 @@ inline void AppendPodLe(std::vector<uint8_t>& buf, const T& value) {
 }
 
 template <class T>
-inline bool ReadPodLe(const std::vector<uint8_t>& buf, size_t& offset, T& out) noexcept {
-  if (offset + sizeof(T) > buf.size())
+inline bool ReadPodLe(const std::vector<uint8_t>& buf, size_t& offset, size_t limit, T& out) noexcept {
+  if (offset > limit || sizeof(T) > limit - offset)
     return false;
   std::memcpy(&out, buf.data() + offset, sizeof(T));
   offset += sizeof(T);
@@ -105,7 +114,7 @@ inline bool TryReadSceneBundle(const std::filesystem::path& path,
     return false;
   }
   const uint64_t file_bytes = std::filesystem::file_size(path, ec);
-  if (ec || file_bytes < 132 || file_bytes > (256ULL << 20)) {
+  if (ec || file_bytes < 124 || file_bytes > (256ULL << 20)) {
     out_error = "Invalid dataset metadata size";
     return false;
   }
@@ -133,81 +142,89 @@ inline bool TryReadSceneBundle(const std::filesystem::path& path,
   uint32_t version = 0;
   uint32_t rs_camera_count = 0;
   uint32_t image_count = 0;
-  if (!detail::ReadPodLe(buf, off, magic) || magic != SceneBundle::kMagic ||
-      !detail::ReadPodLe(buf, off, version) || version != SceneBundle::kVersion ||
-      !detail::ReadPodLe(buf, off, out.flags) ||
-      !detail::ReadPodLe(buf, off, out.recommended_iterations) ||
-      !detail::ReadPodLe(buf, off, out.recommended_max_cap) ||
-      !detail::ReadPodLe(buf, off, out.registered_images) ||
-      !detail::ReadPodLe(buf, off, out.selected_images) ||
-      !detail::ReadPodLe(buf, off, out.init_point_count)) {
+  if (!detail::ReadPodLe(buf, off, payload_size, magic) || magic != SceneBundle::kMagic ||
+      !detail::ReadPodLe(buf, off, payload_size, version) || version != SceneBundle::kVersion ||
+      !detail::ReadPodLe(buf, off, payload_size, out.flags) ||
+      !detail::ReadPodLe(buf, off, payload_size, out.recommended_iterations) ||
+      !detail::ReadPodLe(buf, off, payload_size, out.recommended_max_cap) ||
+      !detail::ReadPodLe(buf, off, payload_size, out.registered_images) ||
+      !detail::ReadPodLe(buf, off, payload_size, out.selected_images) ||
+      !detail::ReadPodLe(buf, off, payload_size, out.init_point_count)) {
     out_error = "Corrupt dataset metadata header";
     return false;
   }
   for (double& v : out.cropbox) {
-    if (!detail::ReadPodLe(buf, off, v) || !std::isfinite(v)) {
+    if (!detail::ReadPodLe(buf, off, payload_size, v) || !std::isfinite(v)) {
       out_error = "Invalid dataset metadata bounds";
       return false;
     }
   }
   for (double& v : out.cropbox_rotation) {
-    if (!detail::ReadPodLe(buf, off, v) || !std::isfinite(v)) {
+    if (!detail::ReadPodLe(buf, off, payload_size, v) || !std::isfinite(v)) {
       out_error = "Invalid dataset metadata rotation";
       return false;
     }
   }
-  if (!detail::ReadPodLe(buf, off, rs_camera_count) ||
-      !detail::ReadPodLe(buf, off, image_count) ||
+  if (!detail::ReadPodLe(buf, off, payload_size, rs_camera_count) ||
+      !detail::ReadPodLe(buf, off, payload_size, image_count) ||
       rs_camera_count > 1024u || image_count > 1000000u) {
     out_error = "Invalid dataset metadata counts";
+    return false;
+  }
+  if (static_cast<uint64_t>(rs_camera_count) * 12ULL > static_cast<uint64_t>(payload_size - off)) {
+    out_error = "Invalid dataset metadata camera table size";
     return false;
   }
 
   out.rs_cameras.resize(rs_camera_count);
   for (uint32_t i = 0; i < rs_camera_count; ++i) {
-    if (!detail::ReadPodLe(buf, off, out.rs_cameras[i].camera_id) ||
-        !detail::ReadPodLe(buf, off, out.rs_cameras[i].readout_s) ||
+    if (!detail::ReadPodLe(buf, off, payload_size, out.rs_cameras[i].camera_id) ||
+        !detail::ReadPodLe(buf, off, payload_size, out.rs_cameras[i].readout_s) ||
         !std::isfinite(out.rs_cameras[i].readout_s)) {
       out_error = "Invalid dataset metadata camera table";
       return false;
     }
   }
 
+  if (static_cast<uint64_t>(image_count) * 95ULL > static_cast<uint64_t>(payload_size - off)) {
+    out_error = "Invalid dataset metadata image table size";
+    return false;
+  }
   out.images.resize(image_count);
   for (uint32_t i = 0; i < image_count; ++i) {
     uint16_t name_len = 0;
-    if (!detail::ReadPodLe(buf, off, name_len) || name_len == 0 || name_len > 4096u ||
-        off + name_len > payload_size) {
+    if (!detail::ReadPodLe(buf, off, payload_size, name_len) || name_len == 0 || name_len > 4096u ||
+        name_len > payload_size - off) {
       out_error = "Invalid dataset metadata image entry";
       return false;
     }
     auto& rec = out.images[i];
     rec.name.assign(reinterpret_cast<const char*>(buf.data() + off), name_len);
     off += name_len;
-    if (!detail::ReadPodLe(buf, off, rec.camera_id) ||
-        !detail::ReadPodLe(buf, off, rec.image_id) ||
-        !detail::ReadPodLe(buf, off, rec.blur_weight) ||
-        !detail::ReadPodLe(buf, off, rec.depth_min_m) ||
-        !detail::ReadPodLe(buf, off, rec.depth_max_m) ||
+    if (!detail::ReadPodLe(buf, off, payload_size, rec.camera_id) ||
+        !detail::ReadPodLe(buf, off, payload_size, rec.image_id) ||
+        !detail::ReadPodLe(buf, off, payload_size, rec.blur_weight) ||
+        !detail::ReadPodLe(buf, off, payload_size, rec.depth_min_m) ||
+        !detail::ReadPodLe(buf, off, payload_size, rec.depth_max_m) ||
         !std::isfinite(rec.blur_weight) || !std::isfinite(rec.depth_min_m) ||
         !std::isfinite(rec.depth_max_m)) {
       out_error = "Invalid dataset metadata image scalars";
       return false;
     }
     for (double& v : rec.rs_rotation) {
-      if (!detail::ReadPodLe(buf, off, v) || !std::isfinite(v)) {
+      if (!detail::ReadPodLe(buf, off, payload_size, v) || !std::isfinite(v)) {
         out_error = "Invalid dataset metadata motion";
         return false;
       }
     }
     for (double& v : rec.rs_velocity) {
-      if (!detail::ReadPodLe(buf, off, v) || !std::isfinite(v)) {
+      if (!detail::ReadPodLe(buf, off, payload_size, v) || !std::isfinite(v)) {
         out_error = "Invalid dataset metadata motion";
         return false;
       }
     }
     for (double& v : rec.rs_translation) {
-      if (!detail::ReadPodLe(buf, off, v) || !std::isfinite(v)) {
+      if (!detail::ReadPodLe(buf, off, payload_size, v) || !std::isfinite(v)) {
         out_error = "Invalid dataset metadata motion";
         return false;
       }
@@ -297,6 +314,23 @@ inline void WriteSceneBundle(const std::filesystem::path& path, const SceneBundl
     if (!out)
       throw std::runtime_error("Failed writing dataset metadata");
   }
+#ifdef _WIN32
+  bool moved = false;
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      moved = true;
+      break;
+    }
+    const DWORD err = GetLastError();
+    if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION &&
+        err != ERROR_LOCK_VIOLATION) {
+      break;
+    }
+    Sleep(100);
+  }
+  if (!moved)
+    throw std::runtime_error("Cannot finalize dataset metadata");
+#else
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);
   if (ec) {
@@ -305,6 +339,7 @@ inline void WriteSceneBundle(const std::filesystem::path& path, const SceneBundl
     if (ec)
       throw std::runtime_error("Cannot finalize dataset metadata");
   }
+#endif
 }
 
 }  // namespace geosun

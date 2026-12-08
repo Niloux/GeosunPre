@@ -264,6 +264,10 @@ Reconstruction ReadColmap(const fs::path& path, Scene& scene, const Json* shutte
     if (m.images[i].points != references[i].points)
       throw std::runtime_error("Track references are not reciprocal");
   if (preloaded_motion) {
+    if (preloaded_motion->rotation.size() != m.images.size() ||
+        preloaded_motion->velocity.size() != m.images.size()) {
+      throw std::runtime_error("Bundle motion count differs");
+    }
     motion = *preloaded_motion;
     for (const auto& point : m.points) {
       const double error = ShutterPointError(m, motion, point);

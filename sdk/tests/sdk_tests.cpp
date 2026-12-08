@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -91,9 +92,43 @@ int RunSdkTests() {
                 R"({"images":[],"model_files":{},"registration":{"registered_images":1}})");
 #endif
 
-  // Overlapping output_dir / dataset_dir rejected.
+  // Overlapping output_dir / dataset_dir rejected (including trailing-slash paths).
   Require(client.StartTraining(valid_ds, valid_ds / "sub") == GEOSUN_ERR_INVALID_ARGUMENT,
           "StartTraining should reject output_dir inside dataset_dir");
+  Require(geosun_sdk_start_training(nullptr, nullptr, nullptr, nullptr) == GEOSUN_ERR_INVALID_ARGUMENT,
+          "geosun_sdk_start_training should reject null pointers");
+  {
+    const std::string ds_slash = geosun::sdk::PathToUtf8(valid_ds) + "\\";
+    const std::string sub_out = geosun::sdk::PathToUtf8(valid_ds / "sub_slash") + "\\";
+    geosun::sdk::Client raw_chk;
+    Require(geosun::sdk::Client::Create(raw_chk, runtime) == GEOSUN_OK,
+            "Client::Create for trailing-slash check should succeed");
+    Require(raw_chk.StartTraining(fs::u8path(ds_slash), fs::u8path(sub_out)) ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartTraining should reject output_dir inside trailing-slash dataset_dir");
+  }
+
+  // iterations / cap_max > INT32_MAX must fail synchronously without throwing across C ABI.
+  {
+    geosun::sdk::TrainOptions bad_iters;
+    bad_iters.iterations = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
+    Require(client.StartTraining(valid_ds, tmp / "out_bad_iter", bad_iters) ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartTraining should reject iterations > INT32_MAX");
+
+    geosun::sdk::TrainOptions bad_cap;
+    bad_cap.cap_max = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
+    Require(client.StartTraining(valid_ds, tmp / "out_bad_cap", bad_cap) ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartTraining should reject cap_max > INT32_MAX");
+  }
+
+  // Invalid path characters must fail cleanly with error code (no C++ exception crossing extern "C").
+  Require(client.StartTraining("C:\\bad<path>?", tmp / "out_bad_path") ==
+              GEOSUN_ERR_INVALID_DATASET,
+          "StartTraining should handle invalid path characters cleanly");
+  Require(client.StartTraining(valid_ds, "C:\\bad<out>?") != GEOSUN_OK,
+          "StartTraining should reject invalid output path characters cleanly");
 
   // Existing output rejected with GEOSUN_ERR_OUTPUT_EXISTS.
   const fs::path existing_out = tmp / "existing_out";

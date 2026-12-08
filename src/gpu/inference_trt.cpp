@@ -335,7 +335,11 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
       dims.d[d] = t.shape[d];
     if (!e.context->setInputShape(key.c_str(), dims) ||
         e.engine->getTensorDataType(key.c_str()) != nvinfer1::DataType::kFLOAT)
+#ifdef GEOSUN_DELIVERY_MODE
+      throw std::runtime_error("Unsupported model input");
+#else
       throw std::runtime_error("Unsupported model input: " + key);
+#endif
     input_shapes.push_back(t.shape);
     void* pointer = t.device ? t.device->data : e.Buffer(key, t.bytes.size());
     if (!t.device)
@@ -348,7 +352,11 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
     CudaCheck(cudaStreamSynchronize(impl_->stream));
     const size_t needed = e.context->updateDeviceMemorySizeForShapes();
     if (needed == 0 && e.engine->getDeviceMemorySizeV2() > 0)
+#ifdef GEOSUN_DELIVERY_MODE
+      throw std::runtime_error("Cannot compute inference workspace size");
+#else
       throw std::runtime_error("Cannot compute inference workspace size: " + name);
+#endif
     if (needed > (e.activation ? e.activation->bytes : size_t(0))) {
       e.activation_ready = false;
       e.activation_shapes.clear();
@@ -376,7 +384,11 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
     else if (type == nvinfer1::DataType::kINT32)
       t.type = 2;
     else
+#ifdef GEOSUN_DELIVERY_MODE
+      throw std::runtime_error("Unsupported model output type");
+#else
       throw std::runtime_error("Expected float32/integer model output: " + label);
+#endif
     const size_t bytes = t.Count() * (t.type == 1 ? 8 : 4);
     if (!e.context->setTensorAddress(label.c_str(), e.Buffer(label, bytes)))
       throw std::runtime_error("Cannot bind model output");
@@ -391,7 +403,11 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
   auto measurement = std::make_unique<Measurement>(name);
   CudaCheck(cudaEventRecord(measurement->begin, impl_->stream));
   if (!e.context->enqueueV3(impl_->stream))
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Model inference failed");
+#else
     throw std::runtime_error("TensorRT inference failed: " + name);
+#endif
   CudaCheck(cudaEventRecord(measurement->end, impl_->stream));
   impl_->pending.push_back(std::move(measurement));
   for (size_t i = 0; !device_output && i < outputs.size(); ++i) {

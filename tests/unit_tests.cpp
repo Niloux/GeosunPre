@@ -10,6 +10,7 @@
 #include "geometry/solvers.h"
 #include "io/crop.h"
 #include "io/scene.h"
+#include "io/scene_bundle.h"
 #include "io/trainer_config.h"
 #include "io/trainer_schedule.h"
 #include "sfm/optimization.h"
@@ -1493,6 +1494,8 @@ void TestTrainerScheduleScaling() {
   Require(opt.at("refine_every").get<uint64_t>() >= 1ULL, "refine_every should clamp >= 1");
   Require(opt.at("sh_degree_interval").get<uint64_t>() >= 1ULL,
           "sh_degree_interval should clamp >= 1");
+  Require(opt.at("ppisp_warmup_steps").get<uint64_t>() == 167ULL,
+          "ppisp_warmup_steps should scale from 500 to 167");
   RequireNearScalar(opt.at("steps_scaler").get<double>(), 1.0, 1e-12, "steps_scaler");
   RequireNearScalar(opt.at("image_count_scaler").get<double>(), 1.0, 1e-12,
                     "image_count_scaler");
@@ -1633,6 +1636,62 @@ void TestCameraCalibInputsAndValidation() {
   fs::remove_all(tmp, ec);
 }
 
+void TestSceneBundleRoundtripAndBounds() {
+  const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path tmp = fs::temp_directory_path() / ("geosunpre_ut_bundle_" + std::to_string(tick));
+  fs::create_directories(tmp);
+
+  const fs::path min_path = tmp / "min_scene.dat";
+  SceneBundle empty_bundle;
+  empty_bundle.recommended_iterations = 30000;
+  empty_bundle.recommended_max_cap = 3000000;
+  WriteSceneBundle(min_path, empty_bundle);
+  Require(fs::file_size(min_path) == 124ULL, "Minimal SceneBundle should be 124 bytes");
+
+  SceneBundle loaded;
+  std::string err;
+  Require(TryReadSceneBundle(min_path, loaded, err),
+          "TryReadSceneBundle should accept minimal 124-byte bundle: " + err);
+  Require(loaded.recommended_iterations == 30000u && loaded.images.empty(),
+          "Minimal SceneBundle roundtrip mismatch");
+
+  // Corrupt checksum byte and ensure rejection.
+  {
+    std::vector<uint8_t> bytes(124);
+    std::ifstream in(min_path, std::ios::binary);
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    in.close();
+    bytes[10] ^= 0xff;
+    const fs::path bad_crc_path = tmp / "bad_crc.dat";
+    std::ofstream out(bad_crc_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    Require(!TryReadSceneBundle(bad_crc_path, loaded, err), "Corrupt checksum must fail");
+  }
+
+  // Crafted valid-checksum bundle with oversized image_count must fail cleanly without OOM.
+  {
+    std::vector<uint8_t> bytes(124, 0);
+    const uint32_t magic = SceneBundle::kMagic;
+    const uint32_t ver = SceneBundle::kVersion;
+    const uint32_t fake_img_count = 1000000u;
+    std::memcpy(bytes.data() + 0, &magic, 4);
+    std::memcpy(bytes.data() + 4, &ver, 4);
+    std::memcpy(bytes.data() + 112, &fake_img_count, 4);
+    const uint64_t hash = detail::SceneBundleFnv1a64(bytes.data(), 116);
+    std::memcpy(bytes.data() + 116, &hash, 8);
+    const fs::path crafted_path = tmp / "crafted.dat";
+    std::ofstream out(crafted_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    Require(!TryReadSceneBundle(crafted_path, loaded, err),
+            "Crafted oversized image_count must fail bounds check");
+  }
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -1664,6 +1723,7 @@ int main() {
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
       {"TrainerSchedule_Scaling", geosun::TestTrainerScheduleScaling},
       {"CameraCalib_InputsAndValidation", geosun::TestCameraCalibInputsAndValidation},
+      {"SceneBundle_RoundtripAndBounds", geosun::TestSceneBundleRoundtripAndBounds},
   };
   for (const auto& c : cases) {
     try {

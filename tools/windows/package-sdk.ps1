@@ -56,6 +56,11 @@ $Preprocess = Resolve-Dir $Preprocess
 $Trainer = Resolve-Dir $Trainer
 
 if ($Delivery) {
+    if (-not $AllowDirty) {
+        & git -C $projectRoot diff --quiet HEAD --
+        if ($LASTEXITCODE -eq 1) { throw 'Working tree has uncommitted changes. Commit before packaging delivery SDK, or pass -AllowDirty.' }
+        if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery SDK packaging.' }
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'gs_pre.exe') -PathType Leaf)) {
         throw "Not a delivery preprocess package (missing gs_pre.exe): $Preprocess"
     }
@@ -221,7 +226,8 @@ $before = Get-Files $pending
 $preExePath = if ($Delivery) { Join-Path $pending 'runtime\preprocess\gs_pre.exe' } else { Join-Path $pending 'runtime\preprocess\geosunpre.exe' }
 $trainExePath = if ($Delivery) { Join-Path $pending 'runtime\trainer\bin\gs_train.exe' } else { Join-Path $pending 'runtime\trainer\bin\GeosunSplat.exe' }
 
-& $preExePath check-models --image $Image
+$preModelsPath = Join-Path $pending 'runtime\preprocess\models'
+& $preExePath check-models --models $preModelsPath --image $Image
 if ($LASTEXITCODE) { throw "Packaged preprocess inference failed. Files remain in $pending" }
 $version = & $trainExePath --version
 if ($LASTEXITCODE) { throw "Packaged trainer failed to start. Files remain in $pending" }

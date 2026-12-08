@@ -12,6 +12,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $tools = Join-Path $PSScriptRoot 'tools\windows'
+if (-not $AllowDirty) {
+    & git -C $PSScriptRoot diff --quiet HEAD --
+    if ($LASTEXITCODE -eq 1) { throw 'Commit your changes and rerun package.ps1.' }
+    if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery.' }
+}
 if ($Preprocess -or $Trainer -or $SdkVersion) {
     if (-not ($Preprocess -and $Trainer -and $SdkVersion) -or $Models) {
         throw 'SDK packaging requires -Preprocess, -Trainer and -SdkVersion, without -Models.'
@@ -20,11 +25,6 @@ if ($Preprocess -or $Trainer -or $SdkVersion) {
     & (Join-Path $tools 'package-sdk.ps1') -Preprocess $Preprocess -Trainer $Trainer `
         -SdkVersion $SdkVersion -Output $Output -Image $Image -Delivery:$Delivery -AllowDirty:$AllowDirty
     return
-}
-if (-not $AllowDirty) {
-    & git -C $PSScriptRoot diff --quiet HEAD --
-    if ($LASTEXITCODE -eq 1) { throw 'Commit your changes and rerun package.ps1.' }
-    if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery.' }
 }
 & (Join-Path $tools 'build.ps1') -Delivery:$Delivery | Out-Host
 $program = if ($Delivery) {
