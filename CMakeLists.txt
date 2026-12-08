@@ -100,14 +100,24 @@ endif()
 set_target_properties(geosunpre PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 if(WIN32)
-  add_executable(geosun bundle/main.cpp)
-  target_compile_definitions(geosun PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_library(geosun_sdk SHARED sdk/src/geosun_sdk.cpp)
+  target_include_directories(geosun_sdk
+    PUBLIC "${CMAKE_SOURCE_DIR}/sdk/include"
+    PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_link_libraries(geosun_sdk PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_definitions(geosun_sdk PRIVATE GEOSUN_SDK_EXPORTS NOMINMAX WIN32_LEAN_AND_MEAN)
   if(MSVC)
-    target_compile_options(geosun PRIVATE /utf-8 /W4)
+    target_compile_options(geosun_sdk PRIVATE /utf-8 /W4)
   endif()
-  set_target_properties(geosun PROPERTIES
+  set_target_properties(geosun_sdk PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk/bin"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk/lib")
+
+  add_subdirectory(sdk/examples/cpp_host)
+  set_target_properties(geosun_sdk_example PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk/bin")
 endif()
 
 enable_testing()
@@ -120,6 +130,18 @@ else()
 endif()
 set_target_properties(geosunpre_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+if(WIN32)
+  add_executable(geosun_sdk_tests sdk/tests/sdk_tests.cpp)
+  target_link_libraries(geosun_sdk_tests PRIVATE geosun_sdk)
+  if(MSVC)
+    target_compile_options(geosun_sdk_tests PRIVATE /utf-8 /W4)
+  endif()
+  set_target_properties(geosun_sdk_tests PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk/bin")
+  add_test(NAME geosun_sdk_unit_tests COMMAND geosun_sdk_tests WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sdk/bin")
+endif()
 
 install(TARGETS geosunpre RUNTIME DESTINATION .)
 install(DIRECTORY docs DESTINATION .)

@@ -6,17 +6,17 @@ param(
     [string]$Preprocess,
     [string]$Trainer,
     [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?\z')]
-    [string]$BundleVersion
+    [string]$SdkVersion
 )
 $ErrorActionPreference = 'Stop'
 $tools = Join-Path $PSScriptRoot 'tools\windows'
-if ($Preprocess -or $Trainer -or $BundleVersion) {
-    if (-not ($Preprocess -and $Trainer -and $BundleVersion) -or $Models) {
-        throw 'Bundle packaging requires -Preprocess, -Trainer and -BundleVersion, without -Models.'
+if ($Preprocess -or $Trainer -or $SdkVersion) {
+    if (-not ($Preprocess -and $Trainer -and $SdkVersion) -or $Models) {
+        throw 'SDK packaging requires -Preprocess, -Trainer and -SdkVersion, without -Models.'
     }
     & (Join-Path $tools 'build.ps1') | Out-Host
-    & (Join-Path $tools 'package-bundle.ps1') -Preprocess $Preprocess -Trainer $Trainer `
-        -BundleVersion $BundleVersion -Output $Output -Image $Image
+    & (Join-Path $tools 'package-sdk.ps1') -Preprocess $Preprocess -Trainer $Trainer `
+        -SdkVersion $SdkVersion -Output $Output -Image $Image
     return
 }
 & git -C $PSScriptRoot diff --quiet HEAD --

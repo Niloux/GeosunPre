@@ -17,7 +17,7 @@ struct Exposure {
 };
 // Caller-given source files; nothing is discovered from a directory layout.
 struct SceneInputs {
-  fs::path project, camera_positions, navigation, enh, las;
+  fs::path project, camera_calib, camera_positions, navigation, enh, las;
   std::vector<fs::path> photos;  // directories holding the pose-bound L/R JPEGs
   Json ToJson() const;
   static SceneInputs FromJson(const Json& value);

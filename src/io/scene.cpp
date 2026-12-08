@@ -499,17 +499,22 @@ Json SceneInputs::ToJson() const {
   Json folders = Json::array();
   for (const auto& folder : photos)
     folders.push_back(folder.u8string());
-  return {{"project", project.u8string()},
-          {"photos", folders},
-          {"camera_positions", camera_positions.u8string()},
-          {"navigation", navigation.u8string()},
-          {"enh", enh.u8string()},
-          {"las", las.u8string()}};
+  Json out = {{"project", project.u8string()},
+              {"photos", folders},
+              {"camera_positions", camera_positions.u8string()},
+              {"navigation", navigation.u8string()},
+              {"enh", enh.u8string()},
+              {"las", las.u8string()}};
+  if (!camera_calib.empty())
+    out["camera_calib"] = camera_calib.u8string();
+  return out;
 }
 SceneInputs SceneInputs::FromJson(const Json& v) {
   auto path = [&](const char* key) { return fs::u8path(v.at(key).get<std::string>()); };
   SceneInputs s;
   s.project = path("project");
+  if (v.contains("camera_calib") && !v.at("camera_calib").is_null())
+    s.camera_calib = fs::u8path(v.at("camera_calib").get<std::string>());
   s.camera_positions = path("camera_positions");
   s.navigation = path("navigation");
   s.enh = path("enh");
@@ -541,12 +546,46 @@ fs::path RequireFile(const fs::path& path, const char* what) {
     throw std::runtime_error(std::string("Missing ") + what + ": " + path.u8string());
   return fs::weakly_canonical(path);
 }
+Camera BuildFisheyeCamera(const std::string& label, int width, int height, double pixel,
+                              double focal, double principal_x, double principal_y, double k1,
+                              double k2, double k3, double p3) {
+  if (width <= 0 || height <= 0 || !std::isfinite(pixel) || pixel <= 0 || !std::isfinite(focal) ||
+      focal <= 0 || !std::isfinite(principal_x) || !std::isfinite(principal_y) ||
+      !std::isfinite(k1) || !std::isfinite(k2) || !std::isfinite(k3) || !std::isfinite(p3)) {
+    throw std::runtime_error("Invalid physical camera calibration");
+  }
+  Camera c;
+  c.label = label;
+  c.width = width;
+  c.height = height;
+  c.principal_offset = {principal_x / pixel, principal_y / pixel};
+  c.params = {focal / pixel,
+              focal / pixel,
+              c.width / 2. + c.principal_offset[0],
+              c.height / 2. + c.principal_offset[1],
+              k1,
+              k2,
+              k3,
+              p3};
+  c.Radius();
+  return c;
+}
 }  // namespace
 Scene ReadScene(const SceneInputs& inputs) {
   Scene s;
-  s.project = RequireFile(inputs.project, ".pro project");
-  if (_wcsicmp(s.project.extension().c_str(), L".pro") != 0)
-    throw std::runtime_error("Expected a .pro project: " + s.project.u8string());
+  const bool has_project = !inputs.project.empty();
+  const bool has_calib = !inputs.camera_calib.empty();
+  if (has_project == has_calib) {
+    throw std::runtime_error(has_project ? "Specify either .pro project or camera_calib, not both"
+                                         : "Missing .pro project or camera_calib path");
+  }
+  if (has_project) {
+    s.project = RequireFile(inputs.project, ".pro project");
+    if (_wcsicmp(s.project.extension().c_str(), L".pro") != 0)
+      throw std::runtime_error("Expected a .pro project: " + s.project.u8string());
+  } else {
+    s.camera_calib = RequireFile(inputs.camera_calib, "camera calibration JSON");
+  }
   s.camera_positions = RequireFile(inputs.camera_positions, "CameraPos");
   s.navigation = RequireFile(inputs.navigation, "navigation (_pos.txt)");
   s.enh = RequireFile(inputs.enh, "ENH navigation (_pos_ENH.txt)");
@@ -558,41 +597,47 @@ Scene ReadScene(const SceneInputs& inputs) {
       throw std::runtime_error("Missing photo directory: " + folder.u8string());
     s.photos.push_back(fs::weakly_canonical(folder));
   }
-  Log("PCC project: " + s.project.u8string());
-  const auto pro = ReadJson(s.project);
-  std::set<std::string> labels;
-  for (const auto& device : pro.at("cameraDevices").at("devices")) {
-    auto label = device.at("deviceId").get<std::string>();
-    if (label.rfind("camera_", 0) == 0)
-      label = label.substr(7);
-    if (label != "L" && label != "R")
-      continue;
-    if (!labels.insert(label).second)
-      throw std::runtime_error("Duplicate camera calibration");
-    const auto& b = device.at("dataBasicParams");
-    const auto& p = device.at("dataSensorParams");
-    const double pixel = b.at("pixelSize"), focal = b.at("focalLength");
-    if (pixel <= 0 || focal <= 0)
-      throw std::runtime_error("Invalid physical camera calibration");
-    Camera c;
-    c.label = label;
-    c.width = b.at("photoWidth");
-    c.height = b.at("photoHeight");
-    c.principal_offset = {p.at("principalX").get<double>() / pixel,
-                          p.at("principalY").get<double>() / pixel};
-    c.params = {focal / pixel,
-                focal / pixel,
-                c.width / 2. + c.principal_offset[0],
-                c.height / 2. + c.principal_offset[1],
-                p.at("k1"),
-                p.at("k2"),
-                p.at("k3"),
-                p.at("p3")};
-    c.Radius();
-    s.cameras[label == "L" ? 0 : 1] = c;
+  if (has_project) {
+    Log("PCC project: " + s.project.u8string());
+    const auto pro = ReadJson(s.project);
+    std::set<std::string> labels;
+    for (const auto& device : pro.at("cameraDevices").at("devices")) {
+      auto label = device.at("deviceId").get<std::string>();
+      if (label.rfind("camera_", 0) == 0)
+        label = label.substr(7);
+      if (label != "L" && label != "R")
+        continue;
+      if (!labels.insert(label).second)
+        throw std::runtime_error("Duplicate camera calibration");
+      const auto& b = device.at("dataBasicParams");
+      const auto& p = device.at("dataSensorParams");
+      s.cameras[label == "L" ? 0 : 1] = BuildFisheyeCamera(
+          label, b.at("photoWidth"), b.at("photoHeight"), b.at("pixelSize"), b.at("focalLength"),
+          p.at("principalX"), p.at("principalY"), p.at("k1"), p.at("k2"), p.at("k3"), p.at("p3"));
+    }
+    if (labels.size() != 2)
+      throw std::runtime_error("Missing L/R calibration");
+  } else {
+    Log("Camera calibration JSON: " + s.camera_calib.u8string());
+    const auto calib = ReadJson(s.camera_calib);
+    if (!calib.is_object() || !calib.contains("left") || !calib.contains("right") ||
+        !calib.at("left").is_object() || !calib.at("right").is_object()) {
+      throw std::runtime_error("Camera calibration JSON must contain left and right objects");
+    }
+    auto parse_side = [](const std::string& label, const Json& j) {
+      if (!j.at("photo_width").is_number_integer() || !j.at("photo_height").is_number_integer())
+        throw std::runtime_error("Camera calibration photo_width/photo_height must be integers");
+      return BuildFisheyeCamera(label, j.at("photo_width").get<int>(),
+                                j.at("photo_height").get<int>(), j.at("pixel_size").get<double>(),
+                                j.at("focal_length").get<double>(),
+                                j.at("principal_x").get<double>(),
+                                j.at("principal_y").get<double>(), j.at("k1").get<double>(),
+                                j.at("k2").get<double>(), j.at("k3").get<double>(),
+                                j.at("p3").get<double>());
+    };
+    s.cameras[0] = parse_side("L", calib.at("left"));
+    s.cameras[1] = parse_side("R", calib.at("right"));
   }
-  if (labels.size() != 2)
-    throw std::runtime_error("Missing L/R calibration");
   const auto& pos = s.camera_positions;
   std::ifstream stream(pos);
   if (!stream)
@@ -694,7 +739,8 @@ Scene ReadScene(const SceneInputs& inputs) {
   });
   for (uint32_t i = 0; i < s.images.size(); ++i)
     s.images[i].id = i;
-  s.sources = {{"project", FileMetadata(s.project)},
+  s.sources = {{has_project ? "project" : "camera_calib",
+                FileMetadata(has_project ? s.project : s.camera_calib)},
                {"camera_positions", FileMetadata(s.camera_positions)},
                {"navigation", FileMetadata(s.navigation)},
                {"enh", FileMetadata(s.enh)},

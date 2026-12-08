@@ -4,14 +4,14 @@
 
 | 参数 | 内容 |
 | --- | --- |
-| `--project FILE.pro` | PCC 解算项目（L/R 鱼眼标定） |
+| `--project FILE.pro` 或 `--camera-calib JSON` | PCC 解算项目（L/R 鱼眼标定），或 SDK 注入的物理标定 JSON（`left`/`right` 含 `photo_width`、`photo_height`、`pixel_size`、`focal_length`、`principal_x`、`principal_y`、`k1`、`k2`、`k3`、`p3`；两者二选一） |
 | `--images DIR` | 照片目录，可重复给出多个 |
 | `--camera-pos FILE` | 逐张曝光位置（通常为 `场景_CameraPos_C2E.txt`） |
 | `--pos FILE` | ECEF 导航表（通常为 `场景_pos.txt`） |
 | `--pos-enh FILE` | ENH 导航表（通常为 `场景_pos_ENH.txt`） |
 | `--las FILE` | 点云 |
 
-新任务六项必须全部给出，缺少任意一项或文件不存在时报出对应参数和路径；只给 `--work` 续跑时沿用 `scene.json` 记录的路径。路径与源文件身份随工作目录冻结，改变须使用新工作目录。
+新任务六项必须全部给出，缺少任意一项或文件不存在时报出对应参数和路径（`--project` 与 `--camera-calib` 不可同时指定）；只给 `--work` 续跑时沿用 `scene.json` 记录的路径。路径与源文件身份随工作目录冻结，改变须使用新工作目录。
 
 仅使用 `.pro` 中 L/R 相机及 CameraPos 有精确同名记录的 JPEG，M 不参与；不在 CameraPos 中的 JPEG 直接忽略。镜头只由文件名后缀 `-L`/`-R` 决定，与所在目录无关，因此 `Image/L`、`Image/R` 分目录和全部平铺在同一目录均可：分目录时给 `--images Image/L --images Image/R`（或给其共同父目录），平铺时给该目录。每个 `--images` 目录若顶层直接含有所用 JPEG，按平铺目录只读顶层，其子目录（如 `enhanced/`、`Imageout/` 的派生副本）不读；顶层没有时递归读取整个目录树（如 `Image/L/0000/`）。同一图像名在所给目录中出现多次时报 `Ambiguous exposure` 并列出两个路径，CameraPos 中的 L/R 图像在所给目录都缺失时报错。建议传原图：enhanced 是逐图不同的非线性增强，原图保留真实线性响应，便于本程序统一完成多视角光度标定、暗角/白平衡对齐与 3DGS 外观建模；需要时可直接把 enhanced 目录作为 `--images`。交付图像名统一为 `镜头/文件名`（如 `L/xxx.JPG`），不保留调用方的目录层级；各镜头帧号须唯一。
 

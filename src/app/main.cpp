@@ -24,15 +24,16 @@ void Help(const Arguments&);
 
 const Command Commands[] = {
     {"run",
-     "--project FILE.pro --images DIR [--images DIR ...] --camera-pos FILE --pos FILE "
-     "--pos-enh FILE --las FILE --output OUT\n"
-     "      [--work WORK] [--debug] [--models MODELS] [--config JSON] [--no-las-supervision]\n"
+     "(--project FILE.pro | --camera-calib JSON) --images DIR [--images DIR ...] "
+     "--camera-pos FILE --pos FILE --pos-enh FILE --las FILE --output OUT\n"
+     "      [--work WORK] [--debug] [--models MODELS] [--config JSON] [--progress-file JSONL] "
+     "[--no-las-supervision]\n"
      "  geosunpre run --work WORK [--stage "
      "prepare|masks|features|matches|sfm|align|shutter|cleanup|export]",
      RunCommand},
     {"prepare",
-     "--project FILE.pro --images DIR [--images DIR ...] --camera-pos FILE --pos FILE "
-     "--pos-enh FILE --las FILE --output OUT [--work WORK] [--debug]",
+     "(--project FILE.pro | --camera-calib JSON) --images DIR [--images DIR ...] "
+     "--camera-pos FILE --pos FILE --pos-enh FILE --las FILE --output OUT [--work WORK] [--debug]",
      RunCommand},
     {"export", "--work WORK --output OUT [--no-ply] [--ply-voxel METRES] [--no-las-supervision]",
      Export},

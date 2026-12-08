@@ -695,7 +695,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   Json sizes = Json::object();
   for (const auto* file : {"cameras.bin", "images.bin", "points3D.bin", "rigs.bin", "frames.bin"})
     sizes[file] = fs::file_size(pending / "sparse/0" / file);
-  Json manifest = {{"project", scene.project.filename().u8string()},
+  Json manifest = {{"project", scene.project.empty() ? std::string() : scene.project.filename().u8string()},
                    {"request", request},
                    {"registration", registration},
                    {"images", photos},

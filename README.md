@@ -86,14 +86,14 @@ models/
 
 独立部署时，将整个包目录复制到目标 Windows 机器，按包内 README 运行。独立 EXE 默认读取同级 `models/`，详细说明见[部署文档](docs/deployment.md)。
 
-预处理和训练作为整体交付时，`configs/trainer.json` 作为默认训练配置模板（预处理导出时按场景规模与本机显存自适应生成 `<output>/trainer.json`，整包优先加载交付目录中的 `trainer.json`）。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它默认读取这份配置模板并记录当前 GeosunPre 提交；再组装整体包：
+预处理和训练作为整体 SDK 交付时，`configs/trainer.json` 作为默认训练配置模板（预处理导出时按场景规模与本机显存自适应生成 `<output>/trainer.json`，SDK 优先加载交付目录中的 `trainer.json`）。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它默认读取这份配置模板并记录当前 GeosunPre 提交；再组装 Windows x64 C++ SDK 发布包：
 
 ```powershell
-.\package.ps1 -BundleVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
+.\package.ps1 -SdkVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
 ```
 
-`-BundleVersion` 指定 Geosun 3DGS 的整包版本。正式版用 `1.1.0` 这类版本号，候选版用 `1.1.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-1.1.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。整包与两个子包各自的版本都记录在 `bundle.json`，发出新包时分配新的整包版本。
+`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `1.1.0` 这类版本号，候选版用 `1.1.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-1.1.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
 
-`package.ps1` 在整包模式下编译启动器，原样复制两个子包到 `preprocess/` 和 `trainer/`。脚本核对文件哈希、提交和训练配置，并检查启动器、五模型和训练器。整体包用法见 [bundle/README.md](bundle/README.md)。
+`package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/` 与 `sdk/README.md`。脚本核对文件哈希、提交和训练配置，验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
 
 构建依赖使用固定版本；Ceres 启用 CUDA 混合精度 `DENSE_SCHUR`（并保留 `ITERATIVE_SCHUR` / `EIGEN_SPARSE` 回退）与轻量日志，图像编解码与算子采用原生 C++17 + zlib/libpng/libjpeg-turbo（无 OpenCV 依赖）。Ceres 回代补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。

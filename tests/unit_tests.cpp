@@ -11,6 +11,7 @@
 #include "io/crop.h"
 #include "io/scene.h"
 #include "io/trainer_config.h"
+#include "io/trainer_schedule.h"
 #include "sfm/optimization.h"
 #include "sfm/shutter.h"
 #include <array>
@@ -1480,6 +1481,158 @@ void TestRecolorPlyDiffuseRejectsSkyCorner() {
           "Point should not be recolored when <3 views have 4 valid bilinear corners");
 }
 
+void TestTrainerScheduleScaling() {
+  Json cfg = LoadTrainerTemplate();
+  const uint64_t base = cfg.at("optimization").at("iterations").get<uint64_t>();
+  Require(base == 30000ULL, "Expected default base iterations 30000");
+
+  ScaleTrainerSchedule(cfg, 10000ULL);
+  const auto& opt = cfg.at("optimization");
+  Require(opt.at("iterations").get<uint64_t>() == 10000ULL, "iterations should be 10000");
+  Require(opt.at("reset_every").get<uint64_t>() >= 1ULL, "reset_every should clamp >= 1");
+  Require(opt.at("refine_every").get<uint64_t>() >= 1ULL, "refine_every should clamp >= 1");
+  Require(opt.at("sh_degree_interval").get<uint64_t>() >= 1ULL,
+          "sh_degree_interval should clamp >= 1");
+  RequireNearScalar(opt.at("steps_scaler").get<double>(), 1.0, 1e-12, "steps_scaler");
+  RequireNearScalar(opt.at("image_count_scaler").get<double>(), 1.0, 1e-12,
+                    "image_count_scaler");
+  RequireNearScalar(opt.at("image_count_scaler_total").get<double>(), 1.0, 1e-12,
+                    "image_count_scaler_total");
+  const auto& eval_steps = opt.at("eval_steps");
+  Require(eval_steps.is_array() && eval_steps.back().get<uint64_t>() == 10000ULL,
+          "eval_steps should scale base_iters to target_iters");
+
+  ScaleTrainerSchedule(cfg, 10ULL);
+  Require(cfg.at("optimization").at("reset_every").get<uint64_t>() == 1ULL,
+          "small schedule should clamp reset_every to 1");
+}
+
+void TestCameraCalibInputsAndValidation() {
+  const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path tmp = fs::temp_directory_path() / ("geosunpre_ut_calib_" + std::to_string(tick));
+  fs::create_directories(tmp / "photos");
+
+  auto write_text = [](const fs::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary);
+    f.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+
+  // Write minimal valid 32x32 JPEGs and matching navigation/camerapos/las-stub?
+  // First verify SceneInputs JSON roundtrip and mutual-exclusion / validation in ReadScene.
+  SceneInputs orig;
+  orig.camera_calib = tmp / "calib.json";
+  orig.photos = {tmp / "photos"};
+  orig.camera_positions = tmp / "cam.txt";
+  orig.navigation = tmp / "pos.txt";
+  orig.enh = tmp / "enh.txt";
+  orig.las = tmp / "cloud.las";
+  const Json j = orig.ToJson();
+  Require(j.contains("camera_calib") && j.at("project").get<std::string>().empty(),
+          "SceneInputs::ToJson should record camera_calib");
+  const SceneInputs back = SceneInputs::FromJson(j);
+  Require(back.camera_calib == orig.camera_calib, "SceneInputs::FromJson camera_calib mismatch");
+
+  // Legacy SceneInputs JSON without camera_calib must still parse cleanly.
+  Json legacy = j;
+  legacy.erase("camera_calib");
+  legacy["project"] = (tmp / "test.pro").u8string();
+  const SceneInputs legacy_back = SceneInputs::FromJson(legacy);
+  Require(legacy_back.camera_calib.empty() && legacy_back.project == tmp / "test.pro",
+          "Legacy SceneInputs::FromJson failed");
+
+  // Verify ReadScene rejects specifying both project and camera_calib, or neither.
+  bool threw_both = false;
+  try {
+    SceneInputs both = orig;
+    both.project = tmp / "test.pro";
+    (void)ReadScene(both);
+  } catch (const std::runtime_error&) {
+    threw_both = true;
+  }
+  Require(threw_both, "ReadScene should reject specifying both project and camera_calib");
+
+  // Verify ReadScene builds identical cameras from .pro and camera_calib JSON up to CameraPos check.
+  const fs::path pro_path = tmp / "scene.pro";
+  const fs::path calib_path = tmp / "calib.json";
+  const double px_size = 0.0024;
+  const double focal = 2.7;
+  const Json pro_json = {
+      {"cameraDevices",
+       {{"devices",
+         {{{"deviceId", "camera_L"},
+           {"dataBasicParams",
+            {{"photoWidth", 64}, {"photoHeight", 64}, {"pixelSize", px_size}, {"focalLength", focal}}},
+           {"dataSensorParams",
+            {{"principalX", 0.012}, {"principalY", -0.024}, {"k1", 0.01}, {"k2", -0.002}, {"k3", 0.0003}, {"p3", -0.0001}}}},
+          {{"deviceId", "camera_R"},
+           {"dataBasicParams",
+            {{"photoWidth", 64}, {"photoHeight", 64}, {"pixelSize", px_size}, {"focalLength", focal}}},
+           {"dataSensorParams",
+            {{"principalX", -0.01}, {"principalY", 0.015}, {"k1", 0.012}, {"k2", -0.003}, {"k3", 0.0004}, {"p3", -0.0002}}}}}}}}};
+  const Json calib_json = {
+      {"left",
+       {{"photo_width", 64},
+        {"photo_height", 64},
+        {"pixel_size", px_size},
+        {"focal_length", focal},
+        {"principal_x", 0.012},
+        {"principal_y", -0.024},
+        {"k1", 0.01},
+        {"k2", -0.002},
+        {"k3", 0.0003},
+        {"p3", -0.0001}}},
+      {"right",
+       {{"photo_width", 64},
+        {"photo_height", 64},
+        {"pixel_size", px_size},
+        {"focal_length", focal},
+        {"principal_x", -0.01},
+        {"principal_y", 0.015},
+        {"k1", 0.012},
+        {"k2", -0.003},
+        {"k3", 0.0004},
+        {"p3", -0.0002}}}};
+  WriteJson(pro_path, pro_json);
+  WriteJson(calib_path, calib_json);
+
+  Image img;
+  img.width = 64;
+  img.height = 64;
+  img.channels = 3;
+  img.type = PixelType::U8;
+  img.bytes.assign(size_t(64) * 64 * 3, uint8_t(120));
+  std::ostringstream cam_pos;
+  for (int i = 0; i < 4; ++i) {
+    const std::string side = (i % 2 == 0) ? "L" : "R";
+    const std::string fname = "2300-100-00" + std::to_string(i) + "_000" + std::to_string(i) + "-" + side + ".JPG";
+    WriteImage(tmp / "photos" / fname, img.View());
+    cam_pos << fname << " 0 2300 " << (100.0 + i) << " " << i << " 0 0 1 0 0 0\n";
+  }
+  write_text(orig.camera_positions, cam_pos.str());
+  write_text(orig.navigation, "2300 99.0 0 0 0\n2300 105.0 10 0 0\n");
+  write_text(orig.enh, "2300 99.0 0 0 0\n2300 105.0 10 0 0\n");
+  write_text(orig.las, "stub");
+
+  SceneInputs pro_in = orig;
+  pro_in.camera_calib.clear();
+  pro_in.project = pro_path;
+  const Scene s_pro = ReadScene(pro_in);
+  const Scene s_calib = ReadScene(orig);
+  for (int side = 0; side < 2; ++side) {
+    Require(s_pro.cameras[side].width == s_calib.cameras[side].width, "Camera width mismatch");
+    Require(s_pro.cameras[side].height == s_calib.cameras[side].height, "Camera height mismatch");
+    for (int k = 0; k < 8; ++k) {
+      RequireNearScalar(s_pro.cameras[side].params[k], s_calib.cameras[side].params[k], 1e-12,
+                        "Camera param mismatch between .pro and camera_calib");
+    }
+  }
+  Require(s_calib.project.empty() && s_calib.sources.contains("camera_calib"),
+          "camera_calib ReadScene should record camera_calib source");
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -1509,6 +1662,8 @@ int main() {
       {"Monocular_LasNormalFusionAndDepthAlignment",
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
+      {"TrainerSchedule_Scaling", geosun::TestTrainerScheduleScaling},
+      {"CameraCalib_InputsAndValidation", geosun::TestCameraCalibInputsAndValidation},
   };
   for (const auto& c : cases) {
     try {

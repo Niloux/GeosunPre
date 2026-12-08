@@ -37,8 +37,8 @@ try {
         & cmake --preset windows
         if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
     }
-    $targets = @('geosunpre', 'geosun')
-    if ($Tests) { $targets += 'geosunpre_tests' }
+    $targets = @('geosunpre', 'geosun_sdk', 'geosun_sdk_example')
+    if ($Tests) { $targets += @('geosunpre_tests', 'geosun_sdk_tests') }
     & cmake --build --preset release --target @targets --parallel $Jobs
     if ($LASTEXITCODE) { throw 'Native compilation failed.' }
     if (-not $env:CUDA_PATH) { throw 'CUDA_PATH must point to the CUDA Toolkit.' }
@@ -49,9 +49,11 @@ try {
     $crt = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Directory | Where-Object Name -Match '^\d' | Sort-Object Name -Descending | Select-Object -First 1
     Get-ChildItem -LiteralPath (Join-Path $crt.FullName 'x64\Microsoft.VC143.CRT') -Filter '*.dll' | Copy-Item -Destination $bin
     Write-Host "Built: $bin\geosunpre.exe"
-    Write-Host "Built: $bin\geosun.exe"
+    Write-Host "Built: $buildRoot\sdk\bin\geosun_sdk.dll"
+    Write-Host "Built: $buildRoot\sdk\bin\geosun_sdk_example.exe"
     if ($Tests) {
         Write-Host "Built: $bin\geosunpre_tests.exe"
+        Write-Host "Built: $buildRoot\sdk\bin\geosun_sdk_tests.exe"
         & ctest --test-dir $buildRoot --output-on-failure
         if ($LASTEXITCODE) { throw 'Unit tests failed.' }
     }

@@ -11,6 +11,7 @@
 #include "sfm/shutter.h"
 #include "alignment/alignment.h"
 #include <set>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -31,9 +32,9 @@ void ValidateSourcePaths(const SceneInputs& inputs, const fs::path& folder, cons
     if (PathContains(folder, photos) || PathContains(photos, folder))
       throw std::runtime_error(std::string("Use a separate ") + what +
                                " directory outside the photo directory " + photos.u8string());
-  for (const auto& file : {inputs.project, inputs.camera_positions, inputs.navigation, inputs.enh,
-                           inputs.las})
-    if (PathContains(folder, file))
+  for (const auto& file : {inputs.project, inputs.camera_calib, inputs.camera_positions,
+                           inputs.navigation, inputs.enh, inputs.las})
+    if (!file.empty() && PathContains(folder, file))
       throw std::runtime_error(std::string("The ") + what + " directory must not contain input " +
                                file.u8string());
 }
@@ -49,10 +50,13 @@ void ValidateDeliveryPaths(const SceneInputs& inputs, const fs::path& work, cons
 }
 // All source paths, or none to reuse those recorded in an existing work directory.
 std::optional<SceneInputs> ParseInputs(const Arguments& args) {
-  static const char* const options[] = {"--project", "--images", "--camera-pos",
-                                        "--pos",     "--pos-enh", "--las"};
+  static const char* const options[] = {"--images", "--camera-pos", "--pos", "--pos-enh", "--las"};
+  const bool has_project = !args.Get("--project").empty();
+  const bool has_calib = !args.Get("--camera-calib").empty();
   std::string missing;
-  int given = 0;
+  int given = (has_project ? 1 : 0) + (has_calib ? 1 : 0);
+  if (!has_project && !has_calib)
+    missing += " --project/--camera-calib";
   for (const auto* option : options) {
     if (args.Get(option).empty())
       missing += std::string(" ") + option;
@@ -61,16 +65,33 @@ std::optional<SceneInputs> ParseInputs(const Arguments& args) {
   }
   if (!given)
     return std::nullopt;
+  if (has_project && has_calib)
+    throw std::invalid_argument("Specify either --project or --camera-calib, not both");
   if (!missing.empty())
     throw std::invalid_argument("Missing input option(s):" + missing);
   SceneInputs inputs;
-  inputs.project = args.Path("--project");
+  if (has_project)
+    inputs.project = args.Path("--project");
+  else
+    inputs.camera_calib = args.Path("--camera-calib");
   inputs.photos = args.Paths("--images");
   inputs.camera_positions = args.Path("--camera-pos");
   inputs.navigation = args.Path("--pos");
   inputs.enh = args.Path("--pos-enh");
   inputs.las = args.Path("--las");
   return inputs;
+}
+void WriteProgressLine(const fs::path& file, const Json& payload) {
+  if (file.empty())
+    return;
+  if (const auto parent = file.parent_path(); !parent.empty())
+    fs::create_directories(parent);
+  std::ofstream out(file, std::ios::app | std::ios::binary);
+  if (!out)
+    return;
+  const std::string line = payload.dump() + "\n";
+  out.write(line.data(), static_cast<std::streamsize>(line.size()));
+  out.flush();
 }
 Json Settings(const fs::path& file) {
   Json result = Json::parse(DefaultSettings);
@@ -408,8 +429,10 @@ fs::path ProductionWork(const fs::path& output) {
 }  // namespace
 void Run(const Arguments& args) {
   args.Validate(WithDeliveryOptions({"--work", "--models", "--config", "--stage", "--output",
-                                     "--project", "--images", "--camera-pos", "--pos", "--pos-enh",
-                                     "--las", "--debug"}));
+                                     "--project", "--camera-calib", "--images", "--camera-pos",
+                                     "--pos", "--pos-enh", "--las", "--debug", "--progress-file"}));
+  const fs::path progress_file =
+      args.Get("--progress-file").empty() ? fs::path() : args.Path("--progress-file");
   auto delivery = ParseDelivery(args);
   auto inputs = ParseInputs(args);
   // Without inputs, an existing work directory supplies the inputs and output.
@@ -428,7 +451,8 @@ void Run(const Arguments& args) {
   const bool fresh = !fs::exists(state_path);
   if (fresh && !inputs)
     throw std::invalid_argument(
-        "A new run needs --project, --images, --camera-pos, --pos, --pos-enh and --las");
+        "A new run needs --project or --camera-calib, --images, --camera-pos, --pos, --pos-enh "
+        "and --las");
   if (fresh && output.empty())
     throw std::invalid_argument("Missing --output");
   const auto saved = fresh ? Json() : ReadJson(state_path);
@@ -487,12 +511,24 @@ void Run(const Arguments& args) {
     state.value["build"] = BuildInfo();
     state.value["error"] = nullptr;
     state.Save();
+    std::string active_stage;
     try {
       if (!state.value.at("stages").contains("prepare"))
         WriteJson(work / "scene.json", prepared);
+      std::vector<std::string> run_stages;
+      for (const auto& stage : stages) {
+        if (requested == "all" || stage == requested)
+          run_stages.push_back(stage);
+      }
+      const size_t total_stages = run_stages.size();
+      WriteProgressLine(progress_file,
+                        {{"type", "plan"}, {"stages", run_stages}, {"stage_count", total_stages}});
+      size_t stage_idx = 0;
       for (const auto& stage : stages) {
         if (requested != "all" && stage != requested)
           continue;
+        ++stage_idx;
+        active_stage = stage;
         auto& completed = state.value.at("stages");
         if (stage != "prepare") {
           const auto& previous = *(std::find(stages.begin(), stages.end(), stage) - 1);
@@ -508,26 +544,47 @@ void Run(const Arguments& args) {
         Log("Stage: " + stage);
         state.value["active_stage"] = stage;
         state.Save();
+        WriteProgressLine(progress_file, {{"type", "stage_start"},
+                                          {"stage", stage},
+                                          {"stage_index", stage_idx},
+                                          {"stage_count", total_stages}});
         const auto begin = Clock::now();
         if (completed.contains(stage)) {
           Verify(work, completed.at(stage).at("files"));
           if (stage == "export")
             ExportSelected(scene, work, output, delivery);
           Log("Reused " + stage);
+          WriteProgressLine(progress_file, {{"type", "stage_done"},
+                                            {"stage", stage},
+                                            {"stage_index", stage_idx},
+                                            {"stage_count", total_stages},
+                                            {"reused", true},
+                                            {"seconds", Seconds(begin)}});
           continue;
         }
         const auto products = RunStage(stage, scene, work, root, settings, output, delivery, state);
-        state.value["stages"][stage] = {{"seconds", Seconds(begin)},
+        const double elapsed = Seconds(begin);
+        state.value["stages"][stage] = {{"seconds", elapsed},
                                         {"files", Inventory(work, products)}};
         state.Save();
-        Log(stage + ": completed in " + std::to_string(Seconds(begin)) + " s");
+        Log(stage + ": completed in " + std::to_string(elapsed) + " s");
+        WriteProgressLine(progress_file, {{"type", "stage_done"},
+                                          {"stage", stage},
+                                          {"stage_index", stage_idx},
+                                          {"stage_count", total_stages},
+                                          {"reused", false},
+                                          {"seconds", elapsed}});
       }
       state.value["status"] = state.value.at("stages").contains("export") ? "completed" : "ready";
       state.value["active_stage"] = nullptr;
       state.value["last_invocation_seconds"] = Seconds(started);
       state.value["resources"] = Resources();
       state.Save();
+      WriteProgressLine(progress_file,
+                        {{"type", "completed"}, {"output", output.u8string()}});
     } catch (const std::exception& e) {
+      WriteProgressLine(progress_file,
+                        {{"type", "failed"}, {"stage", active_stage}, {"error", e.what()}});
       state.value["status"] = "failed";
       state.value["error"] = e.what();
       state.Save();
