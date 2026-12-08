@@ -131,15 +131,21 @@ class Client {
     return *this;
   }
 
-  static GeosunErrorCode Create(Client& out, const std::filesystem::path& runtime_root = {}) {
+  static GeosunErrorCode Create(Client& out, const std::filesystem::path& runtime_root = {},
+                                std::optional<int32_t> gpu_device = std::nullopt) {
     out.Reset();
     const std::string root_utf8 = runtime_root.empty() ? std::string() : PathToUtf8(runtime_root);
     GeosunSdkConfig cfg{};
     cfg.struct_size = sizeof(GeosunSdkConfig);
     cfg.runtime_root_utf8 = root_utf8.empty() ? nullptr : root_utf8.c_str();
+    if (gpu_device) {
+      cfg.flags = GEOSUN_SDK_FLAG_EXPLICIT_GPU;
+      cfg.gpu_device_index = *gpu_device;
+    }
+    const bool use_cfg = !root_utf8.empty() || gpu_device.has_value();
     GeosunSdkInstance* raw = nullptr;
     const auto rc = static_cast<GeosunErrorCode>(
-        geosun_sdk_create(root_utf8.empty() ? nullptr : &cfg, &raw));
+        geosun_sdk_create(use_cfg ? &cfg : nullptr, &raw));
     if (rc == GEOSUN_OK)
       out.handle_ = raw;
     return rc;

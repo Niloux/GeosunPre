@@ -1,0 +1,207 @@
+#pragma once
+#include "geometry/photometric.h"
+#include "core/image_ops.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace geosun::photometric_internal {
+
+inline constexpr double kMaxFovRad = 80.0 * Pi / 180.0;
+inline constexpr double kVigMinGain = 0.40;
+inline constexpr double kVigMaxGain = 1.05;
+inline constexpr double kMinSrgb = 0.12;
+inline constexpr double kMaxSrgb = 0.76;
+inline constexpr double kMaxSeedGrad = 0.10;
+inline constexpr double kMaxTrackGrad = 0.12;
+inline constexpr double kMinViewCos = 0.35;
+inline constexpr double kLasVoxelSizeM = 0.20;
+inline constexpr double kLasMaxProjectDistM = 15.0;
+inline constexpr double kLasMaxViewAngleCos = 0.4226;  // cos(65 deg)
+inline constexpr size_t kMaxLasSeedsPerBandPerImage = 100;
+inline constexpr size_t kMaxLasSeedsTotal = 25000;
+inline constexpr size_t kMaxLasTrackObs = 20;
+inline constexpr size_t kMaxSfmTracks = 15000;
+inline constexpr double kSfmMaxReprojPx = 2.0;
+inline constexpr double kHoldoutBlockM = 1.0;
+inline constexpr double kMaxProjRho = 0.99;
+inline constexpr double kMinComponentShare = 0.90;
+inline constexpr double kMaxHoldoutMedianEv = 0.18;
+inline constexpr int kMinOuterObsOrder2 = 50;
+inline constexpr int kMinOuterObsOrder3 = 200;
+inline constexpr int kPass1Iters = 10;
+inline constexpr int kPass2Iters = 12;
+inline constexpr double kPass1HuberEv = 0.12;
+inline constexpr double kPass2HuberEv = 0.08;
+inline constexpr double kOutlierTrimEv = 0.40;
+inline constexpr double kHoldoutOrderMarginEv = 0.002;
+inline constexpr double kVigRegOrder2 = 1e-2;
+inline constexpr double kVigRegOrder3 = 5e-2;
+inline constexpr double kExifPriorWeight = 0.5;
+inline constexpr double kExifMinValidShare = 0.90;
+inline constexpr double kExifMinSpanEv = 0.25;
+inline constexpr double kExifVerifyTrackMinSpanEv = 0.20;
+inline constexpr size_t kExifVerifyMinTracks = 30;
+inline constexpr double kExifPriorMinImproveRatio = 0.95;
+inline constexpr double kExifResponseAlphaMin = 0.50;
+inline constexpr double kExifResponseAlphaMax = 1.20;
+inline constexpr double kExpSmoothMaxDtS = 2.5;
+inline constexpr double kExpSmoothWeight = 0.25;
+inline constexpr double kExpSmoothHuberEv = 0.15;
+inline constexpr double kExpGlobalPrior = 1e-2;
+inline constexpr int kWbSmoothIters = 5;
+inline constexpr double kWbSmoothMaxDtS = 2.5;
+inline constexpr double kWbSmoothWeight = 2.0;
+inline constexpr double kWbSmoothHuberEv = 0.06;
+inline constexpr double kWbGlobalPrior = 1e-3;
+inline constexpr double kWbMaxAbsEv = 0.80;
+inline constexpr double kKdeBandwidthEv = 0.35;
+inline constexpr double kSafeMaxBrightenEv = 0.30;
+inline constexpr double kSafeBrightenTargetLin = 0.92;
+inline constexpr double kSafeMaxDarkenEv = 0.80;
+inline constexpr double kSafeMinP50Srgb = 0.30;
+inline constexpr double kSafeMinP10Srgb = 0.06;
+inline constexpr double kSafeSatLoShare = 0.005;
+inline constexpr double kSafeSatHiShare = 0.020;
+inline constexpr double kPostClipLinThresh = 0.985;
+inline constexpr double kPostDarkSatShiftEv = 0.25;
+
+inline double MedianOf(std::vector<double> v) {
+  if (v.empty())
+    return 0.0;
+  const size_t mid = v.size() / 2;
+  std::nth_element(v.begin(), v.begin() + mid, v.end());
+  return v[mid];
+}
+
+inline double PercentileOf(std::vector<double> v, double frac) {
+  if (v.empty())
+    return 0.0;
+  const size_t idx = std::min(v.size() - 1, size_t(std::floor(frac * double(v.size() - 1))));
+  std::nth_element(v.begin(), v.begin() + idx, v.end());
+  return v[idx];
+}
+
+inline uint64_t SplitMix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline bool IsHoldoutBlock(const Eigen::Vector3d& world) {
+  const int64_t ix = int64_t(std::floor(world.x() / kHoldoutBlockM));
+  const int64_t iy = int64_t(std::floor(world.y() / kHoldoutBlockM));
+  const int64_t iz = int64_t(std::floor(world.z() / kHoldoutBlockM));
+  const uint64_t h = SplitMix64(uint64_t(ix) * 73856093ULL ^ uint64_t(iy) * 19349663ULL ^
+                                uint64_t(iz) * 83492791ULL);
+  return (h % 10ULL) == 0ULL;
+}
+
+inline std::array<float, 3> SampleBilinearRgb(const Image& img, double u, double v) {
+  const int x0 = int(std::floor(u)), y0 = int(std::floor(v));
+  const float fx = float(u - x0), fy = float(v - y0);
+  const float* r0 = img.Row<float>(y0);
+  const float* r1 = img.Row<float>(y0 + 1);
+  const float* p00 = r0 + 3 * x0;
+  const float* p01 = p00 + 3;
+  const float* p10 = r1 + 3 * x0;
+  const float* p11 = p10 + 3;
+  const float w00 = (1.f - fx) * (1.f - fy), w01 = fx * (1.f - fy), w10 = (1.f - fx) * fy,
+              w11 = fx * fy;
+  return {p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11,
+          p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11,
+          p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11};
+}
+
+struct TrackObs {
+  uint32_t slot = 0;  // index into written (0..N-1)
+  uint8_t cam = 0;    // 0 or 1
+  float rho = 0.f;
+  std::array<float, 3> log2_rgb{};
+  bool active = true;
+};
+
+struct PhotometricTrack {
+  bool holdout = false;
+  bool from_las = true;
+  std::vector<TrackObs> obs;
+};
+
+struct ViewCellKey {
+  int64_t x = 0, y = 0, z = 0;
+  bool operator==(const ViewCellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+};
+
+struct ViewCellHash {
+  size_t operator()(const ViewCellKey& k) const {
+    uint64_t h = uint64_t(k.x) * 73856093ULL;
+    h ^= uint64_t(k.y) * 19349663ULL;
+    h ^= uint64_t(k.z) * 83492791ULL;
+    return size_t(h);
+  }
+};
+
+struct ChannelSolution {
+  std::vector<double> e;
+  std::array<std::array<double, 3>, 2> vig{};
+};
+
+struct HoldoutMetrics {
+  size_t lum_samples = 0;
+  double lum_before_p50 = 0.0, lum_before_p90 = 0.0;
+  double lum_after_p50 = 0.0, lum_after_p90 = 0.0;
+  double edge_after_p50 = 0.0;
+  double cross_rg_after_p50 = 0.0, cross_bg_after_p50 = 0.0;
+};
+
+std::vector<PhotometricTrack> BuildPhotometricTracks(
+    const Reconstruction& model, const ShutterMotion* motion, const std::vector<uint32_t>& written,
+    const std::vector<int>& slot_of_image, const std::vector<Eigen::Matrix3d>& rotations,
+    const std::vector<Eigen::Vector3d>& translations, const std::vector<Eigen::Vector3d>& centers,
+    const std::array<PhotometricCamGrid, 2>& grids, const std::vector<PhotometricViewData>& views,
+    int workers, size_t& out_las_tracks, size_t& out_sfm_tracks);
+
+std::vector<std::pair<int, int>> BuildTemporalExposureEdges(const Reconstruction& model,
+                                                            const std::vector<uint32_t>& written,
+                                                            const std::vector<double>& seconds);
+
+void ComputeExposureComponents(size_t n, const std::vector<PhotometricTrack>& tracks,
+                               const std::vector<std::pair<int, int>>* temporal_edges,
+                               std::vector<int>& out_obs_per_img,
+                               std::vector<int>& out_comp_id,
+                               std::vector<std::vector<int>>& out_components,
+                               size_t& out_largest_idx,
+                               std::vector<int>& out_comp_anchors);
+
+std::vector<int> FilterComponentAnchorsForExif(const std::vector<std::vector<int>>& components,
+                                               const std::vector<int>& comp_anchors,
+                                               bool exif_prior_active,
+                                               const std::vector<uint8_t>& exif_valid);
+
+bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack>& tracks,
+                       const std::vector<std::pair<int, int>>& temporal_edges,
+                       const std::vector<int>& comp_anchors, const std::vector<int>& largest_comp,
+                       const std::array<int, 2>& vig_order, bool exif_prior_active,
+                       const std::vector<double>& exif_rel,
+                       const std::vector<uint8_t>& exif_valid, int iters, double huber_delta,
+                       ChannelSolution& sol);
+
+bool VignettingInBounds(const std::array<double, 3>& coeffs, int order);
+
+HoldoutMetrics EvaluateHoldout(const std::vector<PhotometricTrack>& tracks,
+                               const std::array<ChannelSolution, 3>& ch_sol,
+                               const std::vector<double>& ev_slot,
+                               const std::vector<std::array<double, 3>>& wb_slot,
+                               const std::array<int, 2>& vig_order);
+
+std::vector<double> SmoothWbChannel(const Reconstruction& model, const std::vector<uint32_t>& written,
+                                    const std::vector<double>& seconds,
+                                    const std::vector<double>& raw_offset,
+                                    const std::vector<int>& obs_counts);
+
+double ComputeKdeMode(const std::vector<double>& vals);
+
+}  // namespace geosun::photometric_internal

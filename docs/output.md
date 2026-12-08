@@ -1,23 +1,23 @@
 # COLMAP 与 PLY 交付
 
-交付直接位于 `--output` 根目录，下游定制 LFS 训练的数据路径即为该目录。
+交付直接位于 `--output` 根目录，下游定制 `GeosunSplat` 训练的数据路径即为该目录。
 
 ```text
 OUTPUT/
   images/{L,R}/**.JPG
-  masks/{L,R}/**.JPG.png
-  depths/{L,R}/**.JPG.png       # 默认生成，--no-las-supervision 省略
-  normals/{L,R}/**.JPG.png      # 默认生成，--no-las-supervision 省略
+  masks/{L,R}/**.JPG.png       # 交付态（GEOSUN_DELIVERY_MODE）改存于 .gs/c0
+  depths/{L,R}/**.JPG.png       # 默认生成，--no-las-supervision 省略（交付态位于 .gs/c1）
+  normals/{L,R}/**.JPG.png      # 默认生成，--no-las-supervision 省略（交付态位于 .gs/c2）
   sparse/0/{cameras,images,points3D,rigs,frames}.bin
   sparse/0/points3D.ply
-  manifest.json
+  scene.dat                     # GSB2 v2 二进制场景包（ROI 裁剪框、点云统计、卷帘、深度范围与模糊权重）
+  manifest.json                 # 以下明文 JSON 边车在交付态（GEOSUN_DELIVERY_MODE）省略
   quality.json
   initialization.json
-  supervision.json            # 默认生成，--no-las-supervision 省略
-  trainer.json                # 导出时按场景规模与本机显存自适应生成，并自动注入 ROI cropbox
+  supervision.json              # 默认生成，--no-las-supervision 省略
   # masks 默认为持续人物及表面/室内天空误检改回静态、并经室外 MoGe-2 天空融合后的掩码；--no-static-masks 时为 SAM3 掩码
-  rolling_shutter.json        # 卷帘校正被采用时生成
-  result.json                 # 各阶段报告，与工作目录 result.json 相同，不参与 check
+  rolling_shutter.json          # 卷帘校正被采用时生成
+  result.json                   # 各阶段报告，与工作目录 result.json 相同，不参与 check
 ```
 
 COLMAP 小端二进制，`OPENCV_FISHEYE` 模型编号 5、8 个参数。相机 ID 1、2；每幅图像独立 frame，使用镜头对应的一传感器 rig。内部索引从 0 开始；仅导出已注册照片，按原输入顺序将图像/frame ID 连续重编号为 1 到注册数量，轨迹中的图像引用同步转换，内部缓存编号保持不变。
@@ -26,7 +26,7 @@ COLMAP 小端二进制，`OPENCV_FISHEYE` 模型编号 5、8 个参数。相机 
 
 points3D.bin 的 error 为最终所选模型在该点全部观测上的平均重投影距离，单位像素；联合优化后重新计算，交付回读时验证。
 
-相机和稀疏点已在局部 LAS 坐标（局部 LAS 即输入坐标，ECEF LAS 和绝对 ENH LAS 为其转换后的导航 ENH 局部坐标，见[输入约定](input.md)），下游不再应用配准变换。`points3D.bin` 是清理并验证后的视觉稀疏点及轨迹（保持纯 LAS 锚定口径）；`points3D.ply` 主体保留已注册相机 50 m 视锥范围内的有效 LAS 点，按到最近相机的距离分 5 档视距权重体素均值采样（参考基准体素默认 0.05 m：5 m 内近景走廊与 5–10 m 基准均为 1×、20 m 内 2×、40 m 内 4×、50 m 内 8×；当参考体素总点数低于 LAS 上限时自动将 10 m 内全部细化至 `0.5×` 即 `2.5 cm`（`adaptive_near_fine(_importance)`），当参考体素总点数达到或超过 LAS 上限时自动仅将 5 m 内近景走廊细化至 `2.5 cm` 而 5–10 m 保持 `5 cm`（`corridor_near_fine(_importance)`）），并从清理前视觉模型补充距已注册图像 0.25–60 m、0.25 m 内无有效 LAS 覆盖的高置信静态多视图视觉点（不少于 3 视图、均值重投影不超过 1.5 px、视差至少 2°、无 0 掩码中心且至少 75% 且不少于 3 个视图的 5×5 邻域全为 255，按至少 0.10 m 网格去重并限制补充最多 10 万点），LAS 随同调整上限使 PLY 总点仍封顶 250 万；同时基于最终 PLY 的 `[p0.1, p99.99]` 高度分位与 `[p0.1, p99.9]` 平面分位包络及全部已注册相机中心自动拟合水平定向 ROI 裁剪框（XY 外扩 `6 m`、`Z` 向下 `2 m` / 向上 `6 m`，仅在平面面积相对轴对齐缩减超 `10%` 时保留偏航角 `rotation_deg = [0, 0, yaw]`），将 `roi_cropbox` 写入 `initialization.json` 并由 `BuildAdaptiveTrainerConfig` 注入 `<output>/trainer.json`（配合 `configs/trainer.json` 的 `cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05`、`cropbox_lr_scale: 0.1`、`crop_to_cropbox: true`）；选定体素点数超过 `las_cap` 时按 `1024` 桶分层几何/纹理重要度（结合 5 档距相机权重 `[1.10, 1.00, 0.80, 0.55, 0.30]`、体素内高度差及亮度极差，桶权下限 `0.08`）确定性抽稀，并在 `initialization.json` 保持记录基准参考体素数 `voxel_points_before_cap`、实际近距体素尺寸 `near_voxel_size_m`、`fine_voxel_points`、`corridor_radius_m`、`corridor_voxel_points`、`corridor_points`、`subsampling_mode`、`tier_points`、`las_points`、`visual_supplement_points` 与 `max_points`（默认随自适应 `max_cap` 联动为 `min(2500000, round(0.75 * max_cap))`，保证初始点云不顶死训练上限）。当静态掩码完成全局光度校准并生成 `cache/static_masks/diffuse_views.bin` 时，导出流式复用多视角校准结果在 25 m 方向分层共视邻域（至多 24 视角、LAS 深度遮挡剔除与高反光/阴影连续权重 `>= 64` 过滤）上按 `[25%, 65%]` 加权截断均值对 `points3D.ply` 逐点重着色为校准去反光漫反射 sRGB（`initialization.color = "calibrated_multi_view_diffuse_srgb"`，并在 `initialization.diffuse_recoloring` 记录重着色比率与中位有效视角数；不足 3 视角的点保留原色）。文件为二进制小端，每点 float32 XYZ、零法向量 XYZ、uint8 RGB，共 27 字节。PLY 与相机同一坐标，`initialization.coordinate_frame` 为 `input_las_xyz`、`ecef_to_navigation_enh` 或 `enh_to_navigation_enh`。LAS 头部范围（ECEF / 绝对 ENH LAS 为转换后范围）的坐标绝对值须不超过 16777 m，使 float32 舍入不超过 1 mm，否则明确报错。下游需明确选择此 PLY 初始化 3DGS。
+相机和稀疏点已在局部 LAS 坐标（局部 LAS 即输入坐标，ECEF LAS 和绝对 ENH LAS 为其转换后的导航 ENH 局部坐标，见[输入约定](input.md)），下游不再应用配准变换。`points3D.bin` 是清理并验证后的视觉稀疏点及轨迹（保持纯 LAS 锚定口径）；`points3D.ply` 主体保留已注册相机 50 m 视锥范围内的有效 LAS 点，按到最近相机的距离分 5 档视距权重体素均值采样（参考基准体素默认 0.05 m：5 m 内近景走廊与 5–10 m 基准均为 1×、20 m 内 2×、40 m 内 4×、50 m 内 8×；当参考体素总点数低于 LAS 上限时自动将 10 m 内全部细化至 `0.5×` 即 `2.5 cm`（`adaptive_near_fine(_importance)`），当参考体素总点数达到或超过 LAS 上限时自动仅将 5 m 内近景走廊细化至 `2.5 cm` 而 5–10 m 保持 `5 cm`（`corridor_near_fine(_importance)`）），并从清理前视觉模型补充距已注册图像 0.25–60 m、0.25 m 内无有效 LAS 覆盖的高置信静态多视图视觉点（不少于 3 视图、均值重投影不超过 1.5 px、视差至少 2°、无 0 掩码中心且至少 75% 且不少于 3 个视图的 5×5 邻域全为 255，按至少 0.10 m 网格去重并限制补充最多 10 万点），LAS 随同调整上限使 PLY 总点仍封顶 250 万；同时基于最终 PLY 的 `[p0.1, p99.99]` 高度分位与 `[p0.1, p99.9]` 平面分位包络及全部已注册相机中心自动拟合水平定向 ROI 裁剪框（XY 外扩 `6 m`、`Z` 向下 `2 m` / 向上 `6 m`，仅在平面面积相对轴对齐缩减超 `10%` 时保留偏航角 `rotation_deg = [0, 0, yaw]`），将 `roi_cropbox` 写入 `initialization.json` 与 `scene.dat`（v2），供下游 `GeosunSplat` `scene_policy` 自动注入裁剪框（配合 `configs/trainer.json` 的 `cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05`、`cropbox_lr_scale: 0.1`、`crop_to_cropbox: true`）；选定体素点数超过 `las_cap` 时按 `1024` 桶分层几何/纹理重要度（结合 5 档距相机权重 `[1.10, 1.00, 0.80, 0.55, 0.30]`、体素内高度差及亮度极差，桶权下限 `0.08`）确定性抽稀，并在 `initialization.json` 保持记录基准参考体素数 `voxel_points_before_cap`、实际近距体素尺寸 `near_voxel_size_m`、`fine_voxel_points`、`corridor_radius_m`、`corridor_voxel_points`、`corridor_points`、`subsampling_mode`、`tier_points`、`las_points`、`visual_supplement_points` 与 `max_points`（默认按视角规模与参考体素规模估算并在 250 万点以内封顶）。当静态掩码完成全局光度校准并生成 `cache/static_masks/diffuse_views.bin` 时，导出流式复用多视角校准结果在 25 m 方向分层共视邻域（至多 24 视角、LAS 深度遮挡剔除与高反光/阴影连续权重 `>= 64` 过滤）上按 `[25%, 65%]` 加权截断均值对 `points3D.ply` 逐点重着色为校准去反光漫反射 sRGB（`initialization.color = "calibrated_multi_view_diffuse_srgb"`，并在 `initialization.diffuse_recoloring` 记录重着色比率与中位有效视角数；不足 3 视角的点保留原色）。文件为二进制小端，每点 float32 XYZ、零法向量 XYZ、uint8 RGB，共 27 字节。PLY 与相机同一坐标，`initialization.coordinate_frame` 为 `input_las_xyz`、`ecef_to_navigation_enh` 或 `enh_to_navigation_enh`。LAS 头部范围（ECEF / 绝对 ENH LAS 为转换后范围）的坐标绝对值须不超过 16777 m，使 float32 舍入不超过 1 mm，否则明确报错。下游需明确选择此 PLY 初始化 3DGS。
 
 掩码为与交付照片同尺寸的单通道 PNG：静态 255、天空 128、人物及有效域外 0。SAM3 grounding 在按主点居中的方形鱼眼 ROI 上决定人物与天空：person、robot、sky 主检测分数 ≥ 0.5 时有效，触及有效域外圈（10 格环带）的 person 与 robot 放宽至 ≥ 0.25；人物检测有一半以上被分数不低于它的机器人检测覆盖时视为人形展品，保持静态；对人物执行半径 16 格椭圆闭运算桥接手臂穿戴配件（受 8% 有效域与 50% 人物面积约束并局部外扩 5 格）及填充人物围合的封闭小空隙（`<= 3%` 有效域且人物边界占比 `>= 35%`）；按 `sky` 并集占有效域比例（`>= 5%` 为室外）切换影子规则：室内采用阈值 ≥ 0.25、邻近 16 格且超整格网 5%（或超 2% 且超人物 1.5 倍）裁剪；室外收紧为阈值 ≥ 0.45、邻近 10 格且超整格网 1.5%（或超 0.8% 且超人物 0.5 倍）裁剪（`masks_profile.json` 记录 `shadows_clipped`），避免硬掩掉静态路面阴影而将扩展移动阴影交由后续连续漫反射权重处理；远离人物的家具和展品阴影保持静态；人物与影子的并集经半径 2 格椭圆（5×5）外扩后放大到原图。天空为 sky 检测掩码的并集，不外扩，放大到原图后在有效域内置 128，人物与影子优先置 0。监督导出前，持续出现的人物及天空误检会在同一份面元缓存的 1024 长边网格单遍最近 LAS 深度投影（无累加与法向混合缓冲）上重新核验并置回静态 255，并同步执行每镜头固定自遮挡物（如 UGREEN USB 插头/线缆或支架边缘）跨运动位姿时序梯度一致性检出与掩码屏蔽（`--no-static-masks` 或 `--no-las-supervision` 时不做，交付的是上述 SAM3 掩码）：
 - 人物/影子静态恢复与固定自遮挡屏蔽：每个人物/影子连通块（面积不少于 16 个 1024 长边网格像素；若触及有效域内圈环带且面积占该镜头有效域 `>= 3%` 则记为 `operator_rim` 禁止恢复）取其 LAS 点的世界坐标中位数作为位置，忽略自身 0.5 m 内视图并将观测相机按 0.5 m 空间网格去重后统计在该处标为 0 的视点格占比、时间跨度与被标视点空间展开距离（`>= 1.5 m`）；比例不低于 0.2、跨度不低于 40 s 且至少 8 个不同视点格能看到时视为静态（画框、海报里的人物，一直坐着不动的人），块内 0 置回 255（静止段重复曝光不满足空间展开门槛，操作员保持被遮）。静态块 8% 图宽内若有继续被遮的块，它也保持被遮（影子跟随所属人物）。在进入光度标定前，另按每镜头选取相距至少 0.8 m（不足 12 帧时回退 0.4 m）的至多 48 幅已注册帧在 320 格网统计梯度时序一致性（`||mean(∇I)|| / (mean(||∇I||) + 0.03) >= 0.62` 且 `mean(||∇I||) >= 0.028`），抽取贴近有效域边界的封闭小腔（单块 `<= 6%`）与边缘粘连带（总量超 `15%` 熔断）作为该镜头固定 rig 自遮挡 `rig_masks`，同步剔除出光度样本、漫反射权重与最终输出掩码（置 `0`）。
@@ -108,12 +108,10 @@ images         [{image_id, camera_id, name, rotation_rad[3], velocity_m_s[3], tr
      - **评测输出**：每次有效评测统计实际激活卷帘渲染的相机数 `rolling_shutter_cameras`（要求 GUT 启用、相机附带卷帘参数、非 `undistort` 针孔网格、非 `EQUIRECTANGULAR` 且读出轴渲染尺寸 `> 1`，并在 `"undistort": true` 且 `"eval_space": "distorted"` 原生 GUT 评测路径保持透传），同时写入运行日志（`Eval: rolling shutter active for <K> / <N> cameras` 与汇总 `EvalMetrics::to_string()` 中的 `rolling_shutter_cameras: K/N`）及 `metrics_report.txt` 中的 `Rolling shutter cameras: K / N`（`metrics.csv` 与 `per_image_metrics.json` 保持既有结构不变）。
      - **核验准则**：按 `configs/trainer.json` 默认口径（`"gut": true`、`"undistort": false`、`"eval_space": "distorted"`）评测含 `rolling_shutter.json` 的交付包时，须核验 `K == N > 0`；未附带 `rolling_shutter.json`、关闭 `--gut` 或在去畸变空间评测时则应为 `K == 0`。
 
-## 自适应训练配置（`trainer.json`）
+## 二进制场景包（`scene.dat` v2）与下游自适应策略
 
-`run` 与 `export` 默认在导出阶段基于模板 [trainer.json](../configs/trainer.json)（可用 `--trainer-config JSON` 覆盖模板，内嵌副本随二进制编译）结合当前场景统计与本机 GPU 总显存（可用 `--vram-gb GB` 覆盖）自适应生成 `<output>/trainer.json`，`Geosun.exe` 训练时优先加载该文件，不存在时回退公共模板：
+导出编排（[bundle_export.cpp](../src/export/bundle_export.cpp)）在写出 `sparse/0` 与监督产物后，同步写入带 FNV-1a-64 校验的二进制 `scene.dat`（`GSB2` v2，定义见 [scene_bundle.h](../src/io/scene_bundle.h)）；`GeosunPre` 不再生成 `<output>/trainer.json`，也不再保留 `trainer-config` 旁路命令，训练超参数与自适应上限统一由 `GeosunSplat` 在加载数据集时通过运行时 `scene_policy` 结合模板 [trainer.json](../configs/trainer.json) 与当前 GPU 总显存动态推导：
 
-- **训练图像数 `N_train`**：由已注册图像数扣除 `test_every` 留出测试集得到（当 `eval_all: true` 或 `test_every <= 1` 时取全部已注册图像）。
-- **迭代步数与调度同步缩放**：以 `550` 张训练图对应模板 `base_iters`（默认 `30000`）为锚点按幂律 `round_1000(clamp(base_iters * (N_train / 550)^0.6, 20000, 120000))` 推导 `iterations`，并按同一比例同步缩放 `start_refine`、`stop_refine`、`reset_every`、`refine_every`、`morton_reorder_interval`、`sh_degree_interval`、`grow_until_iter`、`color_variance_warmup_iters`、`exposure_correction_grid_start_iter`、`eval_steps` 与 `save_steps`，同时将 `steps_scaler`、`image_count_scaler`、`image_count_scaler_total` 保持为 `1.0` 避免下游二次缩放。
-- **高斯上限 `max_cap` 与初始化点云封顶**：综合几何表面预算 `cap_geom = 3.0 * geom_points`（取抽稀前的 `voxel_points_before_cap`）、视角支撑上限 `cap_views = 12000 * N_train` 与显存硬上限 `cap_vram = round_100k(clamp((vram_gb - 2.5) * 1800000, 4000000, 24000000))`，取 `max_cap = round_100k(clamp(min(cap_geom, cap_views), 1500000, cap_vram))`（下游通过模板的 `grow_fraction = -1`、`shs_lr = -1` 自动跟随 `max_cap` 联动）；`points3D.ply` 总点数封顶联动为 `min(2500000, max(100000, round(0.75 * max_cap)))`。
-- **自动 ROI 裁剪框注入（`cropbox`）**：若 `initialization.json`（及 `manifest.initialization`）存在 `roi_cropbox`，自动在 `<output>/trainer.json` 顶层写出 `"cropbox": [min_x, min_y, min_z, max_x, max_y, max_z]`，并在偏航角非零（OBB 平面面积相对轴对齐缩减超 `10%`）时同步写出 `"cropbox_rotation": [0, 0, yaw_deg]`，同步记入 `manifest.trainer_config` 摘要；配合模板默认的 `crop_to_cropbox: true`、`cropbox_growth_inside: 0.95`、`cropbox_loss_weight: 0.05` 与 `cropbox_lr_scale: 0.1` 限制盒外远景高斯生长并在结束时裁切干净。
-- **存量交付补生成与校验**：对于未包含 `trainer.json` 的已有交付包，可执行 `geosunpre trainer-config --output DIR [--vram-gb GB] [--trainer-config JSON]` 从 `manifest.json`（含 `initialization.roi_cropbox`）直接生成；新交付包会在 `manifest.json` 的 `trainer_config`（及 `request.trainer_config`）记录摘要，由 `check` 核验文件尺寸与合法性。
+- **写入 `scene.dat` 的场景与相机元数据**：`registered_images`、`selected_images`、`init_point_count`、`geom_point_count`（抽稀前 `voxel_points_before_cap`）、可选定向 `roi_cropbox`（`cropbox_min`、`cropbox_max`、`cropbox_yaw_deg`）、卷帘开关与 L/R `readout_s`、每张已注册图像的 `camera_index`、相对路径名、`depth_range [min_distance_m, max_distance_m]` 与帧级光度权重 `blur_weight`。
+- **训练器侧 `scene_policy` 运行时推导**：下游 `GeosunSplat` 按 `registered_images` 与 `test_every` 计算 `N_train`，按 `(N_train / 550)^0.6` 缩放 `iterations` 与细化/重排序/评估步数调度，按 `geom_point_count`、视角数与本机空闲/总显存推导 `max_cap`，并在启用裁剪盒时自动注入定向 `cropbox`。
+- **交付态脱敏与独立复训**：在 `GEOSUN_DELIVERY_MODE` 下，交付包移除 `manifest.json`、`quality.json`、`initialization.json`、`supervision.json`、`rolling_shutter.json` 等明文 JSON 边车，并将 `masks/`、`depths/`、`normals/` 存入 `.gs/c0..c2`；已导出的交付包可直接脱离 `work/` 多次复用于独立训练。

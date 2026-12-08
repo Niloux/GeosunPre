@@ -1,13 +1,17 @@
 #pragma once
 #include "geometry/model.h"
-#include "geometry/supervision.h"
+#include "io/scene.h"
 
 namespace geosun {
-// A rolling-shutter corrected model is delivered with the original photos and its readout motion.
-// With crop, each lens's photos, masks and model are cut to the window of its valid domain.
-Json ExportBundle(const Scene& scene, const Reconstruction& model, const fs::path& work,
-                  const fs::path& output, bool include_ply, double voxel, const Json& report,
-                  const SupervisionOptions& supervision = {}, bool crop = true,
-                  double vram_gb = 0.0, const fs::path& trainer_template = {});
-Json CheckBundle(const fs::path& output, const std::string& project = {});
+void WriteColmap(const fs::path& path, const Scene& scene, const Reconstruction& model);
+// shutter is the delivery's rolling_shutter.json when its photos are the original rolling-shutter
+// images; point errors are then verified with that projection, returned in motion.
+Reconstruction ReadColmap(const fs::path& path, Scene& scene, const Json* shutter,
+                          ShutterMotion& motion,
+                          const ShutterMotion* preloaded_motion = nullptr);
+// rolling_shutter.json of a delivery with original photos, keyed by COLMAP camera and image IDs.
+Json DeliveryShutterJson(const Scene& scene, const Reconstruction& model,
+                         const ShutterMotion& motion);
+ShutterMotion DeliveryShutterFromJson(const Json& value, const Scene& scene,
+                                      const Reconstruction& model);
 }  // namespace geosun

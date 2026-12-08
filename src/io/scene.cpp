@@ -1267,4 +1267,126 @@ double EstimateImuOmegaTimeOffset(const Scene& scene, const Reconstruction& mode
             {"search_bounds_ms", {min_dt * 1000.0, max_dt * 1000.0}}};
   return accepted_dt;
 }
+Json ModelRegistration(const Reconstruction& model, const Scene& scene) {
+  Json missing = Json::array();
+  for (uint32_t id = 0; id < model.images.size(); ++id)
+    if (!model.images[id].registered)
+      missing.push_back({{"image_index", id},
+                         {"name", scene.images[id].name},
+                         {"camera", model.images[id].camera}});
+  return {{"complete", missing.empty()},
+          {"selected_images", model.images.size()},
+          {"registered_images", model.Registered()},
+          {"unregistered_images", missing}};
+}
+Json ModelQuality(const Reconstruction& model, const Scene& scene, double median_limit,
+                  double p90_limit, const ShutterMotion* motion) {
+  Json rows = Json::array(), failures = Json::array();
+  std::vector<double> errors;
+  std::array<std::vector<double>, 2> by_camera;
+  std::array<size_t, 2> camera_images{};
+  std::array<std::array<std::vector<double>, 4>, 2> by_angle;
+  uint64_t invalid = 0;
+  size_t active = 0;
+  std::vector<double> lengths;
+  size_t long_tracks = 0, extended_tracks = 0;
+  for (const auto& p : model.points)
+    if (!p.track.empty()) {
+      ++active;
+      lengths.push_back(double(p.track.size()));
+      long_tracks += p.track.size() >= 3;
+      extended_tracks += p.track.size() >= 8;
+    }
+  for (uint32_t id = 0; id < model.images.size(); ++id) {
+    const auto& image = model.images[id];
+    const auto& c = model.cameras[image.camera];
+    std::vector<double> e;
+    std::set<int> cells;
+    if (!image.registered) {
+      rows.push_back({{"image_index", id},
+                      {"name", scene.images[id].name},
+                      {"registered", false},
+                      {"observations", 0},
+                      {"occupied_cells", 0},
+                      {"reprojection_px", Statistics(e)}});
+      continue;
+    }
+    ++camera_images[image.camera];
+    for (size_t k = 0; k < image.points.size(); ++k)
+      if (image.points[k] != NoPoint) {
+        auto xyz = image.pose.Apply(model.points.at(image.points[k]).xyz);
+        if (motion)
+          xyz = motion->Apply(id, image.camera, motion->Fraction(c, image.pixels[k]), xyz);
+        const double r = (c.Project(xyz) - image.pixels[k]).norm();
+        if (!xyz.allFinite() || xyz.z() <= 0 || !std::isfinite(r)) {
+          ++invalid;
+          continue;
+        }
+        e.push_back(r);
+        errors.push_back(r);
+        by_camera[image.camera].push_back(r);
+        const auto& xy = image.pixels[k];
+        const double angle =
+            std::acos(std::clamp(scene.cameras[image.camera].Ray(xy).z(), -1., 1.));
+        const int bin = std::clamp(int(angle * 180 / Pi / 20), 0, 3);
+        by_angle[image.camera][bin].push_back(r);
+        cells.insert(c.CoverageCell(xy));
+      }
+    rows.push_back({{"image_index", id},
+                    {"name", scene.images[id].name},
+                    {"registered", true},
+                    {"observations", e.size()},
+                    {"occupied_cells", cells.size()},
+                    {"reprojection_px", Statistics(e)}});
+    if (e.size() < MinimumImageObservations || cells.size() < MinimumImageCells)
+      failures.push_back("Insufficient image coverage: " + scene.images[id].name);
+    if (!e.empty() && Quantile(e, .9) > 2 * p90_limit)
+      failures.push_back("Image reprojection error exceeds limit: " + scene.images[id].name);
+  }
+  if (invalid)
+    failures.push_back("Nonpositive depth or nonfinite projection");
+  if (errors.empty() || Quantile(errors, .5) > median_limit || Quantile(errors, .9) > p90_limit)
+    failures.push_back("Global reprojection error exceeds limit");
+  Json calibration = Json::object();
+  for (int cid = 0; cid < 2; ++cid) {
+    model.cameras[cid].Radius();
+    const auto& base = scene.cameras[cid].params;
+    Json bins = Json::array();
+    for (int bin = 0; bin < 4; ++bin)
+      bins.push_back({{"angle_degrees", {bin * 20, (bin + 1) * 20}},
+                      {"reprojection_px", Statistics(by_angle[cid][bin])}});
+    calibration[model.cameras[cid].label] = {
+        {"registered_images", camera_images[cid]},
+        {"initial_params", base},
+        {"params", model.cameras[cid].params},
+        {"principal_shift_px",
+         {model.cameras[cid].params[2] - base[2], model.cameras[cid].params[3] - base[3]}},
+        {"reprojection_by_angle", bins}};
+    const auto bounds = scene.cameras[cid].CalibrationBounds();
+    for (int j = 0; j < 8; ++j)
+      if (std::abs(model.cameras[cid].params[j] - base[j]) >= bounds[j] * (1 - 1e-4))
+        failures.push_back("Camera parameter reached calibration bound: " + model.cameras[cid].label +
+                           "/" + std::to_string(j));
+    if (camera_images[cid] &&
+        (by_camera[cid].empty() || Quantile(by_camera[cid], .5) > median_limit ||
+         Quantile(by_camera[cid], .9) > p90_limit))
+      failures.push_back("Camera reprojection error exceeds limit: " + model.cameras[cid].label);
+  }
+  return {{"passed", failures.empty()},
+          {"registration", ModelRegistration(model, scene)},
+          {"calibration", calibration},
+          {"failures", failures},
+          {"registered_images", model.Registered()},
+          {"expected_images", scene.images.size()},
+          {"points", active},
+          {"track_lengths", Statistics(lengths)},
+          {"tracks_at_least_3", long_tracks},
+          {"tracks_at_least_8", extended_tracks},
+          {"observations", errors.size()},
+          {"invalid_depth", invalid},
+          {"reprojection_px", Statistics(errors)},
+          {"cameras", {{"L", Statistics(by_camera[0])}, {"R", Statistics(by_camera[1])}}},
+          {"images", rows},
+          {"limits", {{"median_px", median_limit}, {"p90_px", p90_limit}}}};
+}
 }  // namespace geosun

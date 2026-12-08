@@ -260,3 +260,53 @@
 | `splats.sog` `meta.json` / 体积 | `29,076,258 B`（含 `Geosun Splat` + provenance） | **`29,143,973 B`**（`generator: "Geosun 3DGS"`，无 provenance） |
 | 独立 `StartTraining` 复用（`--iter 500`） | — | [work/展厅-sdk-1.2.1-retrain-smoke](../work/展厅-sdk-1.2.1-retrain-smoke) **19 s 完成（`2,599,692` 高斯）** |
 
+---
+
+## 12. GeosunPre + GeosunSplat 全面自研与架构瘦身重构（Batch 1–4，2026-12-08）
+
+- **目标**：消除 `GeosunPre` 与 `GeosunSplat` 跨仓契约冗余、系统性清理 `LichtFeld Studio`（`LFS`）遗留非核心代码，并将 `GeosunPre` 演进为无头文件环、严格五层单向构建依赖且减少重复 LAS 扫盘的高内聚架构。
+- **核心改动**：
+  1. **Batch 1（跨仓稳定性与契约修复）**：修复两仓构建、边界校验与契约衔接问题。
+  2. **Batch 2（`scene.dat` v2 与训练策略下沉）**：将 `scene.dat` 升级为 `GSB2`（v2），`GeosunPre` 停止在交付目录生成 `<output>/trainer.json` 与 `trainer-config` 旁路命令，训练步数缩放、`max_cap` 预算与 `cropbox` 注入收敛至 `GeosunSplat` 运行时 `scene_policy`。
+  3. **Batch 3（`GeosunSplat` 深度瘦身，去掉 LFS 遗留依赖）**：清理 `event_bridge`、`LocalizationManager`、`training/control`、`ServerConfig`/`RenderPathConfig`/Python hooks、Vulkan exportable barriers/fences 及多边形裁切等非核心代码；[scene.hpp](../../GeosunSplat/src/core/include/core/scene.hpp) 与 [scene.cpp](../../GeosunSplat/src/core/scene.cpp) 精简至 **`297` 行**与 **`1,386` 行**。
+  4. **Batch 4（`GeosunPre` 五层 DAG、拆分单文件与合并 LAS 扫盘）**：
+     - **打破头文件环与五层 CMake DAG**：在 [CMakeLists.txt](../CMakeLists.txt) 建立 `geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app` 严格五层静态库（移除重复 `src/frontend/frontend.cpp` 条目）；`WriteModel`/`ReadModel` 下沉至 [cache.h](../src/io/cache.h)，`ModelRegistration`/`ModelQuality` 移至 [scene.h](../src/io/scene.h)，卷帘数学与约束结构体归入 [model.h](../src/geometry/model.h)（同步删除 [shutter.cpp](../src/sfm/shutter.cpp) 残留重复定义 `ShutterError`）。全仓 `71` 个源文件跨层上行 `#include` 与头文件环均已清零（`0 / 0`）。
+     - **大文件职责拆分**：[colmap.cpp](../src/io/colmap.cpp)（**`337` 行**）仅保留纯 COLMAP/卷帘二进制 I/O，导出编排迁至 [bundle_export.cpp](../src/export/bundle_export.cpp)（**`728` 行**）；`photometric.cpp` 拆为 `photometric_internal.h`（**`207`**）、`photometric.cpp`（**`797`**）、`photometric_tracks.cpp`（**`343`**）、`photometric_solver.cpp`（**`555`**）、`photometric_diffuse.cpp`（**`459`**）；`static_masks.cpp` 拆为 `static_masks_internal.h`（**`262`**）、`static_masks.cpp`（**`697`**）、`static_masks_sky.cpp`（**`553`**）、`static_masks_detectors.cpp`（**`611`**）。
+     - **合并重复 LAS 磁盘扫描**：在 [las.h](../src/io/las.h) 与 [las.cpp](../src/io/las.cpp) 抽取 `RecheckLasSupportDistances`，合并 [alignment.cpp](../src/alignment/alignment.cpp) 中两处 27 邻域空间哈希 `ScanLas` 复核；新增 `LasReachData` RAII 缓存（`las-coordinates.cache` + `las-rgb.cache`）打通 [supervision.cpp](../src/geometry/supervision.cpp) `LasPointCache` 与 `ExportLasPly` 的单遍相机可达域共享，待 `ExportLasPly` 读取完毕即自动清理临时文件与空目录。
+     - **新增单元测试**：在 [tests/unit_tests.cpp](../tests/unit_tests.cpp) 新增 `LasReachCache_BitExactPlyParity`、`LasRecheck_MatchesBruteForce`、`ColmapIO_BinaryRoundtrip`（单元测试总数增至 **`22` 项**）。
+- **验证结果**：
+  - **`GeosunPre` 头文件环与分层检查**：`71` 个源文件检查，跨层上行依赖 **`0`**，头文件环 **`0`**。
+  - **`GeosunPre` Standard（Ninja `/W4`）**：零新增 `/W4` 警告，`CTest` **2/2 `[PASS]`**（`geosunpre_unit_tests` `0.99 s`、`geosun_sdk_unit_tests` `0.02 s`），直接运行 `geosunpre_tests.exe` **22/22 `[PASS]`**（含 `LasReachCache_BitExactPlyParity` 逐字节校验通过）。
+  - **`GeosunPre` Delivery（`GEOSUN_DELIVERY_MODE=1`，Ninja `/W4`）**：零新增 `/W4` 警告，`CTest` **2/2 `[PASS]`**（`geosunpre_unit_tests` `0.82 s`、`geosun_sdk_unit_tests` `0.01 s`），`geosunpre_tests.exe` **22/22 `[PASS]`**。
+  - **`GeosunSplat`（`build-tests`）**：`CTest` **31/31 `[PASS]`**（`2.43 s`）。
+- **未验证项**：本轮重构仅完成编译、五层链接、DAG/环路检查与双仓单元测试回归；尚未使用实景数据重新运行 `GeosunPre` 端到端全流程（含真实 `LasReachData` 跨线程并发共享）及下游 `GeosunSplat` 联合试训。
+
+---
+
+## 13. 多卡调度、参数归一化与 Trainer 拆分（Batch 5，2026-12-08）
+
+- **改动范围与设计决策**：
+  1. **全链路多卡设备选择与零硬编码 `device 0`**：
+     - **`GeosunPre`**：在 [device.h](file:///d:/Dev/GeosunPre/src/gpu/device.h) 与 [device_cuda.cpp](file:///d:/Dev/GeosunPre/src/gpu/device_cuda.cpp) 新增 `CudaDeviceSelection`、`ParseGpuDeviceArg`、`SelectCudaDevice`、`SelectCudaDeviceFromArgs`、`ActiveCudaDevice`、`EnsureCudaDeviceOnCurrentThread`，先通过 `cudaGetDeviceProperties` 探测并自动选优或按显式 `--gpu` / `GEOSUN_GPU_DEVICE` 绑定单卡后再调用 `cudaSetDevice`；`GpuInfo()` 按当前激活卡返回 `device_index` 与 `device_count`。[inference_trt.cpp](file:///d:/Dev/GeosunPre/src/gpu/inference_trt.cpp)、[pipeline.cpp](file:///d:/Dev/GeosunPre/src/app/pipeline.cpp) 与 [main.cpp](file:///d:/Dev/GeosunPre/src/app/main.cpp) 统一接入 `--gpu` 参数并替换工作线程 `cudaSetDevice(0)`。
+     - **`geosun_sdk`**：在 [geosun_sdk.h](file:///d:/Dev/GeosunPre/sdk/include/geosun_sdk.h)、[geosun_sdk.hpp](file:///d:/Dev/GeosunPre/sdk/include/geosun_sdk.hpp) 与 [geosun_sdk.cpp](file:///d:/Dev/GeosunPre/sdk/src/geosun_sdk.cpp) 新增 `GEOSUN_SDK_FLAG_EXPLICIT_GPU`、`flags`、`gpu_device_index` 及 `Client::Create(..., std::optional<int32_t> gpu_device)`，通过 `offsetof(GeosunSdkConfig, flags)` 校验保持旧版结构体向后兼容，并向 `geosunpre`/`gs_pre` 与 `GeosunSplat`/`gs_train` 透传 `--gpu`。
+     - **`GeosunSplat`**：新增 [cuda_device.hpp](file:///d:/Dev/GeosunSplat/src/core/include/core/cuda_device.hpp)（38 行）与 [cuda_device.cpp](file:///d:/Dev/GeosunSplat/src/core/cuda_device.cpp)（202 行），统一接入 `--gpu` / `GSPLAT_GPU_DEVICE` 并清除全仓硬编码 `device 0`（覆盖 [runtime_context.cpp](file:///d:/Dev/GeosunSplat/src/app/runtime_context.cpp)、[headless_runner.cpp](file:///d:/Dev/GeosunSplat/src/app/headless_runner.cpp)、[gui_entry.cpp](file:///d:/Dev/GeosunSplat/src/app/gui_entry.cpp)、[d3d11_host.cpp](file:///d:/Dev/GeosunSplat/src/gui/d3d11_host.cpp)、[training_session.cpp](file:///d:/Dev/GeosunSplat/src/gui/training_session.cpp)、[cli_parser.cpp](file:///d:/Dev/GeosunSplat/src/app/cli_parser.cpp) 等）。
+  2. **参数单一真源与 GUI/Headless 归一化对齐**：
+     - 将 MRNF 自动启发式公式收口到 `OptimizationParameters::auto_mrnf_shs_lr` 与 `OptimizationParameters::auto_mrnf_grow_fraction`（[parameters.hpp](file:///d:/Dev/GeosunSplat/src/core/include/core/parameters.hpp) 750 行、[parameters.cpp](file:///d:/Dev/GeosunSplat/src/core/parameters.cpp) 1,803 行），移除 [params_panel.cpp](file:///d:/Dev/GeosunSplat/src/gui/params_panel.cpp)（1,933 行）重复实现 `estimateMrnfShsLr` / `estimateMrnfGrowFraction`，并清理未引用的旧版子命令参数结构/枚举（`LodBuilder`、`RadExportMode`、`ConvertParameters`、`Mesh2SplatParameters`、`PreprocessOutputMode`、`InferenceBackend`、`PreprocessParameters`、`BatchJobItem`、`BatchTrainingParameters`、`VideoMaskParameters`、`read_batch_training_parameters_from_json`，全仓 `src/` 与 `tests/` 检索均归 0）。
+     - 在 [runtime_context.hpp](file:///d:/Dev/GeosunSplat/src/app/include/app/runtime_context.hpp) 与 [runtime_context.cpp](file:///d:/Dev/GeosunSplat/src/app/runtime_context.cpp) 新增 `normalize_loaded_training_parameters`，消除加载 `--config` / `--strategy` 时的隐式 `gut = true` / `pose_opt = false` 覆盖，并在 [cli_parser.cpp](file:///d:/Dev/GeosunSplat/src/app/cli_parser.cpp) 同步 `opt.bg_modulation = (opt.bg_mode == BackgroundMode::Modulation)`。
+  3. **`Trainer` 与 `train_step()` 职责拆分**：
+     - 将 `trainer.cpp` 从 **10,374 行**拆分至 **4,766 行**（`trainer.hpp` **1,113 行**），新增共享上下文与内联辅助头文件 [trainer_step_internal.hpp](file:///d:/Dev/GeosunSplat/src/training/trainer_step_internal.hpp)（**611 行**）及 5 个专职 `.cpp` 并注册至 [CMakeLists.txt](file:///d:/Dev/GeosunSplat/src/training/CMakeLists.txt)：[trainer_oom_policy.cpp](file:///d:/Dev/GeosunSplat/src/training/trainer_oom_policy.cpp)（**128 行**）、[trainer_step_render.cpp](file:///d:/Dev/GeosunSplat/src/training/trainer_step_render.cpp)（**644 行**）、[trainer_step_appearance.cpp](file:///d:/Dev/GeosunSplat/src/training/trainer_step_appearance.cpp)（**1,115 行**）、[trainer_step_loss.cpp](file:///d:/Dev/GeosunSplat/src/training/trainer_step_loss.cpp)（**2,505 行**）、[trainer_step_densify.cpp](file:///d:/Dev/GeosunSplat/src/training/trainer_step_densify.cpp)（**986 行**），并在 `trainer.hpp` 提供 `TrainerOomPolicyTestAccess`。
+  4. **微场景 E2E 与双仓回归测试扩展**：
+     - `GeosunSplat` 新增 [test_micro_scene_e2e.cpp](file:///d:/Dev/GeosunSplat/tests/test_micro_scene_e2e.cpp)（`MicroSceneE2E.FullTrainResumeAndExportRoundTrip`、`MicroSceneE2E.StandardAndDeliveryPolicyAndStepParity`、`Batch5UnitTests.OomPolicyMrnfAutoAndGpuSelection`）。
+     - `GeosunPre` 在 [unit_tests.cpp](file:///d:/Dev/GeosunPre/tests/unit_tests.cpp) 新增 `GpuSelection_AutoAndInvalidIndex`（第 23 项），并在 [sdk_tests.cpp](file:///d:/Dev/GeosunPre/sdk/tests/sdk_tests.cpp) 新增 `offsetof(GeosunSdkConfig, flags)` 旧版结构体、显式 GPU `0`、负数 GPU 与未知 flag 校验用例。
+- **静态审计与验证结果**：
+  - **静态 `device 0` 审计**：`d:\Dev\GeosunPre\src` 与 `d:\Dev\GeosunSplat\src` 均 **0 命中**。
+  - **`GeosunSplat` `build-tests`**：`34/34 PASSED (100%, 3.01 s)`，一侧代码 0 编译警告。
+  - **`GeosunSplat` GUI Release（`build-windows-release`）**：编译通过（修改文件 0 警告），`GeosunSplat.exe --version` 输出 `Geosun Splat v0.1.0-dev-250-g617688ed4-dirty (617688ed4)`，`--headless --help` 显示 `--gpu=[index]`。
+  - **`GeosunSplat` Delivery（`build-delivery`，在 `cli_parser.cpp` L331 `#ifdef GSPLAT_DELIVERY_MODE` 末次修复后验证）**：编译通过，`gs_train.exe --version` 输出 `Geosun 3DGS`，`gs_train.exe --help` 列出 `--gpu <index>`，`gs_train.exe --gpu 999` 返回退出码 `1` 并报错 `Error: Requested GPU device index 999 is out of range (available: 0..0)`。
+  - **`GeosunPre` Standard（Ninja `/W4`）**：一侧代码 0 `/W4` 警告，`CTest` **2/2 `[PASS]`**（`geosunpre_unit_tests` `1.25 s`、`geosun_sdk_unit_tests` `0.02 s`，总计 `1.28 s`），`geosunpre_tests.exe` **23/23 `[PASS]`**；`geosunpre.exe info` 输出 `"device_count": 1`、`"device_index": 0`（`NVIDIA GeForce RTX 4090`），`geosunpre.exe info --gpu 999` 退出码 `1`（`geosunpre: CUDA device index 999 out of range (available: 0..0)`）。
+  - **`GeosunPre` Delivery（`GEOSUN_DELIVERY_MODE=1`，Ninja `/W4`）**：一侧代码 0 `/W4` 警告，`CTest` **2/2 `[PASS]`**（`geosunpre_unit_tests` `2.79 s`、`geosun_sdk_unit_tests` `0.06 s`，总计 `2.89 s`），`geosunpre_tests.exe` **23/23 `[PASS]`**。
+- **未验证项**：
+  - 当前测试机为单卡环境（`NVIDIA GeForce RTX 4090`，`device_count: 1`），因此多卡物理设备（`device_count >= 2`）下的非 `0` 号卡亲和执行仅覆盖了参数解析与越界拒绝，尚未在物理多卡主机实测。
+  - `cli_parser.cpp` 第 331 行（位于 `#ifdef GSPLAT_DELIVERY_MODE` 分支内）的末次修复在 `build-tests`（34/34）与 `build-windows-release` 之后完成并由 `build-delivery` 直接验证。
+  - 尚未在真实外业双鱼眼+LAS 实景数据集上重新运行 `GeosunPre -> GeosunSplat` 全流程联合试训（本轮以 6 视角合成微场景完成训练/续训/导出及配置策略一致性闭环测试）。
+

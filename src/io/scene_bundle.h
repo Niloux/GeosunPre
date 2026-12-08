@@ -22,9 +22,21 @@
 
 namespace geosun {
 
+#ifdef GEOSUN_DELIVERY_MODE
+inline constexpr const char* kBundleMaskDir = ".gs/c0";
+inline constexpr const char* kBundleMaskFusedDir = ".gs/.c0_fused";
+inline constexpr const char* kBundleDepthDir = ".gs/c1";
+inline constexpr const char* kBundleNormalDir = ".gs/c2";
+#else
+inline constexpr const char* kBundleMaskDir = "masks";
+inline constexpr const char* kBundleMaskFusedDir = "masks_fused";
+inline constexpr const char* kBundleDepthDir = "depths";
+inline constexpr const char* kBundleNormalDir = "normals";
+#endif
+
 struct SceneBundle {
   static constexpr uint32_t kMagic = 0x31425347u;  // "GSB1"
-  static constexpr uint32_t kVersion = 1u;
+  static constexpr uint32_t kVersion = 2u;
 
   enum Flags : uint32_t {
     kFlagHasCropbox = 1u << 0,
@@ -39,6 +51,7 @@ struct SceneBundle {
     kFlagHasMasks = 1u << 9,
     kFlagHasDepths = 1u << 10,
     kFlagHasNormals = 1u << 11,
+    kFlagHasSupervision = 1u << 12,
   };
 
   struct RsCamera {
@@ -59,11 +72,10 @@ struct SceneBundle {
   };
 
   uint32_t flags = 0;
-  uint32_t recommended_iterations = 0;
-  uint32_t recommended_max_cap = 0;
   uint32_t registered_images = 0;
   uint32_t selected_images = 0;
   uint64_t init_point_count = 0;
+  uint64_t geom_point_count = 0;
   std::array<double, 6> cropbox{};
   std::array<double, 3> cropbox_rotation{};
   std::vector<RsCamera> rs_cameras;
@@ -145,11 +157,10 @@ inline bool TryReadSceneBundle(const std::filesystem::path& path,
   if (!detail::ReadPodLe(buf, off, payload_size, magic) || magic != SceneBundle::kMagic ||
       !detail::ReadPodLe(buf, off, payload_size, version) || version != SceneBundle::kVersion ||
       !detail::ReadPodLe(buf, off, payload_size, out.flags) ||
-      !detail::ReadPodLe(buf, off, payload_size, out.recommended_iterations) ||
-      !detail::ReadPodLe(buf, off, payload_size, out.recommended_max_cap) ||
       !detail::ReadPodLe(buf, off, payload_size, out.registered_images) ||
       !detail::ReadPodLe(buf, off, payload_size, out.selected_images) ||
-      !detail::ReadPodLe(buf, off, payload_size, out.init_point_count)) {
+      !detail::ReadPodLe(buf, off, payload_size, out.init_point_count) ||
+      !detail::ReadPodLe(buf, off, payload_size, out.geom_point_count)) {
     out_error = "Corrupt dataset metadata header";
     return false;
   }
@@ -259,11 +270,10 @@ inline void WriteSceneBundle(const std::filesystem::path& path, const SceneBundl
   detail::AppendPodLe(buf, magic);
   detail::AppendPodLe(buf, version);
   detail::AppendPodLe(buf, bundle.flags);
-  detail::AppendPodLe(buf, bundle.recommended_iterations);
-  detail::AppendPodLe(buf, bundle.recommended_max_cap);
   detail::AppendPodLe(buf, bundle.registered_images);
   detail::AppendPodLe(buf, bundle.selected_images);
   detail::AppendPodLe(buf, bundle.init_point_count);
+  detail::AppendPodLe(buf, bundle.geom_point_count);
   for (double v : bundle.cropbox)
     detail::AppendPodLe(buf, v);
   for (double v : bundle.cropbox_rotation)

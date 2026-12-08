@@ -1,4 +1,5 @@
 #include "sfm/structure.h"
+#include "alignment/alignment.h"
 #include <numeric>
 #include <set>
 
@@ -52,7 +53,7 @@ StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& 
                                       const AlignmentLimits& limits,
                                       const fs::path& las_sample_cache) {
   const auto started = Clock::now();
-  const auto source_quality = source.Quality(scene, limits.median_px, limits.p90_px);
+  const auto source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px);
   if (!source_quality.at("passed").get<bool>())
     throw std::runtime_error("Cleanup source reconstruction failed visual acceptance");
   StructureCleanup cleanup;
@@ -67,7 +68,7 @@ StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& 
     return cleanup;
   }
   report = FilterSparseStructure(scene, cleanup.candidate, limits, las_sample_cache);
-  const auto quality = cleanup.candidate.Quality(scene, limits.median_px, limits.p90_px);
+  const auto quality = ModelQuality(cleanup.candidate, scene, limits.median_px, limits.p90_px);
   report["coverage"] = StructureCoverage(source, cleanup.candidate, planes);
   std::vector<PlaneConstraint> retained_planes;
   for (const auto& plane : planes)

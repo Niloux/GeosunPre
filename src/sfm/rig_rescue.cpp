@@ -1,4 +1,5 @@
 #include "sfm/shutter_internal.h"
+#include "alignment/alignment.h"
 #include "io/cache.h"
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
@@ -909,7 +910,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
 
   std::vector<double> shift;
   auto rectified = RectifyModel(model, motion, workers, shift);
-  const auto quality = rectified.Quality(scene, limits.median_px, limits.p90_px);
+  const auto quality = ModelQuality(rectified, scene, limits.median_px, limits.p90_px);
   bool consistent = false;
   const auto consistency =
       ReadoutConsistency(scene, rectified, motion, inputs.imu_omega, consistent);

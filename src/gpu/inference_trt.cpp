@@ -247,7 +247,7 @@ Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>())
   if (impl_->manifest.at("tensorrt") != "10.13.3.9")
     throw std::runtime_error("Models require the pinned TensorRT 10.13.3.9 runtime");
 #endif
-  CudaCheck(cudaSetDevice(0));
+  EnsureCudaDeviceOnCurrentThread();
   const auto gpu = GpuInfo();
   const auto hardware = impl_->manifest.at("hardware_compatibility").get<std::string>();
   if (hardware == "ampere_plus") {

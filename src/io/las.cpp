@@ -611,11 +611,82 @@ Json ComputeRoiCropBox(const std::vector<Eigen::Vector3d>& samples,
           {"registered_cameras", cam_centers.size()}};
 }
 }  // namespace
+void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
+                                const Eigen::Vector3d& origin,
+                                const std::vector<Eigen::Vector3d>& local_queries,
+                                double cell_size, const std::vector<double>& max_tol,
+                                std::vector<double>& out_best_dist,
+                                std::vector<uint8_t>& out_resolved) {
+  const size_t n = local_queries.size();
+  out_best_dist.assign(n, INFINITY);
+  out_resolved.assign(n, 0);
+  if (n == 0)
+    return;
+  if (max_tol.size() != n || !(cell_size > 0.0))
+    throw std::invalid_argument("Invalid LAS recheck query parameters");
+  constexpr int64_t limit = int64_t(1) << 20;
+  auto cell = [&](const Eigen::Vector3d& xyz, std::array<int64_t, 3>& index) {
+    for (int k = 0; k < 3; ++k) {
+      index[k] = int64_t(std::floor(xyz[k] / cell_size));
+      if (std::abs(index[k]) >= limit - 1)
+        return false;
+    }
+    return true;
+  };
+  auto key = [&](const std::array<int64_t, 3>& index) {
+    return uint64_t(index[0] + limit) << 42 | uint64_t(index[1] + limit) << 21 |
+           uint64_t(index[2] + limit);
+  };
+  std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
+  for (uint32_t i = 0; i < n; ++i) {
+    std::array<int64_t, 3> centre;
+    if (!cell(local_queries[i], centre))
+      continue;
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+          grid[key({centre[0] + dx, centre[1] + dy, centre[2] + dz})].push_back(i);
+  }
+  if (grid.empty())
+    return;
+  std::vector<double> best_sq(n, INFINITY);
+  ScanLas(las, header, [&](uint64_t, const std::vector<LasPoint>& records) {
+    for (const auto& record : records) {
+      if (!KeepLasPoint(record))
+        continue;
+      const Eigen::Vector3d xyz = LasCoordinates(header, record) - origin;
+      std::array<int64_t, 3> index;
+      if (!cell(xyz, index))
+        continue;
+      const auto found = grid.find(key(index));
+      if (found == grid.end())
+        continue;
+      for (const uint32_t i : found->second) {
+        if (out_resolved[i])
+          continue;
+        const double sq = (xyz - local_queries[i]).squaredNorm();
+        if (sq < best_sq[i])
+          best_sq[i] = sq;
+      }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!out_resolved[i] && best_sq[i] <= max_tol[i] * max_tol[i]) {
+        out_best_dist[i] = std::sqrt(best_sq[i]);
+        out_resolved[i] = 1;
+      }
+    }
+  });
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!out_resolved[i] && std::isfinite(best_sq[i]))
+      out_best_dist[i] = std::sqrt(best_sq[i]);
+  }
+}
 Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& output, double voxel,
                   const Reconstruction* model, const Reconstruction* visual_model,
                   const std::function<fs::path(uint32_t)>& static_mask_path,
                   const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver,
-                  const std::function<void(const RoiCropBox&)>& on_roi_ready) {
+                  const std::function<void(const RoiCropBox&)>& on_roi_ready,
+                  const LasReachData* reach_cache) {
   if (!std::isfinite(voxel) || voxel <= 0 || fs::absolute(las) == fs::absolute(output))
     throw std::runtime_error("Invalid PLY voxel size or output");
   if (fs::exists(output))
@@ -943,7 +1014,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   for (unsigned i = 0; i < 128; ++i)
     buckets.emplace_back(workspace / (Number(i) + ".bin"), std::ios::binary);
   uint64_t accepted = 0, rejected = 0, culled = 0, rgb_max = 0, vertices = 0;
-  ScanLas(las, h, [&](uint64_t start, const std::vector<LasPoint>& block) {
+  auto process_chunk = [&](uint64_t start, const std::vector<LasPoint>& block,
+                           uint64_t total_records) {
     std::vector<Aggregate> values;
     values.reserve(block.size());
     for (const auto& p : block) {
@@ -1038,10 +1110,58 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       if (!stream)
         throw std::runtime_error("Cannot write LAS voxel partition");
     }
-    if (start == 0 || (start + block.size()) % 10000000 == 0 || start + block.size() == h.count)
+    if (start == 0 || (start + block.size()) % 10000000 == 0 || start + block.size() == total_records)
       Log("Native LAS initialization " + std::to_string(start + block.size()) + "/" +
-          std::to_string(h.count));
-  });
+          std::to_string(total_records));
+  };
+  if (reach_cache && model) {
+    if (reach_cache->total_records != h.count || reach_cache->source_metadata != source)
+      throw std::runtime_error("LAS reach cache does not match source LAS");
+    const bool need_rgb = h.format == 2 || h.format == 3;
+    if (need_rgb && !reach_cache->has_rgb)
+      throw std::runtime_error("LAS reach cache is missing RGB channel data");
+    rejected = reach_cache->excluded_count;
+    culled = reach_cache->out_of_reach_count;
+    {
+      std::ifstream coords_in(reach_cache->coordinates_file, std::ios::binary);
+      if (!coords_in)
+        throw std::runtime_error("Cannot open LAS reach coordinate cache");
+      std::ifstream rgb_in;
+      if (need_rgb) {
+        rgb_in.open(reach_cache->rgb_file, std::ios::binary);
+        if (!rgb_in)
+          throw std::runtime_error("Cannot open LAS reach RGB cache");
+      }
+      constexpr size_t kReachChunk = 500000;
+      std::vector<std::array<int32_t, 3>> raw_buf(kReachChunk);
+      std::vector<std::array<uint16_t, 3>> rgb_buf(need_rgb ? kReachChunk : 0);
+      std::vector<LasPoint> block;
+      block.reserve(kReachChunk);
+      uint64_t offset = 0;
+      while (offset < reach_cache->kept_count) {
+        const size_t n = size_t(std::min<uint64_t>(kReachChunk, reach_cache->kept_count - offset));
+        if (!coords_in.read(reinterpret_cast<char*>(raw_buf.data()),
+                            std::streamsize(n * sizeof(std::array<int32_t, 3>))))
+          throw std::runtime_error("Truncated LAS reach coordinate cache");
+        if (need_rgb &&
+            !rgb_in.read(reinterpret_cast<char*>(rgb_buf.data()),
+                         std::streamsize(n * sizeof(std::array<uint16_t, 3>))))
+          throw std::runtime_error("Truncated LAS reach RGB cache");
+        block.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+          block[i].raw = raw_buf[i];
+          block[i].rgb = need_rgb ? rgb_buf[i] : std::array<uint16_t, 3>{0, 0, 0};
+          block[i].classification = 0;
+        }
+        process_chunk(offset, block, reach_cache->kept_count);
+        offset += n;
+      }
+    }
+  } else {
+    ScanLas(las, h, [&](uint64_t start, const std::vector<LasPoint>& block) {
+      process_chunk(start, block, h.count);
+    });
+  }
   for (auto& stream : buckets) {
     stream.close();
     if (!stream)

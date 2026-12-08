@@ -8,11 +8,11 @@
 #include "geometry/monocular.h"
 #include "geometry/photometric.h"
 #include "geometry/solvers.h"
+#include "io/colmap.h"
 #include "io/crop.h"
+#include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
-#include "io/trainer_config.h"
-#include "io/trainer_schedule.h"
 #include "sfm/optimization.h"
 #include "sfm/shutter.h"
 #include <array>
@@ -317,68 +317,6 @@ void TestRigExtrinsicSyncAndAsyncWithOutliers() {
                     "RigExtrinsic rotation recovery error");
   RequireNear(solved.Translation(), gt_rig.Translation(), 1e-6,
               "RigExtrinsic translation recovery error");
-}
-
-void TestAdaptiveTrainerConfigScalingAndVramCap() {
-  AdaptiveTrainerInput low_vram;
-  low_vram.registered_images = 1200;
-  low_vram.geom_points = 10000000;
-  low_vram.vram_gb = 8.0;
-  low_vram.cropbox = {-10.0, -20.0, -2.0, 30.0, 40.0, 18.0};
-  low_vram.cropbox_rotation = {0.0, 0.0, 12.5};
-  const auto res_8g = BuildAdaptiveTrainerConfig(low_vram);
-  Require(res_8g.config.at("optimization").at("max_cap").get<uint64_t>() == 9900000ULL,
-          "8 GB VRAM cap_vram mismatch");
-  Require(res_8g.ply_cap == 2500000ULL, "8 GB ply_cap should saturate at 2.5M");
-  Require(res_8g.config.contains("cropbox") && res_8g.config.contains("cropbox_rotation"),
-          "Cropbox metadata missing");
-
-  AdaptiveTrainerInput high_vram;
-  high_vram.registered_images = 296;
-  high_vram.geom_points = 800000;
-  high_vram.vram_gb = 24.0;
-  const auto res_24g = BuildAdaptiveTrainerConfig(high_vram);
-  const auto& opt = res_24g.config.at("optimization");
-  Require(res_24g.summary.at("train_images").get<size_t>() == 296,
-          "enable_eval == false must train on all registered images");
-  Require(opt.at("iterations").get<uint64_t>() == 21000ULL,
-          "296-image full-train iterations should be 21k");
-  Require(opt.at("max_cap").get<uint64_t>() == 2400000ULL, "24 GB small-scene cap_geom mismatch");
-  Require(res_24g.ply_cap == 1800000ULL, "Small-scene ply_cap should be 0.75 * max_cap");
-  Require(!opt.at("ppisp_exposure_from_exif").get<bool>(),
-          "Default trainer config should keep ppisp_exposure_from_exif disabled for SDR");
-  Require(opt.at("exposure_correction_grid_start_iter").get<int>() > 0,
-          "Default trainer config should enable residual grid warmup schedule");
-  Require(opt.at("sh_degree").get<int>() == 0,
-          "Pure diffuse default trainer config should keep sh_degree == 0");
-  Require(opt.at("sb_lobes").get<int>() == 2,
-          "Pure diffuse default trainer config should enable sb_lobes == 2");
-  Require(opt.at("sb_strip_on_export").get<bool>(),
-          "Pure diffuse default trainer config should strip SB lobes on export");
-  Require(opt.at("bg_mode").get<std::string>() == "skybox",
-          "Default trainer config should use bg_mode == skybox");
-  Require(opt.at("use_exposure_correction").get<bool>(),
-          "Default trainer config should enable use_exposure_correction");
-
-  {
-    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-    const fs::path tpl_dir = fs::temp_directory_path() / ("geosunpre_ut_tpl_" + std::to_string(tick));
-    fs::create_directories(tpl_dir);
-    const fs::path tpl_path = tpl_dir / "trainer_eval.json";
-    Json eval_tpl = res_24g.config;
-    eval_tpl["optimization"]["iterations"] = 30000;
-    eval_tpl["optimization"]["enable_eval"] = true;
-    WriteJson(tpl_path, eval_tpl);
-    AdaptiveTrainerInput eval_input = high_vram;
-    eval_input.template_path = tpl_path;
-    const auto res_eval = BuildAdaptiveTrainerConfig(eval_input);
-    std::error_code ec;
-    fs::remove_all(tpl_dir, ec);
-    Require(res_eval.summary.at("train_images").get<size_t>() == 259,
-            "enable_eval == true should hold out test_every images");
-    Require(res_eval.config.at("optimization").at("iterations").get<uint64_t>() == 20000ULL,
-            "259-image eval-split iterations should be 20k");
-  }
 }
 
 void TestShutterMotionJsonRoundtrip() {
@@ -1482,34 +1420,6 @@ void TestRecolorPlyDiffuseRejectsSkyCorner() {
           "Point should not be recolored when <3 views have 4 valid bilinear corners");
 }
 
-void TestTrainerScheduleScaling() {
-  Json cfg = LoadTrainerTemplate();
-  const uint64_t base = cfg.at("optimization").at("iterations").get<uint64_t>();
-  Require(base == 30000ULL, "Expected default base iterations 30000");
-
-  ScaleTrainerSchedule(cfg, 10000ULL);
-  const auto& opt = cfg.at("optimization");
-  Require(opt.at("iterations").get<uint64_t>() == 10000ULL, "iterations should be 10000");
-  Require(opt.at("reset_every").get<uint64_t>() >= 1ULL, "reset_every should clamp >= 1");
-  Require(opt.at("refine_every").get<uint64_t>() >= 1ULL, "refine_every should clamp >= 1");
-  Require(opt.at("sh_degree_interval").get<uint64_t>() >= 1ULL,
-          "sh_degree_interval should clamp >= 1");
-  Require(opt.at("ppisp_warmup_steps").get<uint64_t>() == 167ULL,
-          "ppisp_warmup_steps should scale from 500 to 167");
-  RequireNearScalar(opt.at("steps_scaler").get<double>(), 1.0, 1e-12, "steps_scaler");
-  RequireNearScalar(opt.at("image_count_scaler").get<double>(), 1.0, 1e-12,
-                    "image_count_scaler");
-  RequireNearScalar(opt.at("image_count_scaler_total").get<double>(), 1.0, 1e-12,
-                    "image_count_scaler_total");
-  const auto& eval_steps = opt.at("eval_steps");
-  Require(eval_steps.is_array() && eval_steps.back().get<uint64_t>() == 10000ULL,
-          "eval_steps should scale base_iters to target_iters");
-
-  ScaleTrainerSchedule(cfg, 10ULL);
-  Require(cfg.at("optimization").at("reset_every").get<uint64_t>() == 1ULL,
-          "small schedule should clamp reset_every to 1");
-}
-
 void TestCameraCalibInputsAndValidation() {
   const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
   const fs::path tmp = fs::temp_directory_path() / ("geosunpre_ut_calib_" + std::to_string(tick));
@@ -1643,8 +1553,8 @@ void TestSceneBundleRoundtripAndBounds() {
 
   const fs::path min_path = tmp / "min_scene.dat";
   SceneBundle empty_bundle;
-  empty_bundle.recommended_iterations = 30000;
-  empty_bundle.recommended_max_cap = 3000000;
+  empty_bundle.geom_point_count = 1234567ULL;
+  empty_bundle.flags = SceneBundle::kFlagHasSupervision;
   WriteSceneBundle(min_path, empty_bundle);
   Require(fs::file_size(min_path) == 124ULL, "Minimal SceneBundle should be 124 bytes");
 
@@ -1652,8 +1562,9 @@ void TestSceneBundleRoundtripAndBounds() {
   std::string err;
   Require(TryReadSceneBundle(min_path, loaded, err),
           "TryReadSceneBundle should accept minimal 124-byte bundle: " + err);
-  Require(loaded.recommended_iterations == 30000u && loaded.images.empty(),
-          "Minimal SceneBundle roundtrip mismatch");
+  Require(SceneBundle::kVersion == 2u && loaded.geom_point_count == 1234567ULL &&
+              (loaded.flags & SceneBundle::kFlagHasSupervision) != 0u && loaded.images.empty(),
+          "Minimal v2 SceneBundle roundtrip mismatch");
 
   // Corrupt checksum byte and ensure rejection.
   {
@@ -1692,6 +1603,406 @@ void TestSceneBundleRoundtripAndBounds() {
   fs::remove_all(tmp, ec);
 }
 
+void WriteSyntheticLas12Format2(const fs::path& path, const Eigen::Vector3d& origin,
+                                 const Eigen::Vector3d& scale,
+                                 const std::vector<LasPoint>& records) {
+  Eigen::Vector3d lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+  Eigen::Vector3d hi = Eigen::Vector3d::Constant(-std::numeric_limits<double>::infinity());
+  for (const auto& r : records) {
+    const Eigen::Vector3d w =
+        Eigen::Vector3d(r.raw[0], r.raw[1], r.raw[2]).cwiseProduct(scale) + origin;
+    lo = lo.cwiseMin(w);
+    hi = hi.cwiseMax(w);
+  }
+  if (records.empty()) {
+    lo = hi = origin;
+  }
+  std::array<uint8_t, 227> hdr{};
+  std::memcpy(hdr.data(), "LASF", 4);
+  hdr[24] = 1;
+  hdr[25] = 2;
+  const uint16_t hdr_size = 227;
+  const uint32_t offset = 227;
+  const uint8_t format = 2;
+  const uint16_t rec_size = 26;
+  const uint32_t count = static_cast<uint32_t>(records.size());
+  std::memcpy(hdr.data() + 94, &hdr_size, 2);
+  std::memcpy(hdr.data() + 96, &offset, 4);
+  hdr[104] = format;
+  std::memcpy(hdr.data() + 105, &rec_size, 2);
+  std::memcpy(hdr.data() + 107, &count, 4);
+  for (int i = 0; i < 3; ++i) {
+    std::memcpy(hdr.data() + 131 + 8 * i, &scale[i], 8);
+    std::memcpy(hdr.data() + 155 + 8 * i, &origin[i], 8);
+    std::memcpy(hdr.data() + 179 + 16 * i, &hi[i], 8);
+    std::memcpy(hdr.data() + 187 + 16 * i, &lo[i], 8);
+  }
+  fs::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary);
+  Require(bool(out), "Failed to open synthetic LAS output");
+  out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+  for (const auto& r : records) {
+    std::array<uint8_t, 26> rec{};
+    for (int j = 0; j < 3; ++j)
+      std::memcpy(rec.data() + 4 * j, &r.raw[j], 4);
+    rec[15] = r.classification;
+    for (int j = 0; j < 3; ++j)
+      std::memcpy(rec.data() + 20 + 2 * j, &r.rgb[j], 2);
+    out.write(reinterpret_cast<const char*>(rec.data()), static_cast<std::streamsize>(rec.size()));
+  }
+  out.close();
+  Require(bool(out), "Failed to flush synthetic LAS output");
+}
+
+void TestLasReachCacheBitExactPlyParity() {
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_las_reach_parity";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  const Eigen::Vector3d origin(10.0, -5.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& world) -> std::array<int32_t, 3> {
+    return {static_cast<int32_t>(std::llround((world.x() - origin.x()) / scale.x())),
+            static_cast<int32_t>(std::llround((world.y() - origin.y()) / scale.y())),
+            static_cast<int32_t>(std::llround((world.z() - origin.z()) / scale.z()))};
+  };
+
+  std::vector<LasPoint> records;
+  for (int i = 0; i < 40; ++i) {
+    LasPoint p{};
+    p.raw = to_raw(Eigen::Vector3d(-1.5 + 0.1 * (i % 8), -1.0 + 0.4 * (i / 8), 5.0 + 0.5 * i));
+    p.classification = 2;
+    p.rgb = {static_cast<uint16_t>(1000 + 300 * i), static_cast<uint16_t>(40000 - 200 * i),
+             static_cast<uint16_t>(2500 + 150 * i)};
+    records.push_back(p);
+  }
+  for (int i = 0; i < 10; ++i) {
+    LasPoint noise{};
+    noise.raw = to_raw(Eigen::Vector3d(0.2 * i, 0.0, 8.0));
+    noise.classification = 7;
+    noise.rgb = {65535, 0, 0};
+    records.push_back(noise);
+
+    LasPoint withheld{};
+    withheld.raw = to_raw(Eigen::Vector3d(-0.2 * i, 0.3, 9.0));
+    withheld.classification = 128;
+    withheld.rgb = {0, 65535, 0};
+    records.push_back(withheld);
+  }
+  // Behind camera (culled by frustum, inside reach_bounds)
+  for (int i = 0; i < 10; ++i) {
+    LasPoint behind{};
+    behind.raw = to_raw(Eigen::Vector3d(0.1 * i, -0.2 * i, -25.0));
+    behind.classification = 2;
+    behind.rgb = {500, 600, 700};
+    records.push_back(behind);
+  }
+  // Beyond MaxDepth + 2.5 m (out of reach)
+  for (int i = 0; i < 15; ++i) {
+    LasPoint far_pt{};
+    far_pt.raw = to_raw(Eigen::Vector3d(0.3 * i, 0.1 * i, 150.0));
+    far_pt.classification = 2;
+    far_pt.rgb = {800, 900, 1000};
+    records.push_back(far_pt);
+  }
+
+  const fs::path las_path = tmp / "parity.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const LasHeader header = ReadLasHeader(las_path);
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  ModelImage img;
+  img.camera = 0;
+  img.registered = true;
+  img.pose = Pose{};
+  model.images.push_back(std::move(img));
+
+  const fs::path ply_direct = tmp / "direct.ply";
+  const Json report_direct = ExportLasPly(las_path, header, ply_direct, 0.25, &model);
+
+  const fs::path coords_cache = tmp / "reach_coords.cache";
+  const fs::path rgb_cache = tmp / "reach_rgb.cache";
+  {
+    auto reach = std::make_unique<LasReachData>();
+    reach->coordinates_file = coords_cache;
+    reach->rgb_file = rgb_cache;
+    reach->source_metadata = FileMetadata(las_path);
+    reach->total_records = header.count;
+    reach->has_rgb = true;
+
+    std::ofstream c_out(coords_cache, std::ios::binary);
+    std::ofstream r_out(rgb_cache, std::ios::binary);
+    const double reach_m = 68.035;
+    for (const auto& p : records) {
+      if (!KeepLasPoint(p)) {
+        ++reach->excluded_count;
+        continue;
+      }
+      const Eigen::Vector3d w = LasCoordinates(header, p);
+      if (w.cwiseAbs().maxCoeff() > reach_m) {
+        ++reach->out_of_reach_count;
+        continue;
+      }
+      c_out.write(reinterpret_cast<const char*>(p.raw.data()),
+                  static_cast<std::streamsize>(sizeof(p.raw)));
+      r_out.write(reinterpret_cast<const char*>(p.rgb.data()),
+                  static_cast<std::streamsize>(sizeof(p.rgb)));
+      ++reach->kept_count;
+    }
+    c_out.close();
+    r_out.close();
+    Require(bool(c_out) && bool(r_out), "Failed to write reach cache fixture");
+
+    const fs::path ply_cached = tmp / "cached.ply";
+    const Json report_cached =
+        ExportLasPly(las_path, header, ply_cached, 0.25, &model, nullptr, {}, {}, {}, reach.get());
+
+    auto read_bytes = [](const fs::path& p) {
+      std::ifstream in(p, std::ios::binary);
+      return std::vector<char>(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto b_direct = read_bytes(ply_direct);
+    const auto b_cached = read_bytes(ply_cached);
+    Require(!b_direct.empty() && b_direct == b_cached,
+            "Cached ExportLasPly must produce byte-identical PLY to direct ScanLas");
+    Require(report_direct.at("points") == report_cached.at("points") &&
+                report_direct.at("accepted_records") == report_cached.at("accepted_records") &&
+                report_direct.at("excluded_withheld_or_noise") ==
+                    report_cached.at("excluded_withheld_or_noise") &&
+                report_direct.at("culled_out_of_view") == report_cached.at("culled_out_of_view") &&
+                report_direct.at("rgb_encoding") == report_cached.at("rgb_encoding"),
+            "Cached ExportLasPly report counts must match direct ScanLas");
+    Require(fs::exists(coords_cache) && fs::exists(rgb_cache),
+            "Cache files should exist until LasReachData destructs");
+  }
+  Require(!fs::exists(coords_cache) && !fs::exists(rgb_cache),
+          "~LasReachData must delete temporary cache files on destruction");
+
+  fs::remove_all(tmp, ec);
+}
+
+void TestLasRecheckMatchesBruteForce() {
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_las_recheck";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  const Eigen::Vector3d las_origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d las_scale(0.001, 0.001, 0.001);
+  std::mt19937 rng(20261208);
+  std::uniform_real_distribution<double> xy_dist(-6.0, 6.0);
+  std::uniform_real_distribution<double> z_dist(-2.0, 4.0);
+
+  std::vector<LasPoint> records;
+  std::vector<Eigen::Vector3d> valid_world;
+  for (int i = 0; i < 200; ++i) {
+    LasPoint p{};
+    const double x = xy_dist(rng), y = xy_dist(rng), z = z_dist(rng);
+    p.raw = {static_cast<int32_t>(std::llround(x / las_scale.x())),
+             static_cast<int32_t>(std::llround(y / las_scale.y())),
+             static_cast<int32_t>(std::llround(z / las_scale.z()))};
+    if (i % 10 == 0)
+      p.classification = 7;
+    else if (i % 15 == 0)
+      p.classification = 128;
+    else
+      p.classification = 2;
+    records.push_back(p);
+    if (KeepLasPoint(p)) {
+      valid_world.emplace_back(p.raw[0] * las_scale.x(), p.raw[1] * las_scale.y(),
+                               p.raw[2] * las_scale.z());
+    }
+  }
+
+  const fs::path las_path = tmp / "recheck.las";
+  WriteSyntheticLas12Format2(las_path, las_origin, las_scale, records);
+  const LasHeader header = ReadLasHeader(las_path);
+
+  const Eigen::Vector3d query_origin(1.5, -0.5, 0.2);
+  const double cell_size = 1.5;
+  std::vector<Eigen::Vector3d> queries;
+  std::vector<double> max_tol;
+  // Mix near-point queries, mid-range queries, and far-away queries.
+  for (size_t i = 0; i < 15; ++i) {
+    const Eigen::Vector3d delta(0.12 * double(i % 5), -0.15 * double(i / 5), 0.1);
+    queries.push_back((valid_world[i * 7] + delta) - query_origin);
+    max_tol.push_back(i % 2 == 0 ? 0.8 : 0.05);
+  }
+  for (int i = 0; i < 5; ++i) {
+    queries.emplace_back(2.0 + 0.5 * i, -2.0, 0.5);
+    max_tol.push_back(1.2);
+  }
+  for (int i = 0; i < 5; ++i) {
+    queries.emplace_back(80.0 + 10.0 * i, 40.0, -30.0);
+    max_tol.push_back(1.0);
+  }
+
+  std::vector<double> best_dist;
+  std::vector<uint8_t> resolved;
+  RecheckLasSupportDistances(las_path, header, query_origin, queries, cell_size, max_tol, best_dist,
+                             resolved);
+  Require(best_dist.size() == queries.size() && resolved.size() == queries.size(),
+          "Output vector sizes must match queries");
+
+  for (size_t i = 0; i < queries.size(); ++i) {
+    double bf = INFINITY;
+    for (const auto& vw : valid_world)
+      bf = std::min(bf, ((vw - query_origin) - queries[i]).norm());
+    if (bf <= max_tol[i] - 1e-6) {
+      Require(resolved[i] == 1, "Point within max_tol must be marked resolved");
+      RequireNearScalar(best_dist[i], bf, 1e-9, "Resolved distance mismatch against brute force");
+    } else if (bf > max_tol[i] + 1e-6) {
+      Require(resolved[i] == 0, "Point beyond max_tol must stay unresolved");
+      if (bf <= cell_size - 1e-6)
+        RequireNearScalar(best_dist[i], bf, 1e-9, "Unresolved in-cell best_dist mismatch");
+    }
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+void TestColmapIOBinaryRoundtrip() {
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_colmap_io";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp / "sparse/0");
+
+  Scene scene;
+  scene.cameras[0] = MakeFisheyeCamera(0);
+  scene.cameras[1] = MakeFisheyeCamera(1);
+  scene.images.resize(2);
+  scene.images[0].id = 0;
+  scene.images[0].camera = 0;
+  scene.images[0].name = "cam0/frame_0001.jpg";
+  scene.images[1].id = 1;
+  scene.images[1].camera = 1;
+  scene.images[1].name = "cam1/frame_0001.jpg";
+
+  Reconstruction model;
+  model.cameras = scene.cameras;
+  model.images.resize(2);
+  model.images[0].camera = 0;
+  model.images[0].registered = true;
+  model.images[0].pose = Pose{};
+
+  model.images[1].camera = 1;
+  model.images[1].registered = true;
+  const Eigen::Quaterniond q1(Eigen::AngleAxisd(0.18, Eigen::Vector3d(0.0, 1.0, 0.2).normalized()));
+  const Eigen::Vector3d t1(-0.85, 0.05, 0.12);
+  model.images[1].pose.params = {q1.x(), q1.y(), q1.z(), q1.w(), t1.x(), t1.y(), t1.z()};
+
+  const std::vector<Eigen::Vector3d> pts = {
+      {0.2, -0.3, 4.5},
+      {-1.1, 0.7, 6.2},
+      {0.8, 0.9, 5.1},
+  };
+  model.points.resize(pts.size());
+  for (size_t pid = 0; pid < pts.size(); ++pid) {
+    auto& pt = model.points[pid];
+    pt.xyz = pts[pid];
+    pt.color = {static_cast<uint8_t>(40 + 50 * pid), static_cast<uint8_t>(120 + 20 * pid), 210};
+    double err_sum = 0.0;
+    for (uint32_t img_id = 0; img_id < 2; ++img_id) {
+      const Eigen::Vector3d local = model.images[img_id].pose.Apply(pt.xyz);
+      const Eigen::Vector2d px = model.cameras[img_id].Project(local);
+      const uint32_t feat = static_cast<uint32_t>(model.images[img_id].pixels.size());
+      model.images[img_id].pixels.push_back(px);
+      model.images[img_id].points.push_back(pid);
+      pt.track.push_back({img_id, feat});
+      err_sum += (model.cameras[img_id].Project(local) - px).norm();
+    }
+    pt.error = err_sum / double(pt.track.size());
+  }
+
+  WriteColmap(tmp / "sparse/0", scene, model);
+
+  Scene scene_in;
+  ShutterMotion unused_motion;
+  const Reconstruction loaded = ReadColmap(tmp / "sparse/0", scene_in, nullptr, unused_motion);
+  Require(loaded.cameras.size() == 2 && loaded.images.size() == 2 && loaded.points.size() == 3,
+          "COLMAP roundtrip count mismatch");
+  for (int c = 0; c < 2; ++c) {
+    Require(loaded.cameras[c].width == model.cameras[c].width &&
+                loaded.cameras[c].height == model.cameras[c].height,
+            "COLMAP camera size mismatch");
+    for (int k = 0; k < 8; ++k)
+      RequireNearScalar(loaded.cameras[c].params[k], model.cameras[c].params[k], 1e-9,
+                        "COLMAP camera param mismatch");
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    Require(scene_in.images[i].name == scene.images[i].name &&
+                loaded.images[i].camera == model.images[i].camera &&
+                loaded.images[i].pixels.size() == model.images[i].pixels.size(),
+            "COLMAP image metadata mismatch");
+    for (int j = 0; j < 7; ++j)
+      RequireNearScalar(loaded.images[i].pose.params[j], model.images[i].pose.params[j], 1e-9,
+                        "COLMAP pose param mismatch");
+    for (size_t k = 0; k < model.images[i].pixels.size(); ++k) {
+      RequireNear(loaded.images[i].pixels[k], model.images[i].pixels[k], 1e-9,
+                  "COLMAP pixel coordinate mismatch");
+    }
+  }
+  for (size_t p = 0; p < pts.size(); ++p) {
+    RequireNear(loaded.points[p].xyz, model.points[p].xyz, 1e-9, "COLMAP 3D point mismatch");
+    Require(loaded.points[p].track.size() == 2, "COLMAP track length mismatch");
+  }
+
+  ShutterMotion rs;
+  rs.axis = true;
+  rs.readout = {0.022, 0.021};
+  rs.rotation = {Eigen::Vector3d(0.01, -0.02, 0.005), Eigen::Vector3d(-0.015, 0.01, 0.008)};
+  rs.velocity = {Eigen::Vector3d(3.0, -0.5, 0.2), Eigen::Vector3d(2.8, 0.4, -0.1)};
+  const Json rs_json = DeliveryShutterJson(scene, model, rs);
+  const ShutterMotion rs_loaded = DeliveryShutterFromJson(rs_json, scene_in, loaded);
+  Require(rs_loaded.axis == rs.axis, "DeliveryShutter axis mismatch");
+  RequireNearScalar(rs_loaded.readout[0], rs.readout[0], 1e-9, "DeliveryShutter readout[0]");
+  RequireNearScalar(rs_loaded.readout[1], rs.readout[1], 1e-9, "DeliveryShutter readout[1]");
+  for (size_t i = 0; i < 2; ++i) {
+    RequireNear(rs_loaded.rotation[i], rs.rotation[i], 1e-9, "DeliveryShutter rotation");
+    RequireNear(rs_loaded.velocity[i], rs.velocity[i], 1e-9, "DeliveryShutter velocity");
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+void TestGpuSelectionAutoAndInvalidIndex() {
+  const CudaDeviceSelection sel = SelectCudaDevice(std::nullopt, 0);
+  Require(sel.device_count >= 1, "Expected at least one CUDA device");
+  Require(sel.device_index >= 0 && sel.device_index < sel.device_count,
+          "Auto-selected CUDA device index out of range");
+  Require(ActiveCudaDevice() == sel.device_index,
+          "ActiveCudaDevice did not match SelectCudaDevice result");
+
+  const Json info = GpuInfo();
+  Require(info.contains("device_index") && info.at("device_index").get<int>() == sel.device_index,
+          "GpuInfo missing expected device_index");
+  Require(info.contains("device_count") && info.at("device_count").get<int>() == sel.device_count,
+          "GpuInfo missing expected device_count");
+
+  bool threw_oob = false;
+  try {
+    (void)SelectCudaDevice(9999, 0);
+  } catch (const std::exception&) {
+    threw_oob = true;
+  }
+  Require(threw_oob, "Expected SelectCudaDevice(9999, 0) to throw");
+  Require(ActiveCudaDevice() == sel.device_index,
+          "Out-of-range SelectCudaDevice mutated ActiveCudaDevice");
+
+  bool threw_neg = false;
+  try {
+    (void)SelectCudaDevice(-1, 0);
+  } catch (const std::exception&) {
+    threw_neg = true;
+  }
+  Require(threw_neg, "Expected SelectCudaDevice(-1, 0) to throw");
+  Require(ActiveCudaDevice() == sel.device_index,
+          "Negative SelectCudaDevice mutated ActiveCudaDevice");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -1706,7 +2017,6 @@ int main() {
       {"ShutterMotion_RoundtripAndSyntheticBA", geosun::TestShutterMotionRoundtripAndSyntheticBA},
       {"RefineTrackPoint_DampingAndNearParallel", geosun::TestRefineTrackPointDampingAndNearParallel},
       {"RigExtrinsic_SyncAndAsyncWithOutliers", geosun::TestRigExtrinsicSyncAndAsyncWithOutliers},
-      {"AdaptiveTrainerConfig_ScalingAndVramCap", geosun::TestAdaptiveTrainerConfigScalingAndVramCap},
       {"ShutterMotion_JsonRoundtrip", geosun::TestShutterMotionJsonRoundtrip},
       {"CoreImage_CodecJpegPng16BitRoundtrip", geosun::TestCoreImageCodecJpegPng16BitRoundtrip},
       {"CoreImageOps_ResizeMorphCcBoxSobelDistance",
@@ -1721,9 +2031,12 @@ int main() {
       {"Monocular_LasNormalFusionAndDepthAlignment",
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
-      {"TrainerSchedule_Scaling", geosun::TestTrainerScheduleScaling},
       {"CameraCalib_InputsAndValidation", geosun::TestCameraCalibInputsAndValidation},
       {"SceneBundle_RoundtripAndBounds", geosun::TestSceneBundleRoundtripAndBounds},
+      {"LasReachCache_BitExactPlyParity", geosun::TestLasReachCacheBitExactPlyParity},
+      {"LasRecheck_MatchesBruteForce", geosun::TestLasRecheckMatchesBruteForce},
+      {"ColmapIO_BinaryRoundtrip", geosun::TestColmapIOBinaryRoundtrip},
+      {"GpuSelection_AutoAndInvalidIndex", geosun::TestGpuSelectionAutoAndInvalidIndex},
   };
   for (const auto& c : cases) {
     try {

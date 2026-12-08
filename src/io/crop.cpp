@@ -1,6 +1,5 @@
 #include "io/crop.h"
 #include "core/image_ops.h"
-#include "sfm/shutter.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>

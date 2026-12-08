@@ -1,5 +1,6 @@
 #pragma once
-#include "alignment/alignment.h"
+#include "geometry/model.h"
+#include "io/scene.h"
 
 namespace geosun {
 struct ShutterCorrection {
@@ -18,18 +19,4 @@ struct ShutterCorrection {
 ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction& source,
                                         const fs::path& work, int workers,
                                         const AlignmentLimits& limits, int ba_workers);
-Json MotionToJson(const ShutterMotion& motion, const Reconstruction& model);
-ShutterMotion MotionFromJson(const Json& value, size_t images);
-// Maps the observations of a corrected model back into the original rolling-shutter photos and
-// sets each point error to its rolling-shutter reprojection.
-Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
-                                         const ShutterMotion& motion, int workers);
-// Mean rolling-shutter reprojection error of a point over its track.
-double ShutterPointError(const Reconstruction& model, const ShutterMotion& motion,
-                         const ModelPoint& point);
-// rolling_shutter.json of a delivery with original photos, keyed by COLMAP camera and image IDs.
-Json DeliveryShutterJson(const Scene& scene, const Reconstruction& model,
-                         const ShutterMotion& motion);
-ShutterMotion DeliveryShutterFromJson(const Json& value, const Scene& scene,
-                                      const Reconstruction& model);
 }  // namespace geosun

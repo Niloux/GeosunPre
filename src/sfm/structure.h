@@ -1,5 +1,6 @@
 #pragma once
-#include "alignment/alignment.h"
+#include "geometry/model.h"
+#include "io/scene.h"
 
 namespace geosun {
 struct StructureCleanup {

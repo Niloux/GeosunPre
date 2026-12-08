@@ -123,6 +123,17 @@ if (-not $Image -or -not (Test-Path -LiteralPath $Image -PathType Leaf)) {
 }
 
 $buildRel = if ($Delivery) { 'build\ninja-delivery' } else { 'build\ninja' }
+$cmakeCache = Join-Path $projectRoot "$buildRel\CMakeCache.txt"
+if (Test-Path -LiteralPath $cmakeCache -PathType Leaf) {
+    $cacheRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath $cmakeCache
+    if ($cacheRaw -match '(?m)^GEOSUN_SDK_VERSION:STRING=([^\r\n]+)') {
+        $builtSdkVer = $Matches[1].Trim().ToLowerInvariant()
+        $expectedBaseVer = ($SdkVersion -replace '-rc\.\d+$', '')
+        if ($builtSdkVer -ne $expectedBaseVer) {
+            throw "CMakeCache GEOSUN_SDK_VERSION ($builtSdkVer) differs from -SdkVersion base ($expectedBaseVer)."
+        }
+    }
+}
 $sdkDll = Join-Path $projectRoot "$buildRel\sdk\bin\geosun_sdk.dll"
 $sdkLib = Join-Path $projectRoot "$buildRel\sdk\lib\geosun_sdk.lib"
 if (-not (Test-Path -LiteralPath $sdkDll -PathType Leaf) -or -not (Test-Path -LiteralPath $sdkLib -PathType Leaf)) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/runtime.h"
+#include "geometry/model.h"
 #include <array>
 #include <fstream>
 #include <type_traits>
@@ -78,4 +79,6 @@ MatchSet ReadMatchRecord(std::ifstream& stream, uint64_t offset, uint32_t expect
 fs::path FeaturePath(const fs::path& work, uint32_t image);
 fs::path MatchesPath(const fs::path& work);
 fs::path SelectedModelPath(const fs::path& work, const Json& result);
+void WriteModel(const fs::path& path, const Reconstruction& model);
+Reconstruction ReadModel(const fs::path& path);
 }  // namespace geosun

@@ -1,8 +1,138 @@
 #include "gpu/device_cuda.h"
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
 namespace geosun {
+namespace {
+std::atomic<int> g_active_cuda_device{-1};
+std::mutex g_cuda_device_mutex;
+
+int ParseDeviceOrdinal(const std::string& raw, const char* source) {
+  if (raw.empty())
+    throw std::invalid_argument(std::string(source) + " must not be empty");
+  size_t pos = 0;
+  int idx = -1;
+  try {
+    idx = std::stoi(raw, &pos, 10);
+  } catch (const std::exception&) {
+    throw std::invalid_argument(std::string("Invalid CUDA device index in ") + source + ": " + raw);
+  }
+  if (pos != raw.size() || idx < 0)
+    throw std::invalid_argument(std::string("Invalid CUDA device index in ") + source + ": " + raw);
+  return idx;
+}
+
+std::optional<int> ReadEnvDeviceOverride() {
+  for (const char* var : {"GEOSUN_GPU_DEVICE", "GSPLAT_GPU_DEVICE"}) {
+#ifdef _WIN32
+    char* raw = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&raw, &len, var) == 0 && raw) {
+      std::string val(raw);
+      std::free(raw);
+      if (!val.empty())
+        return ParseDeviceOrdinal(val, var);
+    }
+#else
+    if (const char* val = std::getenv(var); val && *val)
+      return ParseDeviceOrdinal(val, var);
+#endif
+  }
+  return std::nullopt;
+}
+
+CudaDeviceSelection DescribeDevice(int index, int count, const cudaDeviceProp& prop) {
+  CudaCheck(cudaSetDevice(index));
+  size_t free_bytes = 0, total_bytes = 0;
+  CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
+  return CudaDeviceSelection{index,       count,       prop.name,  prop.major,
+                             prop.minor,  total_bytes, free_bytes};
+}
+}  // namespace
+
+std::optional<int> ParseGpuDeviceArg(const Arguments& args) {
+  const std::string raw = args.Get("--gpu");
+  if (raw.empty())
+    return std::nullopt;
+  return ParseDeviceOrdinal(raw, "--gpu");
+}
+
+CudaDeviceSelection SelectCudaDevice(std::optional<int> requested_device, int min_sm) {
+  std::lock_guard<std::mutex> lock(g_cuda_device_mutex);
+  int count = 0;
+  CudaCheck(cudaGetDeviceCount(&count));
+  if (count < 1)
+    throw std::runtime_error("No CUDA device");
+
+  const std::optional<int> chosen = requested_device ? requested_device : ReadEnvDeviceOverride();
+  if (chosen) {
+    if (*chosen < 0 || *chosen >= count) {
+      throw std::runtime_error("CUDA device index " + std::to_string(*chosen) +
+                               " out of range (available: 0.." + std::to_string(count - 1) + ")");
+    }
+    cudaDeviceProp p{};
+    CudaCheck(cudaGetDeviceProperties(&p, *chosen));
+    const int sm = p.major * 10 + p.minor;
+    if (min_sm > 0 && sm < min_sm) {
+      throw std::runtime_error("Selected CUDA device " + std::to_string(*chosen) + " (" + p.name +
+                               ") has SM " + std::to_string(p.major) + "." +
+                               std::to_string(p.minor) + ", below required SM " +
+                               std::to_string(min_sm / 10) + "." + std::to_string(min_sm % 10));
+    }
+    const auto info = DescribeDevice(*chosen, count, p);
+    g_active_cuda_device.store(info.device_index, std::memory_order_release);
+    return info;
+  }
+
+  int best_index = -1;
+  cudaDeviceProp best_prop{};
+  for (int i = 0; i < count; ++i) {
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, i) != cudaSuccess) {
+      (void)cudaGetLastError();
+      continue;
+    }
+    const int sm = p.major * 10 + p.minor;
+    if (min_sm > 0 && sm < min_sm)
+      continue;
+    const int best_sm = best_prop.major * 10 + best_prop.minor;
+    const bool is_better =
+        best_index < 0 || p.totalGlobalMem > best_prop.totalGlobalMem ||
+        (p.totalGlobalMem == best_prop.totalGlobalMem &&
+         (sm > best_sm || (sm == best_sm && i < best_index)));
+    if (is_better) {
+      best_index = i;
+      best_prop = p;
+    }
+  }
+  if (best_index < 0) {
+    throw std::runtime_error("No CUDA device meets minimum compute capability SM " +
+                             std::to_string(min_sm / 10) + "." + std::to_string(min_sm % 10));
+  }
+  const auto best = DescribeDevice(best_index, count, best_prop);
+  g_active_cuda_device.store(best.device_index, std::memory_order_release);
+  return best;
+}
+
+CudaDeviceSelection SelectCudaDeviceFromArgs(const Arguments& args, int min_sm) {
+  return SelectCudaDevice(ParseGpuDeviceArg(args), min_sm);
+}
+
+int ActiveCudaDevice() {
+  int dev = g_active_cuda_device.load(std::memory_order_acquire);
+  if (dev < 0)
+    dev = SelectCudaDevice(std::nullopt, 0).device_index;
+  return dev;
+}
+
+void EnsureCudaDeviceOnCurrentThread() {
+  const int dev = ActiveCudaDevice();
+  CudaCheck(cudaSetDevice(dev));
+}
+
 void CudaCheck(cudaError_t e) {
   if (e != cudaSuccess)
     throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(e));
@@ -141,11 +271,15 @@ Json GpuInfo() {
   CudaCheck(cudaGetDeviceCount(&count));
   if (count < 1)
     throw std::runtime_error("No CUDA device");
-  cudaDeviceProp p;
-  CudaCheck(cudaGetDeviceProperties(&p, 0));
+  const int dev = ActiveCudaDevice();
+  EnsureCudaDeviceOnCurrentThread();
+  cudaDeviceProp p{};
+  CudaCheck(cudaGetDeviceProperties(&p, dev));
   size_t free_bytes = 0, total_bytes = 0;
   CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
-  return {{"name", p.name},
+  return {{"device_index", dev},
+          {"device_count", count},
+          {"name", p.name},
           {"compute_capability", {p.major, p.minor}},
           {"memory_total", total_bytes},
           {"memory_free", free_bytes}};

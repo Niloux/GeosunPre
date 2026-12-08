@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry/model.h"
+#include "io/scene.h"
 #include <optional>
 
 namespace geosun {

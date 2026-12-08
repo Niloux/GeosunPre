@@ -1,9 +1,8 @@
 #include "geosun_sdk.hpp"
-#ifdef GEOSUN_DELIVERY_MODE
 #include "../../src/io/scene_bundle.h"
-#endif
 
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -29,7 +28,7 @@ void WriteStubFile(const fs::path& path, const std::string& content = "stub") {
 
 int RunSdkTests() {
   Require(geosun_sdk_abi_version() == GEOSUN_SDK_ABI_VERSION, "ABI version mismatch");
-  Require(std::string(geosun_sdk_version()) == "1.2.1", "SDK version mismatch");
+  Require(std::string(geosun_sdk_version()) == GEOSUN_SDK_VERSION, "SDK version mismatch");
 
   const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
   const fs::path tmp = fs::temp_directory_path() / ("geosun_sdk_test_" + std::to_string(tick));
@@ -54,10 +53,46 @@ int RunSdkTests() {
 
   // Bad struct_size should fail cleanly.
   {
-    GeosunSdkConfig bad_size{1, nullptr};
+    GeosunSdkConfig bad_size{1, nullptr, 0, 0};
     GeosunSdkInstance* bad_inst = nullptr;
     Require(geosun_sdk_create(&bad_size, &bad_inst) == GEOSUN_ERR_INVALID_ARGUMENT,
             "Expected GEOSUN_ERR_INVALID_ARGUMENT for bad struct_size");
+  }
+
+  // Backward-compatible legacy 2-field struct_size must succeed.
+  {
+    GeosunSdkConfig legacy_cfg{};
+    legacy_cfg.struct_size = static_cast<uint32_t>(offsetof(GeosunSdkConfig, flags));
+    const std::string runtime_utf8 = geosun::sdk::PathToUtf8(runtime);
+    legacy_cfg.runtime_root_utf8 = runtime_utf8.c_str();
+    GeosunSdkInstance* legacy_inst = nullptr;
+    Require(geosun_sdk_create(&legacy_cfg, &legacy_inst) == GEOSUN_OK && legacy_inst != nullptr,
+            "Legacy 2-field GeosunSdkConfig struct_size should remain accepted");
+    geosun_sdk_destroy(legacy_inst);
+  }
+
+  // Explicit GPU flag validation & C++ Client::Create(runtime, gpu_device).
+  {
+    const std::string runtime_utf8 = geosun::sdk::PathToUtf8(runtime);
+    GeosunSdkConfig neg_gpu{sizeof(GeosunSdkConfig), runtime_utf8.c_str(),
+                            GEOSUN_SDK_FLAG_EXPLICIT_GPU, -1};
+    GeosunSdkInstance* inst = nullptr;
+    Require(geosun_sdk_create(&neg_gpu, &inst) == GEOSUN_ERR_INVALID_ARGUMENT && inst == nullptr,
+            "Expected GEOSUN_ERR_INVALID_ARGUMENT for negative explicit gpu_device_index");
+
+    GeosunSdkConfig bad_flags{sizeof(GeosunSdkConfig), runtime_utf8.c_str(), 0x80000000u, 0};
+    Require(geosun_sdk_create(&bad_flags, &inst) == GEOSUN_ERR_INVALID_ARGUMENT && inst == nullptr,
+            "Expected GEOSUN_ERR_INVALID_ARGUMENT for unknown GeosunSdkConfig flags");
+
+    GeosunSdkConfig valid_gpu{sizeof(GeosunSdkConfig), runtime_utf8.c_str(),
+                              GEOSUN_SDK_FLAG_EXPLICIT_GPU, 0};
+    Require(geosun_sdk_create(&valid_gpu, &inst) == GEOSUN_OK && inst != nullptr,
+            "Expected explicit gpu_device_index=0 to succeed in C API");
+    geosun_sdk_destroy(inst);
+
+    geosun::sdk::Client gpu_client;
+    Require(geosun::sdk::Client::Create(gpu_client, runtime, 0) == GEOSUN_OK && gpu_client.Valid(),
+            "Client::Create with explicit gpu_device=0 should succeed");
   }
 
   geosun::sdk::Client client;
@@ -69,15 +104,21 @@ int RunSdkTests() {
   WriteStubFile(plain_colmap / "sparse/0/cameras.bin", "123");
   Require(client.StartTraining(plain_colmap, tmp / "out1") == GEOSUN_ERR_INVALID_DATASET,
           "StartTraining should reject datasets without required metadata");
+  {
+    geosun::sdk::TaskResult sync_res;
+    Require(client.GetResult(sync_res) == GEOSUN_OK, "GetResult after sync error should succeed");
+    Require(sync_res.error_code == GEOSUN_ERR_INVALID_DATASET,
+            "Synchronous failure should record GEOSUN_ERR_INVALID_DATASET in result");
+    Require(!sync_res.error_message.empty(),
+            "Synchronous failure should populate error_message in result");
+  }
 
   // Valid dataset stub.
   const fs::path valid_ds = tmp / "valid_ds";
   WriteStubFile(valid_ds / "sparse/0/cameras.bin", "123");
-#ifdef GEOSUN_DELIVERY_MODE
   {
     geosun::SceneBundle bundle;
-    bundle.recommended_iterations = 30000;
-    bundle.recommended_max_cap = 2600000;
+    bundle.geom_point_count = 100000;
     bundle.registered_images = 1;
     bundle.selected_images = 1;
     geosun::SceneBundle::ImageRecord rec;
@@ -87,10 +128,6 @@ int RunSdkTests() {
     bundle.images.push_back(rec);
     geosun::WriteSceneBundle(valid_ds / "scene.dat", bundle);
   }
-#else
-  WriteStubFile(valid_ds / "manifest.json",
-                R"({"images":[],"model_files":{},"registration":{"registered_images":1}})");
-#endif
 
   // Overlapping output_dir / dataset_dir rejected (including trailing-slash paths).
   Require(client.StartTraining(valid_ds, valid_ds / "sub") == GEOSUN_ERR_INVALID_ARGUMENT,
@@ -135,6 +172,36 @@ int RunSdkTests() {
   WriteStubFile(existing_out / "splats.ply", "ply\n");
   Require(client.StartTraining(valid_ds, existing_out) == GEOSUN_ERR_OUTPUT_EXISTS,
           "StartTraining should reject output_dir containing splats.ply");
+  {
+    geosun::sdk::TaskResult sync_res;
+    Require(client.GetResult(sync_res) == GEOSUN_OK, "GetResult after output_exists should succeed");
+    Require(sync_res.error_code == GEOSUN_ERR_OUTPUT_EXISTS,
+            "GEOSUN_ERR_OUTPUT_EXISTS should be recorded in result");
+    Require(!sync_res.error_message.empty(),
+            "GEOSUN_ERR_OUTPUT_EXISTS should populate error_message");
+  }
+
+  // Overlong UTF-8 output_dir (ASCII and multi-byte Chinese) exceeding 511-byte fixed path budget
+  // must be rejected synchronously rather than silently truncating published paths.
+  {
+    const fs::path long_ascii_out = tmp / std::string(490, 'a');
+    Require(client.StartTraining(valid_ds, long_ascii_out) == GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartTraining should reject overlong ASCII output_dir");
+    geosun::sdk::TaskResult sync_res;
+    Require(client.GetResult(sync_res) == GEOSUN_OK, "GetResult after overlong ASCII should succeed");
+    Require(sync_res.error_code == GEOSUN_ERR_INVALID_ARGUMENT && !sync_res.error_message.empty(),
+            "Overlong ASCII output_dir should record GEOSUN_ERR_INVALID_ARGUMENT and error_message");
+
+    std::string zh_dir;
+    for (int i = 0; i < 165; ++i)
+      zh_dir += "\xe6\xb5\x8b"; // U+6D4B ('测'), 3 UTF-8 bytes * 165 = 495 bytes
+    const fs::path long_zh_out = tmp / geosun::sdk::Utf8ToPath(zh_dir.c_str());
+    Require(client.StartTraining(valid_ds, long_zh_out) == GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartTraining should reject overlong multi-byte UTF-8 output_dir");
+    Require(client.GetResult(sync_res) == GEOSUN_OK, "GetResult after overlong UTF-8 should succeed");
+    Require(sync_res.error_code == GEOSUN_ERR_INVALID_ARGUMENT && !sync_res.error_message.empty(),
+            "Overlong UTF-8 output_dir should record error_message");
+  }
 
   // Invalid calibration rejected.
   const fs::path imgs = tmp / "imgs";
@@ -162,11 +229,7 @@ int RunSdkTests() {
   // Pipeline existing dataset metadata rejected with GEOSUN_ERR_OUTPUT_EXISTS.
   bad_in.right_camera.photo_width = 3600;
   const fs::path existing_pipe = tmp / "existing_pipe";
-#ifdef GEOSUN_DELIVERY_MODE
   WriteStubFile(existing_pipe / "dataset/scene.dat", "stub");
-#else
-  WriteStubFile(existing_pipe / "dataset/manifest.json", "{}");
-#endif
   Require(client.StartPipeline(bad_in, existing_pipe) == GEOSUN_ERR_OUTPUT_EXISTS,
           "StartPipeline should reject output_dir containing existing dataset");
 

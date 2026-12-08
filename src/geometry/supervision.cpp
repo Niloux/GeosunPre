@@ -4,6 +4,7 @@
 #include "gpu/inference.h"
 #include "geometry/monocular.h"
 #include "io/las.h"
+#include "io/scene_bundle.h"
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -35,17 +36,6 @@ constexpr const char* PhotoInput = "delivered_images";
 constexpr const char* DepthFormat = "uint16_png_ssi";
 constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
-#ifdef GEOSUN_DELIVERY_MODE
-constexpr const char* kSupervisionMaskDir = ".gs/c0";
-constexpr const char* kSupervisionMaskFusedDir = ".gs/.c0_fused";
-constexpr const char* kSupervisionDepthDir = ".gs/c1";
-constexpr const char* kSupervisionNormalDir = ".gs/c2";
-#else
-constexpr const char* kSupervisionMaskDir = "masks";
-constexpr const char* kSupervisionMaskFusedDir = "masks_fused";
-constexpr const char* kSupervisionDepthDir = "depths";
-constexpr const char* kSupervisionNormalDir = "normals";
-#endif
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
 constexpr int MogeSkyFusionVersion = 1;
@@ -167,6 +157,7 @@ class LasPointCache {
   // Drain both streams before releasing any buffers, including constructor failure.
   ComputeStream compute_, upload_;
   fs::path coordinates_file_, file_;
+  std::shared_ptr<const LasReachData> reach_data_;
   uint64_t count_ = 0;
   size_t slabs_ = 0;
   SurfelStats stats_;
@@ -177,13 +168,28 @@ class LasPointCache {
     compute_.Synchronize();
     upload_.Synchronize();
     std::error_code ec;
-    if (!coordinates_file_.empty())
+    if (!reach_data_ && !coordinates_file_.empty())
       fs::remove(coordinates_file_, ec);
     if (!file_.empty())
       fs::remove(file_, ec);
   }
+  std::shared_ptr<const LasReachData> ReachData() const { return reach_data_; }
   LasPointCache(const fs::path& las, const LasHeader& header, const fs::path& output, int cache_mb,
-                const Reconstruction* model = nullptr) {
+                const Reconstruction* model = nullptr, bool save_rgb = false,
+                std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr) {
+    struct ReachPromiseNotifier {
+      std::promise<std::shared_ptr<const LasReachData>>* promise = nullptr;
+      bool fulfilled = false;
+      void Fulfill(std::shared_ptr<const LasReachData> data) {
+        if (promise && !fulfilled) {
+          fulfilled = true;
+          promise->set_value(std::move(data));
+        }
+      }
+      ~ReachPromiseNotifier() { Fulfill(nullptr); }
+    } reach_notifier{reach_promise};
+
+    static_assert(sizeof(Vec3i) == 3 * sizeof(int32_t));
     fs::create_directories(output);
     // Kept coordinates go to a compact file with a histogram along the longest axis, which
     // splits normal estimation into slabs that fit the device together with their halo.
@@ -216,35 +222,83 @@ class LasPointCache {
     auto bin = [&](int raw) {
       return std::clamp(int(std::floor((raw - lower) / bin_width)), 0, SlabBins - 1);
     };
+    const bool write_rgb = save_rgb && (header.format == 2 || header.format == 3);
     coordinates_file_ = output / "las-coordinates.cache";
+    std::shared_ptr<LasReachData> reach;
+    if (save_rgb) {
+      reach = std::make_shared<LasReachData>();
+      reach->coordinates_file = coordinates_file_;
+      if (write_rgb)
+        reach->rgb_file = output / "las-rgb.cache";
+      reach->cleanup_dir = output;
+      reach->source_metadata = FileMetadata(las);
+      reach->total_records = header.count;
+      reach->has_rgb = write_rgb;
+      reach_data_ = reach;
+    }
     const auto& coordinates = coordinates_file_;
+    uint64_t excluded_count = 0, out_of_reach_count = 0;
     {
       std::ofstream packed(coordinates, std::ios::binary);
       if (!packed)
         throw std::runtime_error("Cannot create LAS coordinate cache");
+      std::ofstream rgb_out;
+      if (write_rgb) {
+        rgb_out.open(reach->rgb_file, std::ios::binary);
+        if (!rgb_out)
+          throw std::runtime_error("Cannot create LAS RGB cache");
+      }
       std::vector<Vec3i> kept;
+      std::vector<std::array<uint16_t, 3>> kept_rgb;
       ScanLas(las, header, [&](uint64_t, const std::vector<LasPoint>& chunk) {
         kept.clear();
+        if (write_rgb)
+          kept_rgb.clear();
         for (const auto& point : chunk) {
-          if (!KeepLasPoint(point))
+          if (!KeepLasPoint(point)) {
+            ++excluded_count;
             continue;
-          if (reach_bounds && !Contains(*reach_bounds, point.raw))
+          }
+          if (reach_bounds && !Contains(*reach_bounds, point.raw)) {
+            ++out_of_reach_count;
             continue;
+          }
           kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
+          if (write_rgb)
+            kept_rgb.push_back(point.rgb);
           ++histogram[bin(point.raw[axis])];
         }
         packed.write(reinterpret_cast<const char*>(kept.data()),
                      std::streamsize(kept.size() * sizeof(Vec3i)));
         if (!packed)
           throw std::runtime_error("Cannot write LAS coordinate cache");
+        if (write_rgb) {
+          rgb_out.write(reinterpret_cast<const char*>(kept_rgb.data()),
+                        std::streamsize(kept_rgb.size() * sizeof(std::array<uint16_t, 3>)));
+          if (!rgb_out)
+            throw std::runtime_error("Cannot write LAS RGB cache");
+        }
         count_ += kept.size();
       });
       packed.close();
       if (!packed)
         throw std::runtime_error("Incomplete LAS coordinate cache write");
+      if (write_rgb) {
+        rgb_out.close();
+        if (!rgb_out)
+          throw std::runtime_error("Incomplete LAS RGB cache write");
+      }
     }
     if (!count_)
       throw std::runtime_error("No valid LAS points within camera reach");
+    if (reach) {
+      reach->kept_count = count_;
+      reach->excluded_count = excluded_count;
+      reach->out_of_reach_count = out_of_reach_count;
+      reach_notifier.Fulfill(reach_data_);
+    } else {
+      reach_notifier.Fulfill(nullptr);
+    }
     const auto mem = QueryDeviceMemory();
     const size_t budget = std::min(size_t(cache_mb) * 1024 * 1024, mem.free_bytes / 4);
     const size_t capacity = std::min(MaxSlabPoints, mem.free_bytes / 2 / SlabPointBytes),
@@ -334,7 +388,8 @@ class LasPointCache {
       stored += result.size();
       ++slabs_;
     }
-    fs::remove(coordinates_file_);
+    if (!reach_data_)
+      fs::remove(coordinates_file_);
     coordinates_file_.clear();
     if (stored != count_)
       throw std::runtime_error("LAS normal slabs do not cover every kept point");
@@ -1012,10 +1067,15 @@ struct LasSurfelCache::Implementation : LasPointCache {
   using LasPointCache::LasPointCache;
 };
 LasSurfelCache::LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
-                               int cache_mb, const Reconstruction* model)
-    : impl_(std::make_unique<Implementation>(las, header, scratch, cache_mb, model)) {}
+                               int cache_mb, const Reconstruction* model, bool save_rgb,
+                               std::promise<std::shared_ptr<const LasReachData>>* reach_promise)
+    : impl_(std::make_unique<Implementation>(las, header, scratch, cache_mb, model, save_rgb,
+                                             reach_promise)) {}
 LasSurfelCache::~LasSurfelCache() = default;
 void LasSurfelCache::Finish() { impl_->Finish(); }
+std::shared_ptr<const LasReachData> LasSurfelCache::ReachData() const {
+  return impl_->ReachData();
+}
 void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reconstruction& model,
                       const ShutterMotion* motion, int max_size,
                       const std::function<void(uint32_t, Image&&)>& consume) {
@@ -1126,20 +1186,35 @@ void ProjectLasDepthsAndNormals(
 }  // namespace
 SupervisionLasProjections PrepareSupervisionLasProjections(
     const Scene& scene, const Reconstruction& model, const fs::path& output,
-    const SupervisionOptions& options, const ShutterMotion* motion, LasSurfelCache* surfel_cache) {
+    const SupervisionOptions& options, const ShutterMotion* motion, LasSurfelCache* surfel_cache,
+    bool save_rgb, std::promise<std::shared_ptr<const LasReachData>>* reach_promise) {
   SupervisionLasProjections proj;
   proj.scratch_dir = output / ".las_scratch";
-  fs::create_directories(proj.scratch_dir);
   proj.las_proj_path = proj.scratch_dir / "las_proj.bin";
   proj.records.resize(model.images.size());
   const auto las_started = Clock::now();
-  const auto header = ReadSceneLas(scene);
+  LasHeader header;
   std::unique_ptr<LasSurfelCache> owned_cache;
   LasSurfelCache* active_cache = surfel_cache;
-  if (!active_cache) {
-    owned_cache = std::make_unique<LasSurfelCache>(scene.las, header, proj.scratch_dir,
-                                                   options.cache_mb, &model);
-    active_cache = owned_cache.get();
+  bool handed_to_cache = false;
+  try {
+    fs::create_directories(proj.scratch_dir);
+    header = ReadSceneLas(scene);
+    if (!active_cache) {
+      handed_to_cache = true;
+      owned_cache = std::make_unique<LasSurfelCache>(scene.las, header, proj.scratch_dir,
+                                                     options.cache_mb, &model, save_rgb,
+                                                     reach_promise);
+      active_cache = owned_cache.get();
+    }
+  } catch (...) {
+    if (!handed_to_cache && !surfel_cache && reach_promise) {
+      try {
+        reach_promise->set_value(nullptr);
+      } catch (...) {
+      }
+    }
+    throw;
   }
   std::ofstream out(proj.las_proj_path, std::ios::binary);
   if (!out)
@@ -1318,11 +1393,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
 
       const MonocularLens* plan = &*lens;
       const auto& name = scene.images[id].name;
-      const auto dp = output / kSupervisionDepthDir / fs::u8path(name + ".png"),
-                 np = output / kSupervisionNormalDir / fs::u8path(name + ".png");
+      const auto dp = output / kBundleDepthDir / fs::u8path(name + ".png"),
+                 np = output / kBundleNormalDir / fs::u8path(name + ".png");
       const bool fuse_sky = options.fuse_moge_sky;
-      const auto src_mask = output / kSupervisionMaskDir / fs::u8path(name + ".png"),
-                 dst_mask = output / kSupervisionMaskFusedDir / fs::u8path(name + ".png");
+      const auto src_mask = output / kBundleMaskDir / fs::u8path(name + ".png"),
+                 dst_mask = output / kBundleMaskFusedDir / fs::u8path(name + ".png");
       const Pose pose = model.images[id].pose;
       fs::create_directories(dp.parent_path());
       fs::create_directories(np.parent_path());
@@ -1496,8 +1571,8 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
     const auto camera = MapCamera(model.cameras[image.at("camera").get<size_t>()],
                                   summary.at("request").at("max_size"));
     const auto rel = fs::u8path(image.at("name").get<std::string>() + ".png");
-    const auto dp = output / kSupervisionDepthDir / rel,
-               np = output / kSupervisionNormalDir / rel;
+    const auto dp = output / kBundleDepthDir / rel,
+               np = output / kBundleNormalDir / rel;
     if (fs::file_size(dp) != row.at("depth_size").get<uint64_t>() ||
         fs::file_size(np) != row.at("normal_size").get<uint64_t>())
       throw std::runtime_error("Supervision file size differs");

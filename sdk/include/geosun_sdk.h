@@ -59,9 +59,13 @@ typedef enum GeosunExportFormat {
   GEOSUN_EXPORT_PLY_AND_SOG = 2
 } GeosunExportFormat;
 
+#define GEOSUN_SDK_FLAG_EXPLICIT_GPU 1u
+
 typedef struct GeosunSdkConfig {
   uint32_t struct_size;
   const char* runtime_root_utf8; /* Optional; NULL or empty resolves ../runtime beside geosun_sdk.dll */
+  uint32_t flags;                /* Bitmask of GEOSUN_SDK_FLAG_* (optional; 0 for auto) */
+  int32_t gpu_device_index;      /* CUDA device index when GEOSUN_SDK_FLAG_EXPLICIT_GPU is set */
 } GeosunSdkConfig;
 
 typedef struct GeosunCameraCalibration {

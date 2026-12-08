@@ -1,11 +1,9 @@
 #pragma once
-#include "geometry/camera.h"
+#include "geometry/model.h"
 #include "io/las.h"
 #include <optional>
 
 namespace geosun {
-struct Reconstruction;
-struct ShutterMotion;
 struct Exposure {
   uint32_t id = 0, camera = 0;
   std::string name;
@@ -63,4 +61,8 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
 double EstimateImuOmegaTimeOffset(const Scene& scene, const Reconstruction& model,
                                   const ShutterMotion& motion, double base_offset_s,
                                   std::array<double, 2> half_window_s, Json& report);
+Json ModelRegistration(const Reconstruction& model, const Scene& scene);
+// Reprojection uses the rolling-shutter projection when motion is given.
+Json ModelQuality(const Reconstruction& model, const Scene& scene, double median_limit,
+                  double p90_limit, const ShutterMotion* motion = nullptr);
 }  // namespace geosun

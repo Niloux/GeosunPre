@@ -282,4 +282,83 @@ MatchSet ReadMatchRecord(std::ifstream& stream, uint64_t offset, uint32_t expect
     ValidateMatch(p);
   return m;
 }
+void WriteModel(const fs::path& path, const Reconstruction& model) {
+  BinaryWriter out(path);
+  out.String("GEOSUN_RECONSTRUCTION");
+  out.String(Json({model.cameras[0].ToJson(), model.cameras[1].ToJson()}).dump());
+  out.Value(model.gauge_image);
+  out.Value(model.scale_image);
+  out.Value(model.gauge_baseline);
+  out.Value(uint64_t(model.images.size()));
+  out.Value(uint64_t(model.points.size()));
+  for (const auto& image : model.images) {
+    out.Value(image.camera);
+    out.Value(uint8_t(image.registered));
+    out.Value(image.pose.params);
+    out.Value(uint64_t(image.pixels.size()));
+    for (const auto& xy : image.pixels) {
+      out.Value(xy.x());
+      out.Value(xy.y());
+    }
+  }
+  for (const auto& p : model.points) {
+    for (int i = 0; i < 3; ++i)
+      out.Value(p.xyz[i]);
+    out.Value(p.color);
+    out.Value(p.error);
+    out.Value(uint64_t(p.track.size()));
+    for (const auto& o : p.track) {
+      out.Value(o.image);
+      out.Value(o.feature);
+    }
+  }
+  out.Commit();
+}
+Reconstruction ReadModel(const fs::path& path) {
+  BinaryReader in(path);
+  if (in.String() != "GEOSUN_RECONSTRUCTION")
+    throw std::runtime_error("Unsupported reconstruction cache");
+  Reconstruction m;
+  const auto c = Json::parse(in.String());
+  for (int i = 0; i < 2; ++i)
+    m.cameras[i] = Camera::FromJson(c[i]);
+  m.gauge_image = in.Value<uint32_t>();
+  m.scale_image = in.Value<uint32_t>();
+  m.gauge_baseline = in.Value<double>();
+  const auto ni = in.Value<uint64_t>(), np = in.Value<uint64_t>();
+  if (ni > 1000000 || np > fs::file_size(path) / 43)
+    throw std::runtime_error("Invalid reconstruction counts");
+  m.images.resize(ni);
+  m.points.resize(np);
+  for (auto& image : m.images) {
+    image.camera = in.Value<uint32_t>();
+    image.registered = in.Value<uint8_t>() != 0;
+    image.pose.params = in.Value<std::array<double, 7>>();
+    const auto n = in.Value<uint64_t>();
+    if (image.camera >= 2 || n > 12288)
+      throw std::runtime_error("Invalid reconstruction image");
+    image.pixels.resize(n);
+    for (auto& xy : image.pixels) {
+      const double x = in.Value<double>(), y = in.Value<double>();
+      xy = {x, y};
+    }
+  }
+  for (auto& p : m.points) {
+    for (int i = 0; i < 3; ++i)
+      p.xyz[i] = in.Value<double>();
+    p.color = in.Value<std::array<uint8_t, 3>>();
+    p.error = in.Value<double>();
+    const auto n = in.Value<uint64_t>();
+    if (n > ni || !p.xyz.allFinite() || !std::isfinite(p.error))
+      throw std::runtime_error("Invalid reconstruction point");
+    p.track.resize(n);
+    for (auto& o : p.track) {
+      o.image = in.Value<uint32_t>();
+      o.feature = in.Value<uint32_t>();
+    }
+  }
+  in.End();
+  m.RebuildReferences();
+  return m;
+}
 }  // namespace geosun

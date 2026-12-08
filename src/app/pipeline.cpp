@@ -1,9 +1,8 @@
 #include "app/pipeline.h"
 #include "io/scene.h"
 #include "io/las.h"
-#include "io/colmap.h"
+#include "export/bundle_export.h"
 #include "io/cache.h"
-#include "io/trainer_config.h"
 #include "frontend/frontend.h"
 #include "gpu/inference.h"
 #include "sfm/reconstruction.h"
@@ -178,31 +177,31 @@ struct Delivery {
   double voxel;
   SupervisionOptions supervision;
   bool crop;
-  double vram_gb;
-  fs::path trainer_config;
+  uint64_t ply_max_points;
 };
 // The options ParseDelivery reads, accepted by every command that writes a delivery.
 std::vector<std::string> WithDeliveryOptions(std::vector<std::string> options) {
   for (const auto* option :
-       {"--no-ply", "--ply-voxel", "--no-las-supervision", "--supervision-max-size",
-        "--supervision-boundary", "--supervision-mask-dir", "--supervision-cache-mb",
-        "--supervision-models", "--no-crop-valid-domain", "--no-static-masks", "--vram-gb",
-        "--trainer-config"})
+       {"--no-ply", "--ply-voxel", "--ply-max-points", "--no-las-supervision",
+        "--supervision-max-size", "--supervision-boundary", "--supervision-mask-dir",
+        "--supervision-cache-mb", "--supervision-models", "--no-crop-valid-domain",
+        "--no-static-masks"})
     options.push_back(option);
   return options;
 }
 Delivery ParseDelivery(const Arguments& args) {
-  const double vram_gb = args.Get("--vram-gb").empty() ? 0.0 : args.Number("--vram-gb", 0.0);
-  const fs::path trainer_config =
-      args.Get("--trainer-config").empty() ? fs::path() : args.Path("--trainer-config");
-  if (!trainer_config.empty())
-    LoadTrainerTemplate(trainer_config);
+  uint64_t ply_max_points = 2500000ULL;
+  if (!args.Get("--ply-max-points").empty()) {
+    const int64_t raw = args.Integer("--ply-max-points", 2500000);
+    if (raw < 1)
+      throw std::invalid_argument("--ply-max-points must be >= 1");
+    ply_max_points = static_cast<uint64_t>(raw);
+  }
   return {args.Get("--no-ply") != "true",
           args.Number("--ply-voxel", .05),
           ParseSupervisionOptions(args),
           args.Get("--no-crop-valid-domain") != "true",
-          vram_gb,
-          trainer_config};
+          ply_max_points};
 }
 // Key of a product: relative to the work directory, or absolute when no relative path exists
 // (another drive). Verify resolves both, since work / absolute is the absolute path.
@@ -236,7 +235,7 @@ Json PostprocessResult(const Scene& scene, const Reconstruction& selected, const
       navigation_errors.push_back(
           (selected.images[image].pose.Center() - navigation[image]).norm());
   Json result = original;
-  result["quality"] = selected.Quality(scene, original.at("quality").at("limits").at("median_px"),
+  result["quality"] = ModelQuality(selected, scene, original.at("quality").at("limits").at("median_px"),
                                        original.at("quality").at("limits").at("p90_px"));
   result["selected_model"] = selected_model;
   result["navigation_error_m"] = Statistics(navigation_errors);
@@ -273,7 +272,7 @@ Json ExportSelected(const Scene& scene, const fs::path& work, const fs::path& ou
   const auto result = ReadJson(work / "result.json");
   return ExportBundle(scene, ReadModel(SelectedModelPath(work, result)), work, output, delivery.ply,
                       delivery.voxel, result, delivery.supervision, delivery.crop,
-                      delivery.vram_gb, delivery.trainer_config);
+                      delivery.ply_max_points);
 }
 std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work,
                                         const fs::path& root, const Json& settings,
@@ -292,7 +291,7 @@ std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work
                           settings.at("calibration_tracks") == "stable", repair >= max_repairs,
                           settings.at("ba_workers"));
       quality =
-          model.Quality(scene, settings.at("quality_median_px"), settings.at("quality_p90_px"));
+          ModelQuality(model, scene, settings.at("quality_median_px"), settings.at("quality_p90_px"));
       if (quality.at("passed").get<bool>())
         break;
       for (uint32_t id = 0; id < model.images.size(); ++id) {
@@ -417,11 +416,7 @@ std::vector<fs::path> RunStage(const std::string& stage, const Scene& scene, con
   if (stage == "cleanup")
     return CleanSelected(scene, work, settings, state);
   ExportSelected(scene, work, output, delivery);
-#ifdef GEOSUN_DELIVERY_MODE
   return {output / "scene.dat"};
-#else
-  return {output / "manifest.json"};
-#endif
 }
 std::vector<std::string> Stages(const Json& settings, const std::string& requested) {
   std::vector<std::string> stages = {"prepare", "masks", "features", "matches", "sfm", "align"};
@@ -451,10 +446,11 @@ fs::path ProductionWork(const fs::path& output) {
 void Run(const Arguments& args) {
 #ifdef GEOSUN_DELIVERY_MODE
   args.Validate({"--models", "--output", "--camera-calib", "--images", "--camera-pos",
-                 "--pos", "--pos-enh", "--las", "--progress-file"});
+                 "--pos", "--pos-enh", "--las", "--progress-file", "--gpu"});
+  SelectCudaDeviceFromArgs(args, 80);
   const fs::path progress_file =
       args.Get("--progress-file").empty() ? fs::path() : args.Path("--progress-file");
-  Delivery delivery{true, .05, SupervisionOptions{}, true, 0.0, {}};
+  Delivery delivery{true, .05, SupervisionOptions{}, true, 2500000ULL};
   auto inputs = ParseInputs(args);
   if (!inputs || !inputs->project.empty())
     throw std::invalid_argument("Invalid input options");
@@ -465,7 +461,9 @@ void Run(const Arguments& args) {
 #else
   args.Validate(WithDeliveryOptions({"--work", "--models", "--config", "--stage", "--output",
                                      "--project", "--camera-calib", "--images", "--camera-pos",
-                                     "--pos", "--pos-enh", "--las", "--debug", "--progress-file"}));
+                                     "--pos", "--pos-enh", "--las", "--debug", "--progress-file",
+                                     "--gpu"}));
+  SelectCudaDeviceFromArgs(args, 80);
   const fs::path progress_file =
       args.Get("--progress-file").empty() ? fs::path() : args.Path("--progress-file");
   auto delivery = ParseDelivery(args);
@@ -706,7 +704,8 @@ void Run(const Arguments& args) {
 #endif
 }
 void Export(const Arguments& args) {
-  args.Validate(WithDeliveryOptions({"--work", "--output"}));
+  args.Validate(WithDeliveryOptions({"--work", "--output", "--gpu"}));
+  SelectCudaDeviceFromArgs(args, 80);
   auto delivery = ParseDelivery(args);
   const auto work = args.Path("--work");
   if (!fs::is_regular_file(work / "scene.json"))

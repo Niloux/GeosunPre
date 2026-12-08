@@ -15,7 +15,7 @@
 namespace geosun {
 
 inline constexpr double RotationBound = ShutterRotationBound;
-inline constexpr double ReadoutBound = .05;
+inline constexpr double ReadoutBound = ShutterReadoutBound;
 
 struct ShutterInputs {
   Json source_quality;
@@ -38,11 +38,6 @@ struct EvaluatedAxis {
   Reconstruction unrectified;
 };
 
-Eigen::Matrix3d Readout(const ShutterMotion& motion, uint32_t image, double s);
-Eigen::Vector3d Exposed(const Reconstruction& model, const ShutterMotion& motion,
-                        const Observation& o, const Eigen::Vector3d& point);
-double ShutterError(const Reconstruction& model, const ShutterMotion& motion, const Observation& o,
-                    const Eigen::Vector3d& point);
 void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion,
                         const std::vector<Observation>& track, Eigen::Vector3d& point);
 Json ReadoutConsistency(const Scene& scene, const Reconstruction& model,

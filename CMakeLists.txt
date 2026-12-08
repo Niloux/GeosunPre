@@ -4,6 +4,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;120-real" CACHE STRING "Target CUDA architectures")
 endif()
 project(GeosunPre VERSION 1.1.4 LANGUAGES CXX CUDA)
+set(GEOSUN_SDK_VERSION "1.2.1" CACHE STRING "Geosun C SDK semantic version")
 option(GEOSUN_DELIVERY_MODE "Build desensitized delivery binaries" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,21 +15,6 @@ if(MSVC)
 endif()
 include(dependencies/dependencies.cmake)
 find_package(CUDAToolkit REQUIRED)
-set(GEOSUN_CORE_SOURCES
-  src/core/runtime.cpp src/core/image.cpp src/core/image_ops.cpp
-  src/gpu/device_cuda.cpp src/gpu/inference_trt.cpp src/gpu/keypoints_cuda.cu
-  src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
-  src/app/pipeline.cpp
-  src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp
-  src/io/trainer_config.cpp
-  src/geometry/camera.cpp src/geometry/model.cpp src/geometry/solvers.cpp
-  src/geometry/monocular.cpp src/geometry/photometric.cpp
-  src/geometry/supervision.cpp src/geometry/static_masks.cpp
-  src/frontend/frontend.cpp
-  src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/reconstruction.cpp
-  src/sfm/optimization.cpp src/sfm/structure.cpp
-  src/sfm/rig_rescue.cpp src/sfm/shutter.cpp
-  src/alignment/alignment.cpp)
 # Keep changing build metadata out of the application's compile definitions.
 file(GLOB_RECURSE GEOSUN_BUILD_INPUTS CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/src/*" "${CMAKE_SOURCE_DIR}/cmake/*"
@@ -60,42 +46,80 @@ set(GEOSUN_DEFAULTS "${CMAKE_SOURCE_DIR}/configs/default.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GEOSUN_DEFAULTS}")
 geosun_embed_json("${GEOSUN_DEFAULTS}" "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
   DefaultSettingsJson ${GEOSUN_DELIVERY_MODE})
-set(GEOSUN_TRAINER_DEFAULTS "${CMAKE_SOURCE_DIR}/configs/trainer.json")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GEOSUN_TRAINER_DEFAULTS}")
-geosun_embed_json("${GEOSUN_TRAINER_DEFAULTS}" "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp"
-  DefaultTrainerConfigJson ${GEOSUN_DELIVERY_MODE})
-add_library(geosunpre_core STATIC ${GEOSUN_CORE_SOURCES} "${GEOSUN_BUILD_INFO}"
-  "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
-  "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp")
-target_include_directories(geosunpre_core PUBLIC src ${tensorrt_SOURCE_DIR}/include)
-target_include_directories(geosunpre_core SYSTEM PUBLIC ${CMAKE_BINARY_DIR}
+function(geosun_configure_warnings target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+      $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+  else()
+    target_compile_options(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+      $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+  endif()
+endfunction()
+
+# Layer 0: core runtime, image I/O, CUDA kernels, TensorRT inference, build metadata.
+add_library(geosunpre_base STATIC
+  src/core/runtime.cpp src/core/image.cpp src/core/image_ops.cpp
+  src/gpu/device_cuda.cpp src/gpu/inference_trt.cpp src/gpu/keypoints_cuda.cu
+  src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
+  "${GEOSUN_BUILD_INFO}"
+  "${CMAKE_BINARY_DIR}/generated/default_settings.cpp")
+target_include_directories(geosunpre_base PUBLIC src ${tensorrt_SOURCE_DIR}/include)
+target_include_directories(geosunpre_base SYSTEM PUBLIC ${CMAKE_BINARY_DIR}
   "${GEOSUN_JPEG_INSTALL}/include"
   ${libpng_SOURCE_DIR} ${libpng_BINARY_DIR}
   ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
-target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json
-  nanoflann::nanoflann jpeg-static png_static zlibstatic CUDA::cudart
+target_link_libraries(geosunpre_base PUBLIC Eigen3::Eigen nlohmann_json::nlohmann_json
+  jpeg-static png_static zlibstatic CUDA::cudart
   $<$<PLATFORM_ID:Windows>:psapi> $<$<PLATFORM_ID:Linux>:dl>)
 if(WIN32)
-  target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_definitions(geosunpre_base PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 if(GEOSUN_DELIVERY_MODE)
-  target_compile_definitions(geosunpre_core PUBLIC GEOSUN_DELIVERY_MODE=1)
-endif()
-if(MSVC)
-  target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-else()
-  target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+  target_compile_definitions(geosunpre_base PUBLIC GEOSUN_DELIVERY_MODE=1)
 endif()
 
+# Layer 1: camera model, poses, rolling shutter math, P3P / essential pose solvers.
+add_library(geosunpre_model STATIC
+  src/geometry/camera.cpp src/geometry/model.cpp src/geometry/solvers.cpp)
+target_link_libraries(geosunpre_model PUBLIC geosunpre_base)
+
+# Layer 2: scene, binary cache, LAS/PLY, COLMAP binary I/O, valid-domain crop.
+add_library(geosunpre_io STATIC
+  src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp)
+target_link_libraries(geosunpre_io PUBLIC geosunpre_model)
+
+# Layer 3: frontend, SfM, alignment, monocular/photometric/static-masks/supervision, export.
+add_library(geosunpre_stages STATIC
+  src/frontend/frontend.cpp
+  src/geometry/monocular.cpp
+  src/geometry/photometric.cpp src/geometry/photometric_tracks.cpp
+  src/geometry/photometric_solver.cpp src/geometry/photometric_diffuse.cpp
+  src/geometry/static_masks.cpp src/geometry/static_masks_sky.cpp
+  src/geometry/static_masks_detectors.cpp
+  src/geometry/supervision.cpp
+  src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/reconstruction.cpp
+  src/sfm/optimization.cpp src/sfm/structure.cpp
+  src/sfm/rig_rescue.cpp src/sfm/shutter.cpp
+  src/alignment/alignment.cpp
+  src/export/bundle_export.cpp)
+target_link_libraries(geosunpre_stages PUBLIC geosunpre_io Ceres::ceres nanoflann::nanoflann)
+
+# Layer 4: CLI pipeline orchestration.
+add_library(geosunpre_app STATIC
+  src/app/pipeline.cpp)
+target_link_libraries(geosunpre_app PUBLIC geosunpre_stages)
+
+foreach(geosun_layer geosunpre_base geosunpre_model geosunpre_io geosunpre_stages geosunpre_app)
+  geosun_configure_warnings(${geosun_layer})
+endforeach()
+
 add_executable(geosunpre src/app/main.cpp)
-target_link_libraries(geosunpre PRIVATE geosunpre_core)
-if(MSVC)
-  target_compile_options(geosunpre PRIVATE /utf-8 /W4)
-  if(GEOSUN_DELIVERY_MODE)
-    target_link_options(geosunpre PRIVATE /DEBUG:NONE)
-  endif()
-else()
-  target_compile_options(geosunpre PRIVATE -Wall -Wextra)
+target_link_libraries(geosunpre PRIVATE geosunpre_app)
+geosun_configure_warnings(geosunpre)
+if(MSVC AND GEOSUN_DELIVERY_MODE)
+  target_link_options(geosunpre PRIVATE /DEBUG:NONE)
 endif()
 set_target_properties(geosunpre PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 if(GEOSUN_DELIVERY_MODE)
@@ -108,7 +132,8 @@ if(WIN32)
     PUBLIC "${CMAKE_SOURCE_DIR}/sdk/include"
     PRIVATE "${CMAKE_SOURCE_DIR}/src")
   target_link_libraries(geosun_sdk PRIVATE nlohmann_json::nlohmann_json)
-  target_compile_definitions(geosun_sdk PRIVATE GEOSUN_SDK_EXPORTS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_definitions(geosun_sdk PRIVATE GEOSUN_SDK_EXPORTS NOMINMAX WIN32_LEAN_AND_MEAN
+    GEOSUN_SDK_VERSION="${GEOSUN_SDK_VERSION}")
   if(GEOSUN_DELIVERY_MODE)
     target_compile_definitions(geosun_sdk PRIVATE GEOSUN_DELIVERY_MODE=1)
   endif()
@@ -131,18 +156,15 @@ endif()
 
 enable_testing()
 add_executable(geosunpre_tests tests/unit_tests.cpp)
-target_link_libraries(geosunpre_tests PRIVATE geosunpre_core)
-if(MSVC)
-  target_compile_options(geosunpre_tests PRIVATE /utf-8 /W4)
-else()
-  target_compile_options(geosunpre_tests PRIVATE -Wall -Wextra)
-endif()
+target_link_libraries(geosunpre_tests PRIVATE geosunpre_app)
+geosun_configure_warnings(geosunpre_tests)
 set_target_properties(geosunpre_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 if(WIN32)
   add_executable(geosun_sdk_tests sdk/tests/sdk_tests.cpp)
   target_link_libraries(geosun_sdk_tests PRIVATE geosun_sdk)
+  target_compile_definitions(geosun_sdk_tests PRIVATE GEOSUN_SDK_VERSION="${GEOSUN_SDK_VERSION}")
   if(GEOSUN_DELIVERY_MODE)
     target_compile_definitions(geosun_sdk_tests PRIVATE GEOSUN_DELIVERY_MODE=1)
   endif()

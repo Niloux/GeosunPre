@@ -1,4 +1,5 @@
 #include "sfm/shutter_internal.h"
+#include "alignment/alignment.h"
 #include "io/cache.h"
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
@@ -14,17 +15,6 @@ constexpr double MaximumRange = 65.535;
 constexpr size_t MinimumImageHoldout = 16;
 constexpr double MinimumExplainedRotation = .1;
 }  // namespace
-
-Eigen::Matrix3d Readout(const ShutterMotion& motion, uint32_t image, double s) {
-  return RodriguesMatrix(s * motion.rotation[image]);
-}
-// Camera point of an observation under the rolling-shutter model.
-Eigen::Vector3d Exposed(const Reconstruction& model, const ShutterMotion& motion,
-                        const Observation& o, const Eigen::Vector3d& point) {
-  const auto& image = model.images[o.image];
-  const double s = motion.Fraction(model.cameras[image.camera], image.pixels[o.feature]);
-  return motion.Apply(o.image, image.camera, s, image.pose.Apply(point));
-}
 
 namespace {
 bool HasPositiveReferenceDepth(const Reconstruction& model, const ModelPoint& point,
@@ -43,15 +33,6 @@ bool HasPositiveShutterDepth(const Reconstruction& model, const ShutterMotion& m
          });
 }
 }  // namespace
-
-double ShutterError(const Reconstruction& model, const ShutterMotion& motion, const Observation& o,
-                    const Eigen::Vector3d& point) {
-  const auto v = Exposed(model, motion, o, point);
-  if (v.z() <= 0)
-    return INFINITY;
-  const auto& image = model.images[o.image];
-  return (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm();
-}
 
 namespace {
 double ShutterPointCost(const Reconstruction& model, const ShutterMotion& motion,
@@ -86,15 +67,6 @@ void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion
       },
       "Nonfinite rolling-shutter triangulation refinement");
 }
-
-namespace {
-// Pixel the reference pose records for a ray observed at pixel, at the given range.
-Eigen::Vector2d Rectify(const Camera& camera, const ShutterMotion& motion, uint32_t image,
-                        uint32_t lens, const Eigen::Vector2d& pixel, double range) {
-  const double s = motion.Fraction(camera, pixel);
-  return camera.Project(motion.Reference(image, lens, s, range * camera.Ray(pixel)));
-}
-}  // namespace
 
 // Readout rotation predicted by the readout time and the camera rotation rate. With verified IMU
 // attitude the rate is the instantaneous 200 Hz rate at the exposure (+-20 ms), in the same sign
@@ -174,47 +146,6 @@ struct HoldoutErrors {
   }
 };
 }  // namespace
-
-Json MotionToJson(const ShutterMotion& motion, const Reconstruction& model) {
-  Json images = Json::array();
-  for (uint32_t i = 0; i < model.images.size(); ++i)
-    if (model.images[i].registered) {
-      const auto& w = motion.rotation[i];
-      const auto& v = motion.velocity[i];
-      images.push_back({{"image_index", i},
-                        {"rotation_rad", {w.x(), w.y(), w.z()}},
-                        {"velocity_m_s", {v.x(), v.y(), v.z()}}});
-    }
-  return {{"readout_axis", motion.axis ? "rows" : "columns"},
-          {"readout_fraction", "(c - size / 2) / size along the readout axis"},
-          {"camera_point", "Exp(s [rotation]x) (v - s readout velocity)"},
-          {"frames", "rotation and velocity in the reference camera frame"},
-          {"readout_s", motion.readout},
-          {"images", images}};
-}
-ShutterMotion MotionFromJson(const Json& value, size_t count) {
-  ShutterMotion motion;
-  const auto axis = value.at("readout_axis").get<std::string>();
-  if (axis != "rows" && axis != "columns")
-    throw std::runtime_error("Unknown rolling-shutter readout axis: " + axis);
-  motion.axis = axis == "rows";
-  motion.rotation.assign(count, Eigen::Vector3d::Zero());
-  motion.velocity.assign(count, Eigen::Vector3d::Zero());
-  motion.readout = value.at("readout_s").get<std::array<double, 2>>();
-  for (const auto& row : value.at("images")) {
-    const auto i = row.at("image_index").get<size_t>();
-    if (i >= count)
-      throw std::runtime_error("Rolling-shutter motion refers to an unknown image");
-    const auto w = row.at("rotation_rad").get<std::array<double, 3>>();
-    const auto v = row.at("velocity_m_s").get<std::array<double, 3>>();
-    motion.rotation[i] = {w[0], w[1], w[2]};
-    motion.velocity[i] = {v[0], v[1], v[2]};
-  }
-  for (const double t : motion.readout)
-    if (!std::isfinite(t) || std::abs(t) > ReadoutBound)
-      throw std::runtime_error("Invalid rolling-shutter readout time");
-  return motion;
-}
 
 namespace {
 std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
@@ -759,7 +690,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   std::vector<double> shift;
   auto& rectified = result.candidate;
   rectified = RectifyModel(model, motion, workers, shift);
-  const auto quality = rectified.Quality(scene, limits.median_px, limits.p90_px);
+  const auto quality = ModelQuality(rectified, scene, limits.median_px, limits.p90_px);
   const auto plane_before = PlaneErrors(source, planes), plane_after = PlaneErrors(rectified, planes);
   bool consistent = false;
   const auto consistency =
@@ -873,7 +804,7 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
     }
   if (cleared)
     model.RebuildReferences();
-  const auto quality = model.Quality(scene, limits.median_px, limits.p90_px);
+  const auto quality = ModelQuality(model, scene, limits.median_px, limits.p90_px);
   const auto plane_before = PlaneErrors(source, inputs.planes);
   const auto plane_after = PlaneErrors(model, inputs.planes);
   const Json checks = StructuralChecks(source, model, inputs.source_quality, quality, inputs.planes,
@@ -1017,7 +948,7 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
       UpdateImageVelocity(model, polish_kinematics, motion, i);
   std::vector<double> shift;
   auto rectified = RectifyModel(model, motion, workers, shift);
-  const auto quality = rectified.Quality(scene, limits.median_px, limits.p90_px);
+  const auto quality = ModelQuality(rectified, scene, limits.median_px, limits.p90_px);
   const auto plane_after = PlaneErrors(rectified, inputs.planes);
   const auto polish_plane_fit = PlaneErrors(rectified, polish_planes);
   bool consistent = false;
@@ -1094,7 +1025,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   const auto started = Clock::now();
   ShutterInputs inputs;
   inputs.las_sample_cache = work / "cache/las_sample.bin";
-  inputs.source_quality = source.Quality(scene, limits.median_px, limits.p90_px);
+  inputs.source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px);
   if (!inputs.source_quality.at("passed").get<bool>())
     throw std::runtime_error("Rolling-shutter source reconstruction failed visual acceptance");
   Json time_offset_report;
@@ -1234,157 +1165,5 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   report["axis_attempts"] = attempts;
   report["seconds"] = Seconds(started);
   return std::move(best.correction);
-}
-double ShutterPointError(const Reconstruction& model, const ShutterMotion& motion,
-                         const ModelPoint& point) {
-  double error = 0;
-  for (const auto& o : point.track)
-    error += ShutterError(model, motion, o, point.xyz);
-  return point.track.empty() ? 0 : error / point.track.size();
-}
-Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
-                                         const ShutterMotion& motion, int workers) {
-  auto original = corrected;
-  std::array<double, 2> max_mono_r{};
-  for (size_t c = 0; c < 2; ++c) {
-    const auto& p = corrected.cameras[c].params;
-    double peak_r = 0;
-    for (double t = 0.005; t <= Pi; t += 0.005) {
-      const double t2 = t * t;
-      const double df = 1 + t2 * (3 * p[4] + t2 * (5 * p[5] + t2 * (7 * p[6] + t2 * 9 * p[7])));
-      if (df <= 1e-3)
-        break;
-      const double r = t * (1 + t2 * (p[4] + t2 * (p[5] + t2 * (p[6] + t2 * p[7]))));
-      if (r <= peak_r)
-        break;
-      peak_r = r;
-    }
-    max_mono_r[c] = 0.95 * peak_r;
-  }
-  ParallelFor(corrected.images.size(), std::max(1, workers), 4, [&](size_t i) {
-    const auto& source = corrected.images[i];
-    auto& image = original.images[i];
-    if (!image.registered)
-      return;
-    const auto& camera = corrected.cameras[image.camera];
-    const double max_r = max_mono_r[image.camera];
-    auto clamp_pixel = [&](Eigen::Vector2d& px) {
-      if (max_r <= 0)
-        return;
-      const double nx = (px.x() - camera.params[2]) / camera.params[0];
-      const double ny = (px.y() - camera.params[3]) / camera.params[1];
-      const double nr = std::hypot(nx, ny);
-      if (nr > max_r && nr > 0) {
-        const double scale = max_r / nr;
-        px = {camera.params[0] * nx * scale + camera.params[2],
-              camera.params[1] * ny * scale + camera.params[3]};
-      }
-    };
-    constexpr double MinInvertRangeM = 0.20;
-    std::vector<double> known;
-    for (uint32_t k = 0; k < image.pixels.size(); ++k)
-      if (image.points[k] != NoPoint) {
-        const double d = image.pose.Apply(corrected.points[image.points[k]].xyz).norm();
-        if (d >= MinInvertRangeM)
-          known.push_back(d);
-      }
-    const double fallback = known.empty() ? MaximumRange : Quantile(known, .5);
-    // Invert the rectification: the original pixel is the one that rectifies to the delivered
-    // reference pixel at the range of its point.
-    for (uint32_t k = 0; k < image.pixels.size(); ++k) {
-      const auto& target = source.pixels[k];
-      Eigen::Vector2d pixel = target;
-      clamp_pixel(pixel);
-      for (int iteration = 0; iteration < 8; ++iteration) {
-        double range = fallback;
-        if (image.points[k] != NoPoint) {
-          const double r =
-              motion
-                  .Apply(uint32_t(i), image.camera, motion.Fraction(camera, pixel),
-                         image.pose.Apply(corrected.points[image.points[k]].xyz))
-                  .norm();
-          if (r >= MinInvertRangeM)
-            range = r;
-        }
-        const Eigen::Vector2d step =
-            target - Rectify(camera, motion, uint32_t(i), image.camera, pixel, range);
-        pixel += step;
-        clamp_pixel(pixel);
-        if (step.norm() < 1e-9)
-          break;
-      }
-      image.pixels[k] = pixel;
-    }
-  });
-  for (auto& point : original.points)
-    point.error = ShutterPointError(original, motion, point);
-  return original;
-}
-Json DeliveryShutterJson(const Scene& scene, const Reconstruction& model,
-                         const ShutterMotion& motion) {
-  Json images = Json::array();
-  uint32_t image_id = 0;
-  for (uint32_t i = 0; i < model.images.size(); ++i)
-    if (model.images[i].registered) {
-      const auto& w = motion.rotation[i];
-      const auto& v = motion.velocity[i];
-      const Eigen::Vector3d moved = motion.readout[model.images[i].camera] * v;
-      images.push_back({{"image_id", ++image_id},
-                        {"camera_id", model.images[i].camera + 1},
-                        {"name", scene.images[i].name},
-                        {"rotation_rad", {w.x(), w.y(), w.z()}},
-                        {"velocity_m_s", {v.x(), v.y(), v.z()}},
-                        {"translation_m", {moved.x(), moved.y(), moved.z()}}});
-    }
-  return {{"model", "SO(3) rolling shutter about the reference pose"},
-          {"readout_axis", motion.axis ? "rows" : "columns"},
-          {"readout_fraction",
-           "s = (c - N / 2) / N, c the pixel coordinate along the readout axis with the top-left "
-           "pixel centre at (0.5, 0.5), N the image width or height along that axis"},
-          {"camera_point",
-           "p(s) = Exp(s [rotation_rad]x) (R X + t - s translation_m), translation_m = readout_s "
-           "velocity_m_s"},
-          {"reference_pose", "COLMAP images.bin world-to-camera R, t, the pose at s = 0"},
-          {"frames", "rotation_rad, velocity_m_s and translation_m in the OpenCV reference camera; "
-                     "rotation_rad and translation_m span one full readout"},
-          {"projection", "the pixel x of X satisfies x = fisheye(p(s(x))); iterate from s = 0"},
-          {"cameras",
-           {{{"camera_id", 1}, {"readout_s", motion.readout[0]}},
-            {{"camera_id", 2}, {"readout_s", motion.readout[1]}}}},
-          {"images", images}};
-}
-ShutterMotion DeliveryShutterFromJson(const Json& value, const Scene& scene,
-                                      const Reconstruction& model) {
-  ShutterMotion motion;
-  const auto axis = value.at("readout_axis").get<std::string>();
-  if (axis != "rows" && axis != "columns")
-    throw std::runtime_error("Unknown rolling-shutter readout axis: " + axis);
-  motion.axis = axis == "rows";
-  for (uint32_t c = 0; c < 2; ++c) {
-    const auto& row = value.at("cameras").at(c);
-    if (row.at("camera_id") != c + 1)
-      throw std::runtime_error("Rolling-shutter camera identity differs");
-    motion.readout[c] = row.at("readout_s");
-    if (!std::isfinite(motion.readout[c]) || std::abs(motion.readout[c]) > ReadoutBound)
-      throw std::runtime_error("Invalid rolling-shutter readout time");
-  }
-  const auto& images = value.at("images");
-  if (images.size() != model.images.size())
-    throw std::runtime_error("Rolling-shutter image count differs");
-  for (uint32_t i = 0; i < model.images.size(); ++i) {
-    const auto& row = images[i];
-    if (row.at("image_id") != i + 1 || row.at("name") != scene.images[i].name ||
-        (row.contains("camera_id") && row.at("camera_id") != model.images[i].camera + 1))
-      throw std::runtime_error("Rolling-shutter image identity differs");
-    const auto w = row.at("rotation_rad").get<std::array<double, 3>>();
-    const auto v = row.at("velocity_m_s").get<std::array<double, 3>>();
-    const auto t = row.at("translation_m").get<std::array<double, 3>>();
-    motion.rotation.emplace_back(w[0], w[1], w[2]);
-    motion.velocity.emplace_back(v[0], v[1], v[2]);
-    const Eigen::Vector3d moved(t[0], t[1], t[2]);
-    if ((moved - motion.readout[model.images[i].camera] * motion.velocity.back()).norm() > 1e-9)
-      throw std::runtime_error("Rolling-shutter translation differs from readout and velocity");
-  }
-  return motion;
 }
 }  // namespace geosun

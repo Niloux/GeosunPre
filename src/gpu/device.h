@@ -2,6 +2,7 @@
 #include "core/runtime.h"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace geosun {
 struct Vec3i {
@@ -84,7 +85,24 @@ void SynchronizeStream(StreamHandle stream);
 struct DeviceMemoryInfo {
   size_t free_bytes = 0, total_bytes = 0;
 };
+struct CudaDeviceSelection {
+  int device_index = 0;
+  int device_count = 0;
+  std::string name;
+  int sm_major = 0;
+  int sm_minor = 0;
+  size_t total_bytes = 0;
+  size_t free_bytes = 0;
+};
+
 DeviceMemoryInfo QueryDeviceMemory();
 bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept;
 Json GpuInfo();
+
+std::optional<int> ParseGpuDeviceArg(const Arguments& args);
+CudaDeviceSelection SelectCudaDevice(std::optional<int> requested_device = std::nullopt,
+                                     int min_sm = 80);
+CudaDeviceSelection SelectCudaDeviceFromArgs(const Arguments& args, int min_sm = 80);
+int ActiveCudaDevice();
+void EnsureCudaDeviceOnCurrentThread();
 }  // namespace geosun

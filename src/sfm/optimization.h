@@ -3,11 +3,6 @@
 #include <set>
 
 namespace geosun {
-struct PlaneConstraint {
-  uint64_t point;
-  Eigen::Vector3d center, normal;
-  double sigma;
-};
 void RefinePose(const Camera& camera, Pose& pose, const std::vector<Eigen::Vector3d>& points,
                 const std::vector<Eigen::Vector2d>& pixels);
 // Robust cost of a reprojection error, quadratic up to 2 px.

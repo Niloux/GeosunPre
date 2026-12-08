@@ -31,6 +31,32 @@ struct RoiCropBox {
   double yaw_rad = 0.0;
   bool valid = false;
 };
+// Compact kept LAS coordinates (and optional RGB) captured during LasSurfelCache construction so
+// ExportLasPly can skip a second full-file LAS read.
+struct LasReachData {
+  fs::path coordinates_file;
+  fs::path rgb_file;
+  fs::path cleanup_dir;
+  Json source_metadata;
+  uint64_t total_records = 0;
+  uint64_t kept_count = 0;
+  uint64_t excluded_count = 0;
+  uint64_t out_of_reach_count = 0;
+  bool has_rgb = false;
+
+  LasReachData() = default;
+  LasReachData(const LasReachData&) = delete;
+  LasReachData& operator=(const LasReachData&) = delete;
+  ~LasReachData() {
+    std::error_code ec;
+    if (!coordinates_file.empty())
+      fs::remove(coordinates_file, ec);
+    if (!rgb_file.empty())
+      fs::remove(rgb_file, ec);
+    if (!cleanup_dir.empty())
+      fs::remove(cleanup_dir, ec);
+  }
+};
 bool KeepLasPoint(const LasPoint& point);
 Eigen::Vector3d LasCoordinates(const LasHeader& header, const LasPoint& point);
 LasHeader ReadLasHeader(const fs::path& path);
@@ -38,6 +64,15 @@ LasHeader ReadLasHeader(const fs::path& path);
 void ConvertLasFrame(LasHeader& header, const Similarity& frame, const std::string& name);
 void ScanLas(const fs::path& path, const LasHeader& header,
              const std::function<void(uint64_t, const std::vector<LasPoint>&)>& consume);
+// Rechecks local query points against the full LAS using a 27-neighbor spatial hash grid of side
+// cell_size. For each query i, sets out_resolved[i] = 1 as soon as squared distance <= max_tol[i]^2
+// (skipping later chunks for i) and writes sqrt(best_sq[i]) to out_best_dist[i] (INFINITY if none).
+void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
+                                const Eigen::Vector3d& origin,
+                                const std::vector<Eigen::Vector3d>& local_queries,
+                                double cell_size, const std::vector<double>& max_tol,
+                                std::vector<double>& out_best_dist,
+                                std::vector<uint8_t>& out_resolved);
 std::vector<Eigen::Vector3d> SampleLas(const fs::path& path, const LasHeader& header,
                                        Json& metadata, size_t maximum = 1500000,
                                        const fs::path& cache_path = {});
@@ -46,6 +81,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& header, const fs::path& 
                   const Reconstruction* visual_model = nullptr,
                   const std::function<fs::path(uint32_t)>& static_mask_path = {},
                   const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {},
-                  const std::function<void(const RoiCropBox&)>& on_roi_ready = {});
+                  const std::function<void(const RoiCropBox&)>& on_roi_ready = {},
+                  const LasReachData* reach_cache = nullptr);
 void VerifyInitializationPly(const fs::path& path, uint64_t points);
 }  // namespace geosun

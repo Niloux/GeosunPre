@@ -1,21 +1,25 @@
 # GeosunPre 后续优化路线图
 
-本文档仅维护当前主线基线快照、待推进批次（Batch 6–7）及已否决方向，避免重复试错；已完成的 Batch 1–5、架构分层与零 OpenCV 改造均已合并进主线与外部契约文档，详见 [experiments.md](experiments.md)。
+本文档仅维护当前主线基线快照、待推进批次及已否决方向，避免重复试错；已完成的架构全面自研与瘦身重构（Batch 1–4，2026-12-08）及前期能力演进均已合并进主线与外部契约文档，详见 [experiments.md](experiments.md)。
 
-## 当前基线（Batch 5 + 架构分层 + 零 OpenCV）
+## 当前基线（全面自研重构 Batch 1–4 完成）
 
 - **单主线模型包**：保持 `LoMa-B` + `DaD` + `MoGe-2` + `SAM3`（[models.md](models.md) 与 `models/` 不变）。
 - **已合入主线能力（Batch 1–5）**：
   - 前端与 SfM：`FeatureRoi` 主点居中方形鱼眼 ROI + GPU 掩码峰值过滤、200 Hz IMU 手眼自标定与已知旋转验证/PnP/BA 先验、`realign_to_navigation` + 跨镜头枢纽种子 + 增长期 `"principal"` 解锁、停滞期 `GuidedRegisterStalled`（带局部偏置预筛）、单遍线性 `PointDescriptors` 驱动的 `GuidedDensifyTracks`、BA 伪早停根治（`parameter_tolerance=0` + `RefineTrackPoint` 阻尼 + `AddPoint` 距离界）、异步单侧抖动帧 `rig_rescue`、动态读出窗 + 共享单 IMU 时差重估与 MAD 收紧，以及 `schur_cols <= 5000` 纯 FP64 / 容器破平强确定性。
   - 导出与监督：运动模糊/抖动帧连续降权、自适应 2.5 cm 近景/5 m 走廊 LAS 体素与 5 档重要度抽稀、3 通道 Schur-Complement 光度校准与连续漫反射权重（`weights/`）、MoGe-2 室外天空融合 + 盒外远景忽略、LAS 平面法向与几何置信加权双边对齐（`las_face_bilateral_v2` / `las_surfel_robust_v1`）、以及异步 `las_project` + 稀疏局部引导滤波流水线提速。
-- **架构与零 OpenCV 底座**：单向分层 `src/core/`（纯 C++17 `image_ops` + `runtime`）→ `src/gpu/`（不透明计算/TensorRT 接缝）→ 业务层；依赖切换为 `zlib 1.3.1` + `libpng 1.6.44` + `libjpeg-turbo 3.0.4`，几何求解使用纯双精度 Eigen `SolveP3P`（Lambda Twist）与 `RecoverEssentialPose`，`tests/unit_tests.cpp` 覆盖 13 项 CTest 单元测试。
+- **架构与零 OpenCV 五层底座**：
+  - `GeosunPre` 为严格 5 层单向 CMake 静态库 DAG（`geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app`），全仓 `71` 个源文件跨层上行 `#include` 与头文件环均为 `0`；拆分 `colmap` / `export/bundle_export`、`photometric*`、`static_masks*`；合并 `alignment` 双处 27 邻域空间哈希复核为 `RecheckLasSupportDistances`，并以 `LasReachData`（`las-coordinates.cache` + `las-rgb.cache`）打通 `LasSurfelCache` 到 `ExportLasPly` 的单遍 LAS 共享与 RAII 自动清理。
+  - `scene.dat` 升级至 v2（`GSB2`），取消 `GeosunPre` 侧 `trainer.json` 生成与旁路命令，训练策略与自适应上限收敛至 `GeosunSplat` 运行时 `scene_policy`。
+  - `GeosunSplat` 完成 `LFS` 遗留模块清理（移除 `event_bridge`、`LocalizationManager`、`training/control`、`ServerConfig`/`RenderPathConfig`/Python hooks、Vulkan exportable barriers/fences 及多边形裁切）。
+  - 依赖采用 `zlib 1.3.1` + `libpng 1.6.44` + `libjpeg-turbo 3.0.4`，几何求解使用纯双精度 Eigen `SolveP3P` 与 `RecoverEssentialPose`，`tests/unit_tests.cpp` 覆盖 22 项 CTest 单元测试（含 `LasReachCache_BitExactPlyParity`、`LasRecheck_MatchesBruteForce`、`ColmapIO_BinaryRoundtrip`）。
 - **三场景基准数据**：见 [experiments.md](experiments.md)（`小场景` `296/296`、`展厅` `588/588`、`电力` `740/740`）。
 
 ---
 
 ## 后续演进路线
 
-> 约束边界：Batch 6 期间保持 `configs/trainer.json`、TensorRT `models/` 与下游 `LichtFeld-Studio` 冻结，确保预处理改动与 3DGS A/B 归因纯净。
+> 约束边界：在需要纯净 A/B 归因的阶段保持 `configs/trainer.json` 与 TensorRT `models/` 冻结。
 
 ### Batch 6（下一批）：全分辨率亚像素轨迹精化 + LAS 约束收口
 
@@ -25,7 +29,7 @@
 ### Batch 7（后续储备与可选跨仓项）
 
 - **7.1 `configs/trainer.json` 独立调参批次**：针对 `Eval Diffuse` 偏暗问题评估 `sb_min_beta` / `sb_color_reg`，以及室内/室外分场景训练参数自适应。
-- **7.2 吞吐深挖与大场景/低显存压测**：`ExportSupervision` 延迟等待 `roi_provider()` 与 MoGe-2 推理重叠、`static_masks` 与重复 LAS 扫盘优化、`> 1330` 图超大场景（超越 CUDA `DENSE_SCHUR` `schur_cols <= 12000`）BA 扩展与 `8 GB` 物理显存端到端验证。
+- **7.2 吞吐深挖与大场景/低显存压测**：（`ExportSupervision` 延迟等待 `roi_provider()` 与 `LasSurfelCache`→`ExportLasPly` 共享可达域点集 / `alignment` 合并 `RecheckLasSupportDistances` 去重 LAS 扫盘已完成）；保留 `> 1330` 图超大场景（超越 CUDA `DENSE_SCHUR` `schur_cols <= 12000`）BA 扩展与 `8 GB` 物理显存端到端验证。
 - **7.3 室外薄结构/天空边缘与可选跨仓评估**：大步距室外场景天空贴边/细电线/镂空围栏监督策略及潜在跨仓接口评估。
 
 ### 长期准入门槛：前端特征/匹配模型演进（P2.2）

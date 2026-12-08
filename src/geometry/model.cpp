@@ -1,11 +1,14 @@
 #include "geometry/model.h"
-#include "io/cache.h"
 #include <algorithm>
-#include <set>
 #include <cmath>
+#include <stdexcept>
 #include <thread>
 
 namespace geosun {
+namespace {
+constexpr double MaximumShutterRange = 65.535;
+}  // namespace
+
 size_t Reconstruction::Registered() const {
   return std::count_if(images.begin(), images.end(), [](const auto& i) { return i.registered; });
 }
@@ -14,18 +17,6 @@ size_t Reconstruction::Observations() const {
   for (const auto& p : points)
     n += p.track.size();
   return n;
-}
-Json Reconstruction::Registration(const Scene& scene) const {
-  Json missing = Json::array();
-  for (uint32_t id = 0; id < images.size(); ++id)
-    if (!images[id].registered)
-      missing.push_back({{"image_index", id},
-                         {"name", scene.images[id].name},
-                         {"camera", images[id].camera}});
-  return {{"complete", missing.empty()},
-          {"selected_images", images.size()},
-          {"registered_images", Registered()},
-          {"unregistered_images", missing}};
 }
 void Reconstruction::Apply(const Similarity& s) {
   for (auto& p : points)
@@ -129,193 +120,151 @@ double Reconstruction::PointError(const ModelPoint& point) const {
   }
   return point.track.empty() ? 0 : error / point.track.size();
 }
-Json Reconstruction::Quality(const Scene& scene, double median_limit, double p90_limit,
-                             const ShutterMotion* motion) const {
-  Json rows = Json::array(), failures = Json::array();
-  std::vector<double> errors;
-  std::array<std::vector<double>, 2> by_camera;
-  std::array<size_t, 2> camera_images{};
-  std::array<std::array<std::vector<double>, 4>, 2> by_angle;
-  uint64_t invalid = 0;
-  size_t active = 0;
-  std::vector<double> lengths;
-  size_t long_tracks = 0, extended_tracks = 0;
-  for (const auto& p : points)
-    if (!p.track.empty()) {
-      ++active;
-      lengths.push_back(double(p.track.size()));
-      long_tracks += p.track.size() >= 3;
-      extended_tracks += p.track.size() >= 8;
+Eigen::Matrix3d Readout(const ShutterMotion& motion, uint32_t image, double s) {
+  return RodriguesMatrix(s * motion.rotation[image]);
+}
+Eigen::Vector3d Exposed(const Reconstruction& model, const ShutterMotion& motion,
+                        const Observation& o, const Eigen::Vector3d& point) {
+  const auto& image = model.images[o.image];
+  const double s = motion.Fraction(model.cameras[image.camera], image.pixels[o.feature]);
+  return motion.Apply(o.image, image.camera, s, image.pose.Apply(point));
+}
+double ShutterError(const Reconstruction& model, const ShutterMotion& motion, const Observation& o,
+                    const Eigen::Vector3d& point) {
+  const auto v = Exposed(model, motion, o, point);
+  if (v.z() <= 0)
+    return INFINITY;
+  const auto& image = model.images[o.image];
+  return (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm();
+}
+double ShutterPointError(const Reconstruction& model, const ShutterMotion& motion,
+                         const ModelPoint& point) {
+  double error = 0;
+  for (const auto& o : point.track)
+    error += ShutterError(model, motion, o, point.xyz);
+  return point.track.empty() ? 0 : error / point.track.size();
+}
+Eigen::Vector2d Rectify(const Camera& camera, const ShutterMotion& motion, uint32_t image,
+                        uint32_t lens, const Eigen::Vector2d& pixel, double range) {
+  const double s = motion.Fraction(camera, pixel);
+  return camera.Project(motion.Reference(image, lens, s, range * camera.Ray(pixel)));
+}
+Json MotionToJson(const ShutterMotion& motion, const Reconstruction& model) {
+  Json images = Json::array();
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered) {
+      const auto& w = motion.rotation[i];
+      const auto& v = motion.velocity[i];
+      images.push_back({{"image_index", i},
+                        {"rotation_rad", {w.x(), w.y(), w.z()}},
+                        {"velocity_m_s", {v.x(), v.y(), v.z()}}});
     }
-  for (uint32_t id = 0; id < images.size(); ++id) {
-    const auto& image = images[id];
-    const auto& c = cameras[image.camera];
-    std::vector<double> e;
-    std::set<int> cells;
-    if (!image.registered) {
-      rows.push_back({{"image_index", id},
-                      {"name", scene.images[id].name},
-                      {"registered", false},
-                      {"observations", 0},
-                      {"occupied_cells", 0},
-                      {"reprojection_px", Statistics(e)}});
-      continue;
+  return {{"readout_axis", motion.axis ? "rows" : "columns"},
+          {"readout_fraction", "(c - size / 2) / size along the readout axis"},
+          {"camera_point", "Exp(s [rotation]x) (v - s readout velocity)"},
+          {"frames", "rotation and velocity in the reference camera frame"},
+          {"readout_s", motion.readout},
+          {"images", images}};
+}
+ShutterMotion MotionFromJson(const Json& value, size_t count) {
+  ShutterMotion motion;
+  const auto axis = value.at("readout_axis").get<std::string>();
+  if (axis != "rows" && axis != "columns")
+    throw std::runtime_error("Unknown rolling-shutter readout axis: " + axis);
+  motion.axis = axis == "rows";
+  motion.rotation.assign(count, Eigen::Vector3d::Zero());
+  motion.velocity.assign(count, Eigen::Vector3d::Zero());
+  motion.readout = value.at("readout_s").get<std::array<double, 2>>();
+  for (const auto& row : value.at("images")) {
+    const auto i = row.at("image_index").get<size_t>();
+    if (i >= count)
+      throw std::runtime_error("Rolling-shutter motion refers to an unknown image");
+    const auto w = row.at("rotation_rad").get<std::array<double, 3>>();
+    const auto v = row.at("velocity_m_s").get<std::array<double, 3>>();
+    motion.rotation[i] = {w[0], w[1], w[2]};
+    motion.velocity[i] = {v[0], v[1], v[2]};
+  }
+  for (const double t : motion.readout)
+    if (!std::isfinite(t) || std::abs(t) > ShutterReadoutBound)
+      throw std::runtime_error("Invalid rolling-shutter readout time");
+  return motion;
+}
+Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
+                                         const ShutterMotion& motion, int workers) {
+  auto original = corrected;
+  std::array<double, 2> max_mono_r{};
+  for (size_t c = 0; c < 2; ++c) {
+    const auto& p = corrected.cameras[c].params;
+    double peak_r = 0;
+    for (double t = 0.005; t <= Pi; t += 0.005) {
+      const double t2 = t * t;
+      const double df = 1 + t2 * (3 * p[4] + t2 * (5 * p[5] + t2 * (7 * p[6] + t2 * 9 * p[7])));
+      if (df <= 1e-3)
+        break;
+      const double r = t * (1 + t2 * (p[4] + t2 * (p[5] + t2 * (p[6] + t2 * p[7]))));
+      if (r <= peak_r)
+        break;
+      peak_r = r;
     }
-    ++camera_images[image.camera];
-    for (size_t k = 0; k < image.points.size(); ++k)
-      if (image.points[k] != NoPoint) {
-        auto xyz = image.pose.Apply(points.at(image.points[k]).xyz);
-        if (motion)
-          xyz = motion->Apply(id, image.camera, motion->Fraction(c, image.pixels[k]), xyz);
-        const double r = (c.Project(xyz) - image.pixels[k]).norm();
-        if (!xyz.allFinite() || xyz.z() <= 0 || !std::isfinite(r)) {
-          ++invalid;
-          continue;
-        }
-        e.push_back(r);
-        errors.push_back(r);
-        by_camera[image.camera].push_back(r);
-        const auto& xy = image.pixels[k];
-        const double angle =
-            std::acos(std::clamp(scene.cameras[image.camera].Ray(xy).z(), -1., 1.));
-        const int bin = std::clamp(int(angle * 180 / Pi / 20), 0, 3);
-        by_angle[image.camera][bin].push_back(r);
-        cells.insert(c.CoverageCell(xy));
+    max_mono_r[c] = 0.95 * peak_r;
+  }
+  ParallelFor(corrected.images.size(), std::max(1, workers), 4, [&](size_t i) {
+    const auto& source = corrected.images[i];
+    auto& image = original.images[i];
+    if (!image.registered)
+      return;
+    const auto& camera = corrected.cameras[image.camera];
+    const double max_r = max_mono_r[image.camera];
+    auto clamp_pixel = [&](Eigen::Vector2d& px) {
+      if (max_r <= 0)
+        return;
+      const double nx = (px.x() - camera.params[2]) / camera.params[0];
+      const double ny = (px.y() - camera.params[3]) / camera.params[1];
+      const double nr = std::hypot(nx, ny);
+      if (nr > max_r && nr > 0) {
+        const double scale = max_r / nr;
+        px = {camera.params[0] * nx * scale + camera.params[2],
+              camera.params[1] * ny * scale + camera.params[3]};
       }
-    rows.push_back({{"image_index", id},
-                    {"name", scene.images[id].name},
-                    {"registered", true},
-                    {"observations", e.size()},
-                    {"occupied_cells", cells.size()},
-                    {"reprojection_px", Statistics(e)}});
-    if (e.size() < MinimumImageObservations || cells.size() < MinimumImageCells)
-      failures.push_back("Insufficient image coverage: " + scene.images[id].name);
-    if (!e.empty() && Quantile(e, .9) > 2 * p90_limit)
-      failures.push_back("Image reprojection error exceeds limit: " + scene.images[id].name);
-  }
-  if (invalid)
-    failures.push_back("Nonpositive depth or nonfinite projection");
-  if (errors.empty() || Quantile(errors, .5) > median_limit || Quantile(errors, .9) > p90_limit)
-    failures.push_back("Global reprojection error exceeds limit");
-  Json calibration = Json::object();
-  for (int cid = 0; cid < 2; ++cid) {
-    cameras[cid].Radius();
-    const auto& base = scene.cameras[cid].params;
-    Json bins = Json::array();
-    for (int bin = 0; bin < 4; ++bin)
-      bins.push_back({{"angle_degrees", {bin * 20, (bin + 1) * 20}},
-                      {"reprojection_px", Statistics(by_angle[cid][bin])}});
-    calibration[cameras[cid].label] = {
-        {"registered_images", camera_images[cid]},
-        {"initial_params", base},
-        {"params", cameras[cid].params},
-        {"principal_shift_px",
-         {cameras[cid].params[2] - base[2], cameras[cid].params[3] - base[3]}},
-        {"reprojection_by_angle", bins}};
-    const auto bounds = scene.cameras[cid].CalibrationBounds();
-    for (int j = 0; j < 8; ++j)
-      if (std::abs(cameras[cid].params[j] - base[j]) >= bounds[j] * (1 - 1e-4))
-        failures.push_back("Camera parameter reached calibration bound: " + cameras[cid].label +
-                           "/" + std::to_string(j));
-    if (camera_images[cid] &&
-        (by_camera[cid].empty() || Quantile(by_camera[cid], .5) > median_limit ||
-         Quantile(by_camera[cid], .9) > p90_limit))
-      failures.push_back("Camera reprojection error exceeds limit: " + cameras[cid].label);
-  }
-  return {{"passed", failures.empty()},
-          {"registration", Registration(scene)},
-          {"calibration", calibration},
-          {"failures", failures},
-          {"registered_images", Registered()},
-          {"expected_images", scene.images.size()},
-          {"points", active},
-          {"track_lengths", Statistics(lengths)},
-          {"tracks_at_least_3", long_tracks},
-          {"tracks_at_least_8", extended_tracks},
-          {"observations", errors.size()},
-          {"invalid_depth", invalid},
-          {"reprojection_px", Statistics(errors)},
-          {"cameras", {{"L", Statistics(by_camera[0])}, {"R", Statistics(by_camera[1])}}},
-          {"images", rows},
-          {"limits", {{"median_px", median_limit}, {"p90_px", p90_limit}}}};
-}
-void WriteModel(const fs::path& path, const Reconstruction& model) {
-  BinaryWriter out(path);
-  out.String("GEOSUN_RECONSTRUCTION");
-  out.String(Json({model.cameras[0].ToJson(), model.cameras[1].ToJson()}).dump());
-  out.Value(model.gauge_image);
-  out.Value(model.scale_image);
-  out.Value(model.gauge_baseline);
-  out.Value(uint64_t(model.images.size()));
-  out.Value(uint64_t(model.points.size()));
-  for (const auto& image : model.images) {
-    out.Value(image.camera);
-    out.Value(uint8_t(image.registered));
-    out.Value(image.pose.params);
-    out.Value(uint64_t(image.pixels.size()));
-    for (const auto& xy : image.pixels) {
-      out.Value(xy.x());
-      out.Value(xy.y());
+    };
+    constexpr double MinInvertRangeM = 0.20;
+    std::vector<double> known;
+    for (uint32_t k = 0; k < image.pixels.size(); ++k)
+      if (image.points[k] != NoPoint) {
+        const double d = image.pose.Apply(corrected.points[image.points[k]].xyz).norm();
+        if (d >= MinInvertRangeM)
+          known.push_back(d);
+      }
+    const double fallback = known.empty() ? MaximumShutterRange : Quantile(known, .5);
+    // Invert the rectification: the original pixel is the one that rectifies to the delivered
+    // reference pixel at the range of its point.
+    for (uint32_t k = 0; k < image.pixels.size(); ++k) {
+      const auto& target = source.pixels[k];
+      Eigen::Vector2d pixel = target;
+      clamp_pixel(pixel);
+      for (int iteration = 0; iteration < 8; ++iteration) {
+        double range = fallback;
+        if (image.points[k] != NoPoint) {
+          const double r =
+              motion
+                  .Apply(uint32_t(i), image.camera, motion.Fraction(camera, pixel),
+                         image.pose.Apply(corrected.points[image.points[k]].xyz))
+                  .norm();
+          if (r >= MinInvertRangeM)
+            range = r;
+        }
+        const Eigen::Vector2d step =
+            target - Rectify(camera, motion, uint32_t(i), image.camera, pixel, range);
+        pixel += step;
+        clamp_pixel(pixel);
+        if (step.norm() < 1e-9)
+          break;
+      }
+      image.pixels[k] = pixel;
     }
-  }
-  for (const auto& p : model.points) {
-    for (int i = 0; i < 3; ++i)
-      out.Value(p.xyz[i]);
-    out.Value(p.color);
-    out.Value(p.error);
-    out.Value(uint64_t(p.track.size()));
-    for (const auto& o : p.track) {
-      out.Value(o.image);
-      out.Value(o.feature);
-    }
-  }
-  out.Commit();
-}
-Reconstruction ReadModel(const fs::path& path) {
-  BinaryReader in(path);
-  if (in.String() != "GEOSUN_RECONSTRUCTION")
-    throw std::runtime_error("Unsupported reconstruction cache");
-  Reconstruction m;
-  const auto c = Json::parse(in.String());
-  for (int i = 0; i < 2; ++i)
-    m.cameras[i] = Camera::FromJson(c[i]);
-  m.gauge_image = in.Value<uint32_t>();
-  m.scale_image = in.Value<uint32_t>();
-  m.gauge_baseline = in.Value<double>();
-  const auto ni = in.Value<uint64_t>(), np = in.Value<uint64_t>();
-  if (ni > 1000000 || np > fs::file_size(path) / 43)
-    throw std::runtime_error("Invalid reconstruction counts");
-  m.images.resize(ni);
-  m.points.resize(np);
-  for (auto& image : m.images) {
-    image.camera = in.Value<uint32_t>();
-    image.registered = in.Value<uint8_t>() != 0;
-    image.pose.params = in.Value<std::array<double, 7>>();
-    const auto n = in.Value<uint64_t>();
-    if (image.camera >= 2 || n > 12288)
-      throw std::runtime_error("Invalid reconstruction image");
-    image.pixels.resize(n);
-    for (auto& xy : image.pixels) {
-      const double x = in.Value<double>(), y = in.Value<double>();
-      xy = {x, y};
-    }
-  }
-  for (auto& p : m.points) {
-    for (int i = 0; i < 3; ++i)
-      p.xyz[i] = in.Value<double>();
-    p.color = in.Value<std::array<uint8_t, 3>>();
-    p.error = in.Value<double>();
-    const auto n = in.Value<uint64_t>();
-    if (n > ni || !p.xyz.allFinite() || !std::isfinite(p.error))
-      throw std::runtime_error("Invalid reconstruction point");
-    p.track.resize(n);
-    for (auto& o : p.track) {
-      o.image = in.Value<uint32_t>();
-      o.feature = in.Value<uint32_t>();
-    }
-  }
-  in.End();
-  m.RebuildReferences();
-  return m;
+  });
+  for (auto& point : original.points)
+    point.error = ShutterPointError(original, motion, point);
+  return original;
 }
 }  // namespace geosun

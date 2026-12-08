@@ -1,9 +1,12 @@
 #pragma once
 #include "geometry/model.h"
+#include "io/scene.h"
+#include <future>
 #include <memory>
 #include <optional>
 
 namespace geosun {
+struct LasReachData;
 struct RoiCropBox;
 struct SupervisionOptions {
   bool enabled = true;
@@ -27,12 +30,14 @@ class LasSurfelCache {
   struct Implementation;
 
   LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
-                 int cache_mb, const Reconstruction* model = nullptr);
+                 int cache_mb, const Reconstruction* model = nullptr, bool save_rgb = false,
+                 std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr);
   ~LasSurfelCache();
   LasSurfelCache(const LasSurfelCache&) = delete;
   LasSurfelCache& operator=(const LasSurfelCache&) = delete;
 
   void Finish();
+  std::shared_ptr<const LasReachData> ReachData() const;
   Implementation& Impl() { return *impl_; }
 
  private:
@@ -84,7 +89,9 @@ struct SupervisionLasProjections {
     if (scratch_dir.empty())
       return;
     std::error_code ec;
-    fs::remove_all(scratch_dir, ec);
+    if (!las_proj_path.empty())
+      fs::remove(las_proj_path, ec);
+    fs::remove(scratch_dir, ec);
     scratch_dir.clear();
     las_proj_path.clear();
   }
@@ -94,7 +101,8 @@ struct SupervisionLasProjections {
 SupervisionLasProjections PrepareSupervisionLasProjections(
     const Scene& scene, const Reconstruction& model, const fs::path& output,
     const SupervisionOptions& options, const ShutterMotion* motion = nullptr,
-    LasSurfelCache* surfel_cache = nullptr);
+    LasSurfelCache* surfel_cache = nullptr, bool save_rgb = false,
+    std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr);
 // Exports pure MoGe-2 SSI depth and OpenCV camera-frame normal maps. With motion, faces are
 // rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,

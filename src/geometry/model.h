@@ -1,9 +1,13 @@
 #pragma once
-#include "io/scene.h"
+#include "geometry/camera.h"
+#include <array>
+#include <cstdint>
+#include <vector>
 
 namespace geosun {
 constexpr uint64_t NoPoint = UINT64_MAX;
 constexpr double ShutterRotationBound = 0.10;
+constexpr double ShutterReadoutBound = .05;
 inline Eigen::Matrix3d SkewSymmetric(const Eigen::Vector3d& w) {
   Eigen::Matrix3d k;
   k << 0, -w.z(), w.y(), w.z(), 0, -w.x(), -w.y(), w.x(), 0;
@@ -67,6 +71,20 @@ struct ShutterMotion {
     return RodriguesMatrix(-s * rotation[image]) * moved + s * readout[camera] * velocity[image];
   }
 };
+struct PlaneConstraint {
+  uint64_t point;
+  Eigen::Vector3d center, normal;
+  double sigma;
+};
+struct AlignmentLimits {
+  double support_fraction = .25, median_m = .1, p90_m = .3;
+  double median_px = 2, p90_px = 4;
+};
+struct AlignmentResidual {
+  size_t nearest = 0;
+  double distance = 0., plane = 0.;
+  bool supported = false;
+};
 // Pixel window of a lens's photos; see ValidDomainCrop.
 struct CropWindow {
   int x = 0, y = 0, width = 0, height = 0;
@@ -80,16 +98,26 @@ struct Reconstruction {
   double gauge_baseline = 1;
   size_t Registered() const;
   size_t Observations() const;
-  Json Registration(const Scene& scene) const;
   void Apply(const Similarity& transform);
   void RebuildReferences();
   void Filter(double max_error = 6, double min_angle_degrees = .5, int workers = 0);
   // Mean reprojection distance of a point over its track, 0 for an empty track.
   double PointError(const ModelPoint& point) const;
-  // Reprojection uses the rolling-shutter projection when motion is given.
-  Json Quality(const Scene& scene, double median_limit, double p90_limit,
-               const ShutterMotion* motion = nullptr) const;
 };
-void WriteModel(const fs::path& path, const Reconstruction& model);
-Reconstruction ReadModel(const fs::path& path);
+Eigen::Matrix3d Readout(const ShutterMotion& motion, uint32_t image, double s);
+Eigen::Vector3d Exposed(const Reconstruction& model, const ShutterMotion& motion,
+                        const Observation& o, const Eigen::Vector3d& point);
+double ShutterError(const Reconstruction& model, const ShutterMotion& motion, const Observation& o,
+                    const Eigen::Vector3d& point);
+// Mean rolling-shutter reprojection error of a point over its track.
+double ShutterPointError(const Reconstruction& model, const ShutterMotion& motion,
+                         const ModelPoint& point);
+Eigen::Vector2d Rectify(const Camera& camera, const ShutterMotion& motion, uint32_t image,
+                        uint32_t lens, const Eigen::Vector2d& pixel, double range);
+Json MotionToJson(const ShutterMotion& motion, const Reconstruction& model);
+ShutterMotion MotionFromJson(const Json& value, size_t images);
+// Maps the observations of a corrected model back into the original rolling-shutter photos and
+// sets each point error to its rolling-shutter reprojection.
+Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
+                                         const ShutterMotion& motion, int workers);
 }  // namespace geosun

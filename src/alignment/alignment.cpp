@@ -368,63 +368,21 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
   if (!unresolved.empty()) {
     sample.tree.reset();
     sample.points.clear();
-    // Cells as wide as the support distance: every record within it of a point lies in one of
-    // the 27 cells around the point, where the point is listed, so one lookup per record finds
-    // it. A point resolved by a chunk keeps that chunk's nearest record, as before.
-    constexpr int64_t limit = int64_t(1) << 20;
-    auto cell = [&](const Eigen::Vector3d& xyz, std::array<int64_t, 3>& index) {
-      for (int k = 0; k < 3; ++k) {
-        index[k] = int64_t(std::floor(xyz[k] / maximum));
-        if (std::abs(index[k]) >= limit - 1)
-          return false;
-      }
-      return true;
-    };
-    auto key = [&](const std::array<int64_t, 3>& index) {
-      return uint64_t(index[0] + limit) << 42 | uint64_t(index[1] + limit) << 21 |
-             uint64_t(index[2] + limit);
-    };
-    std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
     std::vector<Eigen::Vector3d> local(unresolved.size());
-    for (uint32_t i = 0; i < unresolved.size(); ++i) {
-      local[i] = model.points[unresolved[i]].xyz - origin;
-      std::array<int64_t, 3> centre;
-      // Beyond the grid a point is far outside the LAS bounds and stays unsupported.
-      if (!cell(local[i], centre))
-        continue;
-      for (int dz = -1; dz <= 1; ++dz)
-        for (int dy = -1; dy <= 1; ++dy)
-          for (int dx = -1; dx <= 1; ++dx)
-            grid[key({centre[0] + dx, centre[1] + dy, centre[2] + dz})].push_back(i);
-    }
-    std::vector<uint8_t> resolved(unresolved.size());
-    std::vector<double> nearest(unresolved.size());
-    ScanLas(scene.las, header, [&](uint64_t, const std::vector<LasPoint>& records) {
-      std::fill(nearest.begin(), nearest.end(), INFINITY);
-      for (const auto& record : records) {
-        if (!KeepLasPoint(record))
-          continue;
-        const Eigen::Vector3d xyz = LasCoordinates(header, record) - origin;
-        std::array<int64_t, 3> index;
-        if (!cell(xyz, index))
-          continue;
-        const auto found = grid.find(key(index));
-        if (found == grid.end())
-          continue;
-        for (const uint32_t i : found->second)
-          if (!resolved[i])
-            nearest[i] = std::min(nearest[i], (xyz - local[i]).squaredNorm());
-      }
-      for (uint32_t i = 0; i < unresolved.size(); ++i)
-        if (!resolved[i] && nearest[i] <= maximum * maximum) {
-          distances[unresolved[i]] = std::sqrt(nearest[i]);
-          resolved[i] = 1;
-        }
-    });
-    std::vector<uint64_t> remaining;
     for (uint32_t i = 0; i < unresolved.size(); ++i)
-      if (!resolved[i])
+      local[i] = model.points[unresolved[i]].xyz - origin;
+    std::vector<double> best_dist;
+    std::vector<uint8_t> resolved;
+    RecheckLasSupportDistances(scene.las, header, origin, local, maximum,
+                               std::vector<double>(unresolved.size(), maximum), best_dist,
+                               resolved);
+    std::vector<uint64_t> remaining;
+    for (uint32_t i = 0; i < unresolved.size(); ++i) {
+      if (resolved[i])
+        distances[unresolved[i]] = best_dist[i];
+      else
         remaining.push_back(unresolved[i]);
+    }
     unresolved = std::move(remaining);
   }
   report = {{"sample", sampling},
@@ -688,7 +646,7 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
   Reconstruction candidate = model;
   const auto solve =
       Optimize(candidate, scene.cameras, "fixed", ba_workers, 100, {}, constraints, navigation);
-  const auto quality = candidate.Quality(scene, limits.median_px, limits.p90_px);
+  const auto quality = ModelQuality(candidate, scene, limits.median_px, limits.p90_px);
   Points candidate_points;
   std::vector<double> displacement;
   for (uint64_t id : identities) {
@@ -843,64 +801,17 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
     }
 
     if (!unresolved_pids.empty()) {
-      constexpr int64_t limit = int64_t(1) << 20;
-      auto cell = [&](const Eigen::Vector3d& xyz, std::array<int64_t, 3>& index) {
-        for (int k = 0; k < 3; ++k) {
-          index[k] = int64_t(std::floor(xyz[k] / cell_size));
-          if (std::abs(index[k]) >= limit - 1)
-            return false;
-        }
-        return true;
-      };
-      auto key = [&](const std::array<int64_t, 3>& index) {
-        return uint64_t(index[0] + limit) << 42 | uint64_t(index[1] + limit) << 21 |
-               uint64_t(index[2] + limit);
-      };
-      std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
       std::vector<Eigen::Vector3d> local(unresolved_pids.size());
-      for (uint32_t i = 0; i < unresolved_pids.size(); ++i) {
+      for (uint32_t i = 0; i < unresolved_pids.size(); ++i)
         local[i] = model.points[unresolved_pids[i]].xyz - origin;
-        std::array<int64_t, 3> centre;
-        if (!cell(local[i], centre))
-          continue;
-        for (int dz = -1; dz <= 1; ++dz)
-          for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx)
-              grid[key({centre[0] + dx, centre[1] + dy, centre[2] + dz})].push_back(i);
-      }
-      std::vector<uint8_t> resolved(unresolved_pids.size(), 0);
-      std::vector<double> best_sq(unresolved_pids.size(), INFINITY);
-      ScanLas(scene.las, header, [&](uint64_t, const std::vector<LasPoint>& records) {
-        for (const auto& record : records) {
-          if (!KeepLasPoint(record))
-            continue;
-          const Eigen::Vector3d xyz = LasCoordinates(header, record) - origin;
-          std::array<int64_t, 3> index;
-          if (!cell(xyz, index))
-            continue;
-          const auto found = grid.find(key(index));
-          if (found == grid.end())
-            continue;
-          for (const uint32_t i : found->second) {
-            if (resolved[i])
-              continue;
-            const double sq = (xyz - local[i]).squaredNorm();
-            if (sq < best_sq[i])
-              best_sq[i] = sq;
-          }
-        }
-        for (uint32_t i = 0; i < unresolved_pids.size(); ++i) {
-          if (!resolved[i] && best_sq[i] <= max_tol_for_point[i] * max_tol_for_point[i]) {
-            sample_dist[unresolved_pids[i]] =
-                std::min(sample_dist[unresolved_pids[i]], std::sqrt(best_sq[i]));
-            resolved[i] = 1;
-          }
-        }
-      });
+      std::vector<double> best_dist;
+      std::vector<uint8_t> resolved;
+      RecheckLasSupportDistances(scene.las, header, origin, local, cell_size, max_tol_for_point,
+                                 best_dist, resolved);
       for (uint32_t i = 0; i < unresolved_pids.size(); ++i) {
-        if (std::isfinite(best_sq[i])) {
+        if (std::isfinite(best_dist[i])) {
           sample_dist[unresolved_pids[i]] =
-              std::min(sample_dist[unresolved_pids[i]], std::sqrt(best_sq[i]));
+              std::min(sample_dist[unresolved_pids[i]], best_dist[i]);
         }
       }
     }
@@ -1066,13 +977,13 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
         ", plane_m=" + acceptance.at("point_to_plane_m").dump() + ")");
   transform.translation += origin;
   model.Apply(transform);
-  auto base_quality = model.Quality(scene, limits.median_px, limits.p90_px);
+  auto base_quality = ModelQuality(model, scene, limits.median_px, limits.p90_px);
   if (!base_quality.at("passed").get<bool>())
     throw std::runtime_error("Aligned visual model failed acceptance");
   const auto las_surface_check =
       CheckLasSurfaceHitRate(scene, model, header, origin, *surface, fine);
   if (!las_surface_check.at("dropped_images").empty()) {
-    base_quality = model.Quality(scene, limits.median_px, limits.p90_px);
+    base_quality = ModelQuality(model, scene, limits.median_px, limits.p90_px);
     if (!base_quality.at("passed").get<bool>())
       throw std::runtime_error("Aligned visual model failed acceptance after LAS surface check");
   }
@@ -1133,6 +1044,6 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
       {"alignment", acceptance},
       {"las_surface_check", las_surface_check},
       {"joint", joint},
-      {"quality", model.Quality(scene, limits.median_px, limits.p90_px)}};
+      {"quality", ModelQuality(model, scene, limits.median_px, limits.p90_px)}};
 }
 }  // namespace geosun

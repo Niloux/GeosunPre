@@ -1,0 +1,262 @@
+#pragma once
+#include "geometry/static_masks.h"
+#include "core/image_ops.h"
+#include "geometry/photometric.h"
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace geosun::static_masks_internal {
+
+inline constexpr int MapSize = 1024;
+inline constexpr int MinArea = 16;
+inline constexpr int MinSamples = 12;
+inline constexpr int ThumbScale = 6;
+inline constexpr double MinRatio = .2;
+inline constexpr double MinSpan = 40;
+inline constexpr int MinSeen = 8;
+inline constexpr double MaxRange = 12;
+inline constexpr double ValidShare = .8;
+inline constexpr double ShadowReach = .08;
+inline constexpr double OperatorRimMinShare = 0.03;
+inline constexpr double JudgeMinSelfDistM = 0.5;
+inline constexpr double JudgeCellSizeM = 0.5;
+inline constexpr double JudgeMinFlaggedSpreadM = 1.5;
+inline constexpr double RigMinMoveDistM = 0.8;
+inline constexpr double RigFallbackMoveDistM = 0.4;
+inline constexpr size_t RigMinFrames = 12;
+inline constexpr size_t RigMaxFrames = 48;
+inline constexpr float RigMinGradCoh = 0.62f;
+inline constexpr float RigMinGradNorm = 0.028f;
+inline constexpr float RigCohEps = 0.03f;
+inline constexpr int RigMinCompArea = 12;
+inline constexpr int RigDilateRadius = 4;
+inline constexpr double RigMaxCompShare = 0.06;
+inline constexpr double RigMaxTotalShare = 0.15;
+inline constexpr int SkyCoreErosion = 2;
+inline constexpr double SkyLasShare = .5;
+inline constexpr double SkyImageMinShare = .005;
+inline constexpr double SkySceneMinImageShare = .05;
+inline constexpr size_t SkySceneMinImages = 8;
+inline constexpr int SkyEdgeGuidedRadius4k = 12;
+inline constexpr double SkyEdgeAlphaThreshold = .35;
+inline constexpr int SkyCanopyPoreMaxArea4k = 2500;
+inline constexpr double SkyCanopyFoliageBorderShare = .65;
+inline constexpr int PhotoGridSize = 320;
+inline constexpr double PhotoMinDepthM = 0.35;
+inline constexpr double PhotoMaxDepthM = 12.0;
+inline constexpr double PhotoMaxDepthGrad = 0.35;
+inline constexpr int DiffuseNonKeepMaxArea = 32;
+inline constexpr int BlurMinEdges = 256;
+inline constexpr int BlurMinImagesPerLens = 8;
+inline constexpr double BlurMinMotionDegS = 25.0;
+inline constexpr double BlurMotionStartRel = 0.85;
+inline constexpr double BlurMotionFullRel = 0.60;
+inline constexpr double BlurMotionMinWeight = 0.20;
+inline constexpr double BlurSevereStartRel = 0.55;
+inline constexpr double BlurSevereFullRel = 0.35;
+inline constexpr double BlurSevereMinWeight = 0.15;
+
+struct Candidate {
+  uint32_t image = 0;
+  int label = 0, area = 0;
+  double x = 0, y = 0;
+  bool located = false;
+  Eigen::Vector3d place = Eigen::Vector3d::Zero();
+  size_t seen = 0, flagged = 0;
+  double span = 0;
+  std::string reason;
+};
+
+struct SkyComponent {
+  int label = 0, area = 0, core_area = 0, core_las = 0;
+  bool surface = false;
+};
+
+struct SkyImage {
+  bool has_raw_sky = false;
+  int valid_grid_pixels = 0;
+  int open_sky_grid_pixels = 0;
+  std::vector<SkyComponent> components;
+};
+
+struct PhotoView {
+  Image diffuse_weight;
+  Image srgb_cal;
+  Image raw_sky_small;
+  uint64_t static_grid_px = 0;
+  double weight_sum = 0.0;
+  float sharpness_p80 = -1.0f;
+  float ang_rate_deg_s = 0.0f;
+  float blur_weight = 1.0f;
+  bool blur_motion_triggered = false;
+  bool blur_severe_triggered = false;
+};
+
+struct Context {
+  const Scene& scene;
+  const Reconstruction& model;
+  const ShutterMotion* motion = nullptr;
+  const std::function<fs::path(uint32_t)> &source, &destination;
+  std::array<Image, 2> domains, full_domains, grid_rim_bands, rig_masks;
+  std::array<size_t, 2> rig_selected_frames{0, 0};
+  std::array<double, 2> rig_mask_share{0.0, 0.0};
+  std::vector<Eigen::Matrix3d> rotations;
+  std::vector<Eigen::Vector3d> translations, centers;
+  std::vector<double> seconds;
+  std::vector<Image> thumbs;
+  std::vector<Image> las_interior;
+  std::vector<std::vector<Candidate>> candidates;
+  std::array<int, 2> full_domain_grid_pixels{0, 0};
+  std::vector<SkyImage> skies;
+  std::array<PhotometricCamGrid, 2> photo_grids;
+  std::vector<PhotometricViewData> photo_data;
+  std::vector<PhotoView> photo_views;
+  PhotometricCalibration photo_cal;
+  double photo_seconds = 0.0;
+  bool keep_sky = true;
+};
+
+struct ApplyCounts {
+  uint64_t person_unmasked = 0;
+  uint64_t rig_masked = 0;
+  uint64_t sky_cleared = 0;
+  uint64_t sky_edge_to_sky = 0;
+  uint64_t sky_edge_to_static = 0;
+  int x0 = INT_MAX, y0 = INT_MAX, x1 = 0, y1 = 0;
+};
+
+inline Image EqU8(ImageView a, uint8_t v) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* p = a.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = p[i] == v ? 255 : 0;
+  return out;
+}
+
+inline Image NeqU8(ImageView a, uint8_t v) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* p = a.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = p[i] != v ? 255 : 0;
+  return out;
+}
+
+inline Image GtU8(ImageView a, uint8_t v) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* p = a.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = p[i] > v ? 255 : 0;
+  return out;
+}
+
+inline Image GeU8(ImageView a, uint8_t v) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* p = a.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = p[i] >= v ? 255 : 0;
+  return out;
+}
+
+inline Image GtF32(ImageView a, float v) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const float* p = a.TypedData<float>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = p[i] > v ? 255 : 0;
+  return out;
+}
+
+inline Image LeF32(ImageView a, float v) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const float* p = a.TypedData<float>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = p[i] <= v ? 255 : 0;
+  return out;
+}
+
+inline Image AndU8(ImageView a, ImageView b) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* ap = a.TypedData<uint8_t>();
+  const uint8_t* bp = b.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = (ap[i] & bp[i]);
+  return out;
+}
+
+inline Image OrU8(ImageView a, ImageView b) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* ap = a.TypedData<uint8_t>();
+  const uint8_t* bp = b.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = (ap[i] | bp[i]);
+  return out;
+}
+
+inline Image AndNotU8(ImageView a, ImageView b) {
+  Image out = Image::Create(a.width, a.height, 1, PixelType::U8, false);
+  const uint8_t* ap = a.TypedData<uint8_t>();
+  const uint8_t* bp = b.TypedData<uint8_t>();
+  const size_t n = a.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    out.bytes[i] = uint8_t(ap[i] & ~bp[i]);
+  return out;
+}
+
+inline void SetMaskWhere(Image& dst, ImageView mask, uint8_t val) {
+  const uint8_t* mp = mask.TypedData<uint8_t>();
+  const size_t n = dst.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    if (mp[i])
+      dst.bytes[i] = val;
+}
+
+inline void OrMaskInPlace(Image& dst, ImageView mask) {
+  const uint8_t* mp = mask.TypedData<uint8_t>();
+  const size_t n = dst.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    dst.bytes[i] |= mp[i];
+}
+
+inline void AndMaskInPlace(Image& dst, ImageView mask) {
+  const uint8_t* mp = mask.TypedData<uint8_t>();
+  const size_t n = dst.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    dst.bytes[i] &= mp[i];
+}
+
+inline Image CropLabelEq(const ConnectedComponents& cc, const Rect& roi, int32_t label) {
+  Image out = Image::Create(roi.width, roi.height, 1, PixelType::U8, false);
+  for (int y = 0; y < roi.height; ++y) {
+    const int32_t* row = cc.labels.data() + size_t(roi.y + y) * size_t(cc.width) + size_t(roi.x);
+    uint8_t* dp = out.Row<uint8_t>(y);
+    for (int x = 0; x < roi.width; ++x)
+      dp[x] = row[x] == label ? 255 : 0;
+  }
+  return out;
+}
+
+inline Image LabelEq(const ConnectedComponents& cc, int32_t label) {
+  return CropLabelEq(cc, {0, 0, cc.width, cc.height}, label);
+}
+
+void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
+                    const Image& depth_1024);
+void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& written);
+void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& written,
+                                 int workers);
+void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
+                              ApplyCounts& counts);
+
+}  // namespace geosun::static_masks_internal
