@@ -41,7 +41,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 **调试模式**（`--debug`）：工作目录（默认 `work/<输出目录名>`）及 `cache/` 全部保留，可 `run --work WORK` 续跑或 `--stage` 单独执行阶段，也可用于独立 `export`。模式在首次运行时记入 `state.json`；生产工作目录续跑时加 `--debug` 可改为保留，调试工作目录不会被删除。
 
-交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（GSB2 v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` `scene_policy` 结合模板与显存实时推导），以及 LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `configs/trainer.json` 统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合 MoGe-2 地平线上方无效天空区；`masks/` 仅保留人物、有效域外与真过曝裁切为 `0`，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
+交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（GSB2 v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置调优默认值为基线、经 `scene_policy` 结合显存实时推导），以及 LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `GeosunSplat` 默认统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合 MoGe-2 地平线上方无效天空区；`masks/` 仅保留人物、有效域外与真过曝裁切为 `0`，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
 
 监督尺寸、额外几何掩码、显存预算及 `GeosunSplat` 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
 
@@ -86,7 +86,7 @@ models/
 
 独立部署时，将整个包目录复制到目标 Windows 机器，按包内 README 运行。独立 EXE 默认读取同级 `models/`，详细说明见[部署文档](docs/deployment.md)。
 
-预处理和训练作为整体 SDK 交付时，`configs/trainer.json` 作为公开默认训练配置模板（实际迭代步数、`max_cap` 与 `cropbox` 由 `GeosunSplat` 运行时 `scene_policy` 读取交付中的 `scene.dat` 与本机显存自适应推导）。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它默认读取这份配置模板并记录当前 GeosunPre 提交；再组装 Windows x64 C++ SDK 发布包：
+预处理和训练作为整体 SDK 交付时，训练超参数基线固化为 `GeosunSplat` 默认值（实际迭代步数、`max_cap`、`cropbox` 与掩码/监督开关由运行时 `scene_policy` 读取交付中的 `scene.dat` 与本机显存自适应推导），不再随包携带 `trainer.json`。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它记录当前 GeosunPre 提交；再组装 Windows x64 C++ SDK 发布包：
 
 ```powershell
 .\package.ps1 -SdkVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间

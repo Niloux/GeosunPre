@@ -19,7 +19,7 @@
 
 ## 后续演进路线
 
-> 约束边界：在需要纯净 A/B 归因的阶段保持 `configs/trainer.json` 与 TensorRT `models/` 冻结。
+> 约束边界：在需要纯净 A/B 归因的阶段保持 `GeosunSplat` 训练默认值与 TensorRT `models/` 冻结。
 
 ### Batch 6（下一批）：全分辨率亚像素轨迹精化 + LAS 约束收口
 
@@ -28,7 +28,7 @@
 
 ### Batch 7（后续储备与可选跨仓项）
 
-- **7.1 `configs/trainer.json` 独立调参批次**：针对 `Eval Diffuse` 偏暗问题评估 `sb_min_beta` / `sb_color_reg`，以及室内/室外分场景训练参数自适应。
+- **7.1 `GeosunSplat` 训练默认值独立调参批次**：针对 `Eval Diffuse` 偏暗问题评估 `sb_min_beta` / `sb_color_reg`，以及室内/室外分场景训练参数自适应。
 - **7.2 吞吐深挖与大场景/低显存压测**：（`ExportSupervision` 延迟等待 `roi_provider()` 与 `LasSurfelCache`→`ExportLasPly` 共享可达域点集 / `alignment` 合并 `RecheckLasSupportDistances` 去重 LAS 扫盘已完成）；保留 `> 1330` 图超大场景（超越 CUDA `DENSE_SCHUR` `schur_cols <= 12000`）BA 扩展与 `8 GB` 物理显存端到端验证。
 - **7.3 室外薄结构/天空边缘与可选跨仓评估**：大步距室外场景天空贴边/细电线/镂空围栏监督策略及潜在跨仓接口评估。
 

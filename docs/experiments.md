@@ -310,3 +310,23 @@
   - `cli_parser.cpp` 第 331 行（位于 `#ifdef GSPLAT_DELIVERY_MODE` 分支内）的末次修复在 `build-tests`（34/34）与 `build-windows-release` 之后完成并由 `build-delivery` 直接验证。
   - 尚未在真实外业双鱼眼+LAS 实景数据集上重新运行 `GeosunPre -> GeosunSplat` 全流程联合试训（本轮以 6 视角合成微场景完成训练/续训/导出及配置策略一致性闭环测试）。
 
+
+---
+
+## 14. `scene.dat` 新数据集训练慢且质量差：基线参数回退缺陷（`展厅`，2026-12-08）
+
+- **现象**：旧版（含 `trainer.json`）数据集在新版 `GeosunSplat` 训练正常；新版（`scene.dat`、无 `trainer.json`）数据集训练速度降至约 1/2–1/3，质量差、深度不对。
+- **定位（`work/展厅old` vs `work/展厅new`）**：
+  - 两份数据产物一致：`scene.dat` 解码后每帧 `depth_min/max` 与 `supervision.json` 中 `min/max_distance_m` 误差 `< 2e-6 m`，卷帘/模糊权重/裁剪框均完整，`flags=0x1ffd`。
+  - 根因在训练器：GUI `TrainingSession::applyDatasetAutoConfig` 与非交付 CLI 在 `scene.dat` 分支以 `default_training_parameters()`（`mrnf_defaults`）为基线，模板 `configs/trainer.json` 只在 `GSPLAT_DELIVERY_MODE` 构建中内嵌。新数据集因此丢失整套调优参数：`use_depth_loss/use_normal_loss=false`（日志 `depth maps present but unused`）、`mask_mode=none`、`resize_factor=1`（全分辨率 `2544x2584`）、`sh_degree=3`、无 skybox/SB、裁剪盒 `growth_inside=0`。
+  - 实训日志对比（RTX 5070 Ti，iter≈1000–4000）：旧数据 `64→41 it/s`、损失含 depth/normal；新数据（修复前）`29→19 it/s`、只有 photo 损失。
+- **修复（方案 A：调优参数固化为 `GeosunSplat` 唯一默认值，移除跨仓库模板）**：
+  1. **训练器默认值统一**：将原 `configs/trainer.json` 的调优参数直接写入 `GeosunSplat` [parameters.hpp](../../GeosunSplat/src/core/include/core/parameters.hpp)（`DatasetConfig::resize_factor = 2`）与 [parameters.cpp](../../GeosunSplat/src/core/parameters.cpp)（`OptimizationParameters::mrnf_defaults()` 启用 `gut=true`、`max_cap=3000000`、`sh_degree=0`、`sh_degree_interval=1000`、`sb_lobes=2`、`sb_strip_on_export=true`、`bg_mode=Skybox`、`mask_mode=SegmentAndIgnore`、`use_depth_loss=true`、`use_normal_loss=true`、`depth_distortion_weight=0.05`、`opacity_reg=0.005`、`color_variance_weight=0.05`、`color_variance_warmup_iters=1500`、`exposure_correction_grid_start_iter=500`、`crop_to_cropbox=true`、`cropbox_loss_weight=0.05`、`cropbox_growth_inside=0.95`）；同步清理 [cli_parser.cpp](../../GeosunSplat/src/app/cli_parser.cpp) 与 [runtime_context.cpp](../../GeosunSplat/src/app/runtime_context.cpp) 中旧的局部默认覆盖，保证 GUI / headless / 交付构建同源。
+  2. **自适应与缺省保护**：`scene_policy`（[scene_policy.cpp](../../GeosunSplat/src/io/scene_policy.cpp)）继续按 `scene.dat` 与本机显存自适应推算 `iterations`、`max_cap` 与 `cropbox`，并在 `scene.dat` 未声明掩码（`kFlagHasMasks == 0`）时自动将 `mask_mode` 回落为 `None`（与原有无监督关闭深度/法向损失一致）。
+  3. **移除跨仓库模板与内嵌生成器**：删除 `GeosunPre/configs/trainer.json`、`GeosunSplat/cmake/GenerateEmbeddedTrainerConfig.cmake` 及 [CMakeLists.txt](../../GeosunSplat/CMakeLists.txt)、[package-windows-trainer.cmd](../../GeosunSplat/scripts/package-windows-trainer.cmd)、[package-windows-trainer.ps1](../../GeosunSplat/scripts/package-windows-trainer.ps1)、[geosun_sdk.cpp](../sdk/src/geosun_sdk.cpp)、[package-sdk.ps1](../tools/windows/package-sdk.ps1) 中的模板依赖，同步更新 `README.md` 与 `docs/`。
+  4. **回归测试**：更新 `CliAndParamsTest.ExportOptionsJsonCliAndValidation`、`MicroSceneE2E.StandardAndDeliveryPolicyAndStepParity`，并新增 `MicroSceneE2E.SceneBundleDatasetTrainsFromTunedDefaults`。
+- **验证**：
+  - `GeosunSplat` `build-windows-release` 编译通过；`build-tests` CTest **35/35 通过**。
+  - `GeosunPre` `build.ps1 -Tests` 编译通过，CTest **2/2 通过**（`geosunpre_unit_tests` + `geosun_sdk_unit_tests`）。
+  - 实景全程验证 `GeosunSplat --headless -d work/展厅new -o work/展厅new-trainfix2` 跑满 **31,000 / 31,000 步**完成（`Training completed successfully`）：深度（`las_metric` 588/588 米制锚点）、法向（`camera-opencv`）、`segment_and_ignore` 掩码、`1272x1292` 分辨率、`sh=0`、SB（1550 步激活）、`max_cap=2,600,000` 与裁剪盒（保留 `2,597,695 / 2,599,023` 高斯）全部按预期生效；训练速度 `57→78→45–63 it/s`，终点 `iter=31000` 汇总 `loss=0.0767`（`photo=0.0607`, `grad=0.0115`, `depth=0.0003`, `norm=0.0003`），`58.7 it/s`，`Train camera EMA loss p50=0.0746`。
+- **未验证项**：未在本次验证命令中附加 `--export ply` 做导出后保留测试集定量评测；交付模式（`GSPLAT_DELIVERY_MODE=ON`）未单独重编验证。

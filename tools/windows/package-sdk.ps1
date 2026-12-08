@@ -95,22 +95,6 @@ if ($Delivery) {
     }
     Test-Package $Preprocess $pre 'GeosunPre'
     Test-Package $Trainer $train 'Trainer'
-
-    function Save-Committed([string]$Path, [string]$Destination) {
-        & cmd /c "git -C `"$projectRoot`" show `"$($pre.revision):$Path`" > `"$Destination`""
-        if ($LASTEXITCODE) { throw "GeosunPre commit $($pre.revision) has no $Path." }
-    }
-    if (-not $AllowDirty) {
-        $scratch = Join-Path ([IO.Path]::GetTempPath()) "geosun-sdk-cfg-$PID.json"
-        Save-Committed 'configs/trainer.json' $scratch
-        $committedConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath $scratch | ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress
-        Remove-Item -LiteralPath $scratch
-        $packagedConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Trainer 'config/trainer.json') |
-            ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress
-        if ($committedConfig -ne $packagedConfig) {
-            throw "Trainer config/trainer.json differs from configs/trainer.json at GeosunPre $($pre.revision)."
-        }
-    }
 }
 
 if (-not $Image) {

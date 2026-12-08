@@ -39,7 +39,6 @@ int RunSdkTests() {
 #else
   WriteStubFile(runtime / "preprocess/geosunpre.exe", "stub");
   WriteStubFile(runtime / "trainer/bin/GeosunSplat.exe", "stub");
-  WriteStubFile(runtime / "trainer/config/trainer.json", "{}");
 #endif
 
   // Missing runtime should fail cleanly.

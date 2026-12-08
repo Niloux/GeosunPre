@@ -551,7 +551,6 @@ struct RuntimePaths {
   fs::path root;
   fs::path geosunpre_exe;
   fs::path trainer_exe;
-  fs::path default_trainer_config;
 };
 
 bool ResolveRuntimePaths(const fs::path& requested_root, RuntimePaths& out,
@@ -577,7 +576,6 @@ bool ResolveRuntimePaths(const fs::path& requested_root, RuntimePaths& out,
       out.root = cand;
       out.geosunpre_exe = pre;
       out.trainer_exe = trn;
-      out.default_trainer_config.clear();
       return true;
     }
 #else
@@ -587,7 +585,6 @@ bool ResolveRuntimePaths(const fs::path& requested_root, RuntimePaths& out,
       out.root = cand;
       out.geosunpre_exe = pre;
       out.trainer_exe = trn;
-      out.default_trainer_config = cand / "trainer/config/trainer.json";
       return true;
     }
 #endif
@@ -1370,13 +1367,6 @@ struct GeosunSdkInstance {
         L"--progress-file",
         train_progress.native(),
     };
-#ifndef GEOSUN_DELIVERY_MODE
-    if (!runtime.default_trainer_config.empty() &&
-        fs::is_regular_file(runtime.default_trainer_config, ec)) {
-      train_args.push_back(L"--config");
-      train_args.push_back(runtime.default_trainer_config.native());
-    }
-#endif
     if (spec.iterations > 0) {
       train_args.push_back(L"--iter");
       train_args.push_back(std::to_wstring(spec.iterations));
