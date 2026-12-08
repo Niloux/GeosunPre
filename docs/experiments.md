@@ -237,3 +237,26 @@
   - **层 4 实测效果**（`diffuse_non_keep_max_area = 32` + 4 角点双线性门控）：`diffuse_recoloring` 完成 `2,312,340 / 2,500,000`（**`92.49%`**，`fallback_points = 187,660`，`median_valid_views = 9`），较历史基线 `94.76%` 合理回落 `-2.27%`；交付 `points3D.ply` 较原始 `电力线.las` 分高度天色（`sky_like`）占比变化为 `Z [-20, 2) m: 5.75% -> 0.91%`、`[2, 6) m: 31.07% -> 4.51%`、`[6, 10) m: 33.93% -> 14.90%`、`[10, 15) m: 50.77% -> 29.16%`，`Z >= 15 m`（`1,615` 点，占 `0.065%`）按预期保留原始 LAS 回退着色。
   - **下游 `GeosunSplat` 遥测记录**（[work/电力/output](../work/电力/output)，停于 `iter = 17,580 / 36,000`，`max_cap = 8,900,000`，目测效果良好，模型文件未保存）：`non_finite = 0`，`outside_cropbox = 63,246 (0.71%)`，不透明度 `p10/p50/p90 = 0.127 / 0.539 / 0.919`，`mask_reg 0.0261 -> 0.00148`，`photo 0.5378 -> 0.2363`，`depth 0.0426 -> 0.0030`，740 张相机损失 `min 0.2094 / p50 0.3170 / p90 0.3858 / max 0.5280`。
 - **未验证项**：`篮球场`（使用重编 `GeosunPre` 新交付）及 `电力` 场景均尚未保存跑满全调度的检查点/PLY 并执行留出视角 `PSNR/SSIM/LPIPS` 定量对照。
+
+---
+
+## 11. SDK 1.2.1 工程级黑盒化与实景对照（`展厅`，2026-12-08）
+
+- **目标**：在不改变 `GeosunPre` / `GeosunSplat` 开发态行为与 C ABI v1 契约的前提下，新增编译期交付模式（`GEOSUN_DELIVERY_MODE` / `GSPLAT_DELIVERY_MODE`）对对外 SDK 包、运行时日志、中间产物及导出 `.ply`/`.sog` 进行全面脱敏与黑盒化，并保持预处理生成的 `dataset/` 可独立复用于 `StartTraining`。
+- **核心改动**：
+  1. **共享二进制元数据包与隐蔽目录**：在 [scene_bundle.h](../src/io/scene_bundle.h) 与 [scene_bundle.hpp](../../GeosunSplat/src/io/include/io/scene_bundle.hpp) 定义带 FNV-1a-64 校验的 `GSB1` 格式 `scene.dat`，整合推荐迭代数、`max_cap`、`cropbox`/旋转、卷帘、metric 深度范围与模糊权重；交付态移除 7 份明文 JSON 边车，并将 masks/depths/normals 目录改为 `.gs/c0`、`.gs/c1`、`.gs/c2`。
+  2. **配置编译期内嵌与推理索引混淆**：`GeosunSplat` 通过 [GenerateEmbeddedTrainerConfig.cmake](../../GeosunSplat/cmake/GenerateEmbeddedTrainerConfig.cmake) 在配置期将 [configs/trainer.json](../configs/trainer.json) 生成 C++ 构造器内嵌；`GeosunPre` 交付包将引擎重命名为 `m0.bin..m4.bin` 并生成 XOR + FNV-1a `"GSM1"` `models/index.dat`，移除 `docs/`、`licenses/`、`LICENSE*`、`THIRD_PARTY_LICENSES.md`、`package.json`、`manifest.json`、`README.md` 与 `.pdb`。
+  3. **可执行程序、日志与导出脱敏**：交付态命名为 `gs_pre.exe` 与 `gs_train.exe`，禁用 `Log(...)` / `LOG_INFO/DEBUG/WARN/TRACE/PERF/TIMER*` 并屏蔽源文件路径、ANSI 转义、配置 CLI 开关（如 `--config`/`--strategy`）与 `.ply`/`.sog` 溯源元数据（`.sog` `asset.generator = "Geosun 3DGS"`）；SDK 临时 IPC 文件（相机标定 JSON、JSONL 进度）移入 `%TEMP%` 并用 RAII 清理，结束时删除 `geosun_sdk.lock`，移除 `logs/runtime/` 与 `effective_trainer.json`。
+- **验证与实景对照（`D:\Data\展厅`，`31000` 步全调度）**：
+  - **单测与构建**：`GeosunPre` dev 与 `-Delivery` 下 `geosunpre_unit_tests` + `geosun_sdk_unit_tests` 均 **2/2 `[PASS]`**；`GeosunSplat` dev `geosunsplat_tests` **24/24 `[PASS]`**。
+  - **包体与二进制审计**（[Geosun-3DGS-SDK-1.2.1-Windows-x64](../packages/Geosun-3DGS-SDK-1.2.1-Windows-x64)）：禁用文件数 **0**；对 `bin/geosun_sdk.dll`、`runtime/preprocess/gs_pre.exe`、`runtime/trainer/bin/gs_train.exe` 扫描 `LichtFeld`、`GPL-3.0`/`GPLv3`、`moge-2`/`moge2`、`facebook/sam3`、`dinov2`、`supervision.json`、`rolling_shutter.json`、`trainer.json`、`effective_trainer`、`last_session.json`、`las_face_bilateral`、`geosunsplat_provenance` 均 **0 命中**。
+  - **实景全流程对比**：
+
+| 项目 | SDK `1.2.0`（[work/展厅-sdk-1.2.0](../work/展厅-sdk-1.2.0)） | SDK `1.2.1`（[work/展厅-sdk-1.2.1](../work/展厅-sdk-1.2.1)） |
+| --- | :---: | :---: |
+| `dataset/` 明文 JSON 数 | 7 个边车 JSON | **0**（仅 `images/`、`sparse/0/`、`scene.dat`、`.gs/c0..c2`） |
+| `logs/` 目录内容 | 含 `Launch:`、`effective_trainer.json`、`runtime/` 等 | 仅中性 `sdk.log`、`preprocess.log`、`train.log` |
+| `splats.ply` 高斯基元 / 体积 | `2,598,234` / `176,680,582 B`（含 `comment geosunsplat_provenance`） | **`2,598,054` / `176,668,089 B`**（无 `provenance` 注释） |
+| `splats.sog` `meta.json` / 体积 | `29,076,258 B`（含 `Geosun Splat` + provenance） | **`29,143,973 B`**（`generator: "Geosun 3DGS"`，无 provenance） |
+| 独立 `StartTraining` 复用（`--iter 500`） | — | [work/展厅-sdk-1.2.1-retrain-smoke](../work/展厅-sdk-1.2.1-retrain-smoke) **19 s 完成（`2,599,692` 高斯）** |
+

@@ -1,4 +1,7 @@
 #include "geosun_sdk.hpp"
+#ifdef GEOSUN_DELIVERY_MODE
+#include "../../src/io/scene_bundle.h"
+#endif
 
 #include <chrono>
 #include <cstring>
@@ -25,14 +28,19 @@ void WriteStubFile(const fs::path& path, const std::string& content = "stub") {
 
 int RunSdkTests() {
   Require(geosun_sdk_abi_version() == GEOSUN_SDK_ABI_VERSION, "ABI version mismatch");
-  Require(std::string(geosun_sdk_version()) == "1.2.0", "SDK version mismatch");
+  Require(std::string(geosun_sdk_version()) == "1.2.1", "SDK version mismatch");
 
   const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
   const fs::path tmp = fs::temp_directory_path() / ("geosun_sdk_test_" + std::to_string(tick));
   const fs::path runtime = tmp / "runtime";
+#ifdef GEOSUN_DELIVERY_MODE
+  WriteStubFile(runtime / "preprocess/gs_pre.exe", "stub");
+  WriteStubFile(runtime / "trainer/bin/gs_train.exe", "stub");
+#else
   WriteStubFile(runtime / "preprocess/geosunpre.exe", "stub");
   WriteStubFile(runtime / "trainer/bin/GeosunSplat.exe", "stub");
   WriteStubFile(runtime / "trainer/config/trainer.json", "{}");
+#endif
 
   // Missing runtime should fail cleanly.
   {
@@ -55,17 +63,33 @@ int RunSdkTests() {
   Require(geosun::sdk::Client::Create(client, runtime) == GEOSUN_OK,
           "Client::Create with stub runtime should succeed");
 
-  // Validate GEOSUN_ERR_INVALID_DATASET for StartTraining on empty/non-GeosunPre folder.
+  // Validate GEOSUN_ERR_INVALID_DATASET for StartTraining on empty/non-bundle folder.
   const fs::path plain_colmap = tmp / "plain_colmap";
   WriteStubFile(plain_colmap / "sparse/0/cameras.bin", "123");
   Require(client.StartTraining(plain_colmap, tmp / "out1") == GEOSUN_ERR_INVALID_DATASET,
-          "StartTraining should reject datasets without GeosunPre manifest.json");
+          "StartTraining should reject datasets without required metadata");
 
-  // Valid GeosunPre dataset stub.
+  // Valid dataset stub.
   const fs::path valid_ds = tmp / "valid_ds";
   WriteStubFile(valid_ds / "sparse/0/cameras.bin", "123");
+#ifdef GEOSUN_DELIVERY_MODE
+  {
+    geosun::SceneBundle bundle;
+    bundle.recommended_iterations = 30000;
+    bundle.recommended_max_cap = 2600000;
+    bundle.registered_images = 1;
+    bundle.selected_images = 1;
+    geosun::SceneBundle::ImageRecord rec;
+    rec.name = "L/0001.JPG";
+    rec.camera_id = 1;
+    rec.image_id = 1;
+    bundle.images.push_back(rec);
+    geosun::WriteSceneBundle(valid_ds / "scene.dat", bundle);
+  }
+#else
   WriteStubFile(valid_ds / "manifest.json",
                 R"({"images":[],"model_files":{},"registration":{"registered_images":1}})");
+#endif
 
   // Overlapping output_dir / dataset_dir rejected.
   Require(client.StartTraining(valid_ds, valid_ds / "sub") == GEOSUN_ERR_INVALID_ARGUMENT,
@@ -100,12 +124,16 @@ int RunSdkTests() {
   Require(client.StartPreprocess(bad_in, tmp / "pre_out") == GEOSUN_ERR_INVALID_ARGUMENT,
           "StartPreprocess should reject invalid right_camera dimensions");
 
-  // Pipeline existing dataset/manifest.json rejected with GEOSUN_ERR_OUTPUT_EXISTS.
+  // Pipeline existing dataset metadata rejected with GEOSUN_ERR_OUTPUT_EXISTS.
   bad_in.right_camera.photo_width = 3600;
   const fs::path existing_pipe = tmp / "existing_pipe";
+#ifdef GEOSUN_DELIVERY_MODE
+  WriteStubFile(existing_pipe / "dataset/scene.dat", "stub");
+#else
   WriteStubFile(existing_pipe / "dataset/manifest.json", "{}");
+#endif
   Require(client.StartPipeline(bad_in, existing_pipe) == GEOSUN_ERR_OUTPUT_EXISTS,
-          "StartPipeline should reject output_dir containing dataset/manifest.json");
+          "StartPipeline should reject output_dir containing existing dataset");
 
   client.Reset();
   std::error_code ec;

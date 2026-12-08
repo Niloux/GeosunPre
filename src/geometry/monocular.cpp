@@ -240,7 +240,11 @@ MonocularEstimator::MonocularEstimator(Models& models)
       workspace_(std::make_unique<Workspace>(models.Stream())) {
   const auto& manifest = models.Manifest();
   if (!manifest.at("models").contains("geometry"))
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Model package missing required component");
+#else
     throw std::runtime_error("Model package has no geometry engine; use run.ps1 prepare-models");
+#endif
   size_ = manifest.at("geometry_size");
   // Load the engine now, so device memory budgets measured afterwards see it.
   const std::vector<float> blank(size_t(3) * size_ * size_, 0.f);

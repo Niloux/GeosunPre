@@ -414,10 +414,16 @@ void ArchiveInterrupted(const fs::path& pending) {
   Log("Interrupted run kept as " + archived.u8string() + "; delete it when no longer needed");
 }
 
-void Log(const std::string& message) {
+void DeliveryLog(const std::string& message) {
   // Concurrent stages log whole lines.
   static std::mutex mutex;
   const std::lock_guard<std::mutex> lock(mutex);
   std::cerr << message << std::endl;
 }
+
+#ifndef GEOSUN_DELIVERY_MODE
+void Log(const std::string& message) {
+  DeliveryLog(message);
+}
+#endif
 }  // namespace geosun

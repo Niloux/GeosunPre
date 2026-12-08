@@ -6,10 +6,12 @@ param(
     [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?\z')]
     [string]$SdkVersion,
     [string]$Output,
-    [string]$Image
+    [string]$Image,
+    [switch]$Delivery,
+    [switch]$AllowDirty
 )
-# Assemble a Windows x64 C++ SDK package from a paired GeosunPre package,
-# a paired headless GeosunSplat trainer package, and the current SDK build.
+# Assemble a Windows x64 C++ SDK package from a paired preprocess package,
+# a paired headless trainer package, and the current SDK build.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $SdkVersion = $SdkVersion.ToLowerInvariant()
@@ -52,41 +54,58 @@ function Read-Record([string]$Root) {
 
 $Preprocess = Resolve-Dir $Preprocess
 $Trainer = Resolve-Dir $Trainer
-$pre = Read-Record $Preprocess
-$train = Read-Record $Trainer
-if ($pre.models.hardware_compatibility -ne 'ampere_plus') {
-    throw 'SDK delivery requires an ampere_plus preprocess package. Create it with package.ps1.'
-}
-if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'geosunpre.exe') -PathType Leaf)) {
-    throw "Not a GeosunPre package: $Preprocess"
-}
-if (-not (Test-Path -LiteralPath (Join-Path $Trainer 'bin/GeosunSplat.exe') -PathType Leaf)) {
-    throw "Not a trainer package: $Trainer"
-}
 
-if ($pre.revision -notmatch '^[0-9a-f]{7,40}$') { throw "GeosunPre package is not from a commit: $($pre.revision)" }
-if ($train.revision -notmatch '^[0-9a-f]{7,40}$') { throw "Trainer package is not from a commit: $($train.revision)" }
-if ($null -ne $train.dirty) { throw 'Trainer package was made by a packager that allowed uncommitted sources. Repackage it.' }
-$pairRev = [string]$train.geosunpre_revision
-$n = [Math]::Min($pairRev.Length, $pre.revision.Length)
-if ($n -lt 7 -or $pairRev.Substring(0, $n) -ne $pre.revision.Substring(0, $n)) {
-    throw "Trainer is paired with GeosunPre $pairRev, not $($pre.revision)."
-}
-Test-Package $Preprocess $pre 'GeosunPre'
-Test-Package $Trainer $train 'Trainer'
+if ($Delivery) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'gs_pre.exe') -PathType Leaf)) {
+        throw "Not a delivery preprocess package (missing gs_pre.exe): $Preprocess"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'models/index.dat') -PathType Leaf)) {
+        throw "Not a delivery preprocess package (missing models/index.dat): $Preprocess"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Trainer 'bin/gs_train.exe') -PathType Leaf)) {
+        throw "Not a delivery trainer package (missing bin/gs_train.exe): $Trainer"
+    }
+} else {
+    $pre = Read-Record $Preprocess
+    $train = Read-Record $Trainer
+    if ($pre.models.hardware_compatibility -ne 'ampere_plus') {
+        throw 'SDK delivery requires an ampere_plus preprocess package. Create it with package.ps1.'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'geosunpre.exe') -PathType Leaf)) {
+        throw "Not a GeosunPre package: $Preprocess"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Trainer 'bin/GeosunSplat.exe') -PathType Leaf)) {
+        throw "Not a trainer package: $Trainer"
+    }
 
-function Save-Committed([string]$Path, [string]$Destination) {
-    & cmd /c "git -C `"$projectRoot`" show `"$($pre.revision):$Path`" > `"$Destination`""
-    if ($LASTEXITCODE) { throw "GeosunPre commit $($pre.revision) has no $Path." }
-}
-$scratch = Join-Path ([IO.Path]::GetTempPath()) "geosun-sdk-cfg-$PID.json"
-Save-Committed 'configs/trainer.json' $scratch
-$committedConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath $scratch | ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress
-Remove-Item -LiteralPath $scratch
-$packagedConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Trainer 'config/trainer.json') |
-    ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress
-if ($committedConfig -ne $packagedConfig) {
-    throw "Trainer config/trainer.json differs from configs/trainer.json at GeosunPre $($pre.revision)."
+    if (-not $AllowDirty) {
+        if ($pre.revision -notmatch '^[0-9a-f]{7,40}$') { throw "GeosunPre package is not from a commit: $($pre.revision)" }
+        if ($train.revision -notmatch '^[0-9a-f]{7,40}$') { throw "Trainer package is not from a commit: $($train.revision)" }
+        if ($null -ne $train.dirty) { throw 'Trainer package was made by a packager that allowed uncommitted sources. Repackage it.' }
+        $pairRev = [string]$train.geosunpre_revision
+        $n = [Math]::Min($pairRev.Length, $pre.revision.Length)
+        if ($n -lt 7 -or $pairRev.Substring(0, $n) -ne $pre.revision.Substring(0, $n)) {
+            throw "Trainer is paired with GeosunPre $pairRev, not $($pre.revision)."
+        }
+    }
+    Test-Package $Preprocess $pre 'GeosunPre'
+    Test-Package $Trainer $train 'Trainer'
+
+    function Save-Committed([string]$Path, [string]$Destination) {
+        & cmd /c "git -C `"$projectRoot`" show `"$($pre.revision):$Path`" > `"$Destination`""
+        if ($LASTEXITCODE) { throw "GeosunPre commit $($pre.revision) has no $Path." }
+    }
+    if (-not $AllowDirty) {
+        $scratch = Join-Path ([IO.Path]::GetTempPath()) "geosun-sdk-cfg-$PID.json"
+        Save-Committed 'configs/trainer.json' $scratch
+        $committedConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath $scratch | ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress
+        Remove-Item -LiteralPath $scratch
+        $packagedConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Trainer 'config/trainer.json') |
+            ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress
+        if ($committedConfig -ne $packagedConfig) {
+            throw "Trainer config/trainer.json differs from configs/trainer.json at GeosunPre $($pre.revision)."
+        }
+    }
 }
 
 if (-not $Image) {
@@ -98,10 +117,11 @@ if (-not $Image -or -not (Test-Path -LiteralPath $Image -PathType Leaf)) {
     throw 'Specify -Image with a real photograph for model verification.'
 }
 
-$sdkDll = Join-Path $projectRoot 'build\ninja\sdk\bin\geosun_sdk.dll'
-$sdkLib = Join-Path $projectRoot 'build\ninja\sdk\lib\geosun_sdk.lib'
+$buildRel = if ($Delivery) { 'build\ninja-delivery' } else { 'build\ninja' }
+$sdkDll = Join-Path $projectRoot "$buildRel\sdk\bin\geosun_sdk.dll"
+$sdkLib = Join-Path $projectRoot "$buildRel\sdk\lib\geosun_sdk.lib"
 if (-not (Test-Path -LiteralPath $sdkDll -PathType Leaf) -or -not (Test-Path -LiteralPath $sdkLib -PathType Leaf)) {
-    throw 'Build geosun_sdk with tools\windows\build.ps1 before assembling the SDK package.'
+    throw "Build geosun_sdk in $buildRel with tools\windows\build.ps1 before assembling the SDK package."
 }
 
 New-Item -ItemType Directory -Path (Join-Path $pending 'include') | Out-Null
@@ -117,7 +137,9 @@ Copy-Item -LiteralPath $sdkDll -Destination (Join-Path $pending 'bin')
 Copy-Item -LiteralPath $Preprocess -Destination (Join-Path $pending 'runtime\preprocess') -Recurse
 Copy-Item -LiteralPath $Trainer -Destination (Join-Path $pending 'runtime\trainer') -Recurse
 Copy-Item -LiteralPath (Join-Path $projectRoot 'sdk\examples\cpp_host') -Destination (Join-Path $pending 'examples\cpp_host') -Recurse
-Copy-Item -LiteralPath (Join-Path $projectRoot 'sdk\README.md') -Destination (Join-Path $pending 'README.md')
+if (-not $Delivery) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'sdk\README.md') -Destination (Join-Path $pending 'README.md')
+}
 
 $utf8 = [Text.UTF8Encoding]::new($false)
 $sdkFiles = [ordered]@{
@@ -127,25 +149,35 @@ $sdkFiles = [ordered]@{
     'bin/geosun_sdk.dll' = Get-Sha256 (Join-Path $pending 'bin/geosun_sdk.dll')
     'examples/cpp_host/CMakeLists.txt' = Get-Sha256 (Join-Path $pending 'examples/cpp_host/CMakeLists.txt')
     'examples/cpp_host/main.cpp' = Get-Sha256 (Join-Path $pending 'examples/cpp_host/main.cpp')
-    'README.md' = Get-Sha256 (Join-Path $pending 'README.md')
 }
-$record = [ordered]@{
-    name = 'Geosun 3DGS SDK'
-    version = $SdkVersion
-    abi_version = 1
-    platform = 'Windows-x64'
-    preprocess = [ordered]@{
-        version = $pre.version; revision = $pre.revision
-        hardware_compatibility = $pre.models.hardware_compatibility
-        build_gpu = $pre.models.build_gpu
-        package_json_sha256 = Get-Sha256 (Join-Path $pending 'runtime/preprocess/package.json')
+if ($Delivery) {
+    $record = [ordered]@{
+        name = 'Geosun 3DGS SDK'
+        version = $SdkVersion
+        abi_version = 1
+        platform = 'Windows-x64'
+        files = $sdkFiles
     }
-    trainer = [ordered]@{
-        name = $train.name; version = $train.version; revision = $train.revision
-        cuda_architectures = $train.cuda_architectures
-        package_json_sha256 = Get-Sha256 (Join-Path $pending 'runtime/trainer/package.json')
+} else {
+    $sdkFiles['README.md'] = Get-Sha256 (Join-Path $pending 'README.md')
+    $record = [ordered]@{
+        name = 'Geosun 3DGS SDK'
+        version = $SdkVersion
+        abi_version = 1
+        platform = 'Windows-x64'
+        preprocess = [ordered]@{
+            version = $pre.version; revision = $pre.revision
+            hardware_compatibility = $pre.models.hardware_compatibility
+            build_gpu = $pre.models.build_gpu
+            package_json_sha256 = Get-Sha256 (Join-Path $pending 'runtime/preprocess/package.json')
+        }
+        trainer = [ordered]@{
+            name = $train.name; version = $train.version; revision = $train.revision
+            cuda_architectures = $train.cuda_architectures
+            package_json_sha256 = Get-Sha256 (Join-Path $pending 'runtime/trainer/package.json')
+        }
+        files = $sdkFiles
     }
-    files = $sdkFiles
 }
 [IO.File]::WriteAllText((Join-Path $pending 'sdk.json'), ($record | ConvertTo-Json -Depth 4), $utf8)
 
@@ -165,13 +197,33 @@ function Move-WithRetry([string]$Source, [string]$Target) {
     }
 }
 
-Test-Package (Join-Path $pending 'runtime\preprocess') $pre 'Packaged GeosunPre'
-Test-Package (Join-Path $pending 'runtime\trainer') $train 'Packaged trainer'
+if (-not $Delivery) {
+    Test-Package (Join-Path $pending 'runtime\preprocess') $pre 'Packaged GeosunPre'
+    Test-Package (Join-Path $pending 'runtime\trainer') $train 'Packaged trainer'
+} else {
+    $forbiddenFiles = Get-ChildItem -LiteralPath $pending -Recurse -File | Where-Object {
+        $_.Name -in @('package.json', 'manifest.json', 'trainer.json', 'README.md', 'THIRD_PARTY_LICENSES.md', 'GeosunSplat.exe', 'geosunpre.exe') -or
+        $_.Name -like 'LICENSE*' -or
+        $_.Extension -in @('.pdb', '.engine')
+    }
+    if ($forbiddenFiles) {
+        $badPaths = ($forbiddenFiles | ForEach-Object { $_.FullName.Substring($pending.Length + 1) }) -join ', '
+        throw "Delivery audit failed: forbidden files in stage: $badPaths"
+    }
+    foreach ($forbiddenDir in @('runtime\preprocess\docs', 'runtime\preprocess\licenses', 'runtime\trainer\share', 'runtime\trainer\config')) {
+        if (Test-Path -LiteralPath (Join-Path $pending $forbiddenDir)) {
+            throw "Delivery audit failed: forbidden directory in stage: $forbiddenDir"
+        }
+    }
+}
 $before = Get-Files $pending
 
-& (Join-Path $pending 'runtime\preprocess\geosunpre.exe') check-models --image $Image
+$preExePath = if ($Delivery) { Join-Path $pending 'runtime\preprocess\gs_pre.exe' } else { Join-Path $pending 'runtime\preprocess\geosunpre.exe' }
+$trainExePath = if ($Delivery) { Join-Path $pending 'runtime\trainer\bin\gs_train.exe' } else { Join-Path $pending 'runtime\trainer\bin\GeosunSplat.exe' }
+
+& $preExePath check-models --image $Image
 if ($LASTEXITCODE) { throw "Packaged preprocess inference failed. Files remain in $pending" }
-$version = & (Join-Path $pending 'runtime\trainer\bin\GeosunSplat.exe') --version
+$version = & $trainExePath --version
 if ($LASTEXITCODE) { throw "Packaged trainer failed to start. Files remain in $pending" }
 Write-Host ($version -join "`n")
 

@@ -1150,10 +1150,12 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   const std::array<AxisScreen, 2> screens{
       ScreenAlongAxis(scene, source, inputs, screen_tracks, screen_planes, 1, workers, ba_workers),
       ScreenAlongAxis(scene, source, inputs, screen_tracks, screen_planes, 0, workers, ba_workers)};
+#ifndef GEOSUN_DELIVERY_MODE
   for (const auto& s : screens)
     Log(std::string("Shutter axis screen ") + (s.axis ? "rows" : "columns") + ": consistent=" +
         (s.consistent ? "true" : "false") + ", cost_drop=" + std::to_string(s.cost_drop_ratio) +
         ", seconds=" + std::to_string(s.seconds));
+#endif
   const bool prefer_columns = (screens[1].consistent != screens[0].consistent)
                                   ? screens[1].consistent
                                   : (screens[1].cost_drop_ratio > screens[0].cost_drop_ratio);

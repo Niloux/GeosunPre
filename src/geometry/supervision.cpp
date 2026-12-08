@@ -18,15 +18,34 @@
 
 namespace geosun {
 namespace {
+#ifdef GEOSUN_DELIVERY_MODE
+constexpr const char* SupervisionSource = "p_ssi";
+constexpr const char* DepthSource = "p_ssi";
+constexpr const char* DepthAlignment = "p_align_v2";
+constexpr const char* NormalSource = "p_norm";
+constexpr const char* NormalAlignment = "p_nalign_v1";
+#else
 constexpr const char* SupervisionSource = "moge2_ssi";
 constexpr const char* DepthSource = "moge2_ssi";
 constexpr const char* DepthAlignment = "las_face_bilateral_v2";
 constexpr const char* NormalSource = "moge2_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v1";
+#endif
 constexpr const char* PhotoInput = "delivered_images";
 constexpr const char* DepthFormat = "uint16_png_ssi";
 constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
+#ifdef GEOSUN_DELIVERY_MODE
+constexpr const char* kSupervisionMaskDir = ".gs/c0";
+constexpr const char* kSupervisionMaskFusedDir = ".gs/.c0_fused";
+constexpr const char* kSupervisionDepthDir = ".gs/c1";
+constexpr const char* kSupervisionNormalDir = ".gs/c2";
+#else
+constexpr const char* kSupervisionMaskDir = "masks";
+constexpr const char* kSupervisionMaskFusedDir = "masks_fused";
+constexpr const char* kSupervisionDepthDir = "depths";
+constexpr const char* kSupervisionNormalDir = "normals";
+#endif
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
 constexpr int MogeSkyFusionVersion = 1;
@@ -514,16 +533,21 @@ std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
 }
 // The geometry engine a monocular request was made with.
 Json GeometryIdentity(const fs::path& root) {
-  const auto manifest = ReadJson(root / "manifest.json");
+  const auto manifest = ReadModelManifest(root);
   if (!manifest.at("models").contains("geometry"))
-    throw std::runtime_error("Supervision models have no geometry engine");
-  return {{"models", root.u8string()},
-          {"manifest", FileMetadata(root / "manifest.json")},
-          {"engine", FileMetadata(root / "engines/geometry.engine")},
-          {"sha256", manifest.at("models").at("geometry").at("sha256")},
-          {"source", manifest.at("geometry_source")},
-          {"face_size", manifest.at("geometry_size")},
-          {"tokens", manifest.at("geometry_tokens")}};
+    throw std::runtime_error("Model package missing required component");
+  Json id = {{"models", root.u8string()},
+             {"engine", FileMetadata(ModelEnginePath(root, "geometry"))},
+             {"sha256", manifest.at("models").at("geometry").at("sha256")},
+             {"face_size", manifest.at("geometry_size")},
+             {"tokens", manifest.at("geometry_tokens")}};
+#ifdef GEOSUN_DELIVERY_MODE
+  id["manifest"] = FileMetadata(root / "index.dat");
+#else
+  id["manifest"] = FileMetadata(root / "manifest.json");
+  id["source"] = manifest.at("geometry_source");
+#endif
+  return id;
 }
 Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eigen::Vector3d* omega,
                           int axis, const Image& metric_depth, const Image* las_depth,
@@ -860,10 +884,14 @@ void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& packa
   // Without --supervision-models, the model package of the reconstruction.
   if (options.geometry_models.empty())
     options.geometry_models = package;
-  if (!ReadJson(options.geometry_models / "manifest.json").at("models").contains("geometry"))
+  if (!ReadModelManifest(options.geometry_models).at("models").contains("geometry"))
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Invalid model package");
+#else
     throw std::runtime_error(
         "Supervision needs the geometry engine: " + options.geometry_models.u8string() +
         "; prepare it with run.ps1 prepare-models or pass --supervision-models");
+#endif
 }
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                         const SupervisionOptions& options, bool rolling) {
@@ -1286,11 +1314,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
 
       const MonocularLens* plan = &*lens;
       const auto& name = scene.images[id].name;
-      const auto dp = output / "depths" / fs::u8path(name + ".png"),
-                 np = output / "normals" / fs::u8path(name + ".png");
+      const auto dp = output / kSupervisionDepthDir / fs::u8path(name + ".png"),
+                 np = output / kSupervisionNormalDir / fs::u8path(name + ".png");
       const bool fuse_sky = options.fuse_moge_sky;
-      const auto src_mask = output / "masks" / fs::u8path(name + ".png"),
-                 dst_mask = output / "masks_fused" / fs::u8path(name + ".png");
+      const auto src_mask = output / kSupervisionMaskDir / fs::u8path(name + ".png"),
+                 dst_mask = output / kSupervisionMaskFusedDir / fs::u8path(name + ".png");
       const Pose pose = model.images[id].pose;
       fs::create_directories(dp.parent_path());
       fs::create_directories(np.parent_path());
@@ -1366,7 +1394,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   geometry.reset();
 
   if (!depth_pixels || !normal_pixels)
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Geometry supervision produced no valid pixels");
+#else
     throw std::runtime_error("MoGe-2 SSI supervision has no valid depth or normal pixels");
+#endif
   Json images = Json::array();
   for (const auto& row : rows)
     if (!row.is_null())
@@ -1389,7 +1421,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"normal_frame", NormalFrame},
                   {"normal_encoding", "round(127.5 * (n + 1))"},
                   {"invalid_normal_rgb", {0, 0, 0}},
+#ifdef GEOSUN_DELIVERY_MODE
+                  {"normal_estimator", motion ? "faces_readout_line" : "faces"},
+#else
                   {"normal_estimator", motion ? "moge2_faces_readout_line" : "moge2_faces"},
+#endif
                   {"semantic_margin_pixels", options.boundary},
                   {"sky_boundary_pixels", std::min(options.boundary, 1)},
                   {"geometry_model", request.at("geometry")},
@@ -1441,7 +1477,11 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       summary.value("normal_format", std::string()) != "rgb8_png" ||
       summary.value("normal_frame", std::string()) != NormalFrame ||
       summary.at("images").size() != photos.size())
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Unexpected supervision output contract");
+#else
     throw std::runtime_error("Unexpected MoGe-2 SSI supervision contract");
+#endif
   const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   std::vector<std::pair<uint64_t, uint64_t>> per_image(photos.size(), {0, 0});
   ParallelFor(photos.size(), check_workers, 2, [&](size_t i) {
@@ -1452,7 +1492,8 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
     const auto camera = MapCamera(model.cameras[image.at("camera").get<size_t>()],
                                   summary.at("request").at("max_size"));
     const auto rel = fs::u8path(image.at("name").get<std::string>() + ".png");
-    const auto dp = output / "depths" / rel, np = output / "normals" / rel;
+    const auto dp = output / kSupervisionDepthDir / rel,
+               np = output / kSupervisionNormalDir / rel;
     if (fs::file_size(dp) != row.at("depth_size").get<uint64_t>() ||
         fs::file_size(np) != row.at("normal_size").get<uint64_t>())
       throw std::runtime_error("Supervision file size differs");

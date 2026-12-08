@@ -16,13 +16,28 @@ struct Command {
 };
 
 void RunCommand(const Arguments& args) {
+#ifndef GEOSUN_DELIVERY_MODE
   Log("GeosunPre: " + BuildInfo().dump());
+#endif
   Run(args);
 }
 
 void Help(const Arguments&);
 
 const Command Commands[] = {
+#ifdef GEOSUN_DELIVERY_MODE
+    {"run", "", RunCommand},
+    {"check-models", "",
+     [](const Arguments& args) {
+       args.Validate({"--models", "--image"});
+       const auto report = CheckModels(
+           args.Get("--models").empty() ? DefaultModels() : args.Path("--models"),
+           args.Path("--image"));
+       std::cout << Json{{"passed", report.value("passed", false)}}.dump() << '\n';
+     }},
+    {"help", "", Help},
+    {"--help", nullptr, Help},
+#else
     {"run",
      "(--project FILE.pro | --camera-calib JSON) --images DIR [--images DIR ...] "
      "--camera-pos FILE --pos FILE --pos-enh FILE --las FILE --output OUT\n"
@@ -80,9 +95,13 @@ const Command Commands[] = {
      }},
     {"help", "", Help},
     {"--help", nullptr, Help},
+#endif
 };
 
 void Help(const Arguments&) {
+#ifdef GEOSUN_DELIVERY_MODE
+  std::cout << "Geosun 3DGS Runtime\n";
+#else
   std::cout << "GeosunPre " << BuildVersion << " - native dual-fisheye/LAS reconstruction\n";
   for (const auto& command : Commands) {
     if (command.usage)
@@ -97,6 +116,7 @@ void Help(const Arguments&) {
                "    [--no-crop-valid-domain] [--no-ply] [--ply-voxel METRES]\n"
                "    [--vram-gb GB] [--trainer-config JSON]\n"
                "  See README.md and docs/output.md for defaults and delivery details.\n";
+#endif
 }
 }  // namespace
 
@@ -109,9 +129,18 @@ int Main(const std::vector<std::string>& argv) {
         return 0;
       }
     }
+#ifdef GEOSUN_DELIVERY_MODE
+    Help(args);
+    return 1;
+#else
     throw std::runtime_error("Unknown command: " + args.command);
+#endif
   } catch (const std::exception& error) {
+#ifdef GEOSUN_DELIVERY_MODE
+    std::cerr << "Preprocess error: " << error.what() << '\n';
+#else
     std::cerr << "geosunpre: " << error.what() << '\n';
+#endif
     return 1;
   }
 }

@@ -1,5 +1,10 @@
 [CmdletBinding()]
-param([ValidateRange(1, 2147483647)][int]$Jobs = 8, [switch]$Configure, [switch]$Tests)
+param(
+    [ValidateRange(1, 2147483647)][int]$Jobs = 8,
+    [switch]$Configure,
+    [switch]$Tests,
+    [switch]$Delivery
+)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location $projectRoot
@@ -24,7 +29,12 @@ try {
         }
         $env:PATH = $ninjaRoot + ';' + $env:PATH
     }
-    $buildRoot = Join-Path $projectRoot 'build\ninja'
+    $configurePreset = if ($Delivery) { 'windows-delivery' } else { 'windows' }
+    $buildPreset = if ($Delivery) { 'release-delivery' } else { 'release' }
+    $buildSubdir = if ($Delivery) { 'build\ninja-delivery' } else { 'build\ninja' }
+    $exeName = if ($Delivery) { 'gs_pre.exe' } else { 'geosunpre.exe' }
+
+    $buildRoot = Join-Path $projectRoot $buildSubdir
     $bin = Join-Path $buildRoot 'bin'
     $cache = Join-Path $buildRoot 'CMakeCache.txt'
     $needsConfigure = $Configure -or -not (Test-Path -LiteralPath $cache) -or
@@ -34,12 +44,12 @@ try {
             (Get-Item -LiteralPath $cache).LastWriteTimeUtc
     }
     if ($needsConfigure) {
-        & cmake --preset windows
+        & cmake --preset $configurePreset
         if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
     }
     $targets = @('geosunpre', 'geosun_sdk', 'geosun_sdk_example')
     if ($Tests) { $targets += @('geosunpre_tests', 'geosun_sdk_tests') }
-    & cmake --build --preset release --target @targets --parallel $Jobs
+    & cmake --build --preset $buildPreset --target @targets --parallel $Jobs
     if ($LASTEXITCODE) { throw 'Native compilation failed.' }
     if (-not $env:CUDA_PATH) { throw 'CUDA_PATH must point to the CUDA Toolkit.' }
     foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll',
@@ -48,7 +58,7 @@ try {
     }
     $crt = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Directory | Where-Object Name -Match '^\d' | Sort-Object Name -Descending | Select-Object -First 1
     Get-ChildItem -LiteralPath (Join-Path $crt.FullName 'x64\Microsoft.VC143.CRT') -Filter '*.dll' | Copy-Item -Destination $bin
-    Write-Host "Built: $bin\geosunpre.exe"
+    Write-Host "Built: $bin\$exeName"
     Write-Host "Built: $buildRoot\sdk\bin\geosun_sdk.dll"
     Write-Host "Built: $buildRoot\sdk\bin\geosun_sdk_example.exe"
     if ($Tests) {

@@ -9,7 +9,7 @@
 
 namespace geosun {
 // Compiled from configs/trainer.json.
-extern const char DefaultTrainerConfig[];
+std::string DefaultTrainerConfigJson();
 
 namespace {
 uint64_t RoundToNearest(double value, uint64_t step) {
@@ -49,7 +49,7 @@ double QueryGpuVramGiB() {
 
 Json LoadTrainerTemplate(const fs::path& template_path) {
   Json config =
-      template_path.empty() ? Json::parse(DefaultTrainerConfig) : ReadJson(template_path);
+      template_path.empty() ? Json::parse(DefaultTrainerConfigJson()) : ReadJson(template_path);
   if (!config.is_object() || !config.contains("optimization") ||
       !config.at("optimization").is_object() || !config.contains("dataset") ||
       !config.at("dataset").is_object()) {

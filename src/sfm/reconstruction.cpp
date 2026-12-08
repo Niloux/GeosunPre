@@ -1211,8 +1211,10 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         return false;
     }
     m.Apply(fit);
+#ifndef GEOSUN_DELIVERY_MODE
     for (uint32_t id : outliers)
       Log("Unregister " + scene.images[id].name + " (beyond the navigation gate)");
+#endif
     unregister(outliers);
     Json replaced_refs = nullptr;
     if (!m.images[m.gauge_image].registered || !m.images[m.scale_image].registered) {
@@ -1491,10 +1493,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           missing.push_back(id);
       WriteJson(work / "cache/unregistered.json", missing);
       save_checkpoint();
+#ifndef GEOSUN_DELIVERY_MODE
       for (uint32_t id : missing.get<std::vector<uint32_t>>())
         Log("Unregistered " + scene.images[id].name + ": " +
             std::to_string(Correspondences(m, pairs, adjacency[id], id)) +
             " candidate observations");
+#endif
       Log("SfM stalled at " + std::to_string(m.Registered()) + "/" +
           std::to_string(m.images.size()));
       if (!allow_partial)

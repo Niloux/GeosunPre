@@ -32,7 +32,12 @@ void RemoveAll(const fs::path& path);
 void ArchiveInterrupted(const fs::path& pending);
 bool PathContains(const fs::path& parent, const fs::path& child);
 fs::path PlatformLibraryPath(const fs::path& dir, const char* windows_name, const char* posix_name);
+void DeliveryLog(const std::string& message);
+#ifdef GEOSUN_DELIVERY_MODE
+#define Log(...) ((void)0)
+#else
 void Log(const std::string& message);
+#endif
 
 // IEC 61966-2-1 sRGB to linear transfer for normalized [0, 1] channel values.
 inline float SrgbToLin(float c) {

@@ -4,6 +4,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;120-real" CACHE STRING "Target CUDA architectures")
 endif()
 project(GeosunPre VERSION 1.1.4 LANGUAGES CXX CUDA)
+option(GEOSUN_DELIVERY_MODE "Build desensitized delivery binaries" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
@@ -54,22 +55,15 @@ add_custom_command(OUTPUT "${GEOSUN_BUILD_INFO}"
     -P "${CMAKE_SOURCE_DIR}/cmake/build-info.cmake"
   DEPENDS ${GEOSUN_BUILD_INPUTS} VERBATIM)
 # configs/default.json is the only copy of the default settings; editing it reconfigures.
+include(cmake/embed-obfuscated.cmake)
 set(GEOSUN_DEFAULTS "${CMAKE_SOURCE_DIR}/configs/default.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GEOSUN_DEFAULTS}")
-file(READ "${GEOSUN_DEFAULTS}" GEOSUN_DEFAULT_SETTINGS)
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/default_settings.cpp" CONTENT [=[
-namespace geosun {
-extern const char DefaultSettings[] = R"json(@GEOSUN_DEFAULT_SETTINGS@)json";
-}  // namespace geosun
-]=] @ONLY)
+geosun_embed_json("${GEOSUN_DEFAULTS}" "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
+  DefaultSettingsJson ${GEOSUN_DELIVERY_MODE})
 set(GEOSUN_TRAINER_DEFAULTS "${CMAKE_SOURCE_DIR}/configs/trainer.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GEOSUN_TRAINER_DEFAULTS}")
-file(READ "${GEOSUN_TRAINER_DEFAULTS}" GEOSUN_DEFAULT_TRAINER_CONFIG)
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp" CONTENT [=[
-namespace geosun {
-extern const char DefaultTrainerConfig[] = R"json(@GEOSUN_DEFAULT_TRAINER_CONFIG@)json";
-}  // namespace geosun
-]=] @ONLY)
+geosun_embed_json("${GEOSUN_TRAINER_DEFAULTS}" "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp"
+  DefaultTrainerConfigJson ${GEOSUN_DELIVERY_MODE})
 add_library(geosunpre_core STATIC ${GEOSUN_CORE_SOURCES} "${GEOSUN_BUILD_INFO}"
   "${CMAKE_BINARY_DIR}/generated/default_settings.cpp"
   "${CMAKE_BINARY_DIR}/generated/default_trainer.cpp")
@@ -84,6 +78,9 @@ target_link_libraries(geosunpre_core PUBLIC Ceres::ceres Eigen3::Eigen nlohmann_
 if(WIN32)
   target_compile_definitions(geosunpre_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
+if(GEOSUN_DELIVERY_MODE)
+  target_compile_definitions(geosunpre_core PUBLIC GEOSUN_DELIVERY_MODE=1)
+endif()
 if(MSVC)
   target_compile_options(geosunpre_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 else()
@@ -94,10 +91,16 @@ add_executable(geosunpre src/app/main.cpp)
 target_link_libraries(geosunpre PRIVATE geosunpre_core)
 if(MSVC)
   target_compile_options(geosunpre PRIVATE /utf-8 /W4)
+  if(GEOSUN_DELIVERY_MODE)
+    target_link_options(geosunpre PRIVATE /DEBUG:NONE)
+  endif()
 else()
   target_compile_options(geosunpre PRIVATE -Wall -Wextra)
 endif()
 set_target_properties(geosunpre PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(GEOSUN_DELIVERY_MODE)
+  set_target_properties(geosunpre PROPERTIES OUTPUT_NAME "gs_pre")
+endif()
 
 if(WIN32)
   add_library(geosun_sdk SHARED sdk/src/geosun_sdk.cpp)
@@ -106,8 +109,14 @@ if(WIN32)
     PRIVATE "${CMAKE_SOURCE_DIR}/src")
   target_link_libraries(geosun_sdk PRIVATE nlohmann_json::nlohmann_json)
   target_compile_definitions(geosun_sdk PRIVATE GEOSUN_SDK_EXPORTS NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(GEOSUN_DELIVERY_MODE)
+    target_compile_definitions(geosun_sdk PRIVATE GEOSUN_DELIVERY_MODE=1)
+  endif()
   if(MSVC)
     target_compile_options(geosun_sdk PRIVATE /utf-8 /W4)
+    if(GEOSUN_DELIVERY_MODE)
+      target_link_options(geosun_sdk PRIVATE /DEBUG:NONE)
+    endif()
   endif()
   set_target_properties(geosun_sdk PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
@@ -134,6 +143,9 @@ add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${
 if(WIN32)
   add_executable(geosun_sdk_tests sdk/tests/sdk_tests.cpp)
   target_link_libraries(geosun_sdk_tests PRIVATE geosun_sdk)
+  if(GEOSUN_DELIVERY_MODE)
+    target_compile_definitions(geosun_sdk_tests PRIVATE GEOSUN_DELIVERY_MODE=1)
+  endif()
   if(MSVC)
     target_compile_options(geosun_sdk_tests PRIVATE /utf-8 /W4)
   endif()

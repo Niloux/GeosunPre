@@ -42,6 +42,9 @@ class KeypointDetector {
 std::vector<std::array<float, 3>> DetectKeypoints(const Tensor& logits, int width, int height,
                                                   size_t maximum, StreamHandle stream = {});
 
+Json ReadModelManifest(const fs::path& root);
+fs::path ModelEnginePath(const fs::path& root, const std::string& name);
+
 class Models {
   struct Implementation;
   std::unique_ptr<Implementation> impl_;

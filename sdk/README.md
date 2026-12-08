@@ -19,12 +19,10 @@ Geosun-3DGS-SDK-<version>-Windows-x64/
     geosun_sdk.lib            # MSVC 导入库
   bin/
     geosun_sdk.dll            # SDK 动态库（/MT 静态 CRT，不污染宿主运行库）
-  runtime/
-    preprocess/               # 预处理可执行程序、模型与运行库
-    trainer/                  # 无头训练器、默认配置与运行库
+  runtime/                    # 内部运行时组件
   examples/
     cpp_host/                 # 独立 CMake C++ 集成示例
-  sdk.json                    # 整包版本、双仓提交配对与文件 SHA256 清单
+  sdk.json                    # SDK 版本、ABI 与顶层文件 SHA256 清单
 ```
 
 ## 快速集成
@@ -35,7 +33,7 @@ Geosun-3DGS-SDK-<version>-Windows-x64/
 
 1. `StartPipeline(input, output_dir, train_options)`：从 5 项输入路径 + 左右镜头物理标定结构体（`GeosunCameraCalibration`）完成预处理并训练，产出 `output_dir/dataset/` 与 `output_dir/splats.{ply,sog}`。
 2. `StartPreprocess(input, output_dir)`：仅运行预处理，输出可直接用于训练的数据集目录。
-3. `StartTraining(dataset_dir, output_dir, train_options)`：基于 GeosunPre 预处理产物目录训练，支持覆写 `iterations`、`cap_max` 与 `export_format`（`PLY` / `SOG` / `PLY_AND_SOG`），不修改原数据集目录。
+3. `StartTraining(dataset_dir, output_dir, train_options)`：基于预处理产物目录训练，支持覆写 `iterations`、`cap_max` 与 `export_format`（`PLY` / `SOG` / `PLY_AND_SOG`），不修改原数据集目录。
 
 三个入口共用 `GetStatus`（轮询阶段与迭代进度）、`Cancel`（非阻塞取消，跳过正式导出并保留无半成品）与 `GetResult`（获取产物路径、实际迭代数、实际高斯数、错误码与日志路径）。
 
@@ -51,10 +49,3 @@ cmake -S examples/cpp_host -B build-example -G Ninja
 cmake --build build-example
 .\build-example\geosun_sdk_example.exe smoke
 ```
-
-## 许可与商业分发说明
-
-本 SDK 采用 GPLv3 第 5 条定义的“聚合体（Aggregate）”架构：
-
-- **SDK 外壳与预处理运行时（`geosun_sdk.dll`、`runtime/preprocess/`）**：独立专有组件，仅通过操作系统进程调用和磁盘标准目录与训练器交互；所含第三方库及五模型权重许可证见 `runtime/preprocess/licenses/` 与 `runtime/preprocess/models/runtime/`。
-- **独立训练运行时（`runtime/trainer/`）**：`GeosunSplat`（基于 LichtFeld Studio 衍生的独立无头训练与导出可执行程序），遵循 **GNU General Public License v3.0 or later（GPL-3.0-or-later）** 及 **LichtFeld Studio NVIDIA GPU Library Exception v1.0**。完整许可文本及对应源码（Corresponding Source）获取说明见 `runtime/trainer/LICENSE`、`runtime/trainer/LICENSE-EXCEPTION.txt`、`runtime/trainer/THIRD_PARTY_LICENSES.md`、`runtime/trainer/share/GeosunSplat/licenses/` 及 `runtime/trainer/README.md`。

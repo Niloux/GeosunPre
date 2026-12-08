@@ -3,6 +3,7 @@
 #include <NvInferRuntime.h>
 #include <NvInferVersion.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -60,8 +61,13 @@ namespace {
 class Logger : public nvinfer1::ILogger {
  public:
   void log(Severity level, const char* message) noexcept override {
+#ifdef GEOSUN_DELIVERY_MODE
+    if (level <= Severity::kERROR)
+      DeliveryLog(std::string("Runtime error: ") + (message ? message : ""));
+#else
     if (level <= Severity::kWARNING)
       std::cerr << "TensorRT: " << message << std::endl;
+#endif
   }
 };
 struct Engine {
@@ -111,6 +117,67 @@ struct InferenceTiming {
   double load_seconds = 0, host_seconds = 0, gpu_seconds = 0;
 };
 }  // namespace
+fs::path ModelEnginePath(const fs::path& root, const std::string& name) {
+#ifdef GEOSUN_DELIVERY_MODE
+  static const std::map<std::string, const char*> kMap = {
+      {"detector", "m0.bin"},
+      {"descriptor", "m1.bin"},
+      {"matcher", "m2.bin"},
+      {"grounding", "m3.bin"},
+      {"geometry", "m4.bin"},
+  };
+  const auto it = kMap.find(name);
+  if (it != kMap.end())
+    return root / "engines" / it->second;
+  throw std::runtime_error("Unknown model slot");
+#else
+  return root / "engines" / (name + ".engine");
+#endif
+}
+
+Json ReadModelManifest(const fs::path& root) {
+#ifdef GEOSUN_DELIVERY_MODE
+  const fs::path path = root / "index.dat";
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec))
+    throw std::runtime_error("Missing model index");
+  const uint64_t size = fs::file_size(path, ec);
+  if (ec || size < 20 || size > (16ULL << 20))
+    throw std::runtime_error("Invalid model index");
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    throw std::runtime_error("Cannot open model index");
+  std::vector<uint8_t> buf(static_cast<size_t>(size));
+  if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size())))
+    throw std::runtime_error("Truncated model index");
+  const size_t payload_end = buf.size() - sizeof(uint64_t);
+  uint64_t stored_hash = 0;
+  std::memcpy(&stored_hash, buf.data() + payload_end, sizeof(uint64_t));
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < payload_end; ++i) {
+    h ^= static_cast<uint64_t>(buf[i]);
+    h *= 1099511628211ULL;
+  }
+  if (h != stored_hash)
+    throw std::runtime_error("Model index checksum mismatch");
+  uint32_t magic = 0, version = 0, json_len = 0;
+  std::memcpy(&magic, buf.data(), 4);
+  std::memcpy(&version, buf.data() + 4, 4);
+  std::memcpy(&json_len, buf.data() + 8, 4);
+  if (magic != 0x314D5347u || version != 1u || 12u + size_t(json_len) != payload_end)
+    throw std::runtime_error("Corrupt model index");
+  static constexpr uint8_t kKey[16] = {
+      0x47, 0x91, 0x2c, 0xd4, 0x83, 0x1e, 0xa9, 0x55,
+      0x72, 0xf0, 0x3b, 0x68, 0xc6, 0x0a, 0xe2, 0x9d};
+  std::string text(json_len, '\0');
+  for (uint32_t i = 0; i < json_len; ++i)
+    text[i] = static_cast<char>(buf[12u + i] ^ kKey[i % 16u]);
+  return Json::parse(text);
+#else
+  return ReadJson(root / "manifest.json");
+#endif
+}
+
 struct Models::Implementation {
   fs::path root;
   Json manifest;
@@ -126,7 +193,7 @@ struct Models::Implementation {
     if (found != engines.end())
       return found->second;
     const auto started = Clock::now();
-    const auto path = root / "engines" / (name + ".engine");
+    const auto path = ModelEnginePath(root, name);
     std::ifstream file(path, std::ios::binary);
     if (!file)
       throw std::runtime_error("Missing model engine: " + path.u8string());
@@ -136,7 +203,7 @@ struct Models::Implementation {
     Engine e;
     e.engine.reset(runtime->deserializeCudaEngine(data.data(), data.size()));
     if (!e.engine)
-      throw std::runtime_error("TensorRT engine incompatible with runtime/GPU: " + name);
+      throw std::runtime_error("Inference engine incompatible with runtime/GPU");
     e.context.reset(e.engine->createExecutionContext(
         nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
     if (!e.context)
@@ -175,20 +242,29 @@ struct Models::Implementation {
 };
 Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>()) {
   impl_->root = root;
-  impl_->manifest = ReadJson(root / "manifest.json");
+  impl_->manifest = ReadModelManifest(root);
+#ifndef GEOSUN_DELIVERY_MODE
   if (impl_->manifest.at("tensorrt") != "10.13.3.9")
     throw std::runtime_error("Models require the pinned TensorRT 10.13.3.9 runtime");
+#endif
   CudaCheck(cudaSetDevice(0));
   const auto gpu = GpuInfo();
   const auto hardware = impl_->manifest.at("hardware_compatibility").get<std::string>();
   if (hardware == "ampere_plus") {
     if (gpu.at("compute_capability").get<std::array<int, 2>>() < std::array<int, 2>{8, 0})
-      throw std::runtime_error("ampere_plus models require a GPU with compute capability >= 8.0");
-  } else if (hardware != "none") {
+      throw std::runtime_error("Requires an NVIDIA GPU with compute capability >= 8.0");
+  }
+#ifndef GEOSUN_DELIVERY_MODE
+  else if (hardware != "none") {
     throw std::runtime_error("Unknown model hardware compatibility: " + hardware);
   } else if (impl_->manifest.at("gpu") != gpu.at("name")) {
     throw std::runtime_error("Model GPU differs; prepare a new model package for this GPU");
   }
+#else
+  else {
+    throw std::runtime_error("Unsupported model compatibility");
+  }
+#endif
   CudaCheck(cudaStreamCreate(&impl_->stream));
   using Create = void* (*)(void*, int32_t);
   const auto library_path =
@@ -196,11 +272,11 @@ Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>())
   impl_->library = DynamicLibrary(library_path);
   const auto create = reinterpret_cast<Create>(impl_->library.Symbol("createInferRuntime_INTERNAL"));
   if (!create)
-    throw std::runtime_error("Cannot load TensorRT runtime from " + (root / "runtime").u8string());
+    throw std::runtime_error("Cannot load inference runtime");
   impl_->runtime.reset(
       static_cast<nvinfer1::IRuntime*>(create(&impl_->logger, NV_TENSORRT_VERSION)));
   if (!impl_->runtime)
-    throw std::runtime_error("Cannot create TensorRT runtime");
+    throw std::runtime_error("Cannot create inference runtime");
 }
 Models::~Models() = default;
 const Json& Models::Manifest() const { return impl_->manifest; }

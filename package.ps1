@@ -6,7 +6,9 @@ param(
     [string]$Preprocess,
     [string]$Trainer,
     [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?\z')]
-    [string]$SdkVersion
+    [string]$SdkVersion,
+    [switch]$Delivery,
+    [switch]$AllowDirty
 )
 $ErrorActionPreference = 'Stop'
 $tools = Join-Path $PSScriptRoot 'tools\windows'
@@ -14,22 +16,41 @@ if ($Preprocess -or $Trainer -or $SdkVersion) {
     if (-not ($Preprocess -and $Trainer -and $SdkVersion) -or $Models) {
         throw 'SDK packaging requires -Preprocess, -Trainer and -SdkVersion, without -Models.'
     }
-    & (Join-Path $tools 'build.ps1') | Out-Host
+    & (Join-Path $tools 'build.ps1') -Delivery:$Delivery | Out-Host
     & (Join-Path $tools 'package-sdk.ps1') -Preprocess $Preprocess -Trainer $Trainer `
-        -SdkVersion $SdkVersion -Output $Output -Image $Image
+        -SdkVersion $SdkVersion -Output $Output -Image $Image -Delivery:$Delivery -AllowDirty:$AllowDirty
     return
 }
-& git -C $PSScriptRoot diff --quiet HEAD --
-if ($LASTEXITCODE -eq 1) { throw 'Commit your changes and rerun package.ps1.' }
-if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery.' }
-& (Join-Path $tools 'build.ps1') | Out-Host
-$program = Join-Path $PSScriptRoot 'build\ninja\bin\geosunpre.exe'
-$infoJson = & $program info
-if ($LASTEXITCODE) { throw 'geosunpre.exe info failed.' }
-$info = ($infoJson -join "`n") | ConvertFrom-Json
-# A delivery must be reproducible from a commit.
-if ($info.revision -like '*-dirty' -or $info.revision -eq 'unknown') {
-    throw "Executable was built from uncommitted sources ($($info.revision)). Commit your changes and rerun package.ps1."
+if (-not $AllowDirty) {
+    & git -C $PSScriptRoot diff --quiet HEAD --
+    if ($LASTEXITCODE -eq 1) { throw 'Commit your changes and rerun package.ps1.' }
+    if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery.' }
+}
+& (Join-Path $tools 'build.ps1') -Delivery:$Delivery | Out-Host
+$program = if ($Delivery) {
+    Join-Path $PSScriptRoot 'build\ninja-delivery\bin\gs_pre.exe'
+} else {
+    Join-Path $PSScriptRoot 'build\ninja\bin\geosunpre.exe'
+}
+if (-not (Test-Path -LiteralPath $program -PathType Leaf)) {
+    throw "Preprocess executable not found: $program"
+}
+if ($Delivery) {
+    $cmakeText = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'CMakeLists.txt')
+    $preVersion = if ($cmakeText -match 'project\s*\(\s*GeosunPre\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') { $Matches[1] } else { '1.2.1' }
+    $info = [pscustomobject]@{
+        version = $preVersion
+        revision = 'delivery'
+        built_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+} else {
+    $infoJson = & $program info
+    if ($LASTEXITCODE) { throw 'geosunpre.exe info failed.' }
+    $info = ($infoJson -join "`n") | ConvertFrom-Json
+    # A delivery must be reproducible from a commit.
+    if (-not $AllowDirty -and ($info.revision -like '*-dirty' -or $info.revision -eq 'unknown')) {
+        throw "Executable was built from uncommitted sources ($($info.revision)). Commit your changes and rerun package.ps1."
+    }
 }
 if (-not $Models) {
     $localModels = Join-Path $PSScriptRoot 'models'
@@ -60,7 +81,11 @@ $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifestPath | Convert
 $hardware = $manifest.hardware_compatibility
 if ($hardware -ne 'ampere_plus') { throw "Delivery requires ampere_plus models: $Models" }
 if (-not $Output) {
-    $Output = Join-Path $PSScriptRoot "packages\GeosunPre-$($info.version)-$($info.revision)-$hardware"
+    $Output = if ($Delivery) {
+        Join-Path $PSScriptRoot "packages\GeosunPre-$($info.version)-delivery-$hardware"
+    } else {
+        Join-Path $PSScriptRoot "packages\GeosunPre-$($info.version)-$($info.revision)-$hardware"
+    }
 }
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output).TrimEnd([char[]]'\/')
 if (Test-Path -LiteralPath $destination) { throw 'Output already exists. Choose a new -Output directory.' }
@@ -76,17 +101,76 @@ New-Item -ItemType Directory -Path $pending | Out-Null
 
 Copy-Item -LiteralPath $program -Destination $pending
 Get-ChildItem -LiteralPath (Split-Path $program) -Filter '*.dll' | Copy-Item -Destination $pending
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs\deployment.md') -Destination (Join-Path $pending 'README.md')
-# Only user-facing contracts; model preparation is a development task.
-New-Item -ItemType Directory -Path (Join-Path $pending 'docs') | Out-Null
-foreach ($name in @('input.md', 'output.md', 'cache.md')) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "docs\$name") -Destination (Join-Path $pending 'docs')
-}
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dependencies\licenses') -Destination $pending -Recurse
+
 $modelOutput = Join-Path $pending 'models'
 New-Item -ItemType Directory -Path $modelOutput | Out-Null
-Copy-Item -LiteralPath $manifestPath -Destination $modelOutput
-Copy-Item -LiteralPath (Join-Path $Models 'engines'),(Join-Path $Models 'runtime') -Destination $modelOutput -Recurse
+Copy-Item -LiteralPath (Join-Path $Models 'runtime') -Destination $modelOutput -Recurse
+
+if ($Delivery) {
+    $enginesOut = Join-Path $modelOutput 'engines'
+    New-Item -ItemType Directory -Path $enginesOut | Out-Null
+    $engineMap = [ordered]@{
+        detector   = 'm0.bin'
+        descriptor = 'm1.bin'
+        matcher    = 'm2.bin'
+        grounding  = 'm3.bin'
+        geometry   = 'm4.bin'
+    }
+    foreach ($slot in $engineMap.Keys) {
+        $srcEngine = Join-Path (Join-Path $Models 'engines') "$slot.engine"
+        if (-not (Test-Path -LiteralPath $srcEngine -PathType Leaf)) {
+            throw "Missing model engine: $srcEngine"
+        }
+        Copy-Item -LiteralPath $srcEngine -Destination (Join-Path $enginesOut $engineMap[$slot])
+    }
+
+    $sanitized = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifestPath | ConvertFrom-Json
+    foreach ($stripKey in @('geometry_source', 'grounding_source', 'gpu', 'tensorrt')) {
+        if ($null -ne $sanitized.PSObject.Properties[$stripKey]) {
+            $sanitized.PSObject.Properties.Remove($stripKey)
+        }
+    }
+    $indexJsonBytes = [Text.Encoding]::UTF8.GetBytes(($sanitized | ConvertTo-Json -Depth 16 -Compress))
+    if (-not ('GsModelIndexWriter' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+public static class GsModelIndexWriter {
+    public static void Write(string path, byte[] jsonBytes) {
+        byte[] key = new byte[16] { 0x47,0x91,0x2c,0xd4,0x83,0x1e,0xa9,0x55,0x72,0xf0,0x3b,0x68,0xc6,0x0a,0xe2,0x9d };
+        int n = jsonBytes.Length;
+        byte[] buf = new byte[12 + n + 8];
+        BitConverter.GetBytes((uint)0x314D5347u).CopyTo(buf, 0);
+        BitConverter.GetBytes((uint)1u).CopyTo(buf, 4);
+        BitConverter.GetBytes((uint)n).CopyTo(buf, 8);
+        for (int i = 0; i < n; i++) buf[12 + i] = (byte)(jsonBytes[i] ^ key[i % 16]);
+        ulong h = 14695981039346656037UL;
+        unchecked {
+            for (int i = 0; i < 12 + n; i++) {
+                h ^= (ulong)buf[i];
+                h *= 1099511628211UL;
+            }
+        }
+        BitConverter.GetBytes(h).CopyTo(buf, 12 + n);
+        File.WriteAllBytes(path, buf);
+    }
+}
+'@
+    }
+    [GsModelIndexWriter]::Write((Join-Path $modelOutput 'index.dat'), $indexJsonBytes)
+    Get-ChildItem -LiteralPath $pending -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+    Get-ChildItem -LiteralPath (Join-Path $modelOutput 'runtime') -File -Filter 'LICENSE*' -ErrorAction SilentlyContinue | Remove-Item -Force
+} else {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs\deployment.md') -Destination (Join-Path $pending 'README.md')
+    # Only user-facing contracts; model preparation is a development task.
+    New-Item -ItemType Directory -Path (Join-Path $pending 'docs') | Out-Null
+    foreach ($name in @('input.md', 'output.md', 'cache.md')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "docs\$name") -Destination (Join-Path $pending 'docs')
+    }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dependencies\licenses') -Destination $pending -Recurse
+    Copy-Item -LiteralPath $manifestPath -Destination $modelOutput
+    Copy-Item -LiteralPath (Join-Path $Models 'engines') -Destination $modelOutput -Recurse
+}
 
 function Get-PackageFiles([string]$Root) {
     $files = [ordered]@{}
@@ -98,14 +182,16 @@ function Get-PackageFiles([string]$Root) {
     $files
 }
 $files = Get-PackageFiles $pending
-$record = [ordered]@{
-    version = $info.version; revision = $info.revision; built_utc = $info.built_utc
-    models = [ordered]@{ hardware_compatibility = $hardware; build_gpu = $manifest.gpu; tensorrt = $manifest.tensorrt }
-    files = $files
+if (-not $Delivery) {
+    $record = [ordered]@{
+        version = $info.version; revision = $info.revision; built_utc = $info.built_utc
+        models = [ordered]@{ hardware_compatibility = $hardware; build_gpu = $manifest.gpu; tensorrt = $manifest.tensorrt }
+        files = $files
+    }
+    [IO.File]::WriteAllText((Join-Path $pending 'package.json'), ($record | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
 }
-[IO.File]::WriteAllText((Join-Path $pending 'package.json'), ($record | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
 
-& (Join-Path $pending 'geosunpre.exe') check-models --models $modelOutput --image $Image
+& (Join-Path $pending (Split-Path -Leaf $program)) check-models --models $modelOutput --image $Image
 if ($LASTEXITCODE) { throw "Packaged inference failed. Files remain in $pending" }
 # Read back: the check must not have changed any delivered file.
 $after = Get-PackageFiles $pending

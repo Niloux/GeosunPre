@@ -3,6 +3,7 @@
 #include "io/crop.h"
 #include "io/las.h"
 #include "io/scene.h"
+#include "io/scene_bundle.h"
 #include "io/trainer_config.h"
 #include "geometry/photometric.h"
 #include "geometry/static_masks.h"
@@ -18,6 +19,14 @@
 
 namespace geosun {
 namespace {
+#ifdef GEOSUN_DELIVERY_MODE
+constexpr const char* kDeliveryMaskDir = ".gs/c0";
+constexpr const char* kDeliveryMaskFusedDir = ".gs/.c0_fused";
+#else
+constexpr const char* kDeliveryMaskDir = "masks";
+constexpr const char* kDeliveryMaskFusedDir = "masks_fused";
+#endif
+
 void PoseOut(BinaryWriter& out, const Pose& p) {
   out.Value(p.params[3]);
   for (int i = 0; i < 3; ++i)
@@ -120,7 +129,8 @@ void WriteColmap(const fs::path& path, const Scene& scene, const Reconstruction&
 // shutter is the delivery's rolling_shutter.json when its photos are the original rolling-shutter
 // images; point errors are then verified with that projection, returned in motion.
 Reconstruction ReadColmap(const fs::path& path, Scene& scene, const Json* shutter,
-                          ShutterMotion& motion) {
+                          ShutterMotion& motion,
+                          const ShutterMotion* preloaded_motion = nullptr) {
   Reconstruction m;
   BinaryReader cameras(path / "cameras.bin");
   if (cameras.Value<uint64_t>() != 2)
@@ -253,12 +263,21 @@ Reconstruction ReadColmap(const fs::path& path, Scene& scene, const Json* shutte
   for (size_t i = 0; i < m.images.size(); ++i)
     if (m.images[i].points != references[i].points)
       throw std::runtime_error("Track references are not reciprocal");
-  if (shutter)
-    motion = DeliveryShutterFromJson(*shutter, scene, m);
-  for (const auto& point : m.points) {
-    const double error = shutter ? ShutterPointError(m, motion, point) : m.PointError(point);
-    if (std::abs(error - point.error) > 1e-6)
-      throw std::runtime_error("COLMAP point error differs from its observations");
+  if (preloaded_motion) {
+    motion = *preloaded_motion;
+    for (const auto& point : m.points) {
+      const double error = ShutterPointError(m, motion, point);
+      if (std::abs(error - point.error) > 1e-6)
+        throw std::runtime_error("COLMAP point error differs from its observations");
+    }
+  } else {
+    if (shutter)
+      motion = DeliveryShutterFromJson(*shutter, scene, m);
+    for (const auto& point : m.points) {
+      const double error = shutter ? ShutterPointError(m, motion, point) : m.PointError(point);
+      if (std::abs(error - point.error) > 1e-6)
+        throw std::runtime_error("COLMAP point error differs from its observations");
+    }
   }
   return m;
 }
@@ -316,6 +335,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   auto masks = work / "cache/masks";
   auto step = Clock::now();
   const auto timed = [&](const char* name) {
+    (void)name;
     Log(std::string("Export ") + name + ": " + std::to_string(Seconds(step)) + " s");
     step = Clock::now();
   };
@@ -457,10 +477,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
   timed("request");
   if (fs::exists(output)) {
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Output directory already exists; choose a new output");
+#else
     if (!fs::is_regular_file(output / "manifest.json") ||
         ReadJson(output / "manifest.json").at("request") != request)
       throw std::runtime_error("Output exists with different inputs; choose a new output");
     return CheckBundle(output);
+#endif
   }
   // Delivery copies the original files, so they must still be the ones reconstructed.
   for (const auto& e : scene.images)
@@ -526,7 +550,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     });
   for (const auto* e : registered) {
     fs::create_directories((pending / "images" / fs::u8path(e->name)).parent_path());
-    fs::create_directories((pending / "masks" / fs::u8path(e->name + ".png")).parent_path());
+    fs::create_directories((pending / kDeliveryMaskDir / fs::u8path(e->name + ".png")).parent_path());
   }
   std::array<VignettingLut, 2> vig_luts;
   if (photometric_calibrated) {
@@ -538,7 +562,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];
     const auto destination = pending / "images" / fs::u8path(e.name);
-    const auto mask = pending / "masks" / fs::u8path(e.name + ".png");
+    const auto mask = pending / kDeliveryMaskDir / fs::u8path(e.name + ".png");
     const auto source_mask = masks / (std::to_string(e.id) + ".png");
     const auto cal_it = calibrated_photos.find(e.id);
     if (cal_it != calibrated_photos.end()) {
@@ -633,7 +657,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       Json init = ExportLasPly(
           scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
           &visual_model,
-          [&](uint32_t id) { return pending / "masks" / fs::u8path(scene.images[id].name + ".png"); },
+          [&](uint32_t id) { return pending / kDeliveryMaskDir / fs::u8path(scene.images[id].name + ".png"); },
           cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); });
       roi_guard.Fulfill(std::nullopt);
       if (run_recolor) {
@@ -657,15 +681,17 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         [roi_future]() { return roi_future.get(); }, &precomputed_las);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
+#ifndef GEOSUN_DELIVERY_MODE
     WriteJson(pending / "supervision.json", supervision);
+#endif
   }
   surfel_cache.reset();
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   if (options.fuse_moge_sky) {
-    fs::remove_all(pending / "masks");
-    fs::rename(pending / "masks_fused", pending / "masks");
+    fs::remove_all(pending / kDeliveryMaskDir);
+    fs::rename(pending / kDeliveryMaskFusedDir, pending / kDeliveryMaskDir);
     for (size_t i = 0; i < registered.size(); ++i) {
-      const auto mask = pending / "masks" / fs::u8path(registered[i]->name + ".png");
+      const auto mask = pending / kDeliveryMaskDir / fs::u8path(registered[i]->name + ".png");
       photos[i]["mask_size"] = fs::file_size(mask);
     }
   }
@@ -675,6 +701,143 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     ApplyRoiCropBoxFromInit(initialization, trainer_input);
   }
   const auto trainer_result = BuildAdaptiveTrainerConfig(trainer_input);
+#ifdef GEOSUN_DELIVERY_MODE
+  timed("PLY and supervision");
+  const auto registration = model.Registration(scene);
+  auto quality = report.at("quality");
+  if (rolling) {
+    const double median = quality.at("limits").at("median_px"),
+                 p90 = quality.at("limits").at("p90_px");
+    quality = model.Quality(windows ? CropScene(scene, *windows) : scene, median, p90, &motion);
+  }
+  SceneBundle bundle;
+  bundle.flags = SceneBundle::kFlagHasMasks;
+  if (trainer_input.cropbox) {
+    bundle.flags |= SceneBundle::kFlagHasCropbox;
+    bundle.cropbox = *trainer_input.cropbox;
+  }
+  if (trainer_input.cropbox && trainer_input.cropbox_rotation) {
+    const auto& r = *trainer_input.cropbox_rotation;
+    if (std::abs(r[0]) > 1e-4 || std::abs(r[1]) > 1e-4 || std::abs(r[2]) > 1e-4) {
+      bundle.flags |= SceneBundle::kFlagHasCropboxRotation;
+      bundle.cropbox_rotation = r;
+    }
+  }
+  bundle.recommended_iterations = trainer_result.config.at("optimization").at("iterations").get<uint32_t>();
+  bundle.recommended_max_cap = trainer_result.config.at("optimization").at("max_cap").get<uint32_t>();
+  bundle.registered_images = static_cast<uint32_t>(registration.at("registered_images").get<size_t>());
+  bundle.selected_images = static_cast<uint32_t>(registration.at("selected_images").get<size_t>());
+  bundle.init_point_count = include_ply ? initialization.at("points").get<uint64_t>() : 0ULL;
+  std::unordered_map<uint32_t, std::pair<float, float>> depth_ranges;
+  if (options.enabled) {
+    bundle.flags |= SceneBundle::kFlagHasDepths | SceneBundle::kFlagHasNormals |
+                    SceneBundle::kFlagHasSsiDepth | SceneBundle::kFlagHasRayDistance |
+                    SceneBundle::kFlagHasNormalsCameraOpenCV | SceneBundle::kFlagHasMetricDepthRanges;
+    for (const auto& row : supervision.at("images")) {
+      const uint32_t idx = row.at("image_index").get<uint32_t>();
+      const auto& mono = row.at("monocular");
+      depth_ranges.emplace(idx, std::make_pair(
+                                    static_cast<float>(mono.at("min_distance_m").get<double>()),
+                                    static_cast<float>(mono.at("max_distance_m").get<double>())));
+    }
+  }
+  if (photometric_calibrated)
+    bundle.flags |= SceneBundle::kFlagHasBlurWeights;
+  if (rolling) {
+    bundle.flags |= SceneBundle::kFlagHasRollingShutter;
+    if (motion.axis)
+      bundle.flags |= SceneBundle::kFlagRsReadoutRows;
+    bundle.rs_cameras = {{1, motion.readout[0]}, {2, motion.readout[1]}};
+  }
+  bundle.images.resize(registered.size());
+  for (size_t i = 0; i < registered.size(); ++i) {
+    const auto& e = *registered[i];
+    auto& rec = bundle.images[i];
+    rec.name = e.name;
+    rec.camera_id = static_cast<int32_t>(e.camera + 1);
+    rec.image_id = static_cast<uint32_t>(i + 1);
+    rec.blur_weight = photometric_calibrated
+                          ? static_cast<float>(photos[i].at("blur_weight").get<double>())
+                          : 1.0f;
+    if (const auto dit = depth_ranges.find(e.id); dit != depth_ranges.end()) {
+      rec.depth_min_m = dit->second.first;
+      rec.depth_max_m = dit->second.second;
+    }
+    if (rolling) {
+      const auto& w = motion.rotation[e.id];
+      const auto& v = motion.velocity[e.id];
+      const Eigen::Vector3d moved = motion.readout[e.camera] * v;
+      rec.rs_rotation = {w.x(), w.y(), w.z()};
+      rec.rs_velocity = {v.x(), v.y(), v.z()};
+      rec.rs_translation = {moved.x(), moved.y(), moved.z()};
+    }
+  }
+  WriteSceneBundle(pending / "scene.dat", bundle);
+  timed("reports");
+
+  // Readback verification on desensitized delivery bundle.
+  const SceneBundle verify_bundle = ReadSceneBundle(pending / "scene.dat");
+  const auto sparse = pending / "sparse/0";
+  for (const auto* file : {"cameras.bin", "images.bin", "points3D.bin", "rigs.bin", "frames.bin"})
+    if (!fs::is_regular_file(sparse / file) || fs::file_size(sparse / file) == 0)
+      throw std::runtime_error("Model file is missing");
+  Scene verify_scene;
+  ShutterMotion verify_motion;
+  const bool verify_rolling = (verify_bundle.flags & SceneBundle::kFlagHasRollingShutter) != 0;
+  if (verify_rolling) {
+    if (verify_bundle.rs_cameras.size() != 2 || verify_bundle.rs_cameras[0].camera_id != 1 ||
+        verify_bundle.rs_cameras[1].camera_id != 2)
+      throw std::runtime_error("Invalid motion camera table");
+    verify_motion.axis = (verify_bundle.flags & SceneBundle::kFlagRsReadoutRows) != 0;
+    verify_motion.readout = {verify_bundle.rs_cameras[0].readout_s,
+                             verify_bundle.rs_cameras[1].readout_s};
+    verify_motion.rotation.reserve(verify_bundle.images.size());
+    verify_motion.velocity.reserve(verify_bundle.images.size());
+    for (const auto& rec : verify_bundle.images) {
+      verify_motion.rotation.emplace_back(rec.rs_rotation[0], rec.rs_rotation[1], rec.rs_rotation[2]);
+      verify_motion.velocity.emplace_back(rec.rs_velocity[0], rec.rs_velocity[1], rec.rs_velocity[2]);
+    }
+  }
+  const auto verify_model =
+      ReadColmap(sparse, verify_scene, nullptr, verify_motion, verify_rolling ? &verify_motion : nullptr);
+  if (verify_bundle.images.size() != verify_scene.images.size() ||
+      verify_bundle.registered_images != verify_model.Registered())
+    throw std::runtime_error("Bundle registration summary differs");
+  const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  ParallelFor(verify_scene.images.size(), check_workers, 4, [&](size_t idx) {
+    const auto& e = verify_scene.images[idx];
+    const auto& rec = verify_bundle.images[idx];
+    if (rec.name != e.name || rec.camera_id != int32_t(e.camera + 1))
+      throw std::runtime_error("Bundle image identity differs");
+    const auto image = pending / "images" / fs::u8path(e.name),
+               mask = pending / kDeliveryMaskDir / fs::u8path(e.name + ".png");
+    const auto ih = ImageHeader(image), mh = ImageHeader(mask);
+    const auto& camera = verify_model.cameras[e.camera];
+    if (ih.at("width") != camera.width || ih.at("height") != camera.height ||
+        ih.at("orientation") != 1 || mh.at("width") != camera.width ||
+        mh.at("height") != camera.height || mh.at("mode") != "L")
+      throw std::runtime_error("Image/mask geometry differs");
+    if (photometric_calibrated && ReadJpegExifEv(image).has_value())
+      throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags");
+  });
+  if (include_ply)
+    VerifyInitializationPly(sparse / "points3D.ply", verify_bundle.init_point_count);
+  if (options.enabled)
+    CheckSupervision(pending, verify_model, photos, supervision);
+  const auto verify_quality = verify_model.Quality(
+      verify_scene, quality.at("limits").at("median_px"), quality.at("limits").at("p90_px"),
+      verify_rolling ? &verify_motion : nullptr);
+  if (!quality.at("passed").get<bool>() || !verify_quality.at("passed").get<bool>())
+    throw std::runtime_error("Bundle geometry failed acceptance");
+  Json checked = {{"passed", true},
+                  {"registration", registration},
+                  {"images", verify_model.Registered()},
+                  {"points", verify_quality.at("points")},
+                  {"observations", verify_quality.at("observations")}};
+  timed("readback");
+  PublishDirectory(pending, output);
+  return checked;
+#else
   WriteJson(pending / "trainer.json", trainer_result.config);
   timed("PLY and supervision");
   const auto registration = model.Registration(scene);
@@ -718,6 +881,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   timed("readback");
   PublishDirectory(pending, output);
   return checked;
+#endif
 }
 Json CheckBundle(const fs::path& output, const std::string& project) {
   const auto manifest = ReadJson(output / "manifest.json");

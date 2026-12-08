@@ -18,8 +18,15 @@
 
 namespace geosun {
 // Compiled from configs/default.json.
-extern const char DefaultSettings[];
+std::string DefaultSettingsJson();
 namespace {
+#ifdef GEOSUN_DELIVERY_MODE
+std::string FormatSec1(double sec) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.1f", sec);
+  return std::string(buf);
+}
+#endif
 fs::path NormalizeDirectory(const fs::path& path) {
   auto normalized = path.lexically_normal();
   if (!normalized.has_filename() && normalized.has_relative_path())
@@ -94,7 +101,7 @@ void WriteProgressLine(const fs::path& file, const Json& payload) {
   out.flush();
 }
 Json Settings(const fs::path& file) {
-  Json result = Json::parse(DefaultSettings);
+  Json result = Json::parse(DefaultSettingsJson());
   if (!file.empty()) {
     const auto configured = ReadJson(file);
     if (!configured.is_object())
@@ -241,10 +248,16 @@ struct WorkState {
 };
 // Bind the work directory to one model package; a different package needs a new work directory.
 void RecordModels(WorkState& state, const fs::path& root) {
+#ifdef GEOSUN_DELIVERY_MODE
+  Json identity = {{"manifest", FileMetadata(root / "index.dat")}};
+#else
   Json identity = {{"manifest", FileMetadata(root / "manifest.json")}};
-  const auto manifest = ReadJson(root / "manifest.json");
-  for (const auto& [key, value] : manifest.at("models").items())
-    identity[key] = FileMetadata(root / "engines" / (key + ".engine"));
+#endif
+  const auto manifest = ReadModelManifest(root);
+  for (const auto& [key, value] : manifest.at("models").items()) {
+    (void)value;
+    identity[key] = FileMetadata(ModelEnginePath(root, key));
+  }
   if (state.value.contains("model_identity") && state.value.at("model_identity") != identity)
     throw std::runtime_error("Models changed; choose a new work directory");
   state.value["model_identity"] = identity;
@@ -400,7 +413,11 @@ std::vector<fs::path> RunStage(const std::string& stage, const Scene& scene, con
   if (stage == "cleanup")
     return CleanSelected(scene, work, settings, state);
   ExportSelected(scene, work, output, delivery);
+#ifdef GEOSUN_DELIVERY_MODE
+  return {output / "scene.dat"};
+#else
   return {output / "manifest.json"};
+#endif
 }
 std::vector<std::string> Stages(const Json& settings, const std::string& requested) {
   std::vector<std::string> stages = {"prepare", "masks", "features", "matches", "sfm", "align"};
@@ -428,6 +445,20 @@ fs::path ProductionWork(const fs::path& output) {
 }
 }  // namespace
 void Run(const Arguments& args) {
+#ifdef GEOSUN_DELIVERY_MODE
+  args.Validate({"--models", "--output", "--camera-calib", "--images", "--camera-pos",
+                 "--pos", "--pos-enh", "--las", "--progress-file"});
+  const fs::path progress_file =
+      args.Get("--progress-file").empty() ? fs::path() : args.Path("--progress-file");
+  Delivery delivery{true, .05, SupervisionOptions{}, true, 0.0, {}};
+  auto inputs = ParseInputs(args);
+  if (!inputs || !inputs->project.empty())
+    throw std::invalid_argument("Invalid input options");
+  if (args.Get("--output").empty())
+    throw std::invalid_argument("Missing --output");
+  auto output = NormalizeDirectory(args.Path("--output"));
+  fs::path work = ProductionWork(output);
+#else
   args.Validate(WithDeliveryOptions({"--work", "--models", "--config", "--stage", "--output",
                                      "--project", "--camera-calib", "--images", "--camera-pos",
                                      "--pos", "--pos-enh", "--las", "--debug", "--progress-file"}));
@@ -447,8 +478,13 @@ void Run(const Arguments& args) {
     work = args.Get("--debug") == "true" ? fs::absolute(fs::path("work") / output.filename())
                                          : ProductionWork(output);
   }
+#endif
   const auto state_path = work / "state.json";
   const bool fresh = !fs::exists(state_path);
+#ifdef GEOSUN_DELIVERY_MODE
+  if (!fresh || fs::exists(output))
+    throw std::runtime_error("Output already exists; choose a new output directory");
+#else
   if (fresh && !inputs)
     throw std::invalid_argument(
         "A new run needs --project or --camera-calib, --images, --camera-pos, --pos, --pos-enh "
@@ -463,6 +499,7 @@ void Run(const Arguments& args) {
       throw std::runtime_error("Work directory has no recorded output; specify --output");
     output = NormalizeDirectory(fs::u8path(saved.at("output").get<std::string>()));
   }
+#endif
   ValidateDeliveryPaths(*inputs, work, output);
   // A finished production run leaves no work directory; do not repeat it over its delivery.
   if (fresh && fs::exists(output))
@@ -478,15 +515,24 @@ void Run(const Arguments& args) {
   bool debug = false, finished = false;
   Json summary;
   const auto started = Clock::now();
+#ifdef GEOSUN_DELIVERY_MODE
+  DeliveryLog("Preprocessing started");
+#endif
   {
     fs::create_directories(work);
     WorkLock lock(work);
     WorkState state{state_path, Json::object()};
     if (fs::exists(state.path))
       state.value = ReadJson(state.path);
+#ifdef GEOSUN_DELIVERY_MODE
+    auto settings = Settings({});
+    const std::string requested = "all";
+#else
     auto settings = args.Get("--config").empty()
                         ? (state.value.empty() ? Settings({}) : state.value.at("settings"))
                         : Settings(args.Path("--config"));
+    const auto requested = args.Get("--stage", args.command == "prepare" ? "prepare" : "all");
+#endif
     const Scene scene = ReadScene(*inputs);
     ReadSceneLas(scene);
     const auto prepared = scene.ToJson();
@@ -499,16 +545,21 @@ void Run(const Arguments& args) {
                                  ? fs::u8path(state.value.at("models").get<std::string>())
                                  : DefaultModels())
                           : args.Path("--models");
-    const auto requested = args.Get("--stage", args.command == "prepare" ? "prepare" : "all");
     const auto stages = Stages(settings, requested);
     // Only runs that reach the export need the geometry engine; fail before reconstruction.
     if (requested == "all" || requested == "export")
       ResolveSupervisionModels(delivery.supervision, root);
+#ifdef GEOSUN_DELIVERY_MODE
+    debug = false;
+#else
     debug = args.Get("--debug") == "true" || state.value.value("debug", false);
+#endif
     state.value["debug"] = debug;
     state.value["output"] = output.u8string();
     state.value["status"] = "running";
+#ifndef GEOSUN_DELIVERY_MODE
     state.value["build"] = BuildInfo();
+#endif
     state.value["error"] = nullptr;
     state.Save();
     std::string active_stage;
@@ -521,19 +572,34 @@ void Run(const Arguments& args) {
           run_stages.push_back(stage);
       }
       const size_t total_stages = run_stages.size();
+#ifdef GEOSUN_DELIVERY_MODE
+      std::vector<std::string> step_labels;
+      step_labels.reserve(total_stages);
+      for (size_t i = 0; i < total_stages; ++i)
+        step_labels.push_back("step_" + std::to_string(i + 1));
+      WriteProgressLine(progress_file,
+                        {{"type", "plan"}, {"stages", step_labels}, {"stage_count", total_stages}});
+#else
       WriteProgressLine(progress_file,
                         {{"type", "plan"}, {"stages", run_stages}, {"stage_count", total_stages}});
+#endif
       size_t stage_idx = 0;
       for (const auto& stage : stages) {
         if (requested != "all" && stage != requested)
           continue;
         ++stage_idx;
+#ifdef GEOSUN_DELIVERY_MODE
+        const std::string reported_stage = "step_" + std::to_string(stage_idx);
+        active_stage = reported_stage;
+#else
+        const std::string& reported_stage = stage;
         active_stage = stage;
+#endif
         auto& completed = state.value.at("stages");
         if (stage != "prepare") {
           const auto& previous = *(std::find(stages.begin(), stages.end(), stage) - 1);
           if (!completed.contains(previous))
-            throw std::runtime_error("Run prerequisite stage: " + previous);
+            throw std::runtime_error("Run prerequisite stage");
           if (stage == "align" || stage == "shutter" || stage == "cleanup" || stage == "export")
             Verify(work, completed.at(previous).at("files"));
           // SfM repair rounds run the matcher again with the recorded models.
@@ -541,11 +607,16 @@ void Run(const Arguments& args) {
               (stage == "sfm" && settings.at("sfm_repair_rounds").get<int>() > 0))
             RecordModels(state, root);
         }
+#ifdef GEOSUN_DELIVERY_MODE
+        DeliveryLog("Step " + std::to_string(stage_idx) + "/" + std::to_string(total_stages) +
+                    " started");
+#else
         Log("Stage: " + stage);
+#endif
         state.value["active_stage"] = stage;
         state.Save();
         WriteProgressLine(progress_file, {{"type", "stage_start"},
-                                          {"stage", stage},
+                                          {"stage", reported_stage},
                                           {"stage_index", stage_idx},
                                           {"stage_count", total_stages}});
         const auto begin = Clock::now();
@@ -555,7 +626,7 @@ void Run(const Arguments& args) {
             ExportSelected(scene, work, output, delivery);
           Log("Reused " + stage);
           WriteProgressLine(progress_file, {{"type", "stage_done"},
-                                            {"stage", stage},
+                                            {"stage", reported_stage},
                                             {"stage_index", stage_idx},
                                             {"stage_count", total_stages},
                                             {"reused", true},
@@ -567,9 +638,14 @@ void Run(const Arguments& args) {
         state.value["stages"][stage] = {{"seconds", elapsed},
                                         {"files", Inventory(work, products)}};
         state.Save();
+#ifdef GEOSUN_DELIVERY_MODE
+        DeliveryLog("Step " + std::to_string(stage_idx) + "/" + std::to_string(total_stages) +
+                    " completed (" + FormatSec1(elapsed) + " s)");
+#else
         Log(stage + ": completed in " + std::to_string(elapsed) + " s");
+#endif
         WriteProgressLine(progress_file, {{"type", "stage_done"},
-                                          {"stage", stage},
+                                          {"stage", reported_stage},
                                           {"stage_index", stage_idx},
                                           {"stage_count", total_stages},
                                           {"reused", false},
@@ -599,10 +675,15 @@ void Run(const Arguments& args) {
     RemoveAll(work);
     Log("Removed work directory " + work.u8string());
   }
+#ifdef GEOSUN_DELIVERY_MODE
+  DeliveryLog("Preprocessing completed (" + FormatSec1(Seconds(started)) + " s)");
+  (void)summary;
+#else
   summary["output"] = output.u8string();
   summary["work"] = debug || !finished ? Json(work.u8string()) : Json(nullptr);
   summary["seconds"] = Seconds(started);
   std::cout << summary.dump() << '\n';
+#endif
 }
 void Export(const Arguments& args) {
   args.Validate(WithDeliveryOptions({"--work", "--output"}));

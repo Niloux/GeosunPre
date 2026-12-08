@@ -526,9 +526,13 @@ int GroundingSize(const Json& manifest) {
   if (manifest.at("grounding_prompts") != Json{"person", "shadow", "robot", "sky"} ||
       manifest.at("models").at("grounding").at("outputs") !=
           Json{"scores", "boxes", "masks", "semantic"})
+#ifdef GEOSUN_DELIVERY_MODE
+    throw std::runtime_error("Invalid model package");
+#else
     throw std::runtime_error(
         "Masks need SAM3 grounding of person/shadow/robot/sky; prepare the models with "
         "run.ps1 prepare-models");
+#endif
   return manifest.at("grounding_size");
 }
 // Square ROI centered on the principal point enclosing box within [0, width) x [0, height).
@@ -778,7 +782,7 @@ Image ComposeFullMask(const GroundingResult& coarse, const Image& domain, const 
 Json CheckModels(const fs::path& root, const fs::path& image) {
   Image rgb = ReadImage(image, ImageReadMode::Color);
   SwapRedBlueInPlace(rgb);
-  const auto manifest = ReadJson(root / "manifest.json");
+  const auto manifest = ReadModelManifest(root);
   auto check = [](const Tensor& tensor, const std::vector<int64_t>& shape) {
     if (tensor.shape != shape)
       throw std::runtime_error("Model verification: unexpected output shape");
