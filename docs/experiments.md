@@ -330,3 +330,60 @@
   - `GeosunPre` `build.ps1 -Tests` 编译通过，CTest **2/2 通过**（`geosunpre_unit_tests` + `geosun_sdk_unit_tests`）。
   - 实景全程验证 `GeosunSplat --headless -d work/展厅new -o work/展厅new-trainfix2` 跑满 **31,000 / 31,000 步**完成（`Training completed successfully`）：深度（`las_metric` 588/588 米制锚点）、法向（`camera-opencv`）、`segment_and_ignore` 掩码、`1272x1292` 分辨率、`sh=0`、SB（1550 步激活）、`max_cap=2,600,000` 与裁剪盒（保留 `2,597,695 / 2,599,023` 高斯）全部按预期生效；训练速度 `57→78→45–63 it/s`，终点 `iter=31000` 汇总 `loss=0.0767`（`photo=0.0607`, `grad=0.0115`, `depth=0.0003`, `norm=0.0003`），`58.7 it/s`，`Train camera EMA loss p50=0.0746`。
 - **未验证项**：未在本次验证命令中附加 `--export ply` 做导出后保留测试集定量评测；交付模式（`GSPLAT_DELIVERY_MODE=ON`）未单独重编验证。
+
+
+---
+
+## 15. 非光度一致与随动补光场景通用防飘浮方案（`涵洞` + `展厅`，2026-12-09，`GeosunSplat` commit `c1e95b1f3`）
+
+- **问题背景与根因**：
+  - 暗光涵洞等设备随动补光场景打破了 3DGS 的静态光度一致性假设（近距主动光强衰减、单侧镜头局部杂散眩光、洞口内外大动态范围），叠加初始点云 `points3D.ply` 中存在距相机极近的 LAS 幽灵叠层，导致优化器用空中黑色/模糊大高斯团块拟合明暗差异与眩光，并在洞口与岔路口形成飘浮遮挡；同期排查出 `GeosunSplat` 原有管线存在四项通用机制缺陷：
+    1. **外观解耦不足**：`use_exposure_correction` 旧实现仅依赖默认 `1000` 步才启用的逐帧 `BilateralGrid`（AdaGrad 在多图集中收敛缓慢），缺少每物理相机主动光场与加性镜头杂散光建模；log-EV 平方 TV 会拉平深暗洞口衰减；天空盒背景与前景耦合进同一空间网格，造成暗洞透出灰块。
+    2. **相机前端大高斯失控**：GUT 剔除吞没相机的极近前端高斯时不写入 `_max_screen_share`，导致裁剪失效；而 `oversize_inds` 允许低不透明（`op >= 0.05`）、未渲染或严重超限大高斯继续参与分裂，把飘浮大饼倍增为成百上千悬浮子点。
+    3. **空域自盲与梯度力量失衡**：`build_free_space_map_kernel` 用渲染中位深度 `d_ref = min(d_min, d_med)` 保底时，当高不透明飘浮块满足 `d_med / d_min > 0.65`（例如位于洞口平滑岩壁前方 `1.1–1.2 m`）会自盲为 `0` 梯度；同时传统 `free_space` 固定权重（`0.08–0.20 / HW`）弱于暗色漂浮块的 L1 光度梯度（`~0.44 / HW`）。
+    4. **初始工程约束**：初版用绝对米制（`3–6 cm` / `15–40 cm`）门控宽漂浮物且未持久化新增外观场，存在跨尺度泛化与 `.resume` 断点续训一致性风险（已在同批次收口为 `Phase 4f` 修复）。
+
+- **改动清单（[GeosunSplat](../../GeosunSplat) commit `c1e95b1f3`，共 `39` 个文件，未改动 `GeosunPre` 代码）**：
+  1. **物理成像解耦与前景/天空盒分离**（[trainer_step_appearance.cpp](../../GeosunSplat/src/training/trainer_step_appearance.cpp)、[trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp)、[camera_veiling_glare.hpp](../../GeosunSplat/src/training/components/camera_veiling_glare.hpp)、[camera_veiling_glare.cpp](../../GeosunSplat/src/training/components/camera_veiling_glare.cpp)、[camera_veiling_glare.cu](../../GeosunSplat/src/training/kernels/camera_veiling_glare.cu)、[bilateral_grid_tv.cu](../../GeosunSplat/src/training/kernels/bilateral_grid_tv.cu)、[ppisp.cpp](../../GeosunSplat/src/training/components/ppisp.cpp)、[parameters.hpp](../../GeosunSplat/src/core/include/core/parameters.hpp)、[parameters.cpp](../../GeosunSplat/src/core/parameters.cpp)）：
+     - 将成像模型拆分为 `I_obs = g_cam(u,v,d) * g_img(u,v,d) * I_fg + V_cam(u,v) + T * I_skybox`：每物理相机 `16x16x8` 深度引导主动光场 `CameraLightGrid`（`anchor_mid_depth_gauge`）、每物理相机 `32x32` 稀疏非负 `CameraVeilingGlare`（粗到细调度在 `grid_start / 4` 先行启动，`l1=0.38, tau=0.06, tv=0.04`）、以及逐帧残差 `BilateralGrid`。
+     - 启用对称 $C^1$ 线性增益空间 $2^{\text{EV}}$ Charbonnier TV、`PerImageAdam` / `PerFrameAdam` 自适应步长、前景/天空盒精确 Alpha 链式梯度分离（`launch_accumulate_bg_alpha_grad_correction`），并将 `exposure_correction_grid_start_iter` 默认值由 `1000` 提前至 `200`。
+  2. **`.resume` Checkpoint 持久化与旧版兼容**（[checkpoint.hpp](../../GeosunSplat/src/training/checkpoint.hpp)、[checkpoint.cpp](../../GeosunSplat/src/training/checkpoint.cpp)、[trainer.hpp](../../GeosunSplat/src/training/trainer.hpp)、[trainer.cpp](../../GeosunSplat/src/training/trainer.cpp)、[training_session.cpp](../../GeosunSplat/src/app/training_session.cpp)）：
+     - 为 `CameraVeilingGlare` 实现 72 字节 v1 小端增量配置 schema 与张量/Adam 矩/每相机步数序列化；以有界尾随块 `CAMERA_LIGHT_GRID_TAG`（`"LFCL"`）与 `CAMERA_VEILING_GLARE_TAG`（`"LFVG"`）挂载保存/恢复，并在事务 commit 边界前预构造回退状态；读取缺失或损坏尾随块的旧 checkpoint 时安全重置为零/恒等态。
+  3. **相机自由空间与屏占比闭环控制**（[mrnf.cpp](../../GeosunSplat/src/training/strategies/mrnf.cpp)、[mrnf_kernels.cu](../../GeosunSplat/src/training/kernels/mrnf_kernels.cu)、[densification_kernels.cu](../../GeosunSplat/src/training/kernels/densification_kernels.cu)、[gsplat_rasterizer.cpp](../../GeosunSplat/src/training/rasterization/gsplat_rasterizer.cpp)）：
+     - 新增由相机位置与初始化点云 `d10` 自动推导的胶囊自由空间裁剪包络（`MRNF::build_camera_free_space_envelope`，含穿透复核与无米制常数约束）。
+     - 新增 `launch_accumulate_culled_front_screen_share` 补录 GUT 裁剪的相机前端大高斯；2 轴缩放裁剪 + post-clip 残差衰减持续保留至终训阶段；收紧 `oversize_inds` 分裂门控为 `op >= 0.25`、`share <= 2 * max_screen_share` 且 `_refine_weight_max > 0`。
+  4. **宏观空域解除自盲与无量纲视角投影雕刻**（[depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu)、[Ops.h](../../GeosunSplat/src/training/rasterization/gsplat/Ops.h)、[RasterizeToPixelsFromWorld3DGSBwd.cu](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwd.cu)）：
+     - 在 `build_free_space_map_kernel`（仅 `metric_exact` 启用）的 `gross_air_violation` 增加宏观间隙条款 `dm < 0.75 * d_min && (d_min - dm) > 0.85 m`（仍须满足 5×5 平滑块 + 11×11 十字一致，保护细线与深度跳变边缘）。
+     - 在 `Ops.h` 与反向光栅化 warp/subtile 双路径实现严格**无量纲**的 `free_space_mid_scale`（条件中位数）与 `free_space_effective_weight`：按投影角半宽 `s_mid / t_hit`（`<= 0.015 rad` 细线/远枝维持 `1x`，`>= 0.035 rad` 宽悬浮块平滑升至 `10x`）与相对空域间隙 `(fs_lim - depth) / fs_lim`（`12%–32%`）调制。
+  5. **构建与单测覆盖**（[test_phase1_photometric.cpp](../../GeosunSplat/tests/test_phase1_photometric.cpp)、[test_spherical_beta.cpp](../../GeosunSplat/tests/test_spherical_beta.cpp)）：
+     - `geosunsplat_tests` **62 / 62 通过（7.48 s，0 警告）**，覆盖眩光收敛、前景 Alpha 梯度、GUT 前端屏占比、2 轴裁剪衰减、`10x/0.1x` 尺度不变性以及 `CameraLightGrid` / `CameraVeilingGlare` `.resume` 往返持久化与旧版兼容。
+     - `GeosunSplat.exe` Release 构建零警告通过，`--version` 与 `--headless --help` 冒烟正常。
+
+- **实景 10k 对照验证（RTX 4090，均保留于独立 `output-phase*` 目录）**：
+
+  - **`展厅`（静态室内均匀光照回归，`74` val）**：
+
+| 版本目录 | PSNR (dB) | Aligned PSNR | SSIM (raw/al.) | Bias (raw) | Normal (°) | Depth AbsRel | CameraVeilingGlare Step 10000 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| `展厅/output-phase1` | `22.9675` | `23.2213` | `0.8321 / 0.8403` | `(-0.0013,-0.0013,-0.0013)` | `14.6062` | `0.0089` | — |
+| `展厅/output-phase3b` | `22.9475` | `23.2064` | `0.8308 / 0.8388` | `(0.0031, 0.0040, 0.0045)` | `14.4467` | `0.0098` | — |
+| `展厅/output-phase4d` | `22.9677` | `23.2144` | `0.8304 / 0.8386` | `(0.0065, 0.0075, 0.0080)` | `14.3671` | `0.0096` | `active=0.0%, max=0.0008` |
+| `展厅/output-phase4e`（米制雕刻） | **`22.9961`** | **`23.2407`** | **`0.8309 / 0.8392`** | `(0.0061, 0.0070, 0.0075)` | `14.3766` | `0.0098` | `active=0.0%, max=0.0003` (`nan=0`) |
+| **`展厅/output-phase4f`（无量纲最终版）** | `22.9338` | `23.1790` | `0.8300 / 0.8382` | `(0.0060, 0.0070, 0.0076)` | **`14.3341`** | `0.0098` | `active=0.0%, max=0.0005` (`nan=0`) |
+
+  - **`涵洞`（尾段岔路口 `ApprNE` + 全洞几何/眩光统计，`614` train）**：
+
+| 版本目录 | `ApprNE` `mouth_air` | `curt` (`tot/>=15cm`) | `air_pan` (`dsfm>15cm`, `op>.1/.05`) | `dlas>0.15&op>0.1` | `ApprNE sh>.3/.5/==1` | 全场景 `d_cam<0.70` / `sh>.3/.5/==1` | `CameraVeilingGlare` (`slot 0` / `slot 1 max`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| `涵洞/output-phase3b` | `0` | `85 / 18` | `51 / 74` | `199` | `166 / 3 / 0` | `96` \| `788 / 38 / 8` | — |
+| `涵洞/output-phase4d` | `3` (`42.9cm, op=0.70`) | `287 / 38` | `50 / 85` | `124` | `207 / 8 / 4` | `110` \| `603 / 8 / 4` | `0.0538 / 0.3162` |
+| `涵洞/output-phase4e` | **`0`** | `20 / 0` | `42 / 49` | `180` | `122 / 0 / 0` | `120` \| `487 / 0 / 0` | `0.0561 / 0.3072` |
+| **`涵洞/output-phase4f`** | **`0`** | **`5 / 0`** | **`31 / 40`** | **`108`** | **`98 / 1 / 0`** | **`67` \| `422 / 1 / 0`** | `0.0555 / 0.3077` (`scale_max max=0.7981 m`, `nan=0`) |
+
+  - **结论**：岔路口洞口黑色飘浮阻挡块（`mouth_air`）、幽灵墙分裂（`curt: 287 -> 5`）、吞没相机超大饼（`sh==1: 46 -> 0`）、洞深灰天球漏洞与右上橙色镜头耀斑雾均已有效消除，同时在静态室内基准 `展厅` 保持零回归（`PSNR 22.9338`、`Normal 14.3341°`、`Glare active=0.0%`）。
+
+- **遗留项与未验证项**：
+  1. `涵洞` 尾段岔路右上角顶棚边肩（`pos ≈ (-40.88, -19.68, 2.52)`、`d_sfm ≈ 0.16–0.24 m`）及正下方作业人员遮罩对应地面仍有少量局部薄雾状模糊片；洞深拐弯未观测盲区透出平滑灰天球色。
+  2. 上游 `涵洞/sparse/0/points3D.ply` 本身在 `[-41.05,-40.65]x[-21.2,-20.0]x[1.5,3.0]` 存在距相机最近 `7 mm` 的 LAS 幽灵叠层（压低了 `00245/00246` 附近 `d10` 胶囊半径），本次仅在 `GeosunSplat` 侧削除了绝大多数悬浮子点，`GeosunPre` 侧的 LAS 幽灵墙过滤/去重未作修改。
+  3. `depth_loss.cu` 中 `build_free_space_map_kernel` 的 `0.85 m` 宏观空域门槛与 `0.10 m` 基础容限仍为米制常量（仅 `metric_exact` 模式启用）；室外大面积强反光玻璃幕墙或带米制深度的远距稀疏树冠场景尚未实测回归。
+  4. 本轮实景验证为 `10k` 步 headless 对照，尚未运行 `涵洞` 完整 `30k/32k` 终训与 GUI 漫游验收；`CameraLightGrid` / `CameraVeilingGlare` 的 `.resume` 持久化目前仅通过内存流单元测试，尚未在真实长训中途执行 `.resume` 断点恢复实测；`GSPLAT_DELIVERY_MODE=ON` 交付版尚未在本批之后重编验证。
