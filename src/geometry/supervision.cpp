@@ -693,6 +693,8 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eig
 struct MaskFusionCounts {
   uint64_t sky_promoted = 0;
   uint64_t oob_ignored = 0;
+  uint64_t solid_keep = 0;
+  uint64_t transition_keep = 0;
   uint64_t total_pixels = 0;
 };
 MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
@@ -766,7 +768,10 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     if (ignore_rim.bytes[i])
       moge_sky_grid.bytes[i] = 0;
 
-  const Image moge_sky_up = Resize(moge_sky_grid, full_mask.width, full_mask.height, ResizeMode::Linear);
+  const Image moge_sky_eroded =
+      Erode(moge_sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+  const Image moge_sky_up =
+      Resize(moge_sky_eroded, full_mask.width, full_mask.height, ResizeMode::Linear);
   uint64_t promoted = 0;
   const size_t full_n = full_mask.Pixels();
   for (size_t i = 0; i < full_n; ++i) {
@@ -786,8 +791,93 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
       }
     }
   }
+
+  Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
+  if (las_depth && !las_depth->Empty()) {
+    for (int y = 1; y + 1 < h; ++y) {
+      const float* row_prev = las_depth->Row<float>(y - 1);
+      const float* row_curr = las_depth->Row<float>(y);
+      const float* row_next = las_depth->Row<float>(y + 1);
+      uint8_t* dst_row = las_cont.Row<uint8_t>(y);
+      for (int x = 1; x + 1 < w; ++x) {
+        const float d = row_curr[x];
+        if (!(d > 0.f))
+          continue;
+        const float tol = std::max(0.15f * d, 0.25f);
+        const float* rows[3] = {row_prev, row_curr, row_next};
+        bool continuous = true;
+        for (int dy = 0; dy < 3 && continuous; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 1 && dx == 0)
+              continue;
+            const float dn = rows[dy][x + dx];
+            if (!(dn > 0.f) || std::abs(dn - d) > tol) {
+              continuous = false;
+              break;
+            }
+          }
+        }
+        if (continuous)
+          dst_row[x] = 255;
+      }
+    }
+  }
+  const Image las_eroded = Erode(las_cont, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+
+  Image solid_grid = Image::Create(w, h, 1, PixelType::U8, true);
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* las_row = las_eroded.Row<uint8_t>(y);
+    const float* ray_row = lens.rays.Row<float>(y);
+    uint8_t* dst_row = solid_grid.Row<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      bool is_solid = las_row[x] != 0;
+      if (!is_solid) {
+        const float* r_cv = ray_row + 3 * x;
+        if (r_cv[0] != 0.f || r_cv[1] != 0.f || r_cv[2] != 0.f) {
+          Eigen::Vector3d r_ref(r_cv[0], r_cv[1], r_cv[2]);
+          if (rolling) {
+            const int line = axis ? y : x;
+            r_ref = (r_neg[size_t(line)] * r_ref).normalized();
+          }
+          if (up_cam.dot(r_ref) < -0.05)
+            is_solid = true;
+        }
+      }
+      if (is_solid)
+        dst_row[x] = 255;
+    }
+  }
+
+  Image sky_full = Image::Create(full_mask.width, full_mask.height, 1, PixelType::U8, false);
+  for (size_t i = 0; i < full_n; ++i)
+    sky_full.bytes[i] = full_mask.bytes[i] == 128 ? 255 : 0;
+  const Image sky_down = Resize(sky_full, w, h, ResizeMode::Area);
+  Image sky_grid = Image::Create(w, h, 1, PixelType::U8, false);
+  for (size_t i = 0; i < sky_grid.Pixels(); ++i)
+    sky_grid.bytes[i] = sky_down.bytes[i] > 0 ? 255 : 0;
+  const Image sky_dilated = Dilate(sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+  const bool has_oob = oob_grid && !oob_grid->Empty();
+  for (size_t i = 0; i < solid_grid.Pixels(); ++i) {
+    if (sky_dilated.bytes[i] || (has_oob && oob_grid->bytes[i]))
+      solid_grid.bytes[i] = 0;
+  }
+
+  const Image solid_up = Resize(solid_grid, full_mask.width, full_mask.height, ResizeMode::Nearest);
+  uint64_t solid_keep = 0;
+  uint64_t transition_keep = 0;
+  for (size_t i = 0; i < full_n; ++i) {
+    if (full_mask.bytes[i] == 255) {
+      if (solid_up.bytes[i] == 0) {
+        full_mask.bytes[i] = 192;
+        ++transition_keep;
+      } else {
+        ++solid_keep;
+      }
+    }
+  }
+
   WriteImage(dst_mask_path, full_mask, 1);
-  return {promoted, oob_ignored, uint64_t(full_n)};
+  return {promoted, oob_ignored, solid_keep, transition_keep, uint64_t(full_n)};
 }
 
 struct WrittenSupervision {
@@ -795,6 +885,8 @@ struct WrittenSupervision {
   Json row;
   uint64_t sky_promoted_pixels = 0;
   uint64_t oob_ignored_pixels = 0;
+  uint64_t solid_keep_pixels = 0;
+  uint64_t transition_keep_pixels = 0;
   uint64_t sky_total_pixels = 0;
 };
 
@@ -1278,6 +1370,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   Json lenses = Json::array();
   uint64_t depth_pixels = 0, normal_pixels = 0;
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
+  uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   size_t done = 0;
   const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 2, 2, 10);
@@ -1289,6 +1382,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     normal_pixels += written.row.at("normal_pixels").get<uint64_t>();
     sky_promoted_pixels += written.sky_promoted_pixels;
     oob_ignored_pixels += written.oob_ignored_pixels;
+    solid_keep_pixels += written.solid_keep_pixels;
+    transition_keep_pixels += written.transition_keep_pixels;
     sky_total_pixels += written.sky_total_pixels;
     if (written.sky_promoted_pixels > 0)
       ++sky_promoted_images;
@@ -1446,19 +1541,25 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                         {"depth_pixels", valid.first},
                         {"normal_pixels", valid.second},
                         {"monocular", std::move(ssi.report)}};
-            uint64_t sky_promoted = 0, oob_ignored = 0, sky_total = 0;
+            uint64_t sky_promoted = 0, oob_ignored = 0, solid_keep = 0, transition_keep = 0,
+                     sky_total = 0;
             if (fuse_sky) {
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
               const auto counts = FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid,
                                                   las_ptr, oob_ptr, src_mask, dst_mask);
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
+              solid_keep = counts.solid_keep;
+              transition_keep = counts.transition_keep;
               sky_total = counts.total_pixels;
               row["moge_sky_promoted_pixels"] = sky_promoted;
+              row["solid_keep_pixels"] = solid_keep;
+              row["transition_keep_pixels"] = transition_keep;
               if (apply_oob)
                 row["out_of_box_ignored_pixels"] = oob_ignored;
             }
-            return WrittenSupervision{id, std::move(row), sky_promoted, oob_ignored, sky_total};
+            return WrittenSupervision{id, std::move(row), sky_promoted, oob_ignored, solid_keep,
+                                      transition_keep, sky_total};
           },
           consume_written);
       write_wait_seconds += Seconds(waiting);
@@ -1527,6 +1628,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         {"ignore_margin_grid_px", MogeSkyIgnoreMarginGridPx},
         {"images_promoted", sky_promoted_images},
         {"promoted_pixels", sky_promoted_pixels},
+        {"solid_keep_pixels", solid_keep_pixels},
+        {"transition_keep_pixels", transition_keep_pixels},
         {"total_pixels", sky_total_pixels},
         {"promoted_ratio",
          sky_total_pixels ? double(sky_promoted_pixels) / double(sky_total_pixels) : 0.0}};

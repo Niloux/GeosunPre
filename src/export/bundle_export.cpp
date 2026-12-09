@@ -503,6 +503,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                     SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSsiDepth |
                     SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
                     SceneBundle::kFlagHasMetricDepthRanges;
+    if (options.fuse_moge_sky)
+      bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
     for (const auto& row : supervision.at("images")) {
       const uint32_t idx = row.at("image_index").get<uint32_t>();
       const auto& mono = row.at("monocular");
