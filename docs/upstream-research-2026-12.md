@@ -8,9 +8,9 @@
 
 | 仓库 | 本地目录 | 对比/同步状态 | 核心新增/考察范围 |
 | --- | --- | --- | --- |
-| **`LichtFeld-Studio` (`upstream/master`)** | `d:/Dev/GeosunSplat` (`master` = `beeca13b1`) | `upstream/master` = `004449bdb`（未合并进 `GeosunSplat`） | 自共同祖先 `aa9391f80` 起 `+116 commits`（`#4325`–`#4434`）：原生 `src/slam/` 与 `src/training/lidar/` |
+| **`LichtFeld-Studio` (`upstream/master`)** | `d:/Dev/GeosunSplat` (`master` = `96dc561c0`) | `upstream/master` = `004449bdb`（未合并，已选择性吸收第一步 Quick Wins） | 自共同祖先 `aa9391f80` 起 `+116 commits`（`#4325`–`#4434`）：原生 `src/slam/` 与 `src/training/lidar/` |
 | **`spirula-studio` (`master`)** | `d:/Dev/spirula-studio` | 已快进至 `origin/master` `3b2e25c7`（原 `9195f170` `+42 commits`） | 长期原生 Vulkan+Slang `src/sfm/` 体系及近期 `#464`–`#507` / `8e7878b5` / `ba5be55f` |
-| **`GeosunPre` (`main`)** | `d:/Dev/GeosunPre` | `231b9f6` | 5 层无环 DAG、零 OpenCV、4 段实心/过渡掩码、`scene.dat` v2、SDK 1.2.1 |
+| **`GeosunPre` (`main`)** | `d:/Dev/GeosunPre` | `275f1a1` | 5 层无环 DAG、零 OpenCV、4 段实心/过渡掩码、`scene.dat` v2、SDK 1.2.1 |
 
 ---
 
@@ -70,10 +70,10 @@ Spirula 采用原生 **Vulkan + Slang** SfM（零 Ceres/OpenCV/PyTorch），`sfm
 | 优先级 | 来源 | 改造内容与精准落点 |
 | :---: | :--- | :--- |
 | **P0（第一步）** | **LFS `#4414`** | 补齐 `colmap.cpp` `has_track_data` 检查与 `colmap_loader.cpp` 无轨迹点云回退加载 `points3D.ply` 逻辑，防止 `min_track_length > 0` 清空外部点云。 |
-| **P0（第一步）** | **LFS `#4404`** | 将 `mrnf_retire.cpp` 固定 `800.0f` 半衰期改为 `max(800.0, 0.75 * views)` 并在 `views > 1000` 时延后 `min_retire_iter`，解决 `国外`（1,891 图）等超大场景远端表面误淘汰。 |
+| **P0（第一步）** | **LFS `#4404`** | 将 `mrnf_retire.cpp` 固定 `800.0f` 半衰期改为 `max(800.0, 0.75 * views)` 并在 `views > 1000` 时延后 `min_retire_iter`，解决 `日本`（1,891 图）等超大场景远端表面误淘汰。 |
 | **P1（第一步）** | **Spirula `#485`** | 为默认开启的 `ssim.cu` `blurTolerantForwardCUDA`/`blurTolerantBackwardCUDA` 增加 shared-memory 1-bit/像素掩码缓存，消除 3 通道重复读取全局掩码。 |
 | **P1（第一步）** | **LFS `#4401`** | 在 GUT 反向核（`RasterizeToPixelsFromWorld3DGSBwd.cu`、`GeometryFeatures.cu`、`gsplat_rasterizer.cpp`、`trainer_step_loss.cpp`）提供 `--value-only-geometry-grad` 并**设为默认常驻开启**（`--no-value-only-geometry-grad` 可显式关闭回退），切断外部深度/法向对 `v_alpha`/透射率的梯度回传以防先验诱导雾层，同时**完整保留 `depth_distortion` 的 `s1/s2/alpha` 耦合梯度**。 |
-| **P1（第二步 A/B）** | **Spirula `ba5be55f` + LFS `#4400`** | 在 `GeosunSplat` 默认关闭 `train_crf` 条件下，探索 `0.98` 高光单向下界 + 晕环降权（对应 `国外` 7 EV 过曝）与暗部单向上界 Hinge（`3.5/255 ~ 8.0/255`）。 |
+| **P1（第二步 A/B）** | **Spirula `ba5be55f` + LFS `#4400`** | 在 `GeosunSplat` 默认关闭 `train_crf` 条件下，探索 `0.98` 高光单向下界 + 晕环降权（对应 `日本` 7 EV 过曝）与暗部单向上界 Hinge（`3.5/255 ~ 8.0/255`）。 |
 | **P2** | **LFS `#4396` / Spirula `32910723`** | `prune_outside_skybox`（无 cropbox 时球壳外裁剪）、平面度门控 `flat_init` 与 Batch 7.1 `Eval Diffuse` 暗部 SB 步长调优。 |
 
 ### 2. `GeosunPre` 预处理侧（对齐 [optimization-plan.md](optimization-plan.md) Batch 6 & 7）
@@ -81,7 +81,7 @@ Spirula 采用原生 **Vulkan + Slang** SfM（零 Ceres/OpenCV/PyTorch），`sfm
 | 优先级 | 来源 | 对口瓶颈与落地方案 |
 | :---: | :--- | :--- |
 | **P1（Batch 6.2）** | **LFS `#4434`** | 在 `align`/`shutter` LAS 平面约束中检验局部 3×3 平移信息矩阵特征值比（参考 `0.08`），弱约束走廊轴自动降权，防止贴墙段拉弯双目基线。 |
-| **P1（Batch 7.2）** | **Spirula `src/sfm/ba/`** | 先量化 `国外` 等 `> 1,330` 图（超 CUDA `DENSE_SCHUR` `schur_cols <= 12000` 上限）场景 Ceres `ITERATIVE_SCHUR` 耗时，按需在 CUDA 复刻隐式 `A_cp` + 连续帧粗空间 PCG + `jac32_` 混合存储（FP64 归约）+ TDR 分片。 |
+| **P1（Batch 7.2）** | **Spirula `src/sfm/ba/`** | 先量化 `日本` 等 `> 1,330` 图（超 CUDA `DENSE_SCHUR` `schur_cols <= 12000` 上限）场景 Ceres `ITERATIVE_SCHUR` 耗时，按需在 CUDA 复刻隐式 `A_cp` + 连续帧粗空间 PCG + `jac32_` 混合存储（FP64 归约）+ TDR 分片。 |
 | **P1（Batch 7.3 / P2.2）** | **LFS `#4331`** | 按 P2.2 隔离门槛构建 `MoGe-3 ViT-L`（MIT）独立 TensorRT 包，在 `展厅`/`电力`/`小场景` 实测细结构、天空融合与法向精度后再决定是否替代 `MoGe-2`。 |
 | **P2** | **Spirula `#464` / `PairExpansion` / LFS `#4431`** | 终局放开主点/畸变时用白化观测 Gram 正则约束弱支撑鱼眼边缘；`sfm_repair_rounds` 改 `bridge > weak` 补边；2-px Laplacian-RMS 校验 `blur_weight`；长时采集增设晶振时钟线性漂移诊断。 |
 
@@ -96,8 +96,8 @@ Spirula 采用原生 **Vulkan + Slang** SfM（零 Ceres/OpenCV/PyTorch），`sfm
 
 ## 六、三阶段实施计划与战略重点
 
-1. **第一步（当前执行）—— `GeosunSplat` 零契约 Quick Wins**：
-   落地 `#4414` 无轨迹点云保底、`#4404` MRNF 大场景视角自适应半衰期、`#485` 模糊容忍 SSIM 1-bit 掩码缓存、`#4401` GUT `--value-only-geometry-grad` 选项，补齐单测与全量编译验证；随后在 `展厅` / `电力` / `国外` 做受控 A/B 并记入 [experiments.md](experiments.md)。
+1. **第一步（代码与单测已完成，待实景 A/B）—— `GeosunSplat` 零契约 Quick Wins**：
+   已在 `GeosunSplat` 提交 `96dc561c0` 落地 `#4414` 无轨迹点云保底、`#4404` MRNF 大场景视角自适应半衰期、`#485` 模糊容忍 SSIM 1-bit 掩码缓存、`#4401` GUT `--value-only-geometry-grad`（默认常驻开启，`--no-value-only-geometry-grad` 可关闭），并通过 CTest 48/48 全量单测与 GUI Release 编译冒烟；随后在 `展厅` / `电力` / `日本` 补齐实景 A/B 并记入 [experiments.md](experiments.md)。
 2. **第二步 —— `GeosunPre` Batch 6 收口**：
    推进 Batch 6.1 原图 7×7 亚像素轨迹精化与 Batch 6.2 走廊平移特征值退化检测/白化 Gram 正则；同期在 `GeosunSplat` 评估 Spirula 高光 `censor_clipped` 与暗部审查 Hinge。
 3. **第三步 —— Batch 7 与物理源头闭环**：

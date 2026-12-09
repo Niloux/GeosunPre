@@ -27,7 +27,7 @@ Geosun-3DGS-SDK-<version>-Windows-x64/
 
 ## 快速集成
 
-宿主仅需包含 `include/geosun_sdk.hpp`（或 C 头文件 `include/geosun_sdk.h`）并链接 `lib/geosun_sdk.lib`，运行时把 `bin/geosun_sdk.dll` 与完整的 `runtime/` 目录保持在同一相对位置（或通过 `GeosunSdkConfig::runtime_root_utf8` 显式指定 `runtime/` 路径）。
+宿主仅需包含 `include/geosun_sdk.hpp`（或 C 头文件 `include/geosun_sdk.h`）并链接 `lib/geosun_sdk.lib`，运行时把 `bin/geosun_sdk.dll` 与完整的 `runtime/` 目录保持在同一相对位置（或通过 `GeosunSdkConfig::runtime_root_utf8` 显式指定 `runtime/` 路径）。多 GPU 主机可通过在 `GeosunSdkConfig` 置位 `flags = GEOSUN_SDK_FLAG_EXPLICIT_GPU` 并填写 `gpu_device_index`（或使用 C++ 封装 `Client::Create(client, runtime_root, gpu_device)`）显式指定 CUDA 设备；未指定时自动选择算力 ≥ 8.0 的最优设备。
 
 ### 三个异步入口
 

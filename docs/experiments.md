@@ -100,12 +100,12 @@
 
 ---
 
-## 5. 光度标定独立镜片 EXIF 与无锚定帧修复验证（`D:\Data\国外` 实景，2026-12-04）
+## 5. 光度标定独立镜片 EXIF 与无锚定帧修复验证（`D:\Data\日本` 实景，2026-12-04）
 
 - **改动概要**：[src/geometry/photometric.cpp](../src/geometry/photometric.cpp) 与 [docs/output.md](../docs/output.md) 将 EXIF 先验验证改为按镜头独立拟合线性响应斜率 `alpha_c`（过滤复制/失配副镜头 EXIF 的否决与干扰）、新增同镜头短时距（`<= 2.5 s`）Huber 平滑与无 EXIF 镜头的全局弱阻尼（`1e-2`）、Pass 1 修剪后重算连通分量并将无约束孤立帧按同镜头时序插值桥接（移至 `vig_order` 降阶后避免被覆盖），同时修正零初始差异场景下 `holdout_ok` 的严格 `<` 阈值；[tests/unit_tests.cpp](../tests/unit_tests.cpp) 新增 `Photometric_UntiedAndPerLensExif` 单测（15/15 `[PASS]`）。
-- **`D:\Data\国外` 从零全流程实景对比**（`work/国外` 基线 vs `work/国外-expfix` + `work/国外-expfix.work`，总耗时 `2514.14 s`，`geosunpre check` **`passed: true`**）：
+- **`D:\Data\日本` 从零全流程实景对比**（`work/日本` 基线 vs `work/日本-expfix` + `work/日本-expfix.work`，总耗时 `2514.14 s`，`geosunpre check` **`passed: true`**）：
 
-| 指标 | `work/国外` (基线) | `work/国外-expfix` (修复后) | 变化 |
+| 指标 | `work/日本` (基线) | `work/日本-expfix` (修复后) | 变化 |
 | --- | :---: | :---: | :---: |
 | 注册图像 / 稀疏点 / 观测数 | `1813/2035` / — / — | `1891/2035` / `413,122` / `1,554,207` | `+78` 图，`reproj 0.9507 / 2.0594 px` |
 | `exif_prior.active` / `per_camera_active` | `false` / — | **`true` / `[true, false]`**（`alpha=[0.7256, 0.5]`） | 主镜 `L` 激活（`raw 0.1781 -> exif 0.1494 EV`），副镜 `R` 正确拒收 |
@@ -117,7 +117,7 @@
 | `homogenization.new_clip_rate` / 最坏帧过曝率 | `0.001345` / `0.0251` | **`0.000550` / `0.0153`** | 新过曝像素率降低 **`-59%`** |
 | 零残差帧数 (`exact_zero_residual_images`) | `182` (`10.0%`) | **`405`** (`21.4%`) | `+122%` |
 
-- **未验证项**：尚未用新导出的 `work/国外-expfix` 与重编后的 `LichtFeld-Studio.exe` 重新执行下游 3DGS 训练及 GT Compare 画面核验。
+- **未验证项**：尚未用新导出的 `work/日本-expfix` 与重编后的 `LichtFeld-Studio.exe` 重新执行下游 3DGS 训练及 GT Compare 画面核验。
 
 ---
 
@@ -175,7 +175,7 @@
 | `train_diagnostics` `photo` / 588 帧损失 `p50 / p90 / max` | `0.0792` / `0.1089 / 0.1436 / 0.2661` | **`0.0750` / `0.0996 / 0.1300 / 0.2101`** | 光度拟合同步改善 |
 | 针孔 `z_cam` 同视角白墙渲染对比 | [baseline_pinhole.png](../work/展厅-fix-verify/baseline_pinhole.png)（两处暗斑/条纹） | [fixed_pinhole.png](../work/展厅-fix-verify/fixed_pinhole.png)（白墙洁净无伪影） | 伪影完全消除 |
 
-- **未验证项**：本轮验证跑至 `10,119` 步（未跑满 `29,000` 步与保留测试集 `PSNR/SSIM/LPIPS` 评估）；尚未验证修复后对室外大场景（`小场景` / `电力`）的指标回归；已同步将 `max_screen_share=0.3`、`screen_share_penalty=1.0`、`opacity_reg=0.005` 更新至 [configs/trainer.json](../configs/trainer.json)。
+- **未验证项**：本轮验证跑至 `10,119` 步（未跑满 `29,000` 步与保留测试集 `PSNR/SSIM/LPIPS` 评估）；尚未验证修复后对室外大场景（`小场景` / `电力`）的指标回归；已同步将 `max_screen_share=0.3`、`screen_share_penalty=1.0`、`opacity_reg=0.005` 更新至 `configs/trainer.json`。
 
 ---
 
@@ -202,7 +202,7 @@
 | 留出重投影 `validation_after_px` / LAS `plane_after` | `1.0183 / 2.9744 px` \| `5.48 / 16.07 mm` | **`1.0139 / 2.9758 px` \| `5.44 / 15.74 mm`** | 精度稳中有升 |
 | `trainer.json` `train_images` / `iterations` | `514 / 29,000` | **`588 / 31,000`** | 全帧数调度恢复 |
 
-- **观察与下游验证**：`polish.omega_time_offset` 在 `-5.5 ms` 处检出角速率 RMS 改善（`0.1405° -> 0.1230°`，`-12.5%` / `-0.0175°`），因保守触发门限（`-15%` 且 `-0.02°`）未介入；尚未运行 `小场景`/`电力` 回归。随后完成 `GeosunSplat` MRNF 修复（`growth_exchange` 开关与 `blend_peak` + `NEED > 1` 淘汰排序、`use_edge_map` 按覆盖度与单高斯可见视角数归一化），经实景 `work/展厅-prefixed` 联合试训验证效果满意，已将 [configs/trainer.json](../configs/trainer.json) 默认值切回 `"growth_exchange": true`。
+- **观察与下游验证**：`polish.omega_time_offset` 在 `-5.5 ms` 处检出角速率 RMS 改善（`0.1405° -> 0.1230°`，`-12.5%` / `-0.0175°`），因保守触发门限（`-15%` 且 `-0.02°`）未介入；尚未运行 `小场景`/`电力` 回归。随后完成 `GeosunSplat` MRNF 修复（`growth_exchange` 开关与 `blend_peak` + `NEED > 1` 淘汰排序、`use_edge_map` 按覆盖度与单高斯可见视角数归一化），经实景 `work/展厅-prefixed` 联合试训验证效果满意，已将 `configs/trainer.json` 默认值切回 `"growth_exchange": true`。
 
 ---
 
@@ -245,7 +245,7 @@
 - **目标**：在不改变 `GeosunPre` / `GeosunSplat` 开发态行为与 C ABI v1 契约的前提下，新增编译期交付模式（`GEOSUN_DELIVERY_MODE` / `GSPLAT_DELIVERY_MODE`）对对外 SDK 包、运行时日志、中间产物及导出 `.ply`/`.sog` 进行全面脱敏与黑盒化，并保持预处理生成的 `dataset/` 可独立复用于 `StartTraining`。
 - **核心改动**：
   1. **共享二进制元数据包与隐蔽目录**：在 [scene_bundle.h](../src/io/scene_bundle.h) 与 [scene_bundle.hpp](../../GeosunSplat/src/io/include/io/scene_bundle.hpp) 定义带 FNV-1a-64 校验的 `GSB1` 格式 `scene.dat`，整合推荐迭代数、`max_cap`、`cropbox`/旋转、卷帘、metric 深度范围与模糊权重；交付态移除 7 份明文 JSON 边车，并将 masks/depths/normals 目录改为 `.gs/c0`、`.gs/c1`、`.gs/c2`。
-  2. **配置编译期内嵌与推理索引混淆**：`GeosunSplat` 通过 [GenerateEmbeddedTrainerConfig.cmake](../../GeosunSplat/cmake/GenerateEmbeddedTrainerConfig.cmake) 在配置期将 [configs/trainer.json](../configs/trainer.json) 生成 C++ 构造器内嵌；`GeosunPre` 交付包将引擎重命名为 `m0.bin..m4.bin` 并生成 XOR + FNV-1a `"GSM1"` `models/index.dat`，移除 `docs/`、`licenses/`、`LICENSE*`、`THIRD_PARTY_LICENSES.md`、`package.json`、`manifest.json`、`README.md` 与 `.pdb`。
+  2. **配置编译期内嵌与推理索引混淆**：`GeosunSplat` 通过 `GenerateEmbeddedTrainerConfig.cmake` 在配置期将 `configs/trainer.json` 生成 C++ 构造器内嵌；`GeosunPre` 交付包将引擎重命名为 `m0.bin..m4.bin` 并生成 XOR + FNV-1a `"GSM1"` `models/index.dat`，移除 `docs/`、`licenses/`、`LICENSE*`、`THIRD_PARTY_LICENSES.md`、`package.json`、`manifest.json`、`README.md` 与 `.pdb`。
   3. **可执行程序、日志与导出脱敏**：交付态命名为 `gs_pre.exe` 与 `gs_train.exe`，禁用 `Log(...)` / `LOG_INFO/DEBUG/WARN/TRACE/PERF/TIMER*` 并屏蔽源文件路径、ANSI 转义、配置 CLI 开关（如 `--config`/`--strategy`）与 `.ply`/`.sog` 溯源元数据（`.sog` `asset.generator = "Geosun 3DGS"`）；SDK 临时 IPC 文件（相机标定 JSON、JSONL 进度）移入 `%TEMP%` 并用 RAII 清理，结束时删除 `geosun_sdk.lock`，移除 `logs/runtime/` 与 `effective_trainer.json`。
 - **验证与实景对照（`D:\Data\展厅`，`31000` 步全调度）**：
   - **单测与构建**：`GeosunPre` dev 与 `-Delivery` 下 `geosunpre_unit_tests` + `geosun_sdk_unit_tests` 均 **2/2 `[PASS]`**；`GeosunSplat` dev `geosunsplat_tests` **24/24 `[PASS]`**。
@@ -267,7 +267,7 @@
 - **目标**：消除 `GeosunPre` 与 `GeosunSplat` 跨仓契约冗余、系统性清理 `LichtFeld Studio`（`LFS`）遗留非核心代码，并将 `GeosunPre` 演进为无头文件环、严格五层单向构建依赖且减少重复 LAS 扫盘的高内聚架构。
 - **核心改动**：
   1. **Batch 1（跨仓稳定性与契约修复）**：修复两仓构建、边界校验与契约衔接问题。
-  2. **Batch 2（`scene.dat` v2 与训练策略下沉）**：将 `scene.dat` 升级为 `GSB2`（v2），`GeosunPre` 停止在交付目录生成 `<output>/trainer.json` 与 `trainer-config` 旁路命令，训练步数缩放、`max_cap` 预算与 `cropbox` 注入收敛至 `GeosunSplat` 运行时 `scene_policy`。
+  2. **Batch 2（`scene.dat` v2 与训练策略下沉）**：将 `scene.dat` 升级为 v2（魔数 `GSB1`，`version = 2`），`GeosunPre` 停止在交付目录生成 `<output>/trainer.json` 与 `trainer-config` 旁路命令，训练步数缩放、`max_cap` 预算与 `cropbox` 注入收敛至 `GeosunSplat` 运行时 `scene_policy`。
   3. **Batch 3（`GeosunSplat` 深度瘦身，去掉 LFS 遗留依赖）**：清理 `event_bridge`、`LocalizationManager`、`training/control`、`ServerConfig`/`RenderPathConfig`/Python hooks、Vulkan exportable barriers/fences 及多边形裁切等非核心代码；[scene.hpp](../../GeosunSplat/src/core/include/core/scene.hpp) 与 [scene.cpp](../../GeosunSplat/src/core/scene.cpp) 精简至 **`297` 行**与 **`1,386` 行**。
   4. **Batch 4（`GeosunPre` 五层 DAG、拆分单文件与合并 LAS 扫盘）**：
      - **打破头文件环与五层 CMake DAG**：在 [CMakeLists.txt](../CMakeLists.txt) 建立 `geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app` 严格五层静态库（移除重复 `src/frontend/frontend.cpp` 条目）；`WriteModel`/`ReadModel` 下沉至 [cache.h](../src/io/cache.h)，`ModelRegistration`/`ModelQuality` 移至 [scene.h](../src/io/scene.h)，卷帘数学与约束结构体归入 [model.h](../src/geometry/model.h)（同步删除 [shutter.cpp](../src/sfm/shutter.cpp) 残留重复定义 `ShutterError`）。全仓 `71` 个源文件跨层上行 `#include` 与头文件环均已清零（`0 / 0`）。

@@ -1,6 +1,6 @@
 # GPU 模型契约
 
-固定 TensorRT 10.13.3.9、GPU 0；按阶段加载释放模型，主程序直接调用 C++ API。运行库为 `models/runtime/nvinfer_10.dll`，运行包不包含 ONNX parser、builder resource、Python 或原始权重。
+固定 TensorRT 10.13.3.9，支持通过 `--gpu INDEX` 或环境变量 `GEOSUN_GPU_DEVICE` 选择 CUDA 设备（未指定时自动选取算力 ≥ 8.0 的最优 GPU）；按阶段加载释放模型，主程序直接调用 C++ API。运行库为 `models/runtime/nvinfer_10.dll`，运行包不包含 ONNX parser、builder resource、Python 或原始权重。
 
 ## 默认准备流程
 

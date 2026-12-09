@@ -1,6 +1,6 @@
 # GeosunPre
 
-原生 C++17/CUDA 双鱼眼与 LAS 输入预处理程序，交付包是下游 `GeosunSplat` 3DGS 训练的数据目录。单进程完成语义掩码、LoMa 特征与匹配、自有 SfM、共享鱼眼内参优化、LAS 配准、卷帘快门校正、稀疏点清理、3 通道光度校准匀光、连续漫反射权重、漫反射重着色 LAS PLY、LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督导出，以及自动 ROI 裁剪框与二进制场景包（`scene.dat` v2）生成。运行不需要 Python、LibTorch、COLMAP、WSL 或联网。
+原生 C++17/CUDA 双鱼眼与 LAS 输入预处理程序，交付包是下游 `GeosunSplat` 3DGS 训练的数据目录。单进程完成语义掩码、LoMa 特征与匹配、自有 SfM、共享鱼眼内参优化、LAS 配准、卷帘快门校正、稀疏点清理、3 通道光度校准匀光、帧级运动模糊权重、漫反射重着色 LAS PLY、LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督导出，以及自动 ROI 裁剪框与二进制场景包（`scene.dat` v2）生成。运行不需要 Python、LibTorch、COLMAP、WSL 或联网。
 
 ## 开始使用
 
@@ -41,7 +41,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 **调试模式**（`--debug`）：工作目录（默认 `work/<输出目录名>`）及 `cache/` 全部保留，可 `run --work WORK` 续跑或 `--stage` 单独执行阶段，也可用于独立 `export`。模式在首次运行时记入 `state.json`；生产工作目录续跑时加 `--debug` 可改为保留，调试工作目录不会被删除。
 
-交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（GSB2 v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置调优默认值为基线、经 `scene_policy` 结合显存实时推导），以及 LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `GeosunSplat` 默认统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合 MoGe-2 地平线上方无效天空区；`masks/` 仅保留人物、有效域外与真过曝裁切为 `0`，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
+交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（魔数 `GSB1`、v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置调优默认值为基线、经 `scene_policy` 结合显存实时推导），以及 LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `GeosunSplat` 默认统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合经 `5×5` 腐蚀的 MoGe-2 地平线上方无效天空区，再将原 `255` 细分为实心前景 `255`（`Solid Keep`）与过渡前景 `192`（`Transition Keep`）；`masks/` 的 `0` 仅来自人物/影子、固定自遮挡、有效域外与盒外超远景忽略区，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
 
 监督尺寸、额外几何掩码、显存预算及 `GeosunSplat` 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
 
@@ -53,7 +53,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 默认流程的最终所选模型在 `cache/cleaned.bin`，配准模型保留在 `cache/aligned.bin`，卷帘校正阶段的所选模型在 `cache/shutter.bin`。程序更新后使用新工作目录。
 
-`run.ps1` 增量编译后启动 `build/ninja/bin/geosunpre.exe`，启动日志和 `info` 显示程序路径、构建版本及时间。
+`run.ps1` 增量编译后启动 `build/ninja/bin/geosunpre.exe`，启动日志和 `info` 显示程序路径、构建版本及时间；全链路支持通过 `--gpu INDEX` 或环境变量 `GEOSUN_GPU_DEVICE` 指定 CUDA 设备（未指定时自动选择满足算力 ≥ 8.0 的最优 GPU）。
 
 ## 模型与工作目录
 
@@ -94,6 +94,6 @@ models/
 
 `-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `1.1.0` 这类版本号，候选版用 `1.1.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-1.1.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
 
-`package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/` 与 `sdk/README.md`。脚本核对文件哈希、提交和训练配置，验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
+`package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/` 与 `sdk/README.md`。脚本核对文件哈希与提交（交付模式 `-Delivery` 额外审计脱敏目录并校验黑盒产物），验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
 
-构建依赖使用固定版本；工程内部分为五层单向 CMake 静态库（`geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app`），Ceres 启用 CUDA 混合精度 `DENSE_SCHUR`（并保留 `ITERATIVE_SCHUR` / `EIGEN_SPARSE` 回退）与轻量日志，图像编解码与算子采用原生 C++17 + zlib/libpng/libjpeg-turbo（无 OpenCV 依赖）。Ceres 回代补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。
+构建依赖使用固定版本；工程内部分为五层单向 CMake 静态库（`geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app`），Ceres 对 `schur_cols <= 6000` 全局 BA 直接使用纯 CUDA FP64 `DENSE_SCHUR`、对 `6000 < schur_cols <= 12000` 启用 CUDA 混合精度 `DENSE_SCHUR`（并保留 `ITERATIVE_SCHUR` / `EIGEN_SPARSE` 回退）与轻量日志，图像编解码与算子采用原生 C++17 + zlib/libpng/libjpeg-turbo（无 OpenCV 依赖）。Ceres 回代补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。
