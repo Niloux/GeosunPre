@@ -1,6 +1,6 @@
 # GeosunPre 后续优化路线图
 
-本文档仅维护当前主线基线快照、待推进批次及已否决方向，避免重复试错；已完成的架构全面自研与瘦身重构（Batch 1–4，2026-12-08）及前期能力演进均已合并进主线与外部契约文档，详见 [experiments.md](experiments.md)。
+本文档仅维护当前主线基线快照、待推进批次及已否决方向，避免重复试错；已完成的架构全面自研与瘦身重构（Batch 1–4，2026-12-08）及前期能力演进均已合并进主线与外部契约文档，详见 [experiments.md](experiments.md)；关于 `LichtFeld-Studio` SLAM/LiDAR 与 `spirula-studio` SfM 的上游源码对照调研及对应吸收路线见 [upstream-research-2026-12.md](upstream-research-2026-12.md)。
 
 ## 当前基线（全面自研重构 Batch 1–4 完成）
 
