@@ -236,9 +236,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     request["ply_filter"] = {{"max_range_m", 50.0},
                              {"max_points", ply_max_points},
                              {"adaptive_near_voxel", true},
-                             {"importance_subsampling", true},
-                             {"max_visual_supplement_points", 100000},
-                             {"max_visual_range_m", 60.0}};
+                             {"importance_subsampling", true}};
   if (options.enabled)
     request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
   timed("request");
@@ -264,41 +262,10 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   fs::create_directories(pending / "sparse/0");
   timed("source checks");
   const auto original = rolling ? OriginalPhotoObservations(selected, motion, 8) : selected;
-  Reconstruction uncropped_visual;
-  if (include_ply) {
-    const auto pre_cleanup_path =
-        rolling ? (work / "cache/shutter.bin") : (work / "cache/aligned.bin");
-    auto pre_cleanup = fs::exists(pre_cleanup_path) ? ReadModel(pre_cleanup_path) : selected;
-    bool stripped = false;
-    for (size_t id = 0; id < pre_cleanup.images.size(); ++id)
-      if (!selected.images[id].registered && pre_cleanup.images[id].registered) {
-        pre_cleanup.images[id].registered = false;
-        stripped = true;
-      }
-    if (stripped) {
-      for (auto& pt : pre_cleanup.points) {
-        pt.track.erase(std::remove_if(pt.track.begin(), pt.track.end(),
-                                      [&](const Observation& o) {
-                                        return !pre_cleanup.images[o.image].registered;
-                                      }),
-                       pt.track.end());
-        if (pt.track.size() < 2)
-          pt.track.clear();
-      }
-      pre_cleanup.RebuildReferences();
-    }
-    uncropped_visual = rolling ? OriginalPhotoObservations(pre_cleanup, motion, 8)
-                               : std::move(pre_cleanup);
-  }
   const ShutterMotion uncropped_motion = motion;
   if (windows && rolling)
     motion = CropMotion(motion, original, *windows);
   const auto model = windows ? CropModel(original, *windows, rolling ? &motion : nullptr) : original;
-  const auto visual_model =
-      include_ply
-          ? (windows ? CropModel(uncropped_visual, *windows, rolling ? &motion : nullptr)
-                     : std::move(uncropped_visual))
-          : Reconstruction{};
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
   std::future<SupervisionLasProjections> las_proj_job;
@@ -387,8 +354,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   for (auto& row : rows)
     photos.push_back(std::move(row));
   timed("photos and masks");
-  // The PLY voxelizes the LAS on the CPU (supplemented with un-covered static visual points) while
-  // the supervision projects it on the GPU. Wait for the job before locals unwind on exception.
+  // The PLY voxelizes the LAS on the CPU while the supervision projects it on the GPU. Wait for
+  // the job before locals unwind on exception.
   std::future<Json> initialization_job;
   struct JoinInitialization {
     std::future<Json>& job;
@@ -433,8 +400,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         const auto reach_data = reach_future.get();
         init = ExportLasPly(
             scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
-            &visual_model,
-            [&](uint32_t id) { return pending / kBundleMaskDir / fs::u8path(scene.images[id].name + ".png"); },
             cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
             reach_data.get());
       }

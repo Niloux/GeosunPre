@@ -78,8 +78,6 @@ std::vector<Eigen::Vector3d> SampleLas(const fs::path& path, const LasHeader& he
                                        const fs::path& cache_path = {});
 Json ExportLasPly(const fs::path& las, const LasHeader& header, const fs::path& output,
                   double voxel = .05, const Reconstruction* model = nullptr,
-                  const Reconstruction* visual_model = nullptr,
-                  const std::function<fs::path(uint32_t)>& static_mask_path = {},
                   const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {},
                   const std::function<void(const RoiCropBox&)>& on_roi_ready = {},
                   const LasReachData* reach_cache = nullptr);

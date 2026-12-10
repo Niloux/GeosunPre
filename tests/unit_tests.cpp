@@ -1758,7 +1758,7 @@ void TestLasReachCacheBitExactPlyParity() {
 
     const fs::path ply_cached = tmp / "cached.ply";
     const Json report_cached =
-        ExportLasPly(las_path, header, ply_cached, 0.25, &model, nullptr, {}, {}, {}, reach.get());
+        ExportLasPly(las_path, header, ply_cached, 0.25, &model, {}, {}, reach.get());
 
     auto read_bytes = [](const fs::path& p) {
       std::ifstream in(p, std::ios::binary);
