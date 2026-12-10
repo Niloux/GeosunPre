@@ -41,7 +41,7 @@ using Json = nlohmann::json;
 namespace {
 
 #ifndef GEOSUN_SDK_VERSION
-#define GEOSUN_SDK_VERSION "1.2.1"
+#error "GEOSUN_SDK_VERSION must be defined by CMake (PROJECT_VERSION)"
 #endif
 constexpr const char* kSdkVersion = GEOSUN_SDK_VERSION;
 constexpr size_t kFixedPathCapacity = 512;

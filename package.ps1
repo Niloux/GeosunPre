@@ -37,7 +37,10 @@ if (-not (Test-Path -LiteralPath $program -PathType Leaf)) {
 }
 if ($Delivery) {
     $cmakeText = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'CMakeLists.txt')
-    $preVersion = if ($cmakeText -match 'project\s*\(\s*GeosunPre\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') { $Matches[1] } else { '1.2.1' }
+    if ($cmakeText -notmatch 'project\s*\(\s*GeosunPre\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+        throw 'Cannot parse project(GeosunPre VERSION ...) from CMakeLists.txt.'
+    }
+    $preVersion = $Matches[1]
     $info = [pscustomobject]@{
         version = $preVersion
         revision = 'delivery'

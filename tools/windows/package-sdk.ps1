@@ -106,18 +106,27 @@ if (-not $Image -or -not (Test-Path -LiteralPath $Image -PathType Leaf)) {
     throw 'Specify -Image with a real photograph for model verification.'
 }
 
-$buildRel = if ($Delivery) { 'build\ninja-delivery' } else { 'build\ninja' }
-$cmakeCache = Join-Path $projectRoot "$buildRel\CMakeCache.txt"
-if (Test-Path -LiteralPath $cmakeCache -PathType Leaf) {
-    $cacheRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath $cmakeCache
-    if ($cacheRaw -match '(?m)^GEOSUN_SDK_VERSION:STRING=([^\r\n]+)') {
-        $builtSdkVer = $Matches[1].Trim().ToLowerInvariant()
-        $expectedBaseVer = ($SdkVersion -replace '-rc\.\d+$', '')
-        if ($builtSdkVer -ne $expectedBaseVer) {
-            throw "CMakeCache GEOSUN_SDK_VERSION ($builtSdkVer) differs from -SdkVersion base ($expectedBaseVer)."
-        }
+$expectedBaseVer = ($SdkVersion -replace '-rc\.\d+$', '')
+$preCmakePath = Join-Path $projectRoot 'CMakeLists.txt'
+$preCmakeRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath $preCmakePath
+if ($preCmakeRaw -notmatch 'project\s*\(\s*GeosunPre\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+    throw "Cannot parse project(GeosunPre VERSION ...) from $preCmakePath"
+}
+if ($Matches[1] -ne $expectedBaseVer) {
+    throw "GeosunPre CMakeLists.txt VERSION ($($Matches[1])) differs from -SdkVersion base ($expectedBaseVer)."
+}
+$splatCmakePath = Join-Path (Split-Path -Parent $projectRoot) 'GeosunSplat\CMakeLists.txt'
+if (Test-Path -LiteralPath $splatCmakePath -PathType Leaf) {
+    $splatCmakeRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath $splatCmakePath
+    if ($splatCmakeRaw -notmatch 'project\s*\(\s*GeosunSplat\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+        throw "Cannot parse project(GeosunSplat VERSION ...) from $splatCmakePath"
+    }
+    if ($Matches[1] -ne $expectedBaseVer) {
+        throw "GeosunSplat CMakeLists.txt VERSION ($($Matches[1])) differs from -SdkVersion base ($expectedBaseVer)."
     }
 }
+
+$buildRel = if ($Delivery) { 'build\ninja-delivery' } else { 'build\ninja' }
 $sdkDll = Join-Path $projectRoot "$buildRel\sdk\bin\geosun_sdk.dll"
 $sdkLib = Join-Path $projectRoot "$buildRel\sdk\lib\geosun_sdk.lib"
 if (-not (Test-Path -LiteralPath $sdkDll -PathType Leaf) -or -not (Test-Path -LiteralPath $sdkLib -PathType Leaf)) {
@@ -227,6 +236,10 @@ if ($LASTEXITCODE) { throw "Packaged preprocess inference failed. Files remain i
 $version = & $trainExePath --version
 if ($LASTEXITCODE) { throw "Packaged trainer failed to start. Files remain in $pending" }
 Write-Host ($version -join "`n")
+$trainProductVer = (Get-Item -LiteralPath $trainExePath).VersionInfo.ProductVersion
+if ($trainProductVer -and $trainProductVer.Trim() -ne $expectedBaseVer) {
+    throw "Packaged trainer ProductVersion ($($trainProductVer.Trim())) differs from -SdkVersion base ($expectedBaseVer). Rebuild trainer."
+}
 
 # Standalone compile & smoke test of examples/cpp_host against the staged SDK layout.
 $exampleBuild = Join-Path ([IO.Path]::GetTempPath()) "geosun-sdk-example-check-$PID"
@@ -245,8 +258,13 @@ try {
     if ($LASTEXITCODE) { throw "Standalone example configure failed. Files remain in $pending" }
     & cmake --build $exampleBuild
     if ($LASTEXITCODE) { throw "Standalone example build failed. Files remain in $pending" }
-    & (Join-Path $exampleBuild 'geosun_sdk_example.exe') smoke --runtime-root (Join-Path $pending 'runtime')
+    $smokeOut = & (Join-Path $exampleBuild 'geosun_sdk_example.exe') smoke --runtime-root (Join-Path $pending 'runtime')
     if ($LASTEXITCODE) { throw "Standalone example smoke failed. Files remain in $pending" }
+    $smokeText = ($smokeOut -join "`n")
+    Write-Host $smokeText
+    if ($smokeText -notmatch "Geosun SDK v$([regex]::Escape($expectedBaseVer))\b") {
+        throw "Packaged geosun_sdk.dll version differs from -SdkVersion base ($expectedBaseVer). Rebuild geosun_sdk."
+    }
 } finally {
     if (Test-Path -LiteralPath $exampleBuild) { Remove-Item -LiteralPath $exampleBuild -Recurse -Force }
 }
