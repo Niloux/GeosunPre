@@ -2155,6 +2155,28 @@ void TestSupervisionFootprintOrMatchesAreaResize() {
   check_ratio(53, 47, 19, 17);
 }
 
+void TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore() {
+  Image grid = Image::Create(8, 8, 1, PixelType::U8, true);
+  for (int y = 0; y < 4; ++y) {
+    for (int x = 0; x < 4; ++x)
+      grid.At<uint8_t>(y, x) = 255;
+  }
+  Image mask = Image::Create(16, 16, 1, PixelType::U8, false);
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 16; ++x)
+      mask.At<uint8_t>(y, x) = (x == 0 && y == 0) ? 0 : 255;
+  }
+  const uint64_t ignored = ApplyIndoorOutOfBoxGridToMask(grid, mask);
+  Require(ignored > 0, "Expected indoor OOB grid to ignore static pixels");
+  Require(mask.At<uint8_t>(0, 0) == 0, "Original 0 pixel must stay 0");
+  Require(mask.At<uint8_t>(2, 2) == 0, "Covered static 255 pixel must become 0");
+  Require(mask.At<uint8_t>(14, 14) == 255, "Uncovered static 255 pixel must remain 255");
+  for (size_t i = 0; i < mask.Pixels(); ++i) {
+    const uint8_t v = mask.bytes[i];
+    Require(v == 0 || v == 255, "Indoor mask must remain strictly {0, 255}");
+  }
+}
+
 void TestLasPlyParallelAndInMemoryRecolorParity() {
   TempDirGuard tmp("las_ply_recolor_parity");
   const Eigen::Vector3d origin(10.0, -5.0, 0.0);
@@ -2432,6 +2454,8 @@ int main() {
       {"Crop_VignettingMapMatchesLut", geosun::TestCropVignettingMapMatchesLut},
       {"Supervision_FootprintOrMatchesAreaResize",
        geosun::TestSupervisionFootprintOrMatchesAreaResize},
+      {"Supervision_IndoorOutOfBoxMapsStaticOnlyToIgnore",
+       geosun::TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore},
       {"LasPly_ParallelAndInMemoryRecolorParity",
        geosun::TestLasPlyParallelAndInMemoryRecolorParity},
       {"SupervisionGpu_Fp32ProjectNearestParity",

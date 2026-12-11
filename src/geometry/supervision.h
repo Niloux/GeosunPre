@@ -14,7 +14,8 @@ struct SupervisionOptions {
   bool static_masks = true;
   // Fuse raw MoGe-2 invalid sky into delivered outdoor masks when sky.kept is true.
   bool fuse_moge_sky = false;
-  // Ignore static pixels whose aligned MoGe-2 depth exits the ROI cropbox on outdoor scenes.
+  // Ignore static pixels whose aligned MoGe-2 depth exits the ROI cropbox (and on indoor scenes
+  // also no-LAS upper-hemisphere MoGe-2 invalid sky regions through doorways/windows).
   bool ignore_out_of_box = false;
   int max_size = 1024, boundary = 4;
   int cache_mb = 4096;
@@ -51,6 +52,8 @@ void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& packa
 Camera MapCamera(const Camera& source, int max_size);
 // Exact separable 2-pass footprint-OR binary mask downsample matching float32 Resize(Area) > 0.
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
+// Upsamples a supervision-grid ignore mask and maps static 255 pixels to 0 (never 128/192).
+uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mask);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);

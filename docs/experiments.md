@@ -442,3 +442,69 @@
     - `result_write_wait_seconds`：**`50.52 s -> 1.38 s`**（**-97.3%**）；`supervision.seconds`：**`151.19 s -> 96.50 s`**（**-54.69 s / -36.2%**），全 878 帧均匀以 `~105 ms/img` 贴合 GPU `moge_estimate_seconds`（`89.53 s`），`photo_and_mask_wait_seconds = 0.52 s`（无退回）。
     - **精度零回退**：对比 `work\厦门室内-export-opt`，`depth_pixels` **`635,934,580 -> 635,934,580`（0 差异）**、`las_normal_pixels` `445,275,682 -> 445,275,864`（`+0.00004%`）、`med_d_err` `0.009591 -> 0.009592 m`（`+0.001 mm`）、`med_n_after` `0.572837° -> 0.572666°`（`-0.03%`），`points3D.ply` 顶点数 `1,455,703` 与重着色点数 `1,200,106` 完全一致。
 - **未验证项**：`厦门室内` 全量端到端 `run` 尚未在本补充后再次整跑一遍，但按未变阶段累加估算全 `export` 可从 `295.4 s` 进一步降至 `~241 s`（相对原始 `~510 s` 累计约 `-53%`）；`树林` / `厦门室内` 新产物尚未交付下游 `GeosunSplat` 进行 3DGS 训练对照。
+
+## 17. 统一前景实心方案（室内+室外）、多视角表面后可见性与跨场景回归（`unified-v2`，2026-12-11）
+
+- **问题现象（基于 [work/厦门室内-export-opt2](../work/厦门室内-export-opt2)）**：
+  1. **黑色背景偷懒空洞**：封闭室内场景（`static_masks.sky.kept = false`）长期以 `[0,0,0]` 恒黑背景训练，导致 `344L` 展板黑字等暗区被优化器偷懒用 `alpha < 1` 的空洞充黑（高不透明暗高斯 `lum < 0.12 & op > 0.5` 仅 `68,510` 颗），且室外含天空盒场景在 `255` 前景区域同样存在边缘或暗部不实心倾向。
+  2. **镜面反光诱导物理世界外幽灵点**：光滑地面（`z ≈ -0.25m`）与发光墙面等镜面反射区在展厅地下（纯展厅 `u <= 0` 下 `z < -0.5m` 达 `195` 颗、`RegB` LED 倒影条带达 `191` 颗 / 最低 `-1.46m`）、墙外（`RegA=20`、`RegC=28`）及天花板上方（`z > +3.05m` 达 `409` 颗）长出物理世界不存在的 `SH0` 虚拟镜像，且绕过 `sb_strip_on_export`。
+- **演进定位与副作用根因（`v1 -> v7 -> unified-v1 -> unified-v2`）**：
+  - **`v1`（初版单视角表面后惩罚）**：虽大幅削减 `RegB`（`191 -> 78`）与 `RegA/RegC`（`-> 0`），但在 GUI 实测中暴露出两类副作用：（a）玻璃大门（`00060-R: 0.1144 -> 0.1584`、`00454-L: 0.1075 -> 0.1436`）因 MoGe 估计玻璃面约 `2m` 而把门外真实树木/建筑当成“墙后幽灵”误杀（门外 `u > 3.72m` 点数由 `185,679` 暴跌至 `8,604`）；（b）立柱、圆柱展台等双面立体的正反面发生互杀，`opacity_p50` 由 `0.460` 跌至 `0.321`、`mask_reg` 暴涨 4 倍（`0.00015 -> 0.00061`）。
+  - **`v2 / v3`（仅 `2-tier med_ok` + 弱惩罚）**：在 [depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu) 引入 `med_ok`（`d_med <= d_max + max(0.50m, 0.35*d_max)`）保住了玻璃外场景，但将背面抑制降弱后无法对抗反射幽灵（纯展厅 `sub<-0.5` 反弹至 `116`）。
+  - **`v4 / v5`（裸 M1+M3 对照消融）**：因 `RefineRowSnapshot` 在 `post_backward` 之前调用 `MRNF::for_each_gaussian_row()` 意外清空了每步暂存缓存，使表面后抑制未激活，正好验证仅纯色随机背景 + Beta 感知 SB 无法抑制反光幽灵（`RegB = 379`、`sub<-0.5 = 399`）。
+  - **`v6`（连续质量证据开启，仅正门限记正面）**：展厅深层幽灵被彻底清零（`sub<-0.8 = 0`），但玻璃视角（`!med_ok`）与锐利边缘（`!behind_smooth`）因 `bk_lim == 0` 无法累计 `step_front`，导致玻璃外真实室外景物被剪空（`u>3.72` 跌至 `2` 颗、`00060-R = 0.1554`）。
+  - **`v7`（模块 1 封闭纯色随机背景 + 模块 2 三态多视角 `front/back` EMA + 模块 3 Beta 感知 SB）**：在 `厦门室内` 全面超越基线（`loss 0.06127`、`sub<-0.8 = 0`、门外 `193,388` 保留），但仍依赖封闭室内纯色背景特例（室外地面不实问题未统一覆盖），且审查发现 `v_alpha` 空间推斥导致 `outside_cropbox_pre = 1,783` 等工程缺陷。
+  - **`unified-v1`（移除模块 1，强屏障 `-log(a) + 1.5*(sqrt(1-a+0.01)-0.1)` + 抑制 `op > 0.85` 衰减）**：在 `厦门室内` 40k 严重回退（`loss 0.06265`、`mask_reg 0.000186`、`op_p50 0.635`、`giant 1,678`、`outside_cropbox_pre = 106`）。根因在于 `sqrt(1-a+0.01)` 的负梯度峰值恰位于 **`a = 1.0` 已实心表面**（`12.75×` 基线斜率），叠加关闭 `op > 0.85` 概率衰减锁死膨胀大饼。
+- **最终方案（`unified-v2`，全量位于 `GeosunSplat` + `GeosunPre` 半室内忽略解耦）**：
+  1. **移除封闭室内纯色背景特例，改为室内+室外统一前景实心信号**：
+     - 彻底删除 `GeosunSplat` 中的 `camera_veiling_glare` / `skybox_solid_bg_` / `bg_solid_separate` 封闭室内随机纯色背景路径（零旁路开关）。
+     - 在 [mask_preprocess.cu](../../GeosunSplat/src/training/kernels/mask_preprocess.cu)、[mask_preprocess.hpp](../../GeosunSplat/src/training/kernels/mask_preprocess.hpp) 与 [trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp) 保持原版 `mrnf_decay_kernel` 与 `solid_scale = 0.10`，并将屏障替换为**仅在 `a < 0.98` 缺口区触发的 C1 二次铰链** `-log(a) + 5.0 * max(0, 0.98 - a)^2`（线性夹紧于 `0.05`，且 `a >= 0.98` 时额外梯度严格为零，消除已实心大饼膨胀）；保留 `add_solid_alpha_error_kernel` 中 2D `5×5` 仅 `solid` 像素孔洞边缘增密扩散（邻域 `ndef > 0.15`，权重 `0.75 / 0.40`），打破 `a ≈ 0` 死锁而不波及 `0 / 128 / 192` 语义区。
+  2. **多视角表面后可见性机制（三态编码 + EMA 证据）与全量工程修复**：
+     - [depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu) / [depth_loss.hpp](../../GeosunSplat/src/training/kernels/depth_loss.hpp) / [trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp)：`behind_surface_limit` 采用三态编码——`> 0`（光滑 `Solid Keep > 224` 且通过 `2-tier med_ok`，开启惩罚并累计正面/背面质量）、`-1.0f`（合法 `Keep > 160` 但属于 `!med_ok` 玻璃视角 / `!behind_smooth` 锐边 / `192` 过渡带，零惩罚但仍将正面穿透光记入 `step_front`）、`0.0f`（忽略/天空/未渲染空洞，中性）；清理局部遮蔽常数，拆分 `solid_override_u8` 仅服务 `solid_ok` 而不妨碍室外 3 段掩码上半球 `Keep` 的 `-1.0f` 正面记账；`behind_distrust_buffers()` 惰性分配并与 `resolved_total_iterations()` / `normal_supervision_started` / `metric_exact` 锚点绑定，调整 `behind_weight` 上限至 `0.80f`，修正 `Bool` 与 `UInt8` 掩码标记。
+     - [RasterizeToPixelsFromWorld3DGSBwd.cu](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwd.cu)（per-pixel 与 subtile 双反向核）：移除 `v_alpha += bk_eff * T` 空间推斥改为纯不透明度梯度 `v_opacity += T * vis * bk_eff`（消除 `v7` 的 `outside_cropbox = 1,783 -> 0` 坐标漂移）；前墙封严增加 `in_front_surface_band = (fs_lim <= 0) || (depth >= fs_lim)` 门控以防误抬自由空间漂浮物；`suppress_ghost_meta` 收紧至 `is_behind_surface && ((behind_distrust != nullptr) ? (bk_kill_scale > 0.75f) : true)`。
+     - [mrnf_retire.cpp](../../GeosunSplat/src/training/strategies/mrnf_retire.cpp)、[mrnf_retire_kernels.cu](../../GeosunSplat/src/training/kernels/mrnf_retire_kernels.cu)、[mrnf.cpp](../../GeosunSplat/src/training/strategies/mrnf.cpp)：双核一致累计连续 `step_front` / `step_back` 混合权重并采用对称 EMA 衰减 `0.92 / 0.92 / 0.85` + `log1pf` 质量压缩 + `obs_w = min(stot / 0.05, 1.0)`；修复空视角密集核 fallback；在 `stop_refine` 折叠并释放全部 6 个 `_behind_*` 张量；移除 `[4000, 6000)` 同步调试日志；补全 `publish_vram_attribution()` 与非连续 fallback 修剪；升级 `.resume` `TRAILING_STATE_VERSION = 3` 向后兼容读写；并在 [gsplat_rasterizer.cpp](../../GeosunSplat/src/training/rasterization/gsplat_rasterizer.cpp) 补充 `bg_color.sync_to_stream(fwd_stream)`。
+  3. **保留 Beta 感知 `Spherical Beta` 色度衰减**：[gut_regularization.cu](../../GeosunSplat/src/training/kernels/gut_regularization.cu) 与 [adam_sb_joint.cu](../../GeosunSplat/src/training/optimizer/cuda/src/adam_sb_joint.cu) 同步应用 `eff_chroma_decay = chroma_decay * expf(-0.75f * fmaxf(lobe_beta, 0.0f))`。
+  4. **评测指标增强与射线表缓存**：[metrics.hpp](../../GeosunSplat/src/training/metrics/metrics.hpp) 与 [metrics.cpp](../../GeosunSplat/src/training/metrics/metrics.cpp) 新增 `solid255_alpha_lt09_frac` 及上下半球分拆指标 `lt05_lower/upper`、`lt09_lower/upper`；初版评估因每像素 CPU 迭代调用 `sky::camera_ray` 导致 `涵洞` 评测阶段平添 `+59.4 s`（总耗时 `526.8 s > 1.10×`），改为按物理内参（含 `max 8` 上界）缓存归一化射线表 `[H, W, 3]` 查表点积后，`涵洞` 总耗时回落至 **`478.2 s`（`1.049×`）**。
+  5. **上游 `GeosunPre` 半室内越框与无 LAS 天空忽略解耦**：
+     - [bundle_export.cpp](../src/export/bundle_export.cpp)、[supervision.h](../src/geometry/supervision.h)、[supervision.cpp](../src/geometry/supervision.cpp)、[supervision.md](supervision.md)、[output.md](output.md)：将 `options.ignore_out_of_box` 从 `fuse_moge_sky` 解耦并在室内/半室内场景叠加连通域过滤的无 LAS 上半球 `moge_invalid` 忽略（[BuildIndoorSkyIgnoreGrid](../src/geometry/supervision.cpp) + [ApplyIndoorOutOfBoxGridToMask](../src/geometry/supervision.cpp)），严格保留 `{0, 255}` 掩码与 `closed-black` 锁定（不设 `kFlagHasSolidMaskBand`）。
+     - 复用 [work/厦门室内-export-opt.work](../work/厦门室内-export-opt.work) 独立导出至 [work/厦门室内-semi-indoor](../work/厦门室内-semi-indoor)：`geosunpre check` 返回 **`passed: true`**（878 图、`depth_pixels = 635,934,580`），采样掩码严格 `{0, 255}`、`static_masks.sky.kept = false`、`scene.dat` 未置 `kFlagHasSolidMaskBand`；因该景大门实为**封闭玻璃幕墙**（含 LAS 回波与 MoGe 玻璃面有限深度，且门外庭院整体位于 `45.4m × 35.5m × 14.6m` 大 ROI 框内），`out_of_box_ignore.ignored_pixels = 0` 属物理自洽且未误伤室内顶棚（故跳过重复 3DGS 训练）。
+
+- **构建、单测与交付防泄漏校验**：
+  - `GeosunSplat`（MSVC x64 UTF-8 `/W4`）：`build-tests` **`84/84 (100% PASS)`**（含三态门控、`RefineRowSnapshot` 生命周期及双核对比回归单测）；`build-windows-release\GeosunSplat.exe` 零编译警告通过，`--version` / `--headless --help` 冒烟正常；`build-delivery\gs_train.exe` 零编译警告通过，`--help` 防泄漏检查 **`LEAKED_COUNT=0`**。
+  - `GeosunPre`：`tools/windows/build.ps1` Ninja Release 零新增 `/W4` 警告通过，`ctest` **`2/2 (100% PASS)`**（含 `Supervision_IndoorOutOfBoxMapsStaticOnlyToIgnore`）。
+
+- **实景验证 1：`work/厦门室内-export-opt2` 全流程演进对照（均 40,000 步；纯展厅指标按 `-39.64°` 旋转系 `u <= 0.0` 排除玻璃门外室外景物）**：
+
+| 版本目录 | `loss` / `photo` | `mask_reg` / `op_p50` | `outside_cropbox_pre` | `giant` (`>1m`) | `00060-R` / `00454-L` / `00344-L` | `dark op>0.5` | 门外 `u>3.72` | 纯展厅 `RegB` (`z<-0.6`) | `sub<-0.5` / `<-0.8` | `ceil>3.05` (`>3.2`) | `nonLAS` | 耗时 (`it/s`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`base`**（`output`） | `0.06146 / 0.05002` | `0.00015 / 0.460` | `0` | `489 (80)` | `0.11442 / 0.10751 / 0.04222` | `68,510` | `185,679` | `191 (75)` | `195 / 24` | `409 (11)` | `273` | `554.6s (81.1)` |
+| `v1`（`output-solid-behind`） | `0.06559 / 0.05374` | `0.00061 / 0.321` | `—` | `—` | `0.15843 / 0.14359 / 0.04213` | `135,269` | `8,604` | `78 (46)` | `92 / 31` | `69 (0)` | `41` | `671.0s (70.1)` |
+| `v3`（`...-v3`, 弱惩罚） | `0.06134 / 0.04993` | `0.00007 / 0.479` | `—` | `—` | `0.11335 / 0.10806 / 0.04215` | `101,385` | `196,106` | `129 (66)` | `116 / 24` | `191 (0)` | `194` | `568.7s (76.4)` |
+| `v5`（`...-v5`, 纯 M1+M3 消融） | `0.06124 / 0.04980` | `0.00007 / 0.454` | `—` | `—` | `0.11144 / 0.10625 / 0.04215` | `103,599` | `200,254` | `379 (195)` | `399 / 82` | `300 (2)` | `523` | `613.2s (71.3)` |
+| `v6`（`...-v6`, 缺玻璃 `-1` 标记） | `0.06213 / 0.05086` | `0.00007 / 0.404` | `—` | `1 (—)` | `0.15540 / 0.14447 / 0.04177` | `111,613` | `2` | `156 (3)` | `72 / 0` | `228 (1)` | `122` | `583.9s (73.6)` |
+| `v7`（`output-solid-behind-v7`） | `0.06127 / 0.04982` | `0.00007 / 0.452` | `1,783` | `929 (144)` | `0.11317 / 0.10665 / 0.04182` | `104,176` | `193,388` | `111 (5)` | `49 / 0` | `256 (0)` | `165` | `572.1s (76.2)` |
+| `unified-v1`（`output-unified-v1`，失败） | `0.06265 / 0.05084` | `0.00019 / 0.635` | `106` | `1,678 (428)` | `0.12416 / 0.11184 / 0.04255` | `—`（未导出 PLY） | `—` | `—` | `—` | `—` | `—` | `608.3s (70.7)` |
+| **`unified-v2`**（[output-unified-v2](../work/厦门室内-export-opt2/output-unified-v2)） | `0.06150 / 0.05006` | `0.00012 / 0.459` | **`0`** | **`559 (82)`** | `0.11441 / 0.10789 / 0.04199` | `71,148` | `184,619` | **`89 (16)`** | `64 / 3` | **`344 (0)`** | `224` | `574.5s (76.3)` |
+
+  - **3 视角离线 `--eval-only` 空洞与保真对比**（`v7` vs `unified-v2`）：
+    - `00344-L`（黑字展板）：`v7` PSNR **`25.9477`** / SSIM `0.9390` / `lt05 = 0.000000` / `lt09 = 0.000017` -> **`unified-v2`** PSNR **`26.9619 dB（+1.01 dB）`** / SSIM **`0.9405`** / **`lt05 = 0.000000`（0 空洞）** / **`lt09 = 0.000339`（99.966% 像素 α ≥ 0.9）**。
+    - `00454-L`（玻璃大门）：`v7` PSNR `15.0673` / `depth_std_p90 = 0.3621 m` / `lt05 = 0.000000` -> **`unified-v2`** PSNR **`15.0769`** / `depth_std_p90 = 0.2857 m（-21%）` / `lt05 = 0.000009` / `lt09 = 0.002698`。
+    - `00060-R`（玻璃大门）：`v7` PSNR `15.2453` / `lt05 = 0.000035` / `lt09 = 0.000734` -> **`unified-v2`** PSNR `15.1308` / `lt05 = 0.000051` / `lt09 = 0.006223`。
+
+- **实景验证 2：`GeosunEval` 5 场景全量回归**（统一保存于 `D:\Dev\GeosunEval\nightly_runs\2026-12-11-unified-v2\`）：
+
+| 场景 | 基线来源 | Verdict / 状态 | `PSNR` (dB) | `FLIP` | `solid255 lt05` (`worst5`) | `solid255 lt05` (`lo / up`) | `solid255 lt09` (`lo / up`) | `giant` (`post`) | `sog_fg drop` | 耗时 / 显存 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`篮球场`**（室外, 54 视角） | `2026-12-10/base_篮球场` | **`KEEP`** (5 改善, 0 回归) | `14.205 -> 14.672` (**`+0.467*`**, 100% 胜) | `0.3801 -> 0.3732` (**`-0.0068*`**) | `0.01129 -> 0.00741` (**`-0.0039*`**, `0.0253`) | `0.00087 / 0.02961` | `0.04755` (`0.0311 / 0.1018`) | `7252 -> 9401` (`<2x`) | `0.0092` | `744.1s (1.075x) / 5626 MiB` |
+| **`涵洞`**（封闭, 60 视角） | `2026-12-10-followup/cand_涵洞` (`00974b659`) | `NOISE_EQUIV` (0 回归, 0 红线) | `13.864 -> 13.930` (**`+0.066*`**, 90% 胜) | `0.5036 -> 0.5023` (**`-0.0013*`**) | `0.00339 -> 0.00048` (**`-0.0029*`**, `0.0021`) | `0.00047 / 0.00048` | `0.07127` (`0.0784 / 0.0635`) | `351 -> 456` (`<=500`) | `0.0616` | `478.2s (1.049x) / 3807 MiB (-329)` |
+| **`展厅`**（室内, 60 视角） | `2026-12-10-followup/cand_展厅` (`00974b659`) | `NOISE_EQUIV` (0 回归, 0 红线) | `22.596 -> 22.590` (`-0.006`, 等效) | `0.2454 -> 0.2455` (`+0.0001`) | `0.00055 -> 0.00024` (**`-56%`**, `0.0027`) | `0.00010 / 0.00035` | `0.00762` (`0.0048 / 0.0093`) | `1706 -> 1821` (`1.07x`) | `0.0432` | `487.4s (1.027x) / 3565 MiB (-163)` |
+| **`树林`**（室外密林, 66 视角） | 无配对基线（绝对指标） | 视觉无疏稀（Track A / BG 合格） | Track A `15.015` \| `eval_ply 11.027` \| `sog_bg 14.908` | Track A `0.4213` \| `ply 0.4940` \| `bg 0.4108` | Track A **`0.01431`** (`0.0257`) \| `ply 0.03860` (`0.1072`) \| `bg 0.00779` (`0.0270`) | Track A `0.00505 / 0.06344` \| `ply 0.03312 / 0.06781` | Track A `0.11825` (`0.0903 / 0.2610`) | `2842 (>1m=586)` | `0.0074` | `885.4s / 6195 MiB` |
+| **`小场景`**（室外中庭, 30 视角） | 无配对基线（绝对指标） | **全项达标** (`pre_oob=0`) | `ply 17.155` \| `sog_bg 19.209` | `ply 0.3051` \| `bg 0.2939` | `ply 0.00270` (`0.0100`) \| `bg 0.00012` (`0.0005`) | `ply 0.00058 / 0.00650` | `ply 0.01305` (`0.0129 / 0.0124`) | `1887 (>1m=128)` | `-0.0035` | `372.0s / 3933 MiB` |
+
+  - **`树林` Track B `eval_ply` 差异拆解**：`D:\Dev\GeosunEval\nightly_runs\2026-12-11-unified-v2\cand_树林\worst3_树林.png` 目检显示前景树干、针叶树冠与草地地面密实锐利、无树冠误剪；Track B 裸 `eval_ply` 的 `solid255_alpha_lt05 = 0.03860 / worst5 = 0.1072` 源于 `post_crop` 裁除了 `112,936 (1.5%)` 颗位于 LAS 框外远林天际线的树冠/林缘点（裁切前的 Track A 为 `0.01431 / worst5 = 0.02570`，叠加天球背景 `eval_sog_bg` 后为 `0.00779 / worst5 = 0.02697`、`upper = 0.0`）。
+
+- **遗留项与未验证项**：
+  1. 尚未在 `GeosunSplat.exe` GUI 视口中人工目检 `unified-v2` 的 `344L` Alpha 通道、白色方柱、展台及玻璃大门动态视效（所有演化对照目录 [work/厦门室内-export-opt2](../work/厦门室内-export-opt2) 及 [work/厦门室内-semi-indoor](../work/厦门室内-semi-indoor) 均保留在本地）。
+  2. `树林` 与 `小场景` 在 `nightly_runs/2026-12-10` 缺少 `00974b659` 改动前同构基线，仅完成绝对红线与视觉核查（`normal_flip_gt90_frac` 分别为 `0.00644`、`0.00764`）。
+  3. `GeosunPre` 半室内越框与无 LAS `moge_invalid` 忽略仅在封闭玻璃幕墙的 `厦门室内-semi-indoor` 完成零误伤校验，尚未在真正敞开大门、室外天空直连无 LAS 回波的半室内实景上触发实测。
+

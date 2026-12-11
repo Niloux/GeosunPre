@@ -186,7 +186,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     options.fuse_moge_sky = options.enabled && options.static_masks &&
                             static_summary.contains("sky") &&
                             static_summary.at("sky").value("kept", false);
-    options.ignore_out_of_box = options.fuse_moge_sky && include_ply;
+    options.ignore_out_of_box = options.enabled && options.static_masks && include_ply;
     timed("static masks");
   }
   // Photos and masks are independent files; their decoding and writing run on all cores.
@@ -268,7 +268,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const auto model = windows ? CropModel(original, *windows, rolling ? &motion : nullptr) : original;
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
-  const bool fuse_moge_sky = options.enabled && options.fuse_moge_sky;
+  const bool supervision_writes_masks =
+      options.enabled && (options.fuse_moge_sky || options.ignore_out_of_box);
   const size_t registered_count = registered.size();
   const auto cap_resolver = [registered_count, ply_max_points](uint64_t geom_points) -> uint64_t {
     const uint64_t cap_geom =
@@ -400,7 +401,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
       ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera],
                            &vig_maps[e.camera]);
-      if (!fuse_moge_sky) {
+      if (!supervision_writes_masks) {
         if (win)
           CropMask(source_mask, mask, *win);
         else
@@ -410,7 +411,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         throw std::runtime_error("Source image changed while normalizing: " + e.name);
     } else if (windows) {
       CropJpeg(e.source, destination, (*windows)[e.camera]);
-      if (!fuse_moge_sky)
+      if (!supervision_writes_masks)
         CropMask(source_mask, mask, (*windows)[e.camera]);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while cropping: " + e.name);
@@ -418,13 +419,13 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       fs::copy_file(e.source, destination);
       if (fs::file_size(destination) != e.source_file.at("size_bytes").get<uint64_t>())
         throw std::runtime_error("Source image changed while copying: " + e.name);
-      if (!fuse_moge_sky)
+      if (!supervision_writes_masks)
         fs::copy_file(source_mask, mask);
     }
     rows[i] = {{"image_index", e.id},
                {"name", e.name},
                {"camera", e.camera},
-               {"mask_size", fuse_moge_sky ? uint64_t(0) : fs::file_size(mask)},
+               {"mask_size", supervision_writes_masks ? uint64_t(0) : fs::file_size(mask)},
                {"image_size", fs::file_size(destination)}};
     if (photometric_calibrated) {
       double bw = 1.0;
@@ -463,7 +464,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   surfel_cache.reset();
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   precomputed_las.reset();
-  if (fuse_moge_sky) {
+  if (supervision_writes_masks) {
     for (size_t i = 0; i < registered.size(); ++i) {
       const auto mask = pending / kBundleMaskDir / fs::u8path(registered[i]->name + ".png");
       photos[i]["mask_size"] = fs::file_size(mask);
