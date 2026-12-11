@@ -42,8 +42,13 @@ MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int si
 struct FaceEstimate {
   Image distance;  // PixelType::F32, 1ch: distance along lens ray in MoGe metric scale, 0 invalid
   Image normal;    // PixelType::F32, 3ch: unit normal in lens camera frame, facing camera
+  ImageView distance_view;
+  ImageView normal_view;
+  std::shared_ptr<const void> backing;
   double shift = 0, metric_scale = 0;
   size_t valid = 0;
+  ImageView DistanceView() const { return distance_view.Empty() ? distance.View() : distance_view; }
+  ImageView NormalView() const { return normal_view.Empty() ? normal.View() : normal_view; }
   Json ToJson() const;
 };
 class MonocularEstimator {
@@ -83,5 +88,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const Eigen::Vector3d* omega,
                                 int axis,
                                 const Image* las_depth = nullptr,
-                                const std::vector<uint32_t>* las_normal_codes = nullptr);
+                                const std::vector<uint32_t>* las_normal_codes = nullptr,
+                                bool need_moge_invalid = true);
 }  // namespace geosun

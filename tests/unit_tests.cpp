@@ -8,6 +8,8 @@
 #include "geometry/monocular.h"
 #include "geometry/photometric.h"
 #include "geometry/solvers.h"
+#include "geometry/supervision.h"
+#include "gpu/supervision_kernels.h"
 #include "io/colmap.h"
 #include "io/crop.h"
 #include "io/las.h"
@@ -19,12 +21,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace geosun {
@@ -2003,6 +2008,391 @@ void TestGpuSelectionAutoAndInvalidIndex() {
           "Negative SelectCudaDevice mutated ActiveCudaDevice");
 }
 
+void TestImageCodecColorRgbAndFastPngFilter() {
+  TempDirGuard tmp("codec_rgb_fast_png");
+  Image bgr = Image::Create(48, 32, 3, PixelType::U8, false);
+  for (int y = 0; y < bgr.height; ++y) {
+    for (int x = 0; x < bgr.width; ++x) {
+      bgr.At<uint8_t>(y, x, 0) = uint8_t(20 + x * 4);
+      bgr.At<uint8_t>(y, x, 1) = uint8_t(50 + y * 5);
+      bgr.At<uint8_t>(y, x, 2) = uint8_t(210 - x * 3);
+    }
+  }
+  const fs::path jpg_path = tmp.path / "test.jpg";
+  WriteImage(jpg_path, bgr);
+  const Image dec_bgr = ReadImage(jpg_path, ImageReadMode::Color);
+  const Image dec_rgb = ReadImage(jpg_path, ImageReadMode::ColorRgb);
+  Require(dec_bgr.width == 48 && dec_bgr.height == 32 && dec_bgr.channels == 3,
+          "Color decode shape mismatch");
+  Require(dec_rgb.width == 48 && dec_rgb.height == 32 && dec_rgb.channels == 3,
+          "ColorRgb decode shape mismatch");
+  for (int y = 0; y < dec_bgr.height; ++y) {
+    for (int x = 0; x < dec_bgr.width; ++x) {
+      Require(dec_rgb.At<uint8_t>(y, x, 0) == dec_bgr.At<uint8_t>(y, x, 2) &&
+                  dec_rgb.At<uint8_t>(y, x, 1) == dec_bgr.At<uint8_t>(y, x, 1) &&
+                  dec_rgb.At<uint8_t>(y, x, 2) == dec_bgr.At<uint8_t>(y, x, 0),
+              "ColorRgb must match exact channel-swapped Color decode");
+    }
+  }
+
+  Image u8_gray = Image::Create(37, 23, 1, PixelType::U8, false);
+  Image u16_gray = Image::Create(29, 19, 1, PixelType::U16, false);
+  for (int y = 0; y < u8_gray.height; ++y)
+    for (int x = 0; x < u8_gray.width; ++x)
+      u8_gray.At<uint8_t>(y, x) = uint8_t((y * 19 + x * 31) & 0xFF);
+  for (int y = 0; y < u16_gray.height; ++y)
+    for (int x = 0; x < u16_gray.width; ++x)
+      u16_gray.At<uint16_t>(y, x) = uint16_t((y * 1307 + x * 733) & 0xFFFF);
+
+  for (int level : {1, 6}) {
+    const fs::path p_gray = tmp.path / ("g_" + std::to_string(level) + ".png");
+    const fs::path p_bgr = tmp.path / ("c_" + std::to_string(level) + ".png");
+    const fs::path p_u16 = tmp.path / ("d_" + std::to_string(level) + ".png");
+    WriteImage(p_gray, u8_gray, level);
+    WriteImage(p_bgr, bgr, level);
+    WriteImage(p_u16, u16_gray, level);
+    Require(ReadImage(p_gray, ImageReadMode::Gray).bytes == u8_gray.bytes,
+            "U8 gray PNG lossless roundtrip mismatch");
+    Require(ReadImage(p_bgr, ImageReadMode::Color).bytes == bgr.bytes,
+            "U8 BGR PNG lossless roundtrip mismatch");
+    Require(ReadImage(p_u16, ImageReadMode::Unchanged).bytes == u16_gray.bytes,
+            "U16 gray PNG lossless roundtrip mismatch");
+  }
+}
+
+void TestCropJpegMcuHeaderMatchesLibjpeg() {
+  TempDirGuard tmp("jpeg_mcu");
+  Image color = Image::Create(64, 48, 3, PixelType::U8, false);
+  Image gray = Image::Create(64, 48, 1, PixelType::U8, false);
+  for (int y = 0; y < 48; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      color.At<uint8_t>(y, x, 0) = uint8_t(x * 3);
+      color.At<uint8_t>(y, x, 1) = uint8_t(y * 4);
+      color.At<uint8_t>(y, x, 2) = 120;
+      gray.At<uint8_t>(y, x) = uint8_t(x + y);
+    }
+  }
+  const fs::path c_path = tmp.path / "color.jpg";
+  const fs::path g_path = tmp.path / "gray.jpg";
+  WriteImage(c_path, color);
+  WriteImage(g_path, gray);
+  Require(JpegMcuSize(c_path) == 16, "Expected 4:2:0 color JPEG MCU size == 16");
+  Require(JpegMcuSize(g_path) == 8, "Expected 1ch grayscale JPEG MCU size == 8");
+}
+
+void TestCropVignettingMapMatchesLut() {
+  TempDirGuard tmp("vig_map");
+  Image src = Image::Create(64, 64, 3, PixelType::U8, false);
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      src.At<uint8_t>(y, x, 0) = uint8_t(60 + (x * 120) / 64);
+      src.At<uint8_t>(y, x, 1) = uint8_t(70 + (y * 120) / 64);
+      src.At<uint8_t>(y, x, 2) = uint8_t(150 - (x * 60) / 64);
+    }
+  }
+  const fs::path src_path = tmp.path / "src.jpg";
+  WriteImage(src_path, src);
+
+  PhotometricCorrection corr;
+  corr.source_camera.width = 64;
+  corr.source_camera.height = 64;
+  corr.source_camera.params = {40.0, 40.0, 32.0, 32.0, 0.02, -0.005, 0.0, 0.0};
+  corr.vig_coeffs_rgb = {{{-0.25, 0.08, -0.02}, {-0.22, 0.07, -0.01}, {-0.28, 0.09, -0.02}}};
+  corr.wb_gains = {1.08, 1.0, 0.94};
+  corr.pixel_ev_shift = 0.25;
+
+  const CropWindow win{8, 12, 48, 36};
+  const VignettingLut lut = BuildVignettingLut(corr.source_camera, corr.vig_coeffs_rgb);
+  const VignettingMap map =
+      BuildVignettingMap(corr.source_camera, corr.vig_coeffs_rgb, win, &lut);
+  Require(map.width == win.width && map.height == win.height &&
+              map.inv_vig_rgb.size() == static_cast<size_t>(win.width * win.height * 3),
+          "VignettingMap shape mismatch");
+
+  const fs::path out_lut = tmp.path / "out_lut.jpg";
+  const fs::path out_map = tmp.path / "out_map.jpg";
+  ExportNormalizedJpeg(src_path, out_lut, win, corr, 95, &lut, nullptr);
+  ExportNormalizedJpeg(src_path, out_map, win, corr, 95, &lut, &map);
+
+  auto read_all = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    Require(bool(in), "Cannot read normalized output JPEG");
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+  Require(read_all(out_lut) == read_all(out_map),
+          "VignettingMap normalized JPEG must be bit-identical to VignettingLut output");
+}
+
+void TestSupervisionFootprintOrMatchesAreaResize() {
+  auto check_ratio = [](int src_w, int src_h, int dst_w, int dst_h) {
+    Image mask = Image::Create(src_w, src_h, 1, PixelType::U8, true);
+    Image f32 = Image::Create(src_w, src_h, 1, PixelType::F32, true);
+    std::mt19937 rng(42 + src_w * 7 + dst_w);
+    for (int y = 0; y < src_h; ++y) {
+      for (int x = 0; x < src_w; ++x) {
+        if ((rng() % 13) == 0 ||
+            (x > src_w / 3 && x < src_w / 2 && y > src_h / 4 && y < src_h / 2)) {
+          mask.At<uint8_t>(y, x) = 255;
+          f32.At<float>(y, x) = 1.0f;
+        }
+      }
+    }
+    const Image fast = DownsampleMaskAnyOr(mask, dst_w, dst_h);
+    const Image ref_area = Resize(f32, dst_w, dst_h, ResizeMode::Area);
+    Require(fast.width == dst_w && fast.height == dst_h && fast.channels == 1,
+            "DownsampleMaskAnyOr output shape mismatch");
+    for (int y = 0; y < dst_h; ++y) {
+      for (int x = 0; x < dst_w; ++x) {
+        const uint8_t expected = ref_area.At<float>(y, x) > 0.f ? 255 : 0;
+        Require(fast.At<uint8_t>(y, x) == expected,
+                "DownsampleMaskAnyOr deviated from reference Area > 0 at (" + std::to_string(x) +
+                    "," + std::to_string(y) + ")");
+      }
+    }
+  };
+  check_ratio(64, 64, 16, 16);
+  check_ratio(53, 47, 19, 17);
+}
+
+void TestLasPlyParallelAndInMemoryRecolorParity() {
+  TempDirGuard tmp("las_ply_recolor_parity");
+  const Eigen::Vector3d origin(10.0, -5.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& world) -> std::array<int32_t, 3> {
+    return {static_cast<int32_t>(std::llround((world.x() - origin.x()) / scale.x())),
+            static_cast<int32_t>(std::llround((world.y() - origin.y()) / scale.y())),
+            static_cast<int32_t>(std::llround((world.z() - origin.z()) / scale.z()))};
+  };
+
+  std::vector<LasPoint> records;
+  records.reserve(2000);
+  for (int i = 0; i < 1800; ++i) {
+    LasPoint p{};
+    const double wx = -1.2 + 0.08 * (i % 30);
+    const double wy = -0.9 + 0.09 * ((i / 30) % 20);
+    const double wz = 4.5 + 0.5 * (i % 11);
+    p.raw = to_raw(Eigen::Vector3d(wx, wy, wz));
+    p.classification = 2;
+    p.rgb = {static_cast<uint16_t>((1000 + i * 37) & 0xFFFF),
+             static_cast<uint16_t>((40000 - i * 19) & 0xFFFF),
+             static_cast<uint16_t>((5000 + i * 29) & 0xFFFF)};
+    records.push_back(p);
+  }
+  for (int i = 0; i < 200; ++i) {
+    LasPoint noise{};
+    noise.raw = to_raw(Eigen::Vector3d(0.05 * i, 0.0, 6.0));
+    noise.classification = (i % 2 == 0) ? 7 : 128;
+    noise.rgb = {65535, 0, 0};
+    records.push_back(noise);
+  }
+
+  const fs::path las_path = tmp.path / "scene.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const LasHeader header = ReadLasHeader(las_path);
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  model.images.resize(4);
+  const std::array<double, 4> x_offsets{-0.15, -0.05, 0.05, 0.15};
+  for (uint32_t i = 0; i < 4; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(x_offsets[i], 0.0, 0.0));
+  }
+
+  const fs::path ply_seq = tmp.path / "seq.ply";
+  const fs::path ply_par = tmp.path / "par.ply";
+  const fs::path ply_par_mem = tmp.path / "par_mem.ply";
+  const fs::path ply_buf_out = tmp.path / "buf.ply";
+  const Json rep_seq =
+      ExportLasPly(las_path, header, ply_seq, 0.25, &model, {}, {}, nullptr, 1, nullptr);
+  const Json rep_par =
+      ExportLasPly(las_path, header, ply_par, 0.25, &model, {}, {}, nullptr, 4, nullptr);
+  std::vector<uint8_t> mem_buf;
+  const Json rep_mem =
+      ExportLasPly(las_path, header, ply_par_mem, 0.25, &model, {}, {}, nullptr, 4, &mem_buf);
+  const uint64_t n_seq = rep_seq.at("points").get<uint64_t>();
+  const uint64_t n_par = rep_par.at("points").get<uint64_t>();
+  const uint64_t n_mem = rep_mem.at("points").get<uint64_t>();
+  Require(n_seq > 0 && n_seq == n_par && n_seq == n_mem,
+          "Sequential vs parallel ExportLasPly vertex count mismatch");
+  Require(!fs::exists(ply_par_mem),
+          "ExportLasPly with out_vertices_buf must skip redundant intermediate disk write");
+  Require(mem_buf.size() == static_cast<size_t>(n_mem) * 27u,
+          "ExportLasPly in-memory vertex buffer size mismatch");
+
+  auto read_ply_payload = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    Require(bool(in), "Cannot read PLY output");
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      if (line == "end_header")
+        break;
+    }
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+  const std::vector<uint8_t> seq_bytes = read_ply_payload(ply_seq);
+  const std::vector<uint8_t> par_bytes = read_ply_payload(ply_par);
+  Require(seq_bytes == par_bytes && seq_bytes == mem_buf,
+          "Parallel ExportLasPly / mem_buf payload must be bit-identical to sequential output");
+
+  std::array<PhotometricCamGrid, 2> grids{};
+  for (int c = 0; c < 2; ++c) {
+    grids[c].width = 32;
+    grids[c].height = 32;
+    grids[c].scale_x = double(grids[c].width) / double(model.cameras[c].width);
+    grids[c].scale_y = double(grids[c].height) / double(model.cameras[c].height);
+  }
+  std::vector<DiffuseViewRecord> views;
+  for (uint32_t i = 0; i < 4; ++i) {
+    DiffuseViewRecord rec;
+    rec.image_id = i;
+    rec.camera_id = 0;
+    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
+    rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        rec.depth.At<float>(y, x) = 5.0f;
+        rec.diffuse_weight.At<uint8_t>(y, x) = 255;
+        uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
+        rgb[0] = 35;
+        rgb[1] = 175;
+        rgb[2] = 65;
+      }
+    }
+    views.push_back(std::move(rec));
+  }
+  const fs::path views_path = tmp.path / "diffuse_views.bin";
+  WriteDiffuseViewsArchive(views_path, grids, views);
+
+  const Json rec_file = RecolorPlyDiffuse(ply_seq, model, nullptr, views_path, 2);
+  const Json rec_mem =
+      RecolorPlyDiffuseBuffer(mem_buf, n_par, ply_buf_out, model, nullptr, views_path, 2);
+  Require(rec_file.at("recolored_points").get<uint64_t>() > 0 &&
+              rec_file.at("recolored_points").get<uint64_t>() ==
+                  rec_mem.at("recolored_points").get<uint64_t>(),
+          "In-memory RecolorPlyDiffuseBuffer count mismatch against file path");
+  Require(read_ply_payload(ply_seq) == read_ply_payload(ply_buf_out),
+          "RecolorPlyDiffuseBuffer output PLY must match RecolorPlyDiffuse byte-for-byte");
+}
+
+void TestSupervisionGpuFp32ProjectNearestParity() {
+  using namespace supervision_gpu;
+  ComputeStream stream;
+  const int w = 64, h = 64;
+  Camera cam;
+  cam.width = w;
+  cam.height = h;
+  cam.params = {32.0, 32.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+  std::vector<Vec3f> host_rays(static_cast<size_t>(w * h));
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const Eigen::Vector3d ray = cam.Ray(Eigen::Vector2d(double(x) + 0.5, double(y) + 0.5));
+      host_rays[static_cast<size_t>(y * w + x)] =
+          Vec3f{float(ray.x()), float(ray.y()), float(ray.z())};
+    }
+  }
+
+  const int32_t rx = 1000000, ry = -500000, rz = 200000;
+  std::vector<Surfel> surfels;
+  const unsigned normal_world_z = (32768u << 16) | 32768u;
+  surfels.push_back(Surfel{Vec3i{rx, ry, rz + 12500}, normal_world_z, 0.0f});
+  surfels.push_back(Surfel{Vec3i{rx + 2500, ry - 1500, rz + 10000}, normal_world_z, 0.03f});
+
+  Projection proj{};
+  proj.rotation[0] = 1.f;
+  proj.rotation[4] = 1.f;
+  proj.rotation[8] = 1.f;
+  for (int k = 0; k < 8; ++k)
+    proj.params[k] = float(cam.params[k]);
+  proj.scales[0] = proj.scales[1] = proj.scales[2] = 0.001f;
+  proj.ref_raw[0] = rx;
+  proj.ref_raw[1] = ry;
+  proj.ref_raw[2] = rz;
+  proj.max_q2 = float(MaxDepth * MaxDepth);
+
+  DeviceBuffer d_pts(surfels.size() * sizeof(Surfel));
+  DeviceBuffer d_cam(sizeof(Projection));
+  DeviceBuffer d_rays(host_rays.size() * sizeof(Vec3f));
+  DeviceBuffer d_nearest(static_cast<size_t>(w * h) * sizeof(float));
+  DeviceBuffer d_packed(static_cast<size_t>(w * h) * sizeof(uint64_t));
+  std::vector<float> init_nearest(static_cast<size_t>(w * h),
+                                  std::numeric_limits<float>::infinity());
+  std::vector<uint64_t> init_packed(static_cast<size_t>(w * h), ~0ull);
+  CopyH2D(d_pts.data, surfels.data(), d_pts.bytes);
+  CopyH2D(d_cam.data, &proj, d_cam.bytes);
+  CopyH2D(d_rays.data, host_rays.data(), d_rays.bytes);
+  CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
+  CopyH2D(d_packed.data, init_packed.data(), d_packed.bytes);
+
+  ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                 static_cast<const Projection*>(d_cam.data),
+                 static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w, h,
+                 stream.Handle());
+  ProjectNearestWithNormals(
+      static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+      static_cast<const Projection*>(d_cam.data), static_cast<const Vec3f*>(d_rays.data),
+      static_cast<uint64_t*>(d_packed.data), w, h, stream.Handle());
+  stream.Synchronize();
+
+  std::vector<float> out_d(static_cast<size_t>(w * h));
+  std::vector<uint64_t> out_p(static_cast<size_t>(w * h));
+  CopyD2HAsync(out_d.data(), d_nearest.data, d_nearest.bytes, stream.Handle());
+  CopyD2HAsync(out_p.data(), d_packed.data, d_packed.bytes, stream.Handle());
+  stream.Synchronize();
+
+  const float center_d = out_d[static_cast<size_t>(32 * w + 32)];
+  RequireNearScalar(center_d, 12.5, 1e-3, "FP32 camera-relative ProjectNearest depth mismatch");
+  const uint64_t pk = out_p[static_cast<size_t>(32 * w + 32)];
+  const uint32_t pk_bits = static_cast<uint32_t>(pk >> 32);
+  float packed_d = 0.f;
+  std::memcpy(&packed_d, &pk_bits, sizeof(float));
+  RequireNearScalar(packed_d, 12.5, 1e-3, "ProjectNearestWithNormals packed depth mismatch");
+}
+
+void TestSupervisionGpuDedupVoxelCentroids() {
+  using namespace supervision_gpu;
+  ComputeStream stream;
+  const Vec3i origin{10000, -5000, 2000};
+  const Vec3f scale{0.001f, 0.001f, 0.001f};
+  std::vector<Vec3i> pts{
+      Vec3i{origin.x + 0, origin.y + 0, origin.z + 0},
+      Vec3i{origin.x + 2, origin.y + 4, origin.z + 6},
+      Vec3i{origin.x + 15, origin.y + 21, origin.z + 33},
+      Vec3i{origin.x + 16, origin.y + 22, origin.z + 34},
+      Vec3i{origin.x + 17, origin.y + 23, origin.z + 35},
+      Vec3i{origin.x + 100, origin.y + 0, origin.z + 0},
+      Vec3i{origin.x + 104, origin.y + 2, origin.z + 6},
+      Vec3i{origin.x + 53, origin.y + 57, origin.z + 59},
+      Vec3i{origin.x + 81, origin.y + 13, origin.z + 27},
+  };
+
+  std::vector<Vec3i> out = DedupVoxelCentroids(pts, origin, scale, 0.01f, stream.Handle());
+  Require(out.size() == 5, "DedupVoxelCentroids should merge 9 points into 5 unique voxels");
+  auto cmp = [](const Vec3i& a, const Vec3i& b) {
+    return std::tie(a.x, a.y, a.z) < std::tie(b.x, b.y, b.z);
+  };
+  std::sort(out.begin(), out.end(), cmp);
+  std::vector<Vec3i> expected{
+      Vec3i{origin.x + 1, origin.y + 2, origin.z + 3},
+      Vec3i{origin.x + 16, origin.y + 22, origin.z + 34},
+      Vec3i{origin.x + 53, origin.y + 57, origin.z + 59},
+      Vec3i{origin.x + 81, origin.y + 13, origin.z + 27},
+      Vec3i{origin.x + 102, origin.y + 1, origin.z + 3},
+  };
+  std::sort(expected.begin(), expected.end(), cmp);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    Require(out[i].x == expected[i].x && out[i].y == expected[i].y && out[i].z == expected[i].z,
+            "DedupVoxelCentroids centroid mismatch at index " + std::to_string(i));
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -2037,6 +2427,16 @@ int main() {
       {"LasRecheck_MatchesBruteForce", geosun::TestLasRecheckMatchesBruteForce},
       {"ColmapIO_BinaryRoundtrip", geosun::TestColmapIOBinaryRoundtrip},
       {"GpuSelection_AutoAndInvalidIndex", geosun::TestGpuSelectionAutoAndInvalidIndex},
+      {"ImageCodec_ColorRgbAndFastPngFilter", geosun::TestImageCodecColorRgbAndFastPngFilter},
+      {"Crop_JpegMcuHeaderMatchesLibjpeg", geosun::TestCropJpegMcuHeaderMatchesLibjpeg},
+      {"Crop_VignettingMapMatchesLut", geosun::TestCropVignettingMapMatchesLut},
+      {"Supervision_FootprintOrMatchesAreaResize",
+       geosun::TestSupervisionFootprintOrMatchesAreaResize},
+      {"LasPly_ParallelAndInMemoryRecolorParity",
+       geosun::TestLasPlyParallelAndInMemoryRecolorParity},
+      {"SupervisionGpu_Fp32ProjectNearestParity",
+       geosun::TestSupervisionGpuFp32ProjectNearestParity},
+      {"SupervisionGpu_DedupVoxelCentroids", geosun::TestSupervisionGpuDedupVoxelCentroids},
   };
   for (const auto& c : cases) {
     try {

@@ -49,7 +49,8 @@ function(geosun_configure_warnings target)
   if(MSVC)
     target_compile_options(${target} PRIVATE
       $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
-      $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+      $<$<COMPILE_LANGUAGE:CXX>:/W4>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/arch:AVX2>)
   else()
     target_compile_options(${target} PRIVATE
       $<$<COMPILE_LANGUAGE:CXX>:-Wall>

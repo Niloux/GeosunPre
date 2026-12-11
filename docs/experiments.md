@@ -387,3 +387,58 @@
   2. 上游 `涵洞/sparse/0/points3D.ply` 本身在 `[-41.05,-40.65]x[-21.2,-20.0]x[1.5,3.0]` 存在距相机最近 `7 mm` 的 LAS 幽灵叠层（压低了 `00245/00246` 附近 `d10` 胶囊半径），本次仅在 `GeosunSplat` 侧削除了绝大多数悬浮子点，`GeosunPre` 侧的 LAS 幽灵墙过滤/去重未作修改。
   3. `depth_loss.cu` 中 `build_free_space_map_kernel` 的 `0.85 m` 宏观空域门槛与 `0.10 m` 基础容限仍为米制常量（仅 `metric_exact` 模式启用）；室外大面积强反光玻璃幕墙或带米制深度的远距稀疏树冠场景尚未实测回归。
   4. 本轮实景验证为 `10k` 步 headless 对照，尚未运行 `涵洞` 完整 `30k/32k` 终训与 GUI 漫游验收；`CameraLightGrid` / `CameraVeilingGlare` 的 `.resume` 持久化目前仅通过内存流单元测试，尚未在真实长训中途执行 `.resume` 断点恢复实测；`GSPLAT_DELIVERY_MODE=ON` 交付版尚未在本批之后重编验证。
+
+---
+
+## 16. `export` 阶段性能瓶颈诊断与全链路优化（Batch 1–4，2026-12-11）
+
+- **问题背景与瓶颈定位**：
+  - 大规模双鱼眼 + 超高密度 LAS 场景（如 635–878 张图 + 24M–221M 点云）在 `export` 阶段存在多处 CPU/GPU/磁盘串行瓶颈：
+    1. **编解码与缩放依赖未吃满 SIMD/多核**：`libjpeg-turbo` 未找到 NASM（`WITH_SIMD=OFF`）、`zlib 1.3.1` 无 AVX2、工程缺少 Release `/arch:AVX2`、`ImageCodec` 单行扫描与完整 RGB→BGR→RGB 往返转换、PNG 低压缩级别未切换 `PNG_FILTER_NONE/SUB`；`ExportNormalizedJpeg` 每图重复全分辨率 KB8 LUT 插值；`image_ops.cpp` `Resize(Area/Linear)` 每像素重算权重并多次 `double` 乘除。
+    2. **串行流水与冗余磁盘往返**：室外天空融合先写 `masks/` 再写 `masks_fused/` 与二次交换；`BoundedInputLoader` 缺位导致 MoGe 监督 `photo_and_mask_wait_seconds` 高达 `40–51 s`；`initialization_job` 晚于 `photos_and_masks` 启动；`ExportLasPly` 单线程读/分桶与写盘后，`RecolorPlyDiffuse` 又重新整盘读取与回写 `points3D.ply`。
+    3. **超大 LAS 显存溢出与同步回传**：当可达域 LAS 超过 `LasPointCache` 显存预算（如 `厦门室内` 221.1M 点）时退回 `las-surfels.cache` 磁盘流式反复 H2D 上传，`SlabSurfels` 按 slab 数量倍增全文件扫盘，且逐图 `cudaMemcpy` + 同步写 `las_proj.bin` 拖慢到 `131.95 s`。
+    4. **室外全分辨率天空边缘引导滤波**：`RefineOutdoorSkyBoundary` 对高分辨率图做全图色彩统计与引导滤波。
+
+- **实施清单（Batch 1–3 核心改动，严格保持精度与无回退，策略 B 不合并双遍历而依赖 P1.1 + P2.3 掩盖 `las_proj`）**：
+  1. **Batch 1（P0：SIMD 依赖、图像编解码、Resize、直写掩码与流水重排）**：
+     - [dependencies/dependencies.cmake](../dependencies/dependencies.cmake) 与 [CMakeLists.txt](../CMakeLists.txt)：自动定位本地 `nasm.exe` 启用 `libjpeg-turbo` `WITH_SIMD=1`；将 `zlib 1.3.1` 替换为开启 AVX2/AVX512 的 `zlib-ng 2.2.4`（`ZLIB_COMPAT=ON`）；为 `geosunpre_*` 与 `ceres` 开启 Release `/arch:AVX2`（匹配 Eigen 对齐 ABI）。
+     - [src/core/image.h](../src/core/image.h)、[src/io/scene.cpp](../src/io/scene.cpp)、[src/io/crop.h](../src/io/crop.h)、[src/io/crop.cpp](../src/io/crop.cpp)、[src/core/image_ops.cpp](../src/core/image_ops.cpp)：新增 `ImageReadMode::ColorRgb`、16 行批量 JPEG 扫描线、低压缩 PNG 自适应快速滤波器（`PNG_FILTER_NONE/SUB`）、`JpegMcuSize` 头直解析、按镜头预计算 `VignettingMap` 以及 `AxisWeightTable` 平面浮点可分离 `Resize`。
+     - [src/io/scene_bundle.h](../src/io/scene_bundle.h)、[src/geometry/supervision.h](../src/geometry/supervision.h)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：取消 `masks_fused` 二次写盘，合并可分离足迹 OR 降采样 `DownsampleMaskAnyOr` 直接生成最终语义掩码；上线 `BoundedInputLoader` 预读线程池喂给 MoGe；在 `WriteColmap` 完成后即提前发射异步 `initialization_job` 并将 `roi_provider` 延迟到需要时触发。
+  2. **Batch 2（P1：GPU 投影并发、异步 D2H、池化内存、并行 PLY 与内存重着色）**：
+     - [src/gpu/supervision_kernels.h](../src/gpu/supervision_kernels.h)、[src/gpu/supervision_cuda.cu](../src/gpu/supervision_cuda.cu)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp)：将 `Projection` 与 `ProjectNearestSurfels` 转为相机相对 `FP32` 并用 read-before-`atomicMin` 减少全局原子冲突；`SlabSurfels` 增加单元排序确定性压缩；`LasPointCache` 多 slab 单遍 32 组缓冲分区；`PrepareSupervisionLasProjections` 采用 4 槽 pinned host + 独立后台写盘线程异步输出 `las_proj.bin`；`SampleMogeFacesKernel` / `BuildMogeFaceEstimatesKernel` 内核转为 `FP32`。
+     - [src/geometry/monocular.h](../src/geometry/monocular.h)、[src/geometry/monocular.cpp](../src/geometry/monocular.cpp)、[src/gpu/inference_trt.cpp](../src/gpu/inference_trt.cpp)：池化 MoGe 输出 pinned 内存（`OutputPool`）与 CUDA 事件对（`free_events`）。
+     - [src/io/las.h](../src/io/las.h)、[src/io/las.cpp](../src/io/las.cpp)、[src/geometry/photometric.h](../src/geometry/photometric.h)、[src/geometry/photometric_diffuse.cpp](../src/geometry/photometric_diffuse.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：`ExportLasPly` 引入相机三维网格粗筛、切片并行与 128 桶确定性归并（保比特一致）；新增 `RecolorPlyDiffuseBuffer`（25 m 网格优化、thread-local scratch、sRGB LUT）直接接收内存 27B 顶点缓冲并一次性发布 `points3D.ply`。
+  3. **Batch 3（P2.1 半分辨率天空边缘细化 + P2.3 自适应 GPU 体素重心去重）**：
+     - [src/geometry/static_masks_sky.cpp](../src/geometry/static_masks_sky.cpp)：`max(width, height) > 2200` 时以 `ColorHalf` 解码并在半分辨率 ROI 内用等效半径与 `allow_half_sub=false` 引导滤波细化，回写原图并严格保持可行域及 LAS 内核硬锁。
+     - [src/gpu/supervision_kernels.h](../src/gpu/supervision_kernels.h)、[src/gpu/supervision_cuda.cu](../src/gpu/supervision_cuda.cu)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp)：新增 `DedupVoxelCentroids`（63-bit 格网基数排序 + CUB `ReduceByKey` 精确整数重心）；仅在 `LasReachData` 已履行之后且 `count_ > min(budget / sizeof(Surfel), 100M)` 时用 `{5 mm, 7.5 mm, 10 mm}` 试探并生成全量常驻 GPU 的副本去重面元（不动 `las-coordinates.cache`）。
+
+- **构建与测试验证（Batch 4 Step 1–2）**：
+  - **新增 7 项回归单测**（[tests/unit_tests.cpp](../tests/unit_tests.cpp)）：`ImageCodec_ColorRgbAndFastPngFilter`、`Crop_JpegMcuHeaderMatchesLibjpeg`、`Crop_VignettingMapMatchesLut`、`Supervision_FootprintOrMatchesAreaResize`、`LasPly_ParallelAndInMemoryRecolorParity`、`SupervisionGpu_Fp32ProjectNearestParity`、`SupervisionGpu_DedupVoxelCentroids`。
+  - **双模式构建校验**：`build\ninja`（Standard）与 `build\ninja-delivery`（Delivery）`CMakeCache.txt` 均确认 `WITH_SIMD:BOOL=ON` 与 `ZLIB_COMPAT:BOOL=ON`（`zlib-ng 2.2.4`），零 `/W4` 新增警告，双预设 `CTest` 均 **2/2 `[PASS]`**（Standard `1.87 s`，Delivery `3.06 s`）。
+
+- **实景端到端基准与精度对齐（`geosunpre check` 均 `passed: true`）**：
+
+| 场景与对比目录 | `static_masks` | `photos & masks` | `las_proj` | `moge` (`gpu` / `in_wait`) | **`export` 总耗时** | 结论 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| `树林` 基线（[work/树林](../work/树林)） | `142.3 s` | `29.3 s` | `6.8 s` | `80.3 s`（`63.7 s` / `51.3 s`） | `~335 s` | 635 图 / 24.0M LAS |
+| **`树林` 优化**（[work/树林-export-opt](../work/树林-export-opt)） | **`89.6 s`**（`Export 92.1 s`） | **`25.6 s`**（含并发重叠） | **`17.6 s`**（异步掩盖） | **`64.3 s`**（`60.5 s` / **`0.70 s`**） | **`193.59 s`**（**`-42.2%`**） | `in_wait` 降 `98.6%` |
+| `厦门室内` 基线（[work/厦门室内](../work/厦门室内)） | `197.0 s` | `33.3 s` | `132.0 s` | `122.0 s`（`89.7 s` / `40.6 s`） | `~510 s` | 878 图 / 221.1M LAS |
+| **`厦门室内` 优化**（[work/厦门室内-export-opt](../work/厦门室内-export-opt)） | **`82.6 s`**（`Export 112.6 s`） | **`27.0 s`**（含并发重叠） | **`25.2 s`**（**`-80.9%`**） | **`92.4 s`**（`86.5 s` / **`0.59 s`**） | **`295.43 s`**（**`-42.1%`**） | 5mm 去重 `221.1M -> 49.6M`，GPU 全常驻 |
+
+- **精度与产物一致性对照**：
+  - **`树林`（室外带天空融合）**：
+    - `points3D.ply` 顶点数 **`2,500,000 -> 2,500,000`（`+0.0000%`）**，`xyz` 零差异，`mean abs RGB diff = [1.08, 0.97, 1.50] / 255`，漫反射重着色比率 `78.46% -> 78.49%`。
+    - 监督总有效像素 `420,547,937 -> 420,722,706`（**`+0.0416%`**）；LAS 对齐有效像素 `+0.0538%`、中位深度绝对误差 `0.1794 -> 0.1803 m`（`+0.50%`）、对齐后中位法向角误差 `5.991° -> 6.017°`（`+0.43%`）。
+    - 均匀抽样 13/635 张交付掩码四类语义占比变化：`255: +0.0066%`、`192: +0.0085%`、`128: -0.0173%`、`0: +0.0022%`（远低于 `1.5%` 阈值）。
+  - **`厦门室内`（221.1M 超大室内 LAS）**：
+    - 自适应 5mm CUDA 体素重心去重：`221,111,219 -> 49,608,315` 点（`48,512,944` 带有效法向，2 slabs 全常驻 GPU `resident_`）。
+    - `points3D.ply` 顶点数 `1,455,680 -> 1,455,703`（`+0.0016%`，重着色比率 `82.53% -> 82.44%`，两遍重建位姿微差所致）。
+    - 监督有效深度像素 `635,872,901 -> 635,934,580`（**`+0.0097%`**），中位深度误差 `0.00947 -> 0.00959 m`（`+0.13 mm`）；**去重反而消除了密扫条带内部点距不均造成的 PCA 退化**，有效 LAS 法向像素数由 `263.6M` 增至 **`445.3M`（`+68.92%`）**，对齐后中位法向角误差由 `0.765°` 降至 **`0.573°`（`-25.16%`）**。
+  - **策略 B（P2.2）验证结论**：`厦门室内` 中 `las_project_seconds = 25.23 s < Export photos and masks = 26.99 s`，`las_proj` 已完整隐藏在照片与掩码导出窗口内且无额外阻塞，**无需合并二次 LAS 投影（不改动 `ValidDomainCrop` 语义）**。
+- **补充优化：`SupervisionWritePool` CPU 核/算法追赶（[work/厦门室内-export-opt2](../work/厦门室内-export-opt2)，2026-12-11）**：
+  - **定位与改动**：`opt1` 暴露出 `result_write_wait_seconds = 50.52 s`（占后置等待 100%），瓶颈实为 `EncodeMogeSsiMaps` 的 CPU 算力滞后而非 PNG 写盘，包括 `Quantile` 按值复制/多次排序、3D 双边迭代重复计算 `std::log`、卷帘逐像素 7 面 `double` 投影与重复解码 LAS 法向，以及 24 线程 CPU 上 `write_workers` 被封顶 10 线程却给 `load_workers` 分配了 10 线程。
+  - 在 [src/geometry/camera.cpp](../src/geometry/camera.cpp)、[src/geometry/monocular.h](../src/geometry/monocular.h)、[src/geometry/monocular.cpp](../src/geometry/monocular.cpp)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp) 与 [src/export/bundle_export.cpp](../src/export/bundle_export.cpp) 实施原地多分子分位数 `QuantilesInPlace`（取消向量拷贝并将右半段二次 `nth_element` 改为 `min_element`）、双边滤波 `log_merged`/`log_las` 预计算、卷帘 `float` 矩阵 + 无 FOV 除法预剔除、室内 `!allowed_ptr && !fuse_sky` 跳过、`DecodeOctahedralNormal` 单次解码共享、融合早退预门控，并将线程配额重平衡为 `write_workers = clamp(hw - 4, 4, 16)`、`load_workers = clamp(hw / 4, 4, 6)`、`ply_workers/recolor_workers = clamp(hw / 4, 2, 6)`。
+  - **验证（复用 `work\厦门室内-export-opt.work` 独立 `export`，Standard 与 Delivery `CTest` 均 2/2 `[PASS]`，零新增 `/W4` 警告，`geosunpre check` `passed: true`）**：
+    - `result_write_wait_seconds`：**`50.52 s -> 1.38 s`**（**-97.3%**）；`supervision.seconds`：**`151.19 s -> 96.50 s`**（**-54.69 s / -36.2%**），全 878 帧均匀以 `~105 ms/img` 贴合 GPU `moge_estimate_seconds`（`89.53 s`），`photo_and_mask_wait_seconds = 0.52 s`（无退回）。
+    - **精度零回退**：对比 `work\厦门室内-export-opt`，`depth_pixels` **`635,934,580 -> 635,934,580`（0 差异）**、`las_normal_pixels` `445,275,682 -> 445,275,864`（`+0.00004%`）、`med_d_err` `0.009591 -> 0.009592 m`（`+0.001 mm`）、`med_n_after` `0.572837° -> 0.572666°`（`-0.03%`），`points3D.ply` 顶点数 `1,455,703` 与重着色点数 `1,200,106` 完全一致。
+- **未验证项**：`厦门室内` 全量端到端 `run` 尚未在本补充后再次整跑一遍，但按未变阶段累加估算全 `export` 可从 `295.4 s` 进一步降至 `~241 s`（相对原始 `~510 s` 累计约 `-53%`）；`树林` / `厦门室内` 新产物尚未交付下游 `GeosunSplat` 进行 3DGS 训练对照。

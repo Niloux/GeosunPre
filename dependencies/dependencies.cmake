@@ -24,7 +24,9 @@ FetchContent_Declare(ceres URL https://codeload.github.com/ceres-solver/ceres-so
 FetchContent_MakeAvailable(ceres)
 include("${CMAKE_CURRENT_LIST_DIR}/ceres-schur.cmake")
 if(MSVC)
-  target_compile_options(ceres PRIVATE /utf-8)
+  target_compile_options(ceres PRIVATE
+    /utf-8
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/arch:AVX2>)
 endif()
 FetchContent_Declare(json URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.12.0
   URL_HASH SHA512=6CC1E86261F8FAC21CC17A33DA3B6B3C3CD5C116755651642AF3C9E99BB3538FD42C1BD50397A77C8FB6821BC62D90E6B91BCDDE77A78F58F2416C62FC53B97D)
@@ -35,14 +37,25 @@ set(NANOFLANN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(MASTER_PROJECT_HAS_TARGET_UNINSTALL ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(json nanoflann)
 
-set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZLIB_COMPAT ON CACHE BOOL "" FORCE)
+set(ZLIB_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(ZLIBNG_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(WITH_GTEST OFF CACHE BOOL "" FORCE)
+set(WITH_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(WITH_BENCHMARK_APPS OFF CACHE BOOL "" FORCE)
 set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
-FetchContent_Declare(zlib URL https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.1
-  URL_HASH SHA512=8C9642495BAFD6FAD4AB9FB67F09B268C69FF9AF0F4F20CF15DFC18852FF1F312BD8CA41DE761B3F8D8E90E77D79F2CCACD3D4C5B19E475ECF09D021FDFE9088)
+FetchContent_Declare(zlib URL https://codeload.github.com/zlib-ng/zlib-ng/tar.gz/refs/tags/2.2.4
+  URL_HASH SHA512=F49A89497988DB55A2F2375F79443E7E2C57470DBD94B35AE38A39D988EB42F8ECC295A1BD68845FC273B59EA508D0E74B142585D85B7E869DD3C01CC6923D8D)
 FetchContent_MakeAvailable(zlib)
-target_include_directories(zlibstatic PUBLIC "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
+get_target_property(_geosun_zlib_aliased zlibstatic ALIASED_TARGET)
+if(_geosun_zlib_aliased)
+  set(_geosun_zlib_target "${_geosun_zlib_aliased}")
+else()
+  set(_geosun_zlib_target zlibstatic)
+endif()
+target_include_directories(${_geosun_zlib_target} PUBLIC "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
 if(NOT TARGET ZLIB::ZLIB)
-  add_library(ZLIB::ZLIB ALIAS zlibstatic)
+  add_library(ZLIB::ZLIB ALIAS ${_geosun_zlib_target})
 endif()
 
 set(PNG_SHARED OFF CACHE BOOL "" FORCE)
@@ -50,6 +63,7 @@ set(PNG_STATIC ON CACHE BOOL "" FORCE)
 set(PNG_TESTS OFF CACHE BOOL "" FORCE)
 set(PNG_TOOLS OFF CACHE BOOL "" FORCE)
 set(PNG_BUILD_ZLIB ON CACHE BOOL "" FORCE)
+set(ZLIB_FOUND TRUE CACHE BOOL "" FORCE)
 set(ZLIB_INCLUDE_DIRS "${zlib_SOURCE_DIR};${zlib_BINARY_DIR}" CACHE STRING "" FORCE)
 set(ZLIB_LIBRARIES zlibstatic CACHE STRING "" FORCE)
 FetchContent_Declare(libpng URL https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v1.6.44
@@ -58,12 +72,19 @@ FetchContent_MakeAvailable(libpng)
 target_include_directories(png_static PUBLIC "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
 
 include(ExternalProject)
-find_program(GEOSUN_NASM nasm)
+file(GLOB _geosun_nasm_hints
+  "$ENV{LOCALAPPDATA}/vcpkg/downloads/tools/nasm/*"
+  "C:/Program Files/NASM"
+  "C:/nasm")
+find_program(GEOSUN_NASM nasm
+  HINTS ${_geosun_nasm_hints}
+  PATHS "$ENV{LOCALAPPDATA}/vcpkg/downloads/tools/nasm/nasm-2.16.03")
 if(GEOSUN_NASM)
   set(GEOSUN_JPEG_SIMD ON)
 else()
   set(GEOSUN_JPEG_SIMD OFF)
 endif()
+message(STATUS "libjpeg-turbo SIMD: ${GEOSUN_JPEG_SIMD} (nasm=${GEOSUN_NASM})")
 set(GEOSUN_JPEG_INSTALL "${CMAKE_BINARY_DIR}/_deps/libjpeg_turbo-install")
 if(MSVC)
   set(GEOSUN_JPEG_LIB "${GEOSUN_JPEG_INSTALL}/lib/jpeg-static.lib")
@@ -76,22 +97,26 @@ else()
   set(GEOSUN_JPEG_BUILD_TYPE "Release")
 endif()
 file(MAKE_DIRECTORY "${GEOSUN_JPEG_INSTALL}/include")
+set(GEOSUN_JPEG_CMAKE_ARGS
+  "-DCMAKE_BUILD_TYPE=${GEOSUN_JPEG_BUILD_TYPE}"
+  "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+  "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+  "-DCMAKE_INSTALL_PREFIX=${GEOSUN_JPEG_INSTALL}"
+  "-DCMAKE_INSTALL_LIBDIR=lib"
+  "-DENABLE_SHARED=OFF"
+  "-DENABLE_STATIC=ON"
+  "-DWITH_TURBOJPEG=OFF"
+  "-DWITH_JAVA=OFF"
+  "-DWITH_SIMD=${GEOSUN_JPEG_SIMD}"
+  "-DWITH_CRT_DLL=ON")
+if(GEOSUN_NASM)
+  list(APPEND GEOSUN_JPEG_CMAKE_ARGS "-DCMAKE_ASM_NASM_COMPILER=${GEOSUN_NASM}")
+endif()
 ExternalProject_Add(libjpeg_turbo_ext
   URL https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/3.0.4
   URL_HASH SHA512=F43E1B6B9D048E29E381796C71E1C34A04C0F1C52C1F462DB9F9930CFC75D69A50861BE2570A6A4ADC26A4183B6601300FD9D5553C06BC042F0D32FC1E408ED9
   PREFIX "${CMAKE_BINARY_DIR}/_deps/libjpeg_turbo-ext"
-  CMAKE_ARGS
-    "-DCMAKE_BUILD_TYPE=${GEOSUN_JPEG_BUILD_TYPE}"
-    "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
-    "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
-    "-DCMAKE_INSTALL_PREFIX=${GEOSUN_JPEG_INSTALL}"
-    "-DCMAKE_INSTALL_LIBDIR=lib"
-    "-DENABLE_SHARED=OFF"
-    "-DENABLE_STATIC=ON"
-    "-DWITH_TURBOJPEG=OFF"
-    "-DWITH_JAVA=OFF"
-    "-DWITH_SIMD=${GEOSUN_JPEG_SIMD}"
-    "-DWITH_CRT_DLL=ON"
+  CMAKE_ARGS ${GEOSUN_JPEG_CMAKE_ARGS}
   BUILD_BYPRODUCTS "${GEOSUN_JPEG_LIB}")
 add_library(jpeg-static STATIC IMPORTED GLOBAL)
 add_dependencies(jpeg-static libjpeg_turbo_ext)

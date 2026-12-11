@@ -268,6 +268,48 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const auto model = windows ? CropModel(original, *windows, rolling ? &motion : nullptr) : original;
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
+  const bool fuse_moge_sky = options.enabled && options.fuse_moge_sky;
+  const size_t registered_count = registered.size();
+  const auto cap_resolver = [registered_count, ply_max_points](uint64_t geom_points) -> uint64_t {
+    const uint64_t cap_geom =
+        geom_points > 0 ? static_cast<uint64_t>(std::llround(3.0 * static_cast<double>(geom_points)))
+                        : ply_max_points;
+    const uint64_t cap_views =
+        static_cast<uint64_t>(std::max<size_t>(1, registered_count)) * 12000ULL;
+    const uint64_t demand = std::min(cap_geom, cap_views);
+    const uint64_t scaled =
+        static_cast<uint64_t>(std::llround(0.75 * static_cast<double>(demand)));
+    return std::clamp<uint64_t>(scaled, std::min<uint64_t>(100000ULL, ply_max_points),
+                                ply_max_points);
+  };
+  const int ply_workers =
+      include_ply ? std::clamp(int(std::thread::hardware_concurrency()) / 4, 2, 6) : 1;
+  const int recolor_workers =
+      options.enabled ? std::clamp(int(std::thread::hardware_concurrency()) / 4, 2, 6) : workers;
+  const fs::path diffuse_views_path = masks / "diffuse_views.bin";
+  const bool run_recolor =
+      include_ply && photometric_calibrated && fs::is_regular_file(diffuse_views_path);
+  struct RoiPromiseGuard {
+    std::promise<std::optional<RoiCropBox>>& promise;
+    bool fulfilled = false;
+    void Fulfill(std::optional<RoiCropBox> value) {
+      if (!fulfilled) {
+        fulfilled = true;
+        promise.set_value(std::move(value));
+      }
+    }
+    ~RoiPromiseGuard() { Fulfill(std::nullopt); }
+  };
+  // Declare initialization_job before las_proj_job so las_proj_job unwinds (and fulfills
+  // reach_promise) before initialization_job joins.
+  std::future<Json> initialization_job;
+  struct JoinInitialization {
+    std::future<Json>& job;
+    ~JoinInitialization() {
+      if (job.valid())
+        job.wait();
+    }
+  } join_initialization{initialization_job};
   std::future<SupervisionLasProjections> las_proj_job;
   struct JoinLasProj {
     std::future<SupervisionLasProjections>& job;
@@ -281,20 +323,65 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     reach_promise.set_value(nullptr);
   if (options.enabled)
     las_proj_job = std::async(std::launch::async, [&] {
-      return PrepareSupervisionLasProjections(
+      struct ReachPromiseGuard {
+        std::promise<std::shared_ptr<const LasReachData>>& promise;
+        bool active = false;
+        ~ReachPromiseGuard() {
+          if (active) {
+            try {
+              promise.set_value(nullptr);
+            } catch (...) {
+            }
+          }
+        }
+      } reach_guard{reach_promise, need_reach_from_proj};
+      auto res = PrepareSupervisionLasProjections(
           scene, model, pending, options, rolling ? &motion : nullptr, surfel_cache.get(),
           need_reach_from_proj, need_reach_from_proj ? &reach_promise : nullptr);
+      reach_guard.active = false;
+      return res;
     });
+  if (include_ply)
+    initialization_job = std::async(std::launch::async, [&] {
+      RoiPromiseGuard roi_guard{roi_promise};
+      Json init;
+      std::vector<uint8_t> ply_vertices_buf;
+      {
+        const auto reach_data = reach_future.get();
+        init = ExportLasPly(
+            scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
+            cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
+            reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr);
+      }
+      roi_guard.Fulfill(std::nullopt);
+      if (run_recolor) {
+        const Json diffuse_ply = RecolorPlyDiffuseBuffer(
+            ply_vertices_buf, init.at("points").get<uint64_t>(), pending / "sparse/0/points3D.ply",
+            selected, rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
+        init["color"] = "calibrated_multi_view_diffuse_srgb";
+        init["diffuse_recoloring"] = diffuse_ply;
+        init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
+      }
+      return init;
+    });
+  else
+    roi_promise.set_value(std::nullopt);
   for (const auto* e : registered) {
     fs::create_directories((pending / "images" / fs::u8path(e->name)).parent_path());
     fs::create_directories((pending / kBundleMaskDir / fs::u8path(e->name + ".png")).parent_path());
   }
   std::array<VignettingLut, 2> vig_luts;
+  std::array<VignettingMap, 2> vig_maps;
   if (photometric_calibrated) {
-    for (int c = 0; c < 2; ++c)
+    for (int c = 0; c < 2; ++c) {
       vig_luts[size_t(c)] = BuildVignettingLut(selected.cameras[c], vig_coeffs_rgb[size_t(c)]);
+      const std::optional<CropWindow> win =
+          windows ? std::optional<CropWindow>((*windows)[c]) : std::nullopt;
+      vig_maps[size_t(c)] = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)], win,
+                                               &vig_luts[size_t(c)]);
+    }
   }
-  const int photo_workers = options.enabled ? std::max(1, workers - 1) : workers;
+  const int photo_workers = (include_ply || options.enabled) ? std::max(1, workers - 4) : workers;
   std::vector<Json> rows(registered.size());
   ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];
@@ -311,28 +398,33 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       corr.pixel_ev_shift = cp.pixel_ev_shift;
       const std::optional<CropWindow> win =
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
-      ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera]);
-      if (win)
-        CropMask(source_mask, mask, *win);
-      else
-        fs::copy_file(source_mask, mask);
+      ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera],
+                           &vig_maps[e.camera]);
+      if (!fuse_moge_sky) {
+        if (win)
+          CropMask(source_mask, mask, *win);
+        else
+          fs::copy_file(source_mask, mask);
+      }
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while normalizing: " + e.name);
     } else if (windows) {
       CropJpeg(e.source, destination, (*windows)[e.camera]);
-      CropMask(source_mask, mask, (*windows)[e.camera]);
+      if (!fuse_moge_sky)
+        CropMask(source_mask, mask, (*windows)[e.camera]);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while cropping: " + e.name);
     } else {
       fs::copy_file(e.source, destination);
       if (fs::file_size(destination) != e.source_file.at("size_bytes").get<uint64_t>())
         throw std::runtime_error("Source image changed while copying: " + e.name);
-      fs::copy_file(source_mask, mask);
+      if (!fuse_moge_sky)
+        fs::copy_file(source_mask, mask);
     }
     rows[i] = {{"image_index", e.id},
                {"name", e.name},
                {"camera", e.camera},
-               {"mask_size", fs::file_size(mask)},
+               {"mask_size", fuse_moge_sky ? uint64_t(0) : fs::file_size(mask)},
                {"image_size", fs::file_size(destination)}};
     if (photometric_calibrated) {
       double bw = 1.0;
@@ -354,68 +446,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   for (auto& row : rows)
     photos.push_back(std::move(row));
   timed("photos and masks");
-  // The PLY voxelizes the LAS on the CPU while the supervision projects it on the GPU. Wait for
-  // the job before locals unwind on exception.
-  std::future<Json> initialization_job;
-  struct JoinInitialization {
-    std::future<Json>& job;
-    ~JoinInitialization() {
-      if (job.valid())
-        job.wait();
-    }
-  } join_initialization{initialization_job};
-  const size_t registered_count = registered.size();
-  const auto cap_resolver = [registered_count, ply_max_points](uint64_t geom_points) -> uint64_t {
-    const uint64_t cap_geom =
-        geom_points > 0 ? static_cast<uint64_t>(std::llround(3.0 * static_cast<double>(geom_points)))
-                        : ply_max_points;
-    const uint64_t cap_views =
-        static_cast<uint64_t>(std::max<size_t>(1, registered_count)) * 12000ULL;
-    const uint64_t demand = std::min(cap_geom, cap_views);
-    const uint64_t scaled =
-        static_cast<uint64_t>(std::llround(0.75 * static_cast<double>(demand)));
-    return std::clamp<uint64_t>(scaled, std::min<uint64_t>(100000ULL, ply_max_points),
-                                ply_max_points);
-  };
-  const int recolor_workers = options.enabled ? std::max(1, workers / 2) : workers;
-  const fs::path diffuse_views_path = masks / "diffuse_views.bin";
-  const bool run_recolor =
-      include_ply && photometric_calibrated && fs::is_regular_file(diffuse_views_path);
-  struct RoiPromiseGuard {
-    std::promise<std::optional<RoiCropBox>>& promise;
-    bool fulfilled = false;
-    void Fulfill(std::optional<RoiCropBox> value) {
-      if (!fulfilled) {
-        fulfilled = true;
-        promise.set_value(std::move(value));
-      }
-    }
-    ~RoiPromiseGuard() { Fulfill(std::nullopt); }
-  };
-  if (include_ply)
-    initialization_job = std::async(std::launch::async, [&] {
-      RoiPromiseGuard roi_guard{roi_promise};
-      Json init;
-      {
-        const auto reach_data = reach_future.get();
-        init = ExportLasPly(
-            scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
-            cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
-            reach_data.get());
-      }
-      roi_guard.Fulfill(std::nullopt);
-      if (run_recolor) {
-        const Json diffuse_ply = RecolorPlyDiffuse(
-            pending / "sparse/0/points3D.ply", selected, rolling ? &uncropped_motion : nullptr,
-            diffuse_views_path, recolor_workers);
-        init["color"] = "calibrated_multi_view_diffuse_srgb";
-        init["diffuse_recoloring"] = diffuse_ply;
-        init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
-      }
-      return init;
-    });
-  else
-    roi_promise.set_value(std::nullopt);
   Json supervision = nullptr;
   std::optional<SupervisionLasProjections> precomputed_las;
   if (options.enabled) {
@@ -433,9 +463,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   surfel_cache.reset();
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   precomputed_las.reset();
-  if (options.fuse_moge_sky) {
-    fs::remove_all(pending / kBundleMaskDir);
-    fs::rename(pending / kBundleMaskFusedDir, pending / kBundleMaskDir);
+  if (fuse_moge_sky) {
     for (size_t i = 0; i < registered.size(); ++i) {
       const auto mask = pending / kBundleMaskDir / fs::u8path(registered[i]->name + ".png");
       photos[i]["mask_size"] = fs::file_size(mask);

@@ -53,6 +53,8 @@ bool DecodeJpegRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* o
     cinfo.out_color_space = JCS_GRAYSCALE;
   } else if (mode == ImageReadMode::Unchanged && cinfo.num_components == 1) {
     cinfo.out_color_space = JCS_GRAYSCALE;
+  } else if (mode == ImageReadMode::ColorRgb) {
+    cinfo.out_color_space = JCS_RGB;
   } else {
 #ifdef JCS_EXTENSIONS
     cinfo.out_color_space = JCS_EXT_BGR;
@@ -76,9 +78,13 @@ bool DecodeJpegRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* o
   *out_ch = ch;
   out_pixels->resize(size_t(w) * size_t(h) * size_t(ch));
   const size_t row_bytes = size_t(w) * size_t(ch);
+  JSAMPROW row_ptrs[16]{};
   while (cinfo.output_scanline < cinfo.output_height) {
-    uint8_t* row = out_pixels->data() + size_t(cinfo.output_scanline) * row_bytes;
-    jpeg_read_scanlines(&cinfo, &row, 1);
+    const JDIMENSION batch =
+        std::min<JDIMENSION>(16, cinfo.output_height - cinfo.output_scanline);
+    for (JDIMENSION k = 0; k < batch; ++k)
+      row_ptrs[k] = out_pixels->data() + size_t(cinfo.output_scanline + k) * row_bytes;
+    jpeg_read_scanlines(&cinfo, row_ptrs, batch);
   }
   jpeg_finish_decompress(&cinfo);
   jpeg_destroy_decompress(&cinfo);
@@ -98,7 +104,7 @@ Image DecodeJpeg(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs
   out.type = PixelType::U8;
   out.bytes = std::move(pixels);
 #ifndef JCS_EXTENSIONS
-  if (ch == 3)
+  if (ch == 3 && mode != ImageReadMode::ColorRgb)
     SwapRedBlueInPlace(out);
 #endif
   return out;
@@ -137,9 +143,12 @@ bool EncodeJpegRaw(const uint8_t* pixels, int w, int h, int ch, int quality,
   jpeg_set_quality(&cinfo, quality, TRUE);
   jpeg_start_compress(&cinfo, TRUE);
   const size_t row_bytes = size_t(w) * size_t(ch);
+  JSAMPROW row_ptrs[16]{};
   while (cinfo.next_scanline < cinfo.image_height) {
-    auto* row = const_cast<uint8_t*>(pixels + size_t(cinfo.next_scanline) * row_bytes);
-    jpeg_write_scanlines(&cinfo, &row, 1);
+    const JDIMENSION batch = std::min<JDIMENSION>(16, cinfo.image_height - cinfo.next_scanline);
+    for (JDIMENSION k = 0; k < batch; ++k)
+      row_ptrs[k] = const_cast<uint8_t*>(pixels + size_t(cinfo.next_scanline + k) * row_bytes);
+    jpeg_write_scanlines(&cinfo, row_ptrs, batch);
   }
   jpeg_finish_compress(&cinfo);
   out_bytes->assign(mem_buf, mem_buf + mem_size);
@@ -230,7 +239,8 @@ bool DecodePngRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* ou
     } else {
       if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
         png_set_gray_to_rgb(png);
-      png_set_bgr(png);
+      if (mode != ImageReadMode::ColorRgb)
+        png_set_bgr(png);
     }
   }
 
@@ -274,6 +284,7 @@ Image DecodePng(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs:
 
 bool EncodePngRaw(const ImageView& image, int png_compression, std::vector<uint8_t>* out_bytes,
                   std::vector<png_bytep>* row_ptrs, char* err_buf) {
+  out_bytes->reserve(std::max<size_t>(4096, image.ByteSize() / 3 + 1024));
   png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
                                             PngWarningCallback);
   if (!png)
@@ -296,6 +307,13 @@ bool EncodePngRaw(const ImageView& image, int png_compression, std::vector<uint8
   png_set_IHDR(png, info, png_uint_32(image.width), png_uint_32(image.height), bit_depth,
                color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                PNG_FILTER_TYPE_DEFAULT);
+  if (png_compression >= 0 && png_compression <= 2) {
+    if (image.channels == 1 && image.type == PixelType::U8)
+      png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
+    else if ((image.channels == 1 && image.type == PixelType::U16) ||
+             (image.channels == 3 && image.type == PixelType::U8))
+      png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
+  }
   png_write_info(png, info);
   if (image.channels == 3)
     png_set_bgr(png);
@@ -468,8 +486,11 @@ void WriteImage(const fs::path& path, ImageView image, int png_compression) {
     throw std::runtime_error("Unsupported image output extension: " + path.u8string());
   }
 
-  fs::create_directories(path.parent_path());
   std::ofstream stream(path, std::ios::binary);
+  if (!stream && !path.parent_path().empty()) {
+    fs::create_directories(path.parent_path());
+    stream.open(path, std::ios::binary);
+  }
   stream.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
   stream.close();
   if (!stream)

@@ -178,39 +178,52 @@ Image MorphEllipseU8(ImageView src, int kw, int kh, BorderMode border, uint8_t b
   return out;
 }
 
-struct AxisWeights {
+struct AxisSpan {
   int start = 0;
-  std::vector<double> w;
+  int count = 0;
+  int offset = 0;
 };
 
-std::vector<AxisWeights> BuildAreaWeights(int src_n, int dst_n) {
-  std::vector<AxisWeights> table(static_cast<size_t>(dst_n));
+struct AxisWeightTable {
+  std::vector<AxisSpan> spans;
+  std::vector<float> weights;
+};
+
+AxisWeightTable BuildAreaWeights(int src_n, int dst_n) {
+  AxisWeightTable out;
+  out.spans.resize(static_cast<size_t>(dst_n));
+  out.weights.reserve(size_t(dst_n) * size_t((src_n + dst_n - 1) / dst_n + 2));
   const double scale = double(src_n) / double(dst_n);
+  std::vector<double> tmp;
   for (int i = 0; i < dst_n; ++i) {
     const double lo = i * scale;
     const double hi = (i + 1) * scale;
     const int s0 = std::max(0, int(std::floor(lo)));
     const int s1 = std::min(src_n - 1, int(std::ceil(hi)) - 1);
-    AxisWeights row{s0, {}};
+    const int off = int(out.weights.size());
+    tmp.clear();
     double sum = 0.0;
     for (int s = s0; s <= s1; ++s) {
       const double overlap = std::max(0.0, std::min(hi, double(s + 1)) - std::max(lo, double(s)));
-      row.w.push_back(overlap);
+      tmp.push_back(overlap);
       sum += overlap;
     }
     if (sum > 0.0) {
-      for (double& v : row.w)
-        v /= sum;
+      for (double v : tmp)
+        out.weights.push_back(float(v / sum));
+      out.spans[size_t(i)] = {s0, int(tmp.size()), off};
     } else {
-      row.w = {1.0};
+      out.weights.push_back(1.0f);
+      out.spans[size_t(i)] = {s0, 1, off};
     }
-    table[size_t(i)] = std::move(row);
   }
-  return table;
+  return out;
 }
 
-std::vector<AxisWeights> BuildLinearWeights(int src_n, int dst_n) {
-  std::vector<AxisWeights> table(static_cast<size_t>(dst_n));
+AxisWeightTable BuildLinearWeights(int src_n, int dst_n) {
+  AxisWeightTable out;
+  out.spans.resize(static_cast<size_t>(dst_n));
+  out.weights.reserve(size_t(dst_n) * 2);
   const double scale = double(src_n) / double(dst_n);
   for (int i = 0; i < dst_n; ++i) {
     const double fx = (i + 0.5) * scale - 0.5;
@@ -218,21 +231,49 @@ std::vector<AxisWeights> BuildLinearWeights(int src_n, int dst_n) {
     const double a = fx - s0;
     const int i0 = std::clamp(s0, 0, src_n - 1);
     const int i1 = std::clamp(s0 + 1, 0, src_n - 1);
-    if (i0 == i1) {
-      table[size_t(i)] = {i0, {1.0}};
-    } else if (i1 == i0 + 1) {
-      table[size_t(i)] = {i0, {1.0 - a, a}};
+    const int off = int(out.weights.size());
+    if (i1 == i0 + 1) {
+      out.weights.push_back(float(1.0 - a));
+      out.weights.push_back(float(a));
+      out.spans[size_t(i)] = {i0, 2, off};
     } else {
-      table[size_t(i)] = {i0, {1.0}};
+      out.weights.push_back(1.0f);
+      out.spans[size_t(i)] = {i0, 1, off};
     }
   }
-  return table;
+  return out;
 }
 
-std::vector<AxisWeights> BuildResizeAxisWeights(int src_n, int dst_n, ResizeMode mode) {
+AxisWeightTable BuildResizeAxisWeights(int src_n, int dst_n, ResizeMode mode) {
   if (mode == ResizeMode::Area && dst_n < src_n)
     return BuildAreaWeights(src_n, dst_n);
   return BuildLinearWeights(src_n, dst_n);
+}
+
+template <class SrcT, int Ch>
+void ResizeHorizRow(const SrcT* srow, float* hrow, int dst_w, const AxisWeightTable& wx) {
+  for (int x = 0; x < dst_w; ++x) {
+    const auto& ax = wx.spans[size_t(x)];
+    const float* w = wx.weights.data() + ax.offset;
+    const SrcT* sp = srow + size_t(ax.start) * size_t(Ch);
+    if constexpr (Ch == 1) {
+      float acc = 0.0f;
+      for (int k = 0; k < ax.count; ++k)
+        acc += w[k] * float(sp[k]);
+      hrow[x] = acc;
+    } else {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+      for (int k = 0; k < ax.count; ++k) {
+        const float wk = w[k];
+        a0 += wk * float(sp[3 * k + 0]);
+        a1 += wk * float(sp[3 * k + 1]);
+        a2 += wk * float(sp[3 * k + 2]);
+      }
+      hrow[3 * x + 0] = a0;
+      hrow[3 * x + 1] = a1;
+      hrow[3 * x + 2] = a2;
+    }
+  }
 }
 
 template <class T>
@@ -605,65 +646,43 @@ Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
   const auto wx = BuildResizeAxisWeights(src.width, dst_w, mode);
   const auto wy = BuildResizeAxisWeights(src.height, dst_h, mode);
   const int ch = src.channels;
-  std::vector<double> horiz(size_t(src.height) * size_t(dst_w) * size_t(ch));
+  const size_t dst_stride = size_t(dst_w) * size_t(ch);
+  std::vector<float> horiz(size_t(src.height) * dst_stride);
 
   for (int y = 0; y < src.height; ++y) {
-    double* hrow = horiz.data() + size_t(y) * size_t(dst_w) * size_t(ch);
+    float* hrow = horiz.data() + size_t(y) * dst_stride;
     if (src.type == PixelType::U8) {
-      const uint8_t* srow = src.Row<uint8_t>(y);
-      for (int x = 0; x < dst_w; ++x) {
-        const auto& ax = wx[size_t(x)];
-        double acc[3]{};
-        for (size_t k = 0; k < ax.w.size(); ++k) {
-          const int sx = ax.start + int(k);
-          for (int c = 0; c < ch; ++c)
-            acc[c] += ax.w[k] * double(srow[sx * ch + c]);
-        }
-        for (int c = 0; c < ch; ++c)
-          hrow[x * ch + c] = acc[c];
-      }
+      if (ch == 1)
+        ResizeHorizRow<uint8_t, 1>(src.Row<uint8_t>(y), hrow, dst_w, wx);
+      else
+        ResizeHorizRow<uint8_t, 3>(src.Row<uint8_t>(y), hrow, dst_w, wx);
     } else {
-      const float* srow = src.Row<float>(y);
-      for (int x = 0; x < dst_w; ++x) {
-        const auto& ax = wx[size_t(x)];
-        double acc[3]{};
-        for (size_t k = 0; k < ax.w.size(); ++k) {
-          const int sx = ax.start + int(k);
-          for (int c = 0; c < ch; ++c)
-            acc[c] += ax.w[k] * double(srow[sx * ch + c]);
-        }
-        for (int c = 0; c < ch; ++c)
-          hrow[x * ch + c] = acc[c];
-      }
+      if (ch == 1)
+        ResizeHorizRow<float, 1>(src.Row<float>(y), hrow, dst_w, wx);
+      else
+        ResizeHorizRow<float, 3>(src.Row<float>(y), hrow, dst_w, wx);
     }
   }
 
+  std::vector<float> row_acc(src.type == PixelType::U8 ? dst_stride : 0);
   for (int y = 0; y < dst_h; ++y) {
-    const auto& ay = wy[size_t(y)];
+    const auto& ay = wy.spans[size_t(y)];
+    const float* w = wy.weights.data() + ay.offset;
+    float* acc_ptr = src.type == PixelType::U8 ? row_acc.data() : out.Row<float>(y);
+    const float w0 = w[0];
+    const float* hr0 = horiz.data() + size_t(ay.start) * dst_stride;
+    for (size_t i = 0; i < dst_stride; ++i)
+      acc_ptr[i] = w0 * hr0[i];
+    for (int k = 1; k < ay.count; ++k) {
+      const float wk = w[k];
+      const float* hr = horiz.data() + size_t(ay.start + k) * dst_stride;
+      for (size_t i = 0; i < dst_stride; ++i)
+        acc_ptr[i] += wk * hr[i];
+    }
     if (src.type == PixelType::U8) {
       uint8_t* drow = out.Row<uint8_t>(y);
-      for (int x = 0; x < dst_w; ++x) {
-        double acc[3]{};
-        for (size_t k = 0; k < ay.w.size(); ++k) {
-          const double* hrow = horiz.data() + size_t(ay.start + int(k)) * size_t(dst_w) * size_t(ch);
-          for (int c = 0; c < ch; ++c)
-            acc[c] += ay.w[k] * hrow[x * ch + c];
-        }
-        for (int c = 0; c < ch; ++c)
-          drow[x * ch + c] = uint8_t(std::clamp(int(std::llround(acc[c])), 0, 255));
-      }
-    } else {
-      float* drow = out.Row<float>(y);
-      for (int x = 0; x < dst_w; ++x) {
-        double acc[3]{};
-        for (size_t k = 0; k < ay.w.size(); ++k) {
-          const double* hrow = horiz.data() + size_t(ay.start + int(k)) * size_t(dst_w) * size_t(ch);
-          for (int c = 0; c < ch; ++c)
-            acc[c] += ay.w[k] * hrow[x * ch + c];
-        }
-        for (int c = 0; c < ch; ++c)
-          drow[x * ch + c] = float(acc[c]);
-      }
+      for (size_t i = 0; i < dst_stride; ++i)
+        drow[i] = uint8_t(std::clamp(int(acc_ptr[i] + 0.5f), 0, 255));
     }
   }
   return out;

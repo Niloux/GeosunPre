@@ -4,6 +4,7 @@
 #include "geometry/model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <queue>
 #include <random>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace geosun {
@@ -684,12 +686,15 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                   const Reconstruction* model,
                   const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver,
                   const std::function<void(const RoiCropBox&)>& on_roi_ready,
-                  const LasReachData* reach_cache) {
+                  const LasReachData* reach_cache, int workers,
+                  std::vector<uint8_t>* out_vertices_buf) {
   if (!std::isfinite(voxel) || voxel <= 0 || fs::absolute(las) == fs::absolute(output))
     throw std::runtime_error("Invalid PLY voxel size or output");
-  if (fs::exists(output))
+  if (!out_vertices_buf && fs::exists(output))
     throw std::runtime_error("PLY output already exists");
   fs::create_directories(output.parent_path());
+  const int n_workers =
+      workers > 0 ? workers : std::clamp(int(std::thread::hardware_concurrency()) / 2, 1, 8);
   const auto source = FileMetadata(las);
   // PLY stores float32 XYZ. Keep its rounding within 1 mm of the working-frame coordinates.
   constexpr double float32_limit_m = 16777.216;
@@ -720,18 +725,36 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   struct View {
     Eigen::Matrix3d rotation;
     Eigen::Vector3d translation;
+    Eigen::Vector3d center;
     uint32_t camera = 0;
   };
+  struct CamCellKey {
+    int64_t x = 0, y = 0, z = 0;
+    bool operator==(const CamCellKey& o) const noexcept {
+      return x == o.x && y == o.y && z == o.z;
+    }
+  };
+  struct CamCellHash {
+    size_t operator()(const CamCellKey& k) const noexcept {
+      uint64_t h1 = uint64_t(k.x) * 73856093ULL;
+      uint64_t h2 = uint64_t(k.y) * 19349663ULL;
+      uint64_t h3 = uint64_t(k.z) * 83492791ULL;
+      return size_t(h1 ^ h2 ^ h3);
+    }
+  };
   std::vector<View> views;
+  std::vector<Eigen::Vector3d> cam_centers;
   Eigen::Vector3d vis_lo = Eigen::Vector3d::Zero(), vis_hi = Eigen::Vector3d::Zero();
   bool vis_empty = false;
-  double cell_m = 0.5, half_diag = 0;
+  double cell_m = 0.5, half_diag = 0, cam_cell_m = MaxPlyRange + 1.0;
   std::array<int64_t, 3> vis_shape{};
-  std::vector<uint8_t> coarse;
+  std::unique_ptr<std::atomic<uint8_t>[]> coarse;
+  std::unordered_map<CamCellKey, std::vector<size_t>, CamCellHash> cam_grid;
   if (model) {
     if (!model->Registered())
       throw std::runtime_error("Cannot filter initialization PLY without registered cameras");
     views.reserve(model->Registered());
+    cam_centers.reserve(model->Registered());
     Eigen::Vector3d cam_min = Eigen::Vector3d::Constant(INFINITY),
                     cam_max = Eigen::Vector3d::Constant(-INFINITY);
     for (const auto& img : model->images) {
@@ -740,7 +763,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       const Eigen::Vector3d center = img.pose.Center();
       cam_min = cam_min.cwiseMin(center);
       cam_max = cam_max.cwiseMax(center);
-      views.push_back({img.pose.Rotation().toRotationMatrix(), img.pose.Translation(), img.camera});
+      cam_centers.push_back(center);
+      views.push_back(
+          {img.pose.Rotation().toRotationMatrix(), img.pose.Translation(), center, img.camera});
     }
     vis_lo = (cam_min.array() - MaxPlyRange).matrix().cwiseMax(h.lower);
     vis_hi = (cam_max.array() + MaxPlyRange).matrix().cwiseMin(h.upper);
@@ -768,8 +793,18 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         }
         cell_m *= 2.0;
       }
-      coarse.assign(size_t(vis_cells), uint8_t(0xFF));
+      coarse = std::make_unique<std::atomic<uint8_t>[]>(size_t(vis_cells));
+      for (size_t i = 0; i < size_t(vis_cells); ++i)
+        coarse[i].store(0xFF, std::memory_order_relaxed);
       half_diag = 0.5 * std::sqrt(3.0) * cell_m;
+      cam_cell_m = MaxPlyRange + half_diag + 1e-6;
+      for (size_t vk = 0; vk < views.size(); ++vk) {
+        const auto& c = views[vk].center;
+        const CamCellKey ckey{int64_t(std::floor(c.x() / cam_cell_m)),
+                              int64_t(std::floor(c.y() / cam_cell_m)),
+                              int64_t(std::floor(c.z() / cam_cell_m))};
+        cam_grid[ckey].push_back(vk);
+      }
     }
   }
   constexpr double CorridorNearRangeM = 5.0;
@@ -789,39 +824,52 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       cell[j] = std::clamp<int64_t>(int64_t(std::floor((xyz[j] - vis_lo[j]) / cell_m)), 0,
                                       vis_shape[j] - 1);
     const size_t idx = size_t((cell[0] * vis_shape[1] + cell[1]) * vis_shape[2] + cell[2]);
-    uint8_t state = coarse[idx];
+    uint8_t state = coarse[idx].load(std::memory_order_relaxed);
     if (state == 0xFF) {
       const Eigen::Vector3d c_world(vis_lo.x() + (cell[0] + .5) * cell_m,
                                     vis_lo.y() + (cell[1] + .5) * cell_m,
                                     vis_lo.z() + (cell[2] + .5) * cell_m);
+      const int64_t gx = int64_t(std::floor(c_world.x() / cam_cell_m));
+      const int64_t gy = int64_t(std::floor(c_world.y() / cam_cell_m));
+      const int64_t gz = int64_t(std::floor(c_world.z() / cam_cell_m));
       double best_dist = MaxPlyRange + 1.0;
-      for (const auto& view : views) {
-        const Eigen::Vector3d v = view.rotation * c_world + view.translation;
-        const double dist = v.norm();
-        const double eff_dist = std::max(0.0, dist - half_diag);
-        if (eff_dist > MaxPlyRange || eff_dist >= best_dist)
-          continue;
-        if (dist > half_diag) {
-          const double rho = std::hypot(v.x(), v.y());
-          const double theta = std::atan2(rho, v.z());
-          const double alpha = std::asin(std::min(1.0, half_diag / dist));
-          if (theta - alpha > half_fov)
-            continue;
-          Eigen::Vector3d probe = v;
-          if (theta > half_fov && rho > 1e-12)
-            probe = Eigen::Vector3d(v.x() / rho * sin_half_fov, v.y() / rho * sin_half_fov,
-                                    cos_half_fov);
-          const auto& cam = model->cameras[view.camera];
-          const Eigen::Vector2d px = cam.Project(probe);
-          const double margin_px =
-              std::max(cam.params[0], cam.params[1]) * half_diag / std::max(0.2, v.z());
-          if (px.x() + margin_px < 0 || px.x() - margin_px >= cam.width ||
-              px.y() + margin_px < 0 || px.y() - margin_px >= cam.height)
-            continue;
+      for (int64_t dz = -1; dz <= 1 && best_dist > CorridorNearRangeM; ++dz) {
+        for (int64_t dy = -1; dy <= 1 && best_dist > CorridorNearRangeM; ++dy) {
+          for (int64_t dx = -1; dx <= 1 && best_dist > CorridorNearRangeM; ++dx) {
+            const auto git = cam_grid.find({gx + dx, gy + dy, gz + dz});
+            if (git == cam_grid.end())
+              continue;
+            for (const size_t vk : git->second) {
+              const auto& view = views[vk];
+              const Eigen::Vector3d v = view.rotation * c_world + view.translation;
+              const double dist = v.norm();
+              const double eff_dist = std::max(0.0, dist - half_diag);
+              if (eff_dist > MaxPlyRange || eff_dist >= best_dist)
+                continue;
+              if (dist > half_diag) {
+                const double rho = std::hypot(v.x(), v.y());
+                const double theta = std::atan2(rho, v.z());
+                const double alpha = std::asin(std::min(1.0, half_diag / dist));
+                if (theta - alpha > half_fov)
+                  continue;
+                Eigen::Vector3d probe = v;
+                if (theta > half_fov && rho > 1e-12)
+                  probe = Eigen::Vector3d(v.x() / rho * sin_half_fov, v.y() / rho * sin_half_fov,
+                                          cos_half_fov);
+                const auto& cam = model->cameras[view.camera];
+                const Eigen::Vector2d px = cam.Project(probe);
+                const double margin_px =
+                    std::max(cam.params[0], cam.params[1]) * half_diag / std::max(0.2, v.z());
+                if (px.x() + margin_px < 0 || px.x() - margin_px >= cam.width ||
+                    px.y() + margin_px < 0 || px.y() - margin_px >= cam.height)
+                  continue;
+              }
+              best_dist = eff_dist;
+              if (best_dist <= CorridorNearRangeM)
+                break;
+            }
+          }
         }
-        best_dist = eff_dist;
-        if (best_dist <= CorridorNearRangeM)
-          break;
       }
       if (best_dist <= CorridorNearRangeM)
         state = 1;
@@ -835,7 +883,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         state = 5;
       else
         state = 0;
-      coarse[idx] = state;
+      coarse[idx].store(state, std::memory_order_relaxed);
     }
     if (!state)
       return false;
@@ -843,72 +891,107 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     corridor = (state == 1) ? 1 : 0;
     return true;
   };
-  std::vector<std::ofstream> buckets;
-  for (unsigned i = 0; i < 128; ++i)
-    buckets.emplace_back(workspace / (Number(i) + ".bin"), std::ios::binary);
+  constexpr size_t kBucketIoBytes = 65536;
+  std::vector<char> bucket_io_buf(128 * kBucketIoBytes);
+  std::vector<std::ofstream> buckets(128);
+  for (unsigned i = 0; i < 128; ++i) {
+    buckets[i].rdbuf()->pubsetbuf(bucket_io_buf.data() + size_t(i) * kBucketIoBytes,
+                                  std::streamsize(kBucketIoBytes));
+    buckets[i].open(workspace / (Number(i) + ".bin"), std::ios::binary);
+    if (!buckets[i])
+      throw std::runtime_error("Cannot open LAS voxel bucket partition");
+  }
   uint64_t accepted = 0, rejected = 0, culled = 0, rgb_max = 0, vertices = 0;
+  struct SliceResult {
+    std::array<std::vector<Aggregate>, 128> groups;
+    uint64_t accepted = 0, rejected = 0, culled = 0, rgb_max = 0;
+  };
   auto process_chunk = [&](uint64_t start, const std::vector<LasPoint>& block,
                            uint64_t total_records) {
-    std::vector<Aggregate> values;
-    values.reserve(block.size());
-    for (const auto& p : block) {
-      if (!KeepLasPoint(p)) {
-        ++rejected;
-        continue;
-      }
-      const auto xyz = LasCoordinates(h, p);
-      int level = 0;
-      uint16_t corridor = 0;
-      if (!classify(xyz, level, corridor)) {
-        ++culled;
-        continue;
-      }
-      ++accepted;
-      std::array<int64_t, 3> pcell{};
-      for (int j = 0; j < 3; ++j) {
-        pcell[j] = int64_t(std::floor(xyz[j] / voxel)) - lower[j];
-        if (pcell[j] < 0 || pcell[j] >= shape[j])
-          throw std::runtime_error("LAS coordinates exceed declared bounds");
-      }
-      uint64_t linear_key = 0;
-      uint64_t sub = 0;
-      if (model && level == 0) {
-        const double fine_voxel = 0.5 * voxel;
-        for (int j = 0; j < 3; ++j) {
-          linear_key = linear_key * uint64_t(shape[j]) + uint64_t(pcell[j]);
-          const int64_t fcell = int64_t(std::floor(xyz[j] / fine_voxel));
-          const int64_t p_world_cell = pcell[j] + lower[j];
-          const int s = int(std::clamp<int64_t>(fcell - 2 * p_world_cell, 0, 1));
-          sub = (sub << 1) | uint64_t(s);
+    const size_t total = block.size();
+    const size_t slices =
+        total >= 4096 ? size_t(std::clamp(n_workers, 1, 16)) : size_t(1);
+    std::vector<SliceResult> results(slices);
+    auto run_slice = [&](size_t s) {
+      const size_t s_lo = total * s / slices;
+      const size_t s_hi = total * (s + 1) / slices;
+      auto& sr = results[s];
+      std::vector<Aggregate> values;
+      values.reserve(s_hi - s_lo);
+      for (size_t k = s_lo; k < s_hi; ++k) {
+        const auto& p = block[k];
+        if (!KeepLasPoint(p)) {
+          ++sr.rejected;
+          continue;
         }
-      } else {
-        for (int j = 0; j < 3; ++j)
-          linear_key = linear_key * uint64_t(shape[j]) + (uint64_t(pcell[j]) >> level);
+        const auto xyz = LasCoordinates(h, p);
+        int level = 0;
+        uint16_t corridor = 0;
+        if (!classify(xyz, level, corridor)) {
+          ++sr.culled;
+          continue;
+        }
+        ++sr.accepted;
+        std::array<int64_t, 3> pcell{};
+        for (int j = 0; j < 3; ++j) {
+          pcell[j] = int64_t(std::floor(xyz[j] / voxel)) - lower[j];
+          if (pcell[j] < 0 || pcell[j] >= shape[j])
+            throw std::runtime_error("LAS coordinates exceed declared bounds");
+        }
+        uint64_t linear_key = 0;
+        uint64_t sub = 0;
+        if (model && level == 0) {
+          const double fine_voxel = 0.5 * voxel;
+          for (int j = 0; j < 3; ++j) {
+            linear_key = linear_key * uint64_t(shape[j]) + uint64_t(pcell[j]);
+            const int64_t fcell = int64_t(std::floor(xyz[j] / fine_voxel));
+            const int64_t p_world_cell = pcell[j] + lower[j];
+            const int sub_bit = int(std::clamp<int64_t>(fcell - 2 * p_world_cell, 0, 1));
+            sub = (sub << 1) | uint64_t(sub_bit);
+          }
+        } else {
+          for (int j = 0; j < 3; ++j)
+            linear_key = linear_key * uint64_t(shape[j]) + (uint64_t(pcell[j]) >> level);
+        }
+        Aggregate a{};
+        a.key = (uint64_t(level) << 60) | (linear_key << 3) | sub;
+        a.count = 1;
+        a.corridor = corridor;
+        a.min_lum = a.max_lum =
+            uint16_t((77ULL * p.rgb[0] + 150ULL * p.rgb[1] + 29ULL * p.rgb[2]) >> 8);
+        for (int j = 0; j < 3; ++j) {
+          a.xyz[j] = p.raw[j];
+          a.rgb[j] = p.rgb[j];
+          a.min_raw[j] = a.max_raw[j] = p.raw[j];
+          sr.rgb_max = std::max<uint64_t>(sr.rgb_max, p.rgb[j]);
+        }
+        values.push_back(a);
       }
-      Aggregate a{};
-      a.key = (uint64_t(level) << 60) | (linear_key << 3) | sub;
-      a.count = 1;
-      a.corridor = corridor;
-      a.min_lum = a.max_lum =
-          uint16_t((77ULL * p.rgb[0] + 150ULL * p.rgb[1] + 29ULL * p.rgb[2]) >> 8);
-      for (int j = 0; j < 3; ++j) {
-        a.xyz[j] = p.raw[j];
-        a.rgb[j] = p.rgb[j];
-        a.min_raw[j] = a.max_raw[j] = p.raw[j];
-        rgb_max = std::max<uint64_t>(rgb_max, p.rgb[j]);
-      }
-      values.push_back(a);
+      const auto reduced = Reduce(std::move(values));
+      for (const auto& value : reduced)
+        sr.groups[Bucket(value.key)].push_back(value);
+    };
+    if (slices == 1)
+      run_slice(0);
+    else
+      ParallelFor(slices, int(slices), 1, run_slice);
+
+    for (const auto& sr : results) {
+      accepted += sr.accepted;
+      rejected += sr.rejected;
+      culled += sr.culled;
+      rgb_max = std::max(rgb_max, sr.rgb_max);
     }
-    const auto reduced = Reduce(std::move(values));
-    std::array<std::vector<Aggregate>, 128> groups;
-    for (const auto& value : reduced)
-      groups[Bucket(value.key)].push_back(value);
     for (unsigned i = 0; i < 128; ++i) {
       auto& stream = buckets[i];
-      stream.write(reinterpret_cast<const char*>(groups[i].data()),
-                   std::streamsize(groups[i].size() * sizeof(Aggregate)));
-      if (!stream)
-        throw std::runtime_error("Cannot write LAS voxel partition");
+      for (const auto& sr : results) {
+        if (sr.groups[i].empty())
+          continue;
+        stream.write(reinterpret_cast<const char*>(sr.groups[i].data()),
+                     std::streamsize(sr.groups[i].size() * sizeof(Aggregate)));
+        if (!stream)
+          throw std::runtime_error("Cannot write LAS voxel partition");
+      }
     }
     if (start == 0 || (start + block.size()) % 10000000 == 0 || start + block.size() == total_records)
       Log("Native LAS initialization " + std::to_string(start + block.size()) + "/" +
@@ -980,18 +1063,25 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   Eigen::Vector3d minimum = Eigen::Vector3d::Constant(INFINITY),
                   maximum = Eigen::Vector3d::Constant(-INFINITY);
   const auto payload = workspace / "vertices.bin";
-  const auto fine_corridor_path = workspace / "fine_corridor.bin";
-  const auto fine_mid_path = workspace / "fine_mid.bin";
-  const auto coarse_mid_path = workspace / "coarse_mid.bin";
-  const auto coarse_rest_path = workspace / "coarse_rest.bin";
+  enum class StreamKind { FineCorridor = 0, FineMid = 1, CoarseMid = 2, CoarseRest = 3 };
+  struct BucketStream {
+    std::vector<ScoredVertex> mem;
+    fs::path disk_path;
+    bool spilled = false;
+  };
+  struct BucketResult {
+    std::array<BucketStream, 4> streams;
+    uint64_t counts[4]{};
+    uint64_t coarse_l0 = 0;
+    std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
+  };
+  std::vector<BucketResult> bucket_results(128);
+  std::atomic<uint64_t> mem_scored_total{0};
+  constexpr uint64_t kMaxInMemScoredVertices = 16000000ULL;
   uint64_t fine_corridor_count = 0, fine_mid_count = 0, coarse_mid_count = 0,
            coarse_l0_count = 0, coarse_rest_count = 0;
   std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
   if (model) {
-    std::ofstream fine_corridor_out(fine_corridor_path, std::ios::binary);
-    std::ofstream fine_mid_out(fine_mid_path, std::ios::binary);
-    std::ofstream coarse_mid_out(coarse_mid_path, std::ios::binary);
-    std::ofstream coarse_rest_out(coarse_rest_path, std::ios::binary);
     auto make_scored = [&](const Aggregate& v, uint8_t lvl, bool is_corridor,
                            double cell_size) -> ScoredVertex {
       ScoredVertex sv{};
@@ -1012,7 +1102,59 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       sv.pad = is_corridor ? 1 : 0;
       return sv;
     };
-    for (unsigned i = 0; i < 128; ++i) {
+    ParallelFor(128, n_workers, 1, [&](size_t i) {
+      auto& br = bucket_results[i];
+      std::array<std::vector<ScoredVertex>, 4> stage_bufs;
+      std::array<std::ofstream, 4> spill_outs;
+      std::array<std::vector<char>, 4> spill_io;
+      auto flush_stage = [&](size_t k, bool force_spill) {
+        auto& st = br.streams[k];
+        auto& vec = stage_bufs[k];
+        if (vec.empty() && !force_spill)
+          return;
+        if (!st.spilled && !force_spill) {
+          const uint64_t cur = mem_scored_total.fetch_add(vec.size(), std::memory_order_relaxed);
+          if (cur + vec.size() <= kMaxInMemScoredVertices) {
+            st.mem.insert(st.mem.end(), vec.begin(), vec.end());
+            vec.clear();
+            return;
+          }
+          mem_scored_total.fetch_sub(vec.size(), std::memory_order_relaxed);
+          force_spill = true;
+        }
+        if (force_spill && !st.spilled) {
+          st.spilled = true;
+          static constexpr const char* kSuffix[4] = {"fc", "fm", "cm", "cr"};
+          st.disk_path =
+              workspace / ("b-" + Number(unsigned(i)) + "-" + kSuffix[k] + ".bin");
+          spill_io[k].resize(1ULL << 20);
+          spill_outs[k].rdbuf()->pubsetbuf(spill_io[k].data(),
+                                           std::streamsize(spill_io[k].size()));
+          spill_outs[k].open(st.disk_path, std::ios::binary);
+          if (!spill_outs[k])
+            throw std::runtime_error("Cannot open bucket spill file");
+          if (!st.mem.empty()) {
+            spill_outs[k].write(reinterpret_cast<const char*>(st.mem.data()),
+                                std::streamsize(st.mem.size() * sizeof(ScoredVertex)));
+            mem_scored_total.fetch_sub(st.mem.size(), std::memory_order_relaxed);
+            std::vector<ScoredVertex>().swap(st.mem);
+          }
+        }
+        if (!vec.empty()) {
+          spill_outs[k].write(reinterpret_cast<const char*>(vec.data()),
+                              std::streamsize(vec.size() * sizeof(ScoredVertex)));
+          if (!spill_outs[k])
+            throw std::runtime_error("Cannot write bucket spill file");
+          vec.clear();
+        }
+      };
+      auto emit_sv = [&](size_t k, const ScoredVertex& sv) {
+        stage_bufs[k].push_back(sv);
+        ++br.counts[k];
+        if (stage_bufs[k].size() >= 16384)
+          flush_stage(k, false);
+      };
+
       bool has_parent = false;
       uint64_t cur_parent = 0;
       Aggregate parent_agg{};
@@ -1025,29 +1167,26 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         if (is_corridor) {
           for (const auto& child : parent_children) {
             const auto sv = make_scored(child, 0, true, 0.5 * voxel);
-            fine_corridor_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
-            ++fine_corridor_count;
+            emit_sv(size_t(StreamKind::FineCorridor), sv);
             const size_t bin = sv.score_q >> 6;
-            ++fine_all_hist[bin];
-            ++corridor_hist[bin];
+            ++br.fine_all_hist[bin];
+            ++br.corridor_hist[bin];
           }
         } else {
           for (const auto& child : parent_children) {
             const auto sv = make_scored(child, 0, false, 0.5 * voxel);
-            fine_mid_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
-            ++fine_mid_count;
-            ++fine_all_hist[sv.score_q >> 6];
+            emit_sv(size_t(StreamKind::FineMid), sv);
+            ++br.fine_all_hist[sv.score_q >> 6];
           }
           const auto sv_coarse = make_scored(parent_agg, 0, false, voxel);
-          coarse_mid_out.write(reinterpret_cast<const char*>(&sv_coarse), sizeof(sv_coarse));
-          ++coarse_mid_count;
-          ++corridor_hist[sv_coarse.score_q >> 6];
+          emit_sv(size_t(StreamKind::CoarseMid), sv_coarse);
+          ++br.corridor_hist[sv_coarse.score_q >> 6];
         }
-        ++coarse_l0_count;
+        ++br.coarse_l0;
         parent_children.clear();
         has_parent = false;
       };
-      MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
+      MergeBucket(workspace / (Number(unsigned(i)) + ".bin"), workspace, [&](const Aggregate& v) {
         const uint8_t lvl = uint8_t(v.key >> 60);
         if (lvl == 0) {
           const uint64_t pkey = v.key >> 3;
@@ -1064,24 +1203,39 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           flush_parent();
           const double cell_size = voxel * double(1ULL << lvl);
           const auto sv = make_scored(v, lvl, false, cell_size);
-          coarse_rest_out.write(reinterpret_cast<const char*>(&sv), sizeof(sv));
-          ++coarse_rest_count;
+          emit_sv(size_t(StreamKind::CoarseRest), sv);
           const size_t bin = sv.score_q >> 6;
-          ++fine_all_hist[bin];
-          ++corridor_hist[bin];
+          ++br.fine_all_hist[bin];
+          ++br.corridor_hist[bin];
         }
       });
       flush_parent();
+      for (size_t k = 0; k < 4; ++k) {
+        flush_stage(k, false);
+        if (spill_outs[k].is_open()) {
+          spill_outs[k].close();
+          if (!spill_outs[k])
+            throw std::runtime_error("Incomplete bucket spill write");
+        }
+      }
+    });
+    for (const auto& br : bucket_results) {
+      fine_corridor_count += br.counts[size_t(StreamKind::FineCorridor)];
+      fine_mid_count += br.counts[size_t(StreamKind::FineMid)];
+      coarse_mid_count += br.counts[size_t(StreamKind::CoarseMid)];
+      coarse_rest_count += br.counts[size_t(StreamKind::CoarseRest)];
+      coarse_l0_count += br.coarse_l0;
+      for (size_t b = 0; b < 1024; ++b) {
+        fine_all_hist[b] += br.fine_all_hist[b];
+        corridor_hist[b] += br.corridor_hist[b];
+      }
     }
-    fine_corridor_out.close();
-    fine_mid_out.close();
-    coarse_mid_out.close();
-    coarse_rest_out.close();
-    if (!fine_corridor_out || !fine_mid_out || !coarse_mid_out || !coarse_rest_out)
-      throw std::runtime_error("Incomplete scored PLY vertex write");
     vertices = coarse_l0_count + coarse_rest_count;
   } else {
-    std::ofstream destination(payload, std::ios::binary);
+    std::vector<char> dest_io(4ULL << 20);
+    std::ofstream destination;
+    destination.rdbuf()->pubsetbuf(dest_io.data(), std::streamsize(dest_io.size()));
+    destination.open(payload, std::ios::binary);
     for (unsigned i = 0; i < 128; ++i)
       MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
         std::array<uint8_t, 27> vertex{};
@@ -1139,9 +1293,6 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       subsampling_mode = (selected_total > las_cap) ? "importance_tiered" : "all";
   }
   const uint64_t total_vertices = las_vertices;
-  const auto pending = workspace / "points3D.ply";
-  std::ofstream final(pending, std::ios::binary);
-  final << Header(total_vertices);
   std::vector<Eigen::Vector3d> roi_samples;
   uint64_t roi_emitted = 0;
   const uint64_t roi_stride = std::max<uint64_t>(1ULL, total_vertices / 250000ULL);
@@ -1154,6 +1305,14 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   };
   std::array<uint64_t, 4> tier_points{};
   uint64_t corridor_points = 0;
+  std::vector<uint8_t> local_ply_buf;
+  std::vector<uint8_t>* target_buf = out_vertices_buf;
+  if (model && !target_buf)
+    target_buf = &local_ply_buf;
+  if (target_buf)
+    target_buf->resize(size_t(total_vertices) * 27ULL);
+  size_t emit_byte_offset = 0;
+
   if (model) {
     minimum = Eigen::Vector3d::Constant(INFINITY);
     maximum = Eigen::Vector3d::Constant(-INFINITY);
@@ -1213,67 +1372,110 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     }
     std::array<uint64_t, 1024> acc{};
     uint64_t emitted = 0;
-    std::vector<fs::path> files;
+    std::vector<StreamKind> stream_order;
     if (use_fine_all)
-      files = {fine_corridor_path, fine_mid_path, coarse_rest_path};
+      stream_order = {StreamKind::FineCorridor, StreamKind::FineMid, StreamKind::CoarseRest};
     else if (use_corridor_fine)
-      files = {fine_corridor_path, coarse_mid_path, coarse_rest_path};
+      stream_order = {StreamKind::FineCorridor, StreamKind::CoarseMid, StreamKind::CoarseRest};
     else
-      files = {coarse_mid_path, coarse_rest_path};
-    std::vector<ScoredVertex> buf(131072);
+      stream_order = {StreamKind::CoarseMid, StreamKind::CoarseRest};
+
+    auto consume_sv_slice = [&](const ScoredVertex* data, size_t n) {
+      uint8_t* dst = target_buf->data();
+      for (size_t k = 0; k < n; ++k) {
+        const auto& sv = data[k];
+        if (subsample) {
+          const size_t b = sv.score_q >> 6;
+          acc[b] += target[b];
+          if (acc[b] < selected_hist[b])
+            continue;
+          acc[b] -= selected_hist[b];
+        }
+        float xyz[3];
+        std::memcpy(xyz, sv.vertex, sizeof(xyz));
+        for (int j = 0; j < 3; ++j) {
+          minimum[j] = std::min(minimum[j], double(xyz[j]));
+          maximum[j] = std::max(maximum[j], double(xyz[j]));
+        }
+        record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
+        std::memcpy(dst + emit_byte_offset, sv.vertex, 27);
+        emit_byte_offset += 27;
+        ++tier_points[std::min<uint8_t>(sv.level, 3)];
+        if (sv.pad)
+          ++corridor_points;
+        ++emitted;
+      }
+    };
+
     if (las_vertices > 0) {
-      for (const auto& fpath : files) {
-        const uint64_t bytes = fs::file_size(fpath);
-        if (bytes % sizeof(ScoredVertex) != 0)
-          throw std::runtime_error("Truncated scored PLY vertex cache");
-        uint64_t remaining = bytes / sizeof(ScoredVertex);
-        std::ifstream in(fpath, std::ios::binary);
-        while (remaining > 0) {
-          const size_t chunk_n = size_t(std::min<uint64_t>(remaining, buf.size()));
-          if (!in.read(reinterpret_cast<char*>(buf.data()),
-                       std::streamsize(chunk_n * sizeof(ScoredVertex))))
-            throw std::runtime_error("Cannot read scored PLY vertex cache");
-          remaining -= chunk_n;
-          for (size_t k = 0; k < chunk_n; ++k) {
-            const auto& sv = buf[k];
-            if (subsample) {
-              const size_t b = sv.score_q >> 6;
-              acc[b] += target[b];
-              if (acc[b] < selected_hist[b])
-                continue;
-              acc[b] -= selected_hist[b];
+      std::vector<ScoredVertex> spill_read_buf(131072);
+      for (const StreamKind kind : stream_order) {
+        const size_t sk = size_t(kind);
+        for (size_t i = 0; i < 128; ++i) {
+          auto& st = bucket_results[i].streams[sk];
+          if (!st.spilled) {
+            if (!st.mem.empty()) {
+              consume_sv_slice(st.mem.data(), st.mem.size());
+              std::vector<ScoredVertex>().swap(st.mem);
             }
-            float xyz[3];
-            std::memcpy(xyz, sv.vertex, sizeof(xyz));
-            for (int j = 0; j < 3; ++j) {
-              minimum[j] = std::min(minimum[j], double(xyz[j]));
-              maximum[j] = std::max(maximum[j], double(xyz[j]));
+          } else {
+            const uint64_t bytes = fs::file_size(st.disk_path);
+            if (bytes % sizeof(ScoredVertex) != 0)
+              throw std::runtime_error("Truncated scored PLY vertex cache");
+            uint64_t remaining = bytes / sizeof(ScoredVertex);
+            std::ifstream in(st.disk_path, std::ios::binary);
+            while (remaining > 0) {
+              const size_t chunk_n = size_t(std::min<uint64_t>(remaining, spill_read_buf.size()));
+              if (!in.read(reinterpret_cast<char*>(spill_read_buf.data()),
+                           std::streamsize(chunk_n * sizeof(ScoredVertex))))
+                throw std::runtime_error("Cannot read scored PLY vertex cache");
+              remaining -= chunk_n;
+              consume_sv_slice(spill_read_buf.data(), chunk_n);
             }
-            record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
-            final.write(reinterpret_cast<const char*>(sv.vertex), 27);
-            ++tier_points[std::min<uint8_t>(sv.level, 3)];
-            if (sv.pad)
-              ++corridor_points;
-            ++emitted;
           }
         }
       }
     }
-    if (emitted != las_vertices)
+    if (emitted != las_vertices || emit_byte_offset != target_buf->size())
       throw std::runtime_error("Unexpected PLY subsample count");
-  } else {
-    std::ifstream data(payload, std::ios::binary);
-    final << data.rdbuf();
-    data.close();
+  }
+
+  RoiCropBox roi_box;
+  Json roi = nullptr;
+  if (model) {
+    roi = ComputeRoiCropBox(roi_samples, cam_centers, &roi_box);
+    if (on_roi_ready)
+      on_roi_ready(roi_box);
+  }
+
+  uint64_t ply_size_bytes = 0;
+  if (!out_vertices_buf) {
+    const auto pending = workspace / "points3D.ply";
+    {
+      std::vector<char> final_io(4ULL << 20);
+      std::ofstream final;
+      final.rdbuf()->pubsetbuf(final_io.data(), std::streamsize(final_io.size()));
+      final.open(pending, std::ios::binary);
+      const std::string hdr = Header(total_vertices);
+      final.write(hdr.data(), std::streamsize(hdr.size()));
+      if (model) {
+        if (!local_ply_buf.empty())
+          final.write(reinterpret_cast<const char*>(local_ply_buf.data()),
+                      std::streamsize(local_ply_buf.size()));
+      } else {
+        std::ifstream data(payload, std::ios::binary);
+        final << data.rdbuf();
+      }
+      final.close();
+      if (!final)
+        throw std::runtime_error("Incomplete PLY write");
+    }
+    VerifyInitializationPly(pending, total_vertices);
+    PublishFile(pending, output);
+    ply_size_bytes = fs::file_size(output);
   }
   vertices = total_vertices;
-  final.close();
-  if (!final)
-    throw std::runtime_error("Incomplete PLY write");
-  VerifyInitializationPly(pending, vertices);
-  PublishFile(pending, output);
-  // Only this invocation's newly created scratch directory is removed after
-  // publication.
+  // Only this invocation's newly created scratch directory is removed after publication.
   if (fs::weakly_canonical(workspace).parent_path() != fs::weakly_canonical(output.parent_path()))
     throw std::runtime_error("Unexpected voxel workspace location");
   RemoveAll(workspace);
@@ -1296,7 +1498,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                   rgb ? (rgb_max > 255 ? "uint16_0_65535" : "uint16_0_255") : "absent_gray_127"},
                  {"bounds_min", {minimum.x(), minimum.y(), minimum.z()}},
                  {"bounds_max", {maximum.x(), maximum.y(), maximum.z()}},
-                 {"ply_size_bytes", fs::file_size(output)}};
+                 {"ply_size_bytes", ply_size_bytes}};
   if (model) {
     result["culled_out_of_view"] = culled;
     result["voxel_points_before_cap"] = ref_voxel_vertices;
@@ -1309,16 +1511,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     result["tier_points"] = {tier_points[0], tier_points[1], tier_points[2], tier_points[3]};
     result["max_range_m"] = MaxPlyRange;
     result["max_points"] = effective_max_points;
-    std::vector<Eigen::Vector3d> cam_centers;
-    for (const auto& img : model->images)
-      if (img.registered)
-        cam_centers.push_back(img.pose.Center());
-    RoiCropBox roi_box;
-    Json roi = ComputeRoiCropBox(roi_samples, cam_centers, &roi_box);
     if (!roi.is_null())
       result["roi_cropbox"] = std::move(roi);
-    if (on_roi_ready)
-      on_roi_ready(roi_box);
   }
   return result;
 }

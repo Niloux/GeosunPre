@@ -26,8 +26,9 @@ struct Surfel {
 // max_q2, min_qz_slope and qz_slack bound points before rolling-shutter iteration with no
 // false negatives.
 struct Projection {
-  double rotation[9], translation[3], params[8], scales[3], motion[6], max_q2, min_qz_slope,
+  float rotation[9], translation[3], params[8], scales[3], motion[6], max_q2, min_qz_slope,
       qz_slack;
+  int32_t ref_raw[3];
   int rolling, axis;
 };
 struct SurfelStats {
@@ -38,6 +39,10 @@ struct SurfelStats {
 // Surfels of the slab's first own points; the rest of points is the halo.
 std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Vec3i origin,
                                 Vec3f scale, StreamHandle stream, SurfelStats& stats);
+
+// Deduplicates points into 3D voxel grid centroids of side length `voxel_m` (meters).
+std::vector<Vec3i> DedupVoxelCentroids(const std::vector<Vec3i>& points, Vec3i origin, Vec3f scale,
+                                       float voxel_m, StreamHandle stream);
 void ProjectNearest(const Surfel* points, size_t count, size_t images, const Projection* cameras,
                     const Vec3f* rays, float* nearest, int width, int height, StreamHandle stream);
 void ResolveNearest(float* depths, size_t count, StreamHandle stream);

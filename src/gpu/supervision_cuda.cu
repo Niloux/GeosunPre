@@ -2,6 +2,7 @@
 #include "gpu/supervision_kernels.h"
 #include "gpu/device_cuda.h"
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_reduce.cuh>
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 #include <algorithm>
@@ -41,25 +42,25 @@ __device__ float3 DecodeNormal(unsigned code) {
   const float length = sqrtf(x * x + y * y + z * z);
   return make_float3(x / length, y / length, z / length);
 }
-__device__ void FisheyePixel(double x, double y, double z, const double* p, double& u, double& v) {
-  const double r = hypot(x, y), theta = atan2(r, z), tt = theta * theta;
-  const double radial = theta * (1 + tt * (p[4] + tt * (p[5] + tt * (p[6] + tt * p[7])))),
-               scale = r > 1e-15 ? radial / r : 0;
+__device__ void FisheyePixelF(float x, float y, float z, const float* p, float& u, float& v) {
+  const float r = hypotf(x, y), theta = atan2f(r, z), tt = theta * theta;
+  const float radial = theta * (1.f + tt * (p[4] + tt * (p[5] + tt * (p[6] + tt * p[7])))),
+              scale = r > 1e-12f ? radial / r : 0.f;
   u = p[0] * x * scale + p[2];
   v = p[1] * y * scale + p[3];
 }
-__device__ void RodriguesRotate(double wx, double wy, double wz, double x, double y, double z,
-                                double& ox, double& oy, double& oz) {
-  const double t2 = wx * wx + wy * wy + wz * wz;
-  const double theta = sqrt(t2);
-  const double a = theta < 1e-4 ? 1.0 - t2 / 6.0 + t2 * t2 / 120.0 : sin(theta) / theta;
-  const double b = theta < 1e-4 ? 0.5 - t2 / 24.0 + t2 * t2 / 720.0 : (1.0 - cos(theta)) / t2;
-  const double kx = wy * z - wz * y;
-  const double ky = wz * x - wx * z;
-  const double kz = wx * y - wy * x;
-  const double kkx = wy * kz - wz * ky;
-  const double kky = wz * kx - wx * kz;
-  const double kkz = wx * ky - wy * kx;
+__device__ void RodriguesRotateF(float wx, float wy, float wz, float x, float y, float z,
+                                 float& ox, float& oy, float& oz) {
+  const float t2 = wx * wx + wy * wy + wz * wz;
+  const float theta = sqrtf(t2);
+  const float a = theta < 1e-3f ? 1.f - t2 / 6.f + t2 * t2 / 120.f : sinf(theta) / theta;
+  const float b = theta < 1e-3f ? 0.5f - t2 / 24.f + t2 * t2 / 720.f : (1.f - cosf(theta)) / t2;
+  const float kx = wy * z - wz * y;
+  const float ky = wz * x - wx * z;
+  const float kz = wx * y - wy * x;
+  const float kkx = wy * kz - wz * ky;
+  const float kky = wz * kx - wx * kz;
+  const float kkz = wx * ky - wy * kx;
   ox = x + a * kx + b * kkx;
   oy = y + a * ky + b * kky;
   oz = z + a * kz + b * kkz;
@@ -77,58 +78,61 @@ __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Pro
   const auto& c = cameras[blockIdx.y];
   const auto point = points[i];
   const auto raw = point.raw;
-  const double x = raw.x * c.scales[0], y = raw.y * c.scales[1], z = raw.z * c.scales[2];
-  double px = c.rotation[0] * x + c.rotation[1] * y + c.rotation[2] * z + c.translation[0],
-         py = c.rotation[3] * x + c.rotation[4] * y + c.rotation[5] * z + c.translation[1],
-         pz = c.rotation[6] * x + c.rotation[7] * y + c.rotation[8] * z + c.translation[2];
-  if (pz <= 0)
+  const float x = float(int64_t(raw.x) - int64_t(c.ref_raw[0])) * c.scales[0],
+              y = float(int64_t(raw.y) - int64_t(c.ref_raw[1])) * c.scales[1],
+              z = float(int64_t(raw.z) - int64_t(c.ref_raw[2])) * c.scales[2];
+  float px = c.rotation[0] * x + c.rotation[1] * y + c.rotation[2] * z + c.translation[0],
+        py = c.rotation[3] * x + c.rotation[4] * y + c.rotation[5] * z + c.translation[1],
+        pz = c.rotation[6] * x + c.rotation[7] * y + c.rotation[8] * z + c.translation[2];
+  if (pz <= 0.f)
     return;
-  const double q2 = px * px + py * py + pz * pz;
+  const float q2 = px * px + py * py + pz * pz;
   if (q2 > c.max_q2)
     return;
-  const double qz_bound = pz + c.qz_slack;
-  if (c.min_qz_slope > 0 && qz_bound * qz_bound < c.min_qz_slope * c.min_qz_slope * q2)
+  const float qz_bound = pz + c.qz_slack;
+  if (c.min_qz_slope > 0.f && qz_bound * qz_bound < c.min_qz_slope * c.min_qz_slope * q2)
     return;
-  double wx = 0, wy = 0, wz = 0;
+  float wx = 0.f, wy = 0.f, wz = 0.f;
   if (c.rolling) {
     // The pixel's readout line sets its camera; a few fixed-point steps settle the line.
-    const double qx = px, qy = py, qz = pz;
+    const float qx = px, qy = py, qz = pz;
     for (int k = 0; k < 3; ++k) {
-      double u, v;
-      FisheyePixel(px, py, pz, c.params, u, v);
-      const double s = c.axis ? (v - .5 * height) / height : (u - .5 * width) / width;
-      const double bx = qx - s * c.motion[3], by = qy - s * c.motion[4], bz = qz - s * c.motion[5];
+      float u, v;
+      FisheyePixelF(px, py, pz, c.params, u, v);
+      const float s = c.axis ? (v - .5f * float(height)) / float(height)
+                             : (u - .5f * float(width)) / float(width);
+      const float bx = qx - s * c.motion[3], by = qy - s * c.motion[4], bz = qz - s * c.motion[5];
       wx = s * c.motion[0];
       wy = s * c.motion[1];
       wz = s * c.motion[2];
-      RodriguesRotate(wx, wy, wz, bx, by, bz, px, py, pz);
-      if (pz <= 0)
+      RodriguesRotateF(wx, wy, wz, bx, by, bz, px, py, pz);
+      if (pz <= 0.f)
         return;
     }
   }
-  const double r = hypot(px, py), theta = atan2(r, pz), distance = sqrt(r * r + pz * pz);
-  if (theta > MaxTheta || distance < .05 || distance > MaxDepth)
+  const float r = hypotf(px, py), theta = atan2f(r, pz), distance = sqrtf(r * r + pz * pz);
+  if (theta > float(MaxTheta) || distance < .05f || distance > float(MaxDepth))
     return;
-  const double tt = theta * theta;
+  const float tt = theta * theta;
   const auto* p = c.params;
-  const double radial = theta * (1 + tt * (p[4] + tt * (p[5] + tt * (p[6] + tt * p[7])))),
-               scale = r > 1e-15 ? radial / r : 0,
-               u = p[0] * px * scale + p[2], v = p[1] * py * scale + p[3];
-  if (!(u >= 0 && v >= 0 && u < width && v < height))
+  const float radial = theta * (1.f + tt * (p[4] + tt * (p[5] + tt * (p[6] + tt * p[7])))),
+              scale = r > 1e-12f ? radial / r : 0.f,
+              u = p[0] * px * scale + p[2], v = p[1] * py * scale + p[3];
+  if (!(u >= 0.f && v >= 0.f && u < float(width) && v < float(height)))
     return;
   // The normal turns with the pose and, for rolling shutter, the centre's readout rotation.
-  float3 n = make_float3(0, 0, 0);
+  float3 n = make_float3(0.f, 0.f, 0.f);
   if (point.normal) {
     const auto world = DecodeNormal(point.normal);
-    double nx = c.rotation[0] * world.x + c.rotation[1] * world.y + c.rotation[2] * world.z,
-           ny = c.rotation[3] * world.x + c.rotation[4] * world.y + c.rotation[5] * world.z,
-           nz = c.rotation[6] * world.x + c.rotation[7] * world.y + c.rotation[8] * world.z;
-    double rx = nx, ry = ny, rz = nz;
+    const float nx = c.rotation[0] * world.x + c.rotation[1] * world.y + c.rotation[2] * world.z,
+                ny = c.rotation[3] * world.x + c.rotation[4] * world.y + c.rotation[5] * world.z,
+                nz = c.rotation[6] * world.x + c.rotation[7] * world.y + c.rotation[8] * world.z;
+    float rx = nx, ry = ny, rz = nz;
     if (c.rolling)
-      RodriguesRotate(wx, wy, wz, nx, ny, nz, rx, ry, rz);
-    const double length = sqrt(rx * rx + ry * ry + rz * rz),
-                 facing = rx * px + ry * py + rz * pz > 0 ? -1 / length : 1 / length;
-    n = make_float3(float(rx * facing), float(ry * facing), float(rz * facing));
+      RodriguesRotateF(wx, wy, wz, nx, ny, nz, rx, ry, rz);
+    const float length = sqrtf(rx * rx + ry * ry + rz * rz),
+                facing = rx * px + ry * py + rz * pz > 0.f ? -1.f / length : 1.f / length;
+    n = make_float3(rx * facing, ry * facing, rz * facing);
   }
   const size_t image = size_t(blockIdx.y) * width * height;
   auto cover = [&](int pixel, float t, unsigned ncode) {
@@ -136,14 +140,19 @@ __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Pro
       const unsigned long long key =
           (static_cast<unsigned long long>(__float_as_uint(t)) << 32) |
           static_cast<unsigned long long>(ncode);
-      atomicMin(packed + image + pixel, key);
+      unsigned long long* addr = packed + image + pixel;
+      if (key < *addr)
+        atomicMin(addr, key);
     } else {
-      atomicMin(reinterpret_cast<unsigned*>(nearest + image + pixel), __float_as_uint(t));
+      const unsigned key = __float_as_uint(t);
+      unsigned* addr = reinterpret_cast<unsigned*>(nearest + image + pixel);
+      if (key < *addr)
+        atomicMin(addr, key);
     }
   };
   const int cu = int(u), cv = int(v);
-  const float d = float(distance), radius = point.radius;
-  if (!point.normal || radius <= 0) {
+  const float d = distance, radius = point.radius;
+  if (!point.normal || radius <= 0.f) {
     cover(cv * width + cu, d, 0u);
     return;
   }
@@ -152,8 +161,8 @@ __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Pro
     cam_normal_code = EncodeNormal(n.x, n.y, n.z);
   }
   // Fisheye magnification stays below 1.6 within MaxTheta, so the box holds the footprint.
-  const int reach = min(MaxSplat, int(1.6 * p[0] * radius / d) + 1);
-  const float3 q = make_float3(float(px), float(py), float(pz));
+  const int reach = min(MaxSplat, int(1.6f * p[0] * radius / d) + 1);
+  const float3 q = make_float3(px, py, pz);
   const float plane = n.x * q.x + n.y * q.y + n.z * q.z;
   bool centre = false;
   for (int yy = max(0, cv - reach); yy <= min(height - 1, cv + reach); ++yy)
@@ -164,7 +173,7 @@ __global__ void ProjectNearestSurfels(const Surfel* points, int count, const Pro
         continue;
       const float t = plane / den, ex = t * ray.x - q.x, ey = t * ray.y - q.y,
                   ez = t * ray.z - q.z, e2 = (ex * ex + ey * ey + ez * ez) / (radius * radius);
-      if (e2 <= 1 && t >= .05f && t <= float(MaxDepth)) {
+      if (e2 <= 1.f && t >= .05f && t <= float(MaxDepth)) {
         cover(yy * width + xx, t, den <= -.15f ? cam_normal_code : 0u);
         centre = centre || (xx == cu && yy == cv);
       }
@@ -322,17 +331,23 @@ __global__ void Spacings(CellGrid grid, int count, float* spacing) {
   const int found = Nearest(grid, grid.xyz[s], best, nearest);
   spacing[s] = found == Neighbours ? sqrtf(best[Neighbours - 1]) : NormalRings * NormalCell;
 }
+__global__ void MarkOwn(const unsigned* order, int count, unsigned own, unsigned* flags) {
+  const int s = blockIdx.x * blockDim.x + threadIdx.x;
+  if (s < count)
+    flags[s] = order[s] < own ? 1u : 0u;
+}
 // One thread per slab point in cell order; only the slab's own points (original index below
-// own) produce surfels, the halo only supplies neighbours.
-__global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const float* spacings,
-                                int count, int own, const int3* raw, Surfel* surfels,
-                                float* rms) {
+// own) produce surfels, emitted compactly in cell order via compact_idx.
+__global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsigned* compact_idx,
+                                const float* spacings, int count, int own, const int3* raw,
+                                Surfel* surfels, float* rms) {
   const int s = blockIdx.x * blockDim.x + threadIdx.x;
   if (s >= count)
     return;
   const unsigned index = order[s];
   if (index >= unsigned(own))
     return;
+  const unsigned dst = compact_idx[s];
   const float3 p = grid.xyz[s];
   const int3 cell = CellOf(p);
   const float reach = NormalRings * NormalCell;
@@ -340,10 +355,10 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const floa
   unsigned nearest[Neighbours];
   const int found = Nearest(grid, p, best, nearest);
   Surfel out{{raw[index].x, raw[index].y, raw[index].z}, 0, 0};
-  rms[index] = -1;
+  rms[dst] = -1;
   const float spacing = spacings[s];
   if (found < MinNeighbours) {
-    surfels[index] = out;
+    surfels[dst] = out;
     return;
   }
   const float radius = fminf(reach, fmaxf(NormalRadius, spacing));
@@ -420,9 +435,9 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const floa
     if (found == Neighbours)
       out.radius = fminf(MaxFootprint,
                          FootprintScale * fminf(spacing, surface) * rsqrtf(float(Neighbours)));
-    rms[index] = float(sigma);
+    rms[dst] = float(sigma);
   }
-  surfels[index] = out;
+  surfels[dst] = out;
 }
 template <class Run>
 void Cub(std::unique_ptr<DeviceBuffer>& temporary, Run run) {
@@ -431,6 +446,59 @@ void Cub(std::unique_ptr<DeviceBuffer>& temporary, Run run) {
   if (!temporary || bytes > temporary->bytes)
     temporary = std::make_unique<DeviceBuffer>(bytes);
   CudaCheck(run(temporary->data, bytes));
+}
+
+struct alignas(16) VoxelAccum {
+  long long dx, dy, dz;
+  unsigned long long count;
+};
+
+struct VoxelAccumAdd {
+  __host__ __device__ __forceinline__ VoxelAccum operator()(const VoxelAccum& a,
+                                                            const VoxelAccum& b) const {
+    return VoxelAccum{a.dx + b.dx, a.dy + b.dy, a.dz + b.dz, a.count + b.count};
+  }
+};
+
+__global__ void DedupKeys(const int3* raw, int count, int3 origin, float3 scale, double inv_voxel,
+                          unsigned long long* keys, unsigned* order) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const int3 r = raw[i];
+  const long long dx = (long long)r.x - origin.x;
+  const long long dy = (long long)r.y - origin.y;
+  const long long dz = (long long)r.z - origin.z;
+  const int vx = min((1 << 21) - 1, max(0, int(floor(double(dx) * double(scale.x) * inv_voxel))));
+  const int vy = min((1 << 21) - 1, max(0, int(floor(double(dy) * double(scale.y) * inv_voxel))));
+  const int vz = min((1 << 21) - 1, max(0, int(floor(double(dz) * double(scale.z) * inv_voxel))));
+  keys[i] = CellKey(vx, vy, vz);
+  order[i] = unsigned(i);
+}
+
+__global__ void GatherVoxelAccum(const int3* raw, const unsigned* order, int3 origin, int count,
+                                 VoxelAccum* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const int3 r = raw[order[i]];
+  out[i] = VoxelAccum{(long long)r.x - origin.x, (long long)r.y - origin.y,
+                      (long long)r.z - origin.z, 1ull};
+}
+
+__device__ int DivRoundNearest(long long sum, long long n) {
+  const long long half = n / 2;
+  return int(sum >= 0 ? (sum + half) / n : -((-sum + half) / n));
+}
+
+__global__ void FinalizeCentroids(const VoxelAccum* agg, int count, int3 origin, int3* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const VoxelAccum a = agg[i];
+  const long long n = (long long)a.count;
+  out[i] = make_int3(origin.x + DivRoundNearest(a.dx, n), origin.y + DivRoundNearest(a.dy, n),
+                     origin.z + DivRoundNearest(a.dz, n));
 }
 }  // namespace
 
@@ -491,12 +559,17 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   Spacings<<<(count + 127) / 128, 128, 0, stream>>>(grid, count,
                                                     static_cast<float*>(spacing.data));
   CudaCheck(cudaGetLastError());
-  EstimateSurfels<<<(count + 127) / 128, 128, 0, stream>>>(grid, o_out,
-                                                          static_cast<const float*>(spacing.data),
-                                                          count, int(own),
-                                             static_cast<const int3*>(raw.data),
-                                             static_cast<Surfel*>(surfels.data),
-                                             static_cast<float*>(rms.data));
+  auto* own_flags = reinterpret_cast<unsigned*>(keys.data);
+  auto* compact_idx = reinterpret_cast<unsigned*>(keys_out.data);
+  MarkOwn<<<blocks, 256, 0, stream>>>(o_out, count, unsigned(own), own_flags);
+  CudaCheck(cudaGetLastError());
+  Cub(temporary, [&](void* t, size_t& b) {
+    return cub::DeviceScan::ExclusiveSum(t, b, own_flags, compact_idx, count, stream);
+  });
+  EstimateSurfels<<<(count + 127) / 128, 128, 0, stream>>>(
+      grid, o_out, compact_idx, static_cast<const float*>(spacing.data), count, int(own),
+      static_cast<const int3*>(raw.data), static_cast<Surfel*>(surfels.data),
+      static_cast<float*>(rms.data));
   CudaCheck(cudaGetLastError());
   std::vector<Surfel> result(own);
   std::vector<float> sigma(own);
@@ -511,6 +584,72 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
       stats.rms.push_back(sigma[i]);
     }
   }
+  return result;
+}
+
+std::vector<Vec3i> DedupVoxelCentroids(const std::vector<Vec3i>& points, Vec3i origin, Vec3f scale,
+                                       float voxel_m, StreamHandle stream_handle) {
+  if (points.empty())
+    return {};
+  const cudaStream_t stream = ToCudaStream(stream_handle);
+  const int count = int(points.size()), blocks = (count + 255) / 256;
+  const double inv_voxel = 1.0 / double(voxel_m);
+  auto raw = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(int3));
+  auto keys_a = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(unsigned long long));
+  auto keys_b = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(unsigned long long));
+  auto order_a = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(unsigned));
+  auto order_b = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(unsigned));
+  std::unique_ptr<DeviceBuffer> temporary;
+  CudaCheck(cudaMemcpyAsync(raw->data, points.data(), raw->bytes, cudaMemcpyHostToDevice, stream));
+  DedupKeys<<<blocks, 256, 0, stream>>>(
+      static_cast<const int3*>(raw->data), count, make_int3(origin.x, origin.y, origin.z),
+      make_float3(scale.x, scale.y, scale.z), inv_voxel,
+      static_cast<unsigned long long*>(keys_a->data), static_cast<unsigned*>(order_a->data));
+  CudaCheck(cudaGetLastError());
+  auto* k_in = static_cast<unsigned long long*>(keys_a->data);
+  auto* k_out = static_cast<unsigned long long*>(keys_b->data);
+  auto* o_in = static_cast<unsigned*>(order_a->data);
+  auto* o_out = static_cast<unsigned*>(order_b->data);
+  Cub(temporary, [&](void* t, size_t& b) {
+    return cub::DeviceRadixSort::SortPairs(t, b, k_in, k_out, o_in, o_out, count, 0, 63, stream);
+  });
+  keys_a.reset();
+  order_a.reset();
+  auto accum_in = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(VoxelAccum));
+  GatherVoxelAccum<<<blocks, 256, 0, stream>>>(
+      static_cast<const int3*>(raw->data), o_out, make_int3(origin.x, origin.y, origin.z), count,
+      static_cast<VoxelAccum*>(accum_in->data));
+  CudaCheck(cudaGetLastError());
+  raw.reset();
+  order_b.reset();
+  auto unique_keys = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(unsigned long long));
+  auto accum_out = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(VoxelAccum));
+  DeviceBuffer num_runs(sizeof(int));
+  Cub(temporary, [&](void* t, size_t& b) {
+    return cub::DeviceReduce::ReduceByKey(
+        t, b, k_out, static_cast<unsigned long long*>(unique_keys->data),
+        static_cast<const VoxelAccum*>(accum_in->data), static_cast<VoxelAccum*>(accum_out->data),
+        static_cast<int*>(num_runs.data), VoxelAccumAdd{}, count, stream);
+  });
+  int unique_count = 0;
+  CudaCheck(cudaMemcpyAsync(&unique_count, num_runs.data, sizeof(int), cudaMemcpyDeviceToHost,
+                            stream));
+  CudaCheck(cudaStreamSynchronize(stream));
+  keys_b.reset();
+  accum_in.reset();
+  unique_keys.reset();
+  temporary.reset();
+  if (unique_count <= 0)
+    return {};
+  DeviceBuffer out_raw(size_t(unique_count) * sizeof(int3));
+  FinalizeCentroids<<<(unique_count + 255) / 256, 256, 0, stream>>>(
+      static_cast<const VoxelAccum*>(accum_out->data), unique_count,
+      make_int3(origin.x, origin.y, origin.z), static_cast<int3*>(out_raw.data));
+  CudaCheck(cudaGetLastError());
+  std::vector<Vec3i> result(static_cast<size_t>(unique_count));
+  CudaCheck(cudaMemcpyAsync(result.data(), out_raw.data, size_t(unique_count) * sizeof(Vec3i),
+                            cudaMemcpyDeviceToHost, stream));
+  CudaCheck(cudaStreamSynchronize(stream));
   return result;
 }
 
@@ -591,44 +730,49 @@ __global__ void SampleMogeFacesKernel(const uint8_t* prefiltered, int pre_w, int
   const size_t face_pixels = size_t(face_size) * face_size;
   if (idx >= int(face_pixels))
     return;
+  float sp_f[8];
+  for (int i = 0; i < 8; ++i)
+    sp_f[i] = float(source_params[i]);
   const int v = idx / face_size, u = idx % face_size;
-  const double rx0 = (u + 0.5 - face_size * 0.5) / focal;
-  const double ry0 = (v + 0.5 - face_size * 0.5) / focal;
+  const float focal_f = float(focal);
+  const float rx0 = (float(u) + 0.5f - float(face_size) * 0.5f) / focal_f;
+  const float ry0 = (float(v) + 0.5f - float(face_size) * 0.5f) / focal_f;
   const double* tc = to_camera + size_t(f) * 9;
-  double rx = tc[0] * rx0 + tc[1] * ry0 + tc[2];
-  double ry = tc[3] * rx0 + tc[4] * ry0 + tc[5];
-  double rz = tc[6] * rx0 + tc[7] * ry0 + tc[8];
-  const double rlen = sqrt(rx * rx + ry * ry + rz * rz);
-  rx /= rlen;
-  ry /= rlen;
-  rz /= rlen;
-  double px = rx, py = ry, pz = rz;
+  float rx = float(tc[0]) * rx0 + float(tc[1]) * ry0 + float(tc[2]);
+  float ry = float(tc[3]) * rx0 + float(tc[4]) * ry0 + float(tc[5]);
+  float rz = float(tc[6]) * rx0 + float(tc[7]) * ry0 + float(tc[8]);
+  const float rlen = rsqrtf(rx * rx + ry * ry + rz * rz);
+  rx *= rlen;
+  ry *= rlen;
+  rz *= rlen;
+  float px = rx, py = ry, pz = rz;
   if (rolling) {
-    const double axis_size = axis ? double(src_h) : double(src_w);
+    const float axis_size = axis ? float(src_h) : float(src_w);
+    const float ox = float(omega.x), oy = float(omega.y), oz = float(omega.z);
     for (int k = 0; k < 3; ++k) {
-      if (pz <= 0.0)
+      if (pz <= 0.f)
         break;
-      double u_src = 0.0, v_src = 0.0;
-      FisheyePixel(px, py, pz, source_params, u_src, v_src);
-      double s = ((axis ? v_src : u_src) - 0.5 * axis_size) / axis_size;
-      s = fmax(-0.5, fmin(0.5, s));
-      const double wx = s * omega.x, wy = s * omega.y, wz = s * omega.z;
-      RodriguesRotate(wx, wy, wz, rx, ry, rz, px, py, pz);
+      float u_src = 0.f, v_src = 0.f;
+      FisheyePixelF(px, py, pz, sp_f, u_src, v_src);
+      float s = ((axis ? v_src : u_src) - 0.5f * axis_size) / axis_size;
+      s = fmaxf(-0.5f, fminf(0.5f, s));
+      RodriguesRotateF(s * ox, s * oy, s * oz, rx, ry, rz, px, py, pz);
     }
   }
-  bool valid = pz > 0.0;
-  double u_src = 0.0, v_src = 0.0;
+  bool valid = pz > 0.f;
+  float u_src = 0.f, v_src = 0.f;
   if (valid) {
-    const double r = hypot(px, py);
-    const double theta = atan2(r, pz);
-    if (theta > MaxTheta)
+    const float r = hypotf(px, py);
+    const float theta = atan2f(r, pz);
+    if (theta > float(MaxTheta))
       valid = false;
     else {
-      FisheyePixel(px, py, pz, source_params, u_src, v_src);
-      const double dx = (u_src - source_params[2]) / source_params[0];
-      const double dy = (v_src - source_params[3]) / source_params[1];
-      if (!(u_src >= 0.0 && v_src >= 0.0 && u_src < double(src_w) && v_src < double(src_h) &&
-            dx * dx + dy * dy <= source_radius * source_radius))
+      FisheyePixelF(px, py, pz, sp_f, u_src, v_src);
+      const float dx = (u_src - sp_f[2]) / sp_f[0];
+      const float dy = (v_src - sp_f[3]) / sp_f[1];
+      const float rad_f = float(source_radius);
+      if (!(u_src >= 0.f && v_src >= 0.f && u_src < float(src_w) && v_src < float(src_h) &&
+            dx * dx + dy * dy <= rad_f * rad_f))
         valid = false;
     }
   }
@@ -640,11 +784,11 @@ __global__ void SampleMogeFacesKernel(const uint8_t* prefiltered, int pre_w, int
     out_chw[out_base + 2 * face_pixels] = 0.f;
     return;
   }
-  const double fx = fmax(0.0, fmin(double(pre_w - 1), u_src * sx - 0.5));
-  const double fy = fmax(0.0, fmin(double(pre_h - 1), v_src * sy - 0.5));
-  const int x0 = int(floor(fx)), y0 = int(floor(fy));
+  const float fx = fmaxf(0.f, fminf(float(pre_w - 1), u_src * float(sx) - 0.5f));
+  const float fy = fmaxf(0.f, fminf(float(pre_h - 1), v_src * float(sy) - 0.5f));
+  const int x0 = int(floorf(fx)), y0 = int(floorf(fy));
   const int x1 = min(x0 + 1, pre_w - 1), y1 = min(y0 + 1, pre_h - 1);
-  const float tx = float(fx - x0), ty = float(fy - y0);
+  const float tx = fx - float(x0), ty = fy - float(y0);
   const float w00 = (1.f - tx) * (1.f - ty), w10 = tx * (1.f - ty), w01 = (1.f - tx) * ty,
               w11 = tx * ty;
   const size_t i00 = (size_t(y0) * pre_w + x0) * 3;
@@ -859,33 +1003,38 @@ __global__ void BuildMogeFaceEstimatesKernel(const float* points, const float* n
   if (idx < int(face_pixels)) {
     const size_t p_idx = size_t(f) * face_pixels + size_t(idx);
     const float pz = points[3 * p_idx + 2];
-    const double nx0 = normals[3 * p_idx], ny0 = normals[3 * p_idx + 1],
-                 nz0 = normals[3 * p_idx + 2];
-    const double n0_len = sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0);
+    const float nx0 = normals[3 * p_idx], ny0 = normals[3 * p_idx + 1],
+                nz0 = normals[3 * p_idx + 2];
+    const float n0_len = sqrtf(nx0 * nx0 + ny0 * ny0 + nz0 * nz0);
     const bool valid_px = face_valid[p_idx] && mask[p_idx] > .5f && isfinite(pz) &&
-                          isfinite(n0_len) && n0_len > 1e-6;
-    const double depth = double(pz) + shifts[f];
-    if (shift_ok[f] && valid_px && depth > 0.0) {
+                          isfinite(n0_len) && n0_len > 1e-6f;
+    const float depth = float(double(pz) + shifts[f]);
+    if (shift_ok[f] && valid_px && depth > 0.f) {
       const int v = idx / size, u = idx % size;
-      const double rx = (u + 0.5 - size * 0.5) / focal;
-      const double ry = (v + 0.5 - size * 0.5) / focal;
-      const double ray_norm = sqrt(rx * rx + ry * ry + 1.0);
+      const float focal_f = float(focal);
+      const float rx = (float(u) + 0.5f - float(size) * 0.5f) / focal_f;
+      const float ry = (float(v) + 0.5f - float(size) * 0.5f) / focal_f;
+      const float ray_norm = sqrtf(rx * rx + ry * ry + 1.f);
       const double* tc = to_camera + size_t(f) * 9;
-      double nx = (tc[0] * nx0 + tc[1] * ny0 + tc[2] * nz0) / n0_len;
-      double ny = (tc[3] * nx0 + tc[4] * ny0 + tc[5] * nz0) / n0_len;
-      double nz = (tc[6] * nx0 + tc[7] * ny0 + tc[8] * nz0) / n0_len;
-      const double cx = tc[0] * rx + tc[1] * ry + tc[2];
-      const double cy = tc[3] * rx + tc[4] * ry + tc[5];
-      const double cz = tc[6] * rx + tc[7] * ry + tc[8];
-      if (nx * cx + ny * cy + nz * cz > 0.0) {
+      const float inv_n0 = 1.f / n0_len;
+      const float t0 = float(tc[0]), t1 = float(tc[1]), t2 = float(tc[2]);
+      const float t3 = float(tc[3]), t4 = float(tc[4]), t5 = float(tc[5]);
+      const float t6 = float(tc[6]), t7 = float(tc[7]), t8 = float(tc[8]);
+      float nx = (t0 * nx0 + t1 * ny0 + t2 * nz0) * inv_n0;
+      float ny = (t3 * nx0 + t4 * ny0 + t5 * nz0) * inv_n0;
+      float nz = (t6 * nx0 + t7 * ny0 + t8 * nz0) * inv_n0;
+      const float cx = t0 * rx + t1 * ry + t2;
+      const float cy = t3 * rx + t4 * ry + t5;
+      const float cz = t6 * rx + t7 * ry + t8;
+      if (nx * cx + ny * cy + nz * cz > 0.f) {
         nx = -nx;
         ny = -ny;
         nz = -nz;
       }
-      out_distance[p_idx] = float(depth * ray_norm * double(metric_scales[f]));
-      out_normal[3 * p_idx] = float(nx);
-      out_normal[3 * p_idx + 1] = float(ny);
-      out_normal[3 * p_idx + 2] = float(nz);
+      out_distance[p_idx] = depth * ray_norm * metric_scales[f];
+      out_normal[3 * p_idx] = nx;
+      out_normal[3 * p_idx + 1] = ny;
+      out_normal[3 * p_idx + 2] = nz;
       is_valid = 1;
     } else {
       out_distance[p_idx] = 0.f;

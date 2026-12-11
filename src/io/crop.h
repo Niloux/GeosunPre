@@ -44,6 +44,14 @@ struct VignettingLut {
 };
 VignettingLut BuildVignettingLut(const Camera& camera,
                                   const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb);
+struct VignettingMap {
+  int width = 0, height = 0;
+  std::vector<float> inv_vig_rgb;
+};
+VignettingMap BuildVignettingMap(const Camera& camera,
+                                  const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb,
+                                  const std::optional<CropWindow>& window,
+                                  const VignettingLut* precomputed_lut = nullptr);
 // Decodes source JPEG, optionally crops on pixel coordinates, applies 3-channel linear
 // de-vignetting, 3-channel white-balance gains, bounded exposure shift, and per-channel soft
 // highlight roll-off, re-encodes at jpeg_quality, and strips EXIF APP1 markers while preserving
@@ -51,7 +59,8 @@ VignettingLut BuildVignettingLut(const Camera& camera,
 void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const std::optional<CropWindow>& window,
                           const PhotometricCorrection& correction, int jpeg_quality = 97,
-                          const VignettingLut* precomputed_lut = nullptr);
+                          const VignettingLut* precomputed_lut = nullptr,
+                          const VignettingMap* precomputed_map = nullptr);
 // Exact crop of a single-channel PNG mask.
 void CropMask(const fs::path& source, const fs::path& destination, const CropWindow& window);
 }  // namespace geosun

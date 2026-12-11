@@ -103,13 +103,13 @@ struct Engine {
 struct Measurement {
   std::string model;
   cudaEvent_t begin = nullptr, end = nullptr;
-  explicit Measurement(std::string name) : model(std::move(name)) {
-    CudaCheck(cudaEventCreate(&begin));
-    CudaCheck(cudaEventCreate(&end));
-  }
+  Measurement(std::string name, cudaEvent_t b, cudaEvent_t e)
+      : model(std::move(name)), begin(b), end(e) {}
   ~Measurement() {
-    cudaEventDestroy(begin);
-    cudaEventDestroy(end);
+    if (begin)
+      cudaEventDestroy(begin);
+    if (end)
+      cudaEventDestroy(end);
   }
 };
 struct InferenceTiming {
@@ -187,7 +187,19 @@ struct Models::Implementation {
   std::map<std::string, Engine> engines;
   cudaStream_t stream = nullptr;
   std::deque<std::unique_ptr<Measurement>> pending;
+  std::vector<std::pair<cudaEvent_t, cudaEvent_t>> free_events;
   std::map<std::string, InferenceTiming> timings;
+  std::unique_ptr<Measurement> AcquireMeasurement(const std::string& name) {
+    if (!free_events.empty()) {
+      auto [b, e] = free_events.back();
+      free_events.pop_back();
+      return std::make_unique<Measurement>(name, b, e);
+    }
+    cudaEvent_t b = nullptr, e = nullptr;
+    CudaCheck(cudaEventCreate(&b));
+    CudaCheck(cudaEventCreate(&e));
+    return std::make_unique<Measurement>(name, b, e);
+  }
   Engine& EnsureEngine(const std::string& name) {
     auto found = engines.find(name);
     if (found != engines.end())
@@ -215,7 +227,7 @@ struct Models::Implementation {
   }
   void Collect(bool wait) {
     while (!pending.empty()) {
-      const auto& p = *pending.front();
+      auto& p = *pending.front();
       if (wait)
         CudaCheck(cudaEventSynchronize(p.end));
       else {
@@ -227,6 +239,9 @@ struct Models::Implementation {
       float milliseconds;
       CudaCheck(cudaEventElapsedTime(&milliseconds, p.begin, p.end));
       timings[p.model].gpu_seconds += milliseconds / 1000.;
+      free_events.emplace_back(p.begin, p.end);
+      p.begin = nullptr;
+      p.end = nullptr;
       pending.pop_front();
     }
   }
@@ -234,6 +249,11 @@ struct Models::Implementation {
     if (stream)
       cudaStreamSynchronize(stream);
     pending.clear();
+    for (auto& [b, e] : free_events) {
+      cudaEventDestroy(b);
+      cudaEventDestroy(e);
+    }
+    free_events.clear();
     engines.clear();
     runtime.reset();
     if (stream)
@@ -400,7 +420,7 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
     }
     outputs.push_back(std::move(t));
   }
-  auto measurement = std::make_unique<Measurement>(name);
+  auto measurement = impl_->AcquireMeasurement(name);
   CudaCheck(cudaEventRecord(measurement->begin, impl_->stream));
   if (!e.context->enqueueV3(impl_->stream))
 #ifdef GEOSUN_DELIVERY_MODE

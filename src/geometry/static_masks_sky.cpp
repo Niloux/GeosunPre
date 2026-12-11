@@ -233,11 +233,12 @@ void GuidedFilterCoefficients(const std::array<Image, 3>& ch, ImageView p, int r
   mb = box(b);
 }
 
-Image GuidedFilterColor(ImageView bgr_roi, ImageView p, ImageView band, int radius, float eps) {
+Image GuidedFilterColor(ImageView bgr_roi, ImageView p, ImageView band, int radius, float eps,
+                          bool allow_half_sub = true) {
   const int rows = p.height, cols = p.width;
   const auto& lut = ByteToFloatLut();
   Image q = Image::Create(cols, rows, 1, PixelType::F32, true);
-  if (radius >= 6 && cols >= 64 && rows >= 64) {
+  if (allow_half_sub && radius >= 6 && cols >= 64 && rows >= 64) {
     const int sub_w = cols / 2, sub_h = rows / 2;
     const int r_sub = std::max(2, (radius + 1) / 2);
     std::array<Image, 3> ch_sub;
@@ -345,70 +346,334 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
   const Rect sky_box = BoundingRect(sky);
   if (sky_box.Empty())
     return;
-  const double scale = std::clamp(std::max(camera.width, camera.height) / 4000.0, .5, 2.0);
-  const int r_in = std::max(6, int(std::lround(18.0 * scale)));
-  const int r_out = std::max(10, int(std::lround(28.0 * scale)));
-  const int r_fg = std::max(16, int(std::lround(44.0 * scale)));
-  const int r_gf = std::max(4, int(std::lround(SkyEdgeGuidedRadius4k * scale)));
-  const int r_canopy = std::max(24, int(std::lround(120.0 * scale)));
-  const int r_stat = std::max(32, int(std::lround(128.0 * scale)));
-  const int max_pore_area = std::max(16, int(std::lround(SkyCanopyPoreMaxArea4k * scale * scale)));
-  const int pad = r_canopy + r_gf + 4;
-  const int x0 = std::max(0, sky_box.x - pad), y0 = std::max(0, sky_box.y - pad);
-  const int x1 = std::min(camera.width, sky_box.x + sky_box.width + pad);
-  const int y1 = std::min(camera.height, sky_box.y + sky_box.height + pad);
-  const Rect roi{x0, y0, x1 - x0, y1 - y0};
-  const Image sky_roi = Crop(sky, roi);
-  const Image sky_padded = CopyMakeBorder(sky_roi, 1, 1, 1, 1, BorderMode::Constant, 0.0);
-  const Image dist_in = DistanceTransformL2(sky_padded);
-  const Image sky_core = GtF32(Crop(dist_in, {1, 1, roi.width, roi.height}), float(r_in));
-  if (CountNonZero(sky_core) < 64)
+  const bool use_half = std::max(camera.width, camera.height) > 2200;
+  if (!use_half) {
+    const double scale = std::clamp(std::max(camera.width, camera.height) / 4000.0, .5, 2.0);
+    const int r_in = std::max(6, int(std::lround(18.0 * scale)));
+    const int r_out = std::max(10, int(std::lround(28.0 * scale)));
+    const int r_fg = std::max(16, int(std::lround(44.0 * scale)));
+    const int r_gf = std::max(4, int(std::lround(SkyEdgeGuidedRadius4k * scale)));
+    const int r_canopy = std::max(24, int(std::lround(120.0 * scale)));
+    const int r_stat = std::max(32, int(std::lround(128.0 * scale)));
+    const int max_pore_area = std::max(16, int(std::lround(SkyCanopyPoreMaxArea4k * scale * scale)));
+    const int pad = r_canopy + r_gf + 4;
+    const int x0 = std::max(0, sky_box.x - pad), y0 = std::max(0, sky_box.y - pad);
+    const int x1 = std::min(camera.width, sky_box.x + sky_box.width + pad);
+    const int y1 = std::min(camera.height, sky_box.y + sky_box.height + pad);
+    const Rect roi{x0, y0, x1 - x0, y1 - y0};
+    const Image sky_roi = Crop(sky, roi);
+    const Image sky_padded = CopyMakeBorder(sky_roi, 1, 1, 1, 1, BorderMode::Constant, 0.0);
+    const Image dist_in = DistanceTransformL2(sky_padded);
+    const Image sky_core = GtF32(Crop(dist_in, {1, 1, roi.width, roi.height}), float(r_in));
+    if (CountNonZero(sky_core) < 64)
+      return;
+    const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
+    if (bgr.width != camera.width || bgr.height != camera.height || bgr.channels != 3)
+      throw std::runtime_error("Photo size differs from its camera: " + context.scene.images[id].name);
+    Image las_lock = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
+    if (!context.las_interior[id].Empty()) {
+      const auto& li = context.las_interior[id];
+      const double sx = double(li.width) / double(camera.width);
+      const double sy = double(li.height) / double(camera.height);
+      for (int y = 0; y < roi.height; ++y) {
+        const int ly = std::min(int(std::floor((roi.y + y) * sy)), li.height - 1);
+        const uint8_t* lrow = li.Row<uint8_t>(ly);
+        uint8_t* dst = las_lock.Row<uint8_t>(y);
+        for (int x = 0; x < roi.width; ++x)
+          dst[x] = lrow[std::min(int(std::floor((roi.x + x) * sx)), li.width - 1)];
+      }
+    }
+    Image mask_roi = Crop(mask, roi);
+    const Image dom_roi = Crop(context.full_domains[cam_idx], roi);
+    const Image editable = AndU8(AndU8(NeqU8(dom_roi, 0), NeqU8(mask_roi, 0)), EqU8(las_lock, 0));
+    const Image dist_out = DistanceTransformL2(EqU8(sky_roi, 0));
+    const Image sky_outer = LeF32(dist_out, float(r_out));
+    const Image sky_fg_shell = LeF32(dist_out, float(r_fg));
+    const Image sky_canopy = LeF32(dist_out, float(r_canopy));
+    const Image mask_eq_255 = EqU8(mask_roi, 255);
+    Image fg_seed = OrU8(AndU8(AndNotU8(sky_fg_shell, sky_outer), mask_eq_255),
+                         AndU8(AndU8(sky_outer, mask_eq_255), NeqU8(las_lock, 0)));
+    if (CountNonZero(fg_seed) < 64)
+      fg_seed = AndU8(mask_eq_255, NeqU8(dom_roi, 0));
+    if (CountNonZero(fg_seed) < 64)
+      return;
+    const Image bgr_roi = Crop(bgr, roi);
+    std::array<Image, 3> mu_sky_ds, var_sky_ds, mu_fg_ds, var_fg_ds;
+    LocalColorStats(bgr_roi, sky_core, 2 * r_stat + 1, .03f * .03f, mu_sky_ds, var_sky_ds);
+    LocalColorStats(bgr_roi, fg_seed, 2 * r_stat + 1, .05f * .05f, mu_fg_ds, var_fg_ds);
+    const Image p_prior =
+        BoxFilterF32(sky_roi, 2 * r_gf + 1, 2 * r_gf + 1, true, BorderMode::Reflect101);
+    const Image band = AndU8(AndNotU8(sky_outer, sky_core), editable);
+    const auto ds_x_axes = BuildResizeAxis(mu_sky_ds[0].width, roi.width);
+    const auto ds_y_axes = BuildResizeAxis(mu_sky_ds[0].height, roi.height);
+    const auto& lut = ByteToFloatLut();
+    Image p0 = Image::Create(roi.width, roi.height, 1, PixelType::F32, false);
+    for (int y = 0; y < roi.height; ++y) {
+      const uint8_t* bp = band.Row<uint8_t>(y);
+      const uint8_t* lp = las_lock.Row<uint8_t>(y);
+      const uint8_t* mp = mask_roi.Row<uint8_t>(y);
+      const uint8_t* dp = dom_roi.Row<uint8_t>(y);
+      const uint8_t* sp = sky_roi.Row<uint8_t>(y);
+      const float* pp = p_prior.Row<float>(y);
+      const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(y);
+      const AxisSample& ys = ds_y_axes[size_t(y)];
+      float* out = p0.Row<float>(y);
+      for (int x = 0; x < roi.width; ++x) {
+        if (bp[x]) {
+          const AxisSample& xs = ds_x_axes[size_t(x)];
+          const uint8_t* px = bgr_p + 3 * x;
+          const float c0 = lut[px[0]], c1 = lut[px[1]], c2 = lut[px[2]];
+          const float d0s = c0 - SampleGrid(mu_sky_ds[0], ys, xs);
+          const float d1s = c1 - SampleGrid(mu_sky_ds[1], ys, xs);
+          const float d2s = c2 - SampleGrid(mu_sky_ds[2], ys, xs);
+          const float d0f = c0 - SampleGrid(mu_fg_ds[0], ys, xs);
+          const float d1f = c1 - SampleGrid(mu_fg_ds[1], ys, xs);
+          const float d2f = c2 - SampleGrid(mu_fg_ds[2], ys, xs);
+          const float d_sky2 =
+              std::clamp(d0s * d0s / SampleGrid(var_sky_ds[0], ys, xs) +
+                             d1s * d1s / SampleGrid(var_sky_ds[1], ys, xs) +
+                             d2s * d2s / SampleGrid(var_sky_ds[2], ys, xs),
+                         0.f, 36.f);
+          const float d_fg2 =
+              std::clamp(d0f * d0f / SampleGrid(var_fg_ds[0], ys, xs) +
+                             d1f * d1f / SampleGrid(var_fg_ds[1], ys, xs) +
+                             d2f * d2f / SampleGrid(var_fg_ds[2], ys, xs),
+                         0.f, 36.f);
+          const float prior = std::clamp(pp[x] * (1.f / 255.f), .15f, .85f);
+          const float logit =
+              std::clamp(std::log(prior / (1.f - prior)) + .5f * (d_fg2 - d_sky2), -20.f, 20.f);
+          out[x] = 1.f / (1.f + std::exp(-logit));
+        } else if (lp[x] || !mp[x] || !dp[x]) {
+          out[x] = 0.f;
+        } else {
+          out[x] = sp[x] ? 1.f : 0.f;
+        }
+      }
+    }
+    const Image alpha_sky = GuidedFilterColor(bgr_roi, p0, band, r_gf, 1e-3f, true);
+    for (int y = 0; y < roi.height; ++y) {
+      const uint8_t* bp = band.Row<uint8_t>(y);
+      const float* ap = alpha_sky.Row<float>(y);
+      uint8_t* mp = mask_roi.Row<uint8_t>(y);
+      uint8_t* dst_full = mask.Row<uint8_t>(roi.y + y) + roi.x;
+      for (int x = 0; x < roi.width; ++x) {
+        if (!bp[x])
+          continue;
+        const uint8_t next = ap[x] >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
+        if (mp[x] == 255 && next == 128)
+          ++counts.sky_edge_to_sky;
+        else if (mp[x] == 128 && next == 255)
+          ++counts.sky_edge_to_static;
+        mp[x] = next;
+        dst_full[x] = next;
+      }
+    }
+    const Image mask_is_255 = EqU8(mask_roi, 255);
+    const Image canopy_zone = AndU8(AndNotU8(sky_canopy, sky_outer), AndU8(editable, mask_is_255));
+    Image pore_cand = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
+    for (int y = 0; y < roi.height; ++y) {
+      const uint8_t* cz = canopy_zone.Row<uint8_t>(y);
+      const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(y);
+      const AxisSample& ys = ds_y_axes[size_t(y)];
+      uint8_t* po = pore_cand.Row<uint8_t>(y);
+      for (int x = 0; x < roi.width; ++x) {
+        if (!cz[x])
+          continue;
+        const uint8_t* px = bgr_p + 3 * x;
+        const float b = lut[px[0]], g = lut[px[1]], r = lut[px[2]];
+        const float lum = .114f * b + .587f * g + .299f * r;
+        const float chroma = std::max({b, g, r}) - std::min({b, g, r});
+        if (chroma > .12f)
+          continue;
+        const AxisSample& xs = ds_x_axes[size_t(x)];
+        const float ms0 = SampleGrid(mu_sky_ds[0], ys, xs);
+        const float ms1 = SampleGrid(mu_sky_ds[1], ys, xs);
+        const float ms2 = SampleGrid(mu_sky_ds[2], ys, xs);
+        const float vs0 = SampleGrid(var_sky_ds[0], ys, xs);
+        const float vs1 = SampleGrid(var_sky_ds[1], ys, xs);
+        const float vs2 = SampleGrid(var_sky_ds[2], ys, xs);
+        const float mu_l = .114f * ms0 + .587f * ms1 + .299f * ms2;
+        const float var_l = .114f * .114f * vs0 + .587f * .587f * vs1 + .299f * .299f * vs2;
+        if (lum < std::max(.70f, mu_l - 1.5f * std::sqrt(var_l)))
+          continue;
+        const float d0 = b - ms0, d1 = g - ms1, d2 = r - ms2;
+        const float d_sky2 = d0 * d0 / vs0 + d1 * d1 / vs1 + d2 * d2 / vs2;
+        if (d_sky2 <= 4.f)
+          po[x] = 255;
+      }
+    }
+    if (CountNonZero(pore_cand) == 0)
+      return;
+    const ConnectedComponents cc = ConnectedComponentsWithStats(pore_cand, 8);
+    Image pore_to_sky = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
+    for (int k = 1; k < cc.count; ++k) {
+      const auto& st = cc.stats[size_t(k)];
+      if (st.area < 4 || st.area > max_pore_area)
+        continue;
+      const int bx = std::max(0, st.left - 5);
+      const int by = std::max(0, st.top - 5);
+      const int bx1 = std::min(roi.width, st.left + st.width + 5);
+      const int by1 = std::min(roi.height, st.top + st.height + 5);
+      const Rect pbox{bx, by, bx1 - bx, by1 - by};
+      const Image comp_patch = CropLabelEq(cc, pbox, k);
+      const Image outer9 = Dilate(comp_patch, 9, 9, MorphShape::Rect);
+      const Image mask_patch_255 = Crop(mask_is_255, pbox);
+      const Image border = AndU8(AndNotU8(outer9, comp_patch), mask_patch_255);
+      int border_total = 0, border_foliage = 0;
+      for (int py = 0; py < pbox.height; ++py) {
+        const uint8_t* br = border.Row<uint8_t>(py);
+        const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(pbox.y + py) + 3 * pbox.x;
+        for (int px = 0; px < pbox.width; ++px)
+          if (br[px]) {
+            ++border_total;
+            const uint8_t* c = bgr_p + 3 * px;
+            const float b = lut[c[0]], g = lut[c[1]], r = lut[c[2]];
+            const float lum = .114f * b + .587f * g + .299f * r;
+            if (lum < .45f && (2.f * g - r - b > .03f || lum < .28f))
+              ++border_foliage;
+          }
+      }
+      if (border_total < 12 ||
+          double(border_foliage) < SkyCanopyFoliageBorderShare * double(border_total))
+        continue;
+      const Image outer3 = Dilate(comp_patch, 3, 3, MorphShape::Rect);
+      const Image editable_patch = Crop(editable, pbox);
+      const Image halo_cand = AndU8(AndNotU8(outer3, comp_patch), AndU8(editable_patch, mask_patch_255));
+      Image halo = Image::Create(pbox.width, pbox.height, 1, PixelType::U8, true);
+      for (int py = 0; py < pbox.height; ++py) {
+        const uint8_t* hp = halo_cand.Row<uint8_t>(py);
+        const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(pbox.y + py) + 3 * pbox.x;
+        uint8_t* ho = halo.Row<uint8_t>(py);
+        for (int px = 0; px < pbox.width; ++px)
+          if (hp[px]) {
+            const uint8_t* c = bgr_p + 3 * px;
+            if (.114f * lut[c[0]] + .587f * lut[c[1]] + .299f * lut[c[2]] >= .65f)
+              ho[px] = 255;
+          }
+      }
+      OrCropInPlace(pore_to_sky, pbox, OrU8(comp_patch, halo));
+    }
+    const Image new_pore_sky = AndU8(pore_to_sky, mask_is_255);
+    counts.sky_edge_to_sky += uint64_t(CountNonZero(new_pore_sky));
+    SetCropMaskWhere(mask, roi, new_pore_sky, 128);
     return;
-  const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
-  if (bgr.width != camera.width || bgr.height != camera.height || bgr.channels != 3)
-    throw std::runtime_error("Photo size differs from its camera: " + context.scene.images[id].name);
-  Image las_lock = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
-  if (!context.las_interior[id].Empty()) {
-    const Image las_full =
-        Resize(context.las_interior[id], camera.width, camera.height, ResizeMode::Nearest);
-    las_lock = Crop(las_full, roi);
   }
-  Image mask_roi = Crop(mask, roi);
-  const Image dom_roi = Crop(context.full_domains[cam_idx], roi);
-  const Image editable = AndU8(AndU8(NeqU8(dom_roi, 0), NeqU8(mask_roi, 0)), EqU8(las_lock, 0));
-  const Image dist_out = DistanceTransformL2(EqU8(sky_roi, 0));
-  const Image sky_outer = LeF32(dist_out, float(r_out));
-  const Image sky_fg_shell = LeF32(dist_out, float(r_fg));
-  const Image sky_canopy = LeF32(dist_out, float(r_canopy));
-  const Image mask_eq_255 = EqU8(mask_roi, 255);
-  Image fg_seed = OrU8(AndU8(AndNotU8(sky_fg_shell, sky_outer), mask_eq_255),
-                       AndU8(AndU8(sky_outer, mask_eq_255), NeqU8(las_lock, 0)));
-  if (CountNonZero(fg_seed) < 64)
-    fg_seed = AndU8(mask_eq_255, NeqU8(dom_roi, 0));
-  if (CountNonZero(fg_seed) < 64)
+
+  // Half-res (~2K) refinement for > 2200px photos; GuidedFilterColor runs with allow_half_sub=false
+  // so its effective filtering resolution stays identical while cutting CPU work by 4x.
+  const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::ColorHalf);
+  if (bgr.Empty() || bgr.channels != 3 ||
+      std::abs(bgr.width * 2 - camera.width) > 2 || std::abs(bgr.height * 2 - camera.height) > 2)
+    throw std::runtime_error("Half-res photo size differs from its camera: " +
+                             context.scene.images[id].name);
+  const int work_w = bgr.width, work_h = bgr.height;
+  const double scale_w = std::clamp(std::max(work_w, work_h) / 4000.0, 0.25, 2.0);
+  const int r_in = std::max(3, int(std::lround(18.0 * scale_w)));
+  const int r_out = std::max(5, int(std::lround(28.0 * scale_w)));
+  const int r_fg = std::max(8, int(std::lround(44.0 * scale_w)));
+  const int r_gf = std::max(2, int(std::lround(SkyEdgeGuidedRadius4k * scale_w)));
+  const int r_canopy = std::max(12, int(std::lround(120.0 * scale_w)));
+  const int r_stat = std::max(16, int(std::lround(128.0 * scale_w)));
+  const int max_pore_area = std::max(4, int(std::lround(SkyCanopyPoreMaxArea4k * scale_w * scale_w)));
+  const int sb_x0 = (sky_box.x * work_w) / camera.width;
+  const int sb_y0 = (sky_box.y * work_h) / camera.height;
+  const int sb_x1 =
+      std::min(work_w, ((sky_box.x + sky_box.width) * work_w + camera.width - 1) / camera.width);
+  const int sb_y1 =
+      std::min(work_h, ((sky_box.y + sky_box.height) * work_h + camera.height - 1) / camera.height);
+  const int pad = r_canopy + r_gf + 4;
+  const int wx0 = std::max(0, sb_x0 - pad), wy0 = std::max(0, sb_y0 - pad);
+  const int wx1 = std::min(work_w, sb_x1 + pad), wy1 = std::min(work_h, sb_y1 + pad);
+  const Rect roi_w{wx0, wy0, wx1 - wx0, wy1 - wy0};
+  const int fx0 = (roi_w.x * camera.width) / work_w;
+  const int fy0 = (roi_w.y * camera.height) / work_h;
+  const int fx1 =
+      std::min(camera.width, ((roi_w.x + roi_w.width) * camera.width + work_w - 1) / work_w);
+  const int fy1 =
+      std::min(camera.height, ((roi_w.y + roi_w.height) * camera.height + work_h - 1) / work_h);
+  const Rect roi_full{fx0, fy0, fx1 - fx0, fy1 - fy0};
+
+  Image las_lock_full = Image::Create(roi_full.width, roi_full.height, 1, PixelType::U8, true);
+  if (!context.las_interior[id].Empty()) {
+    const auto& li = context.las_interior[id];
+    const double sx = double(li.width) / double(camera.width);
+    const double sy = double(li.height) / double(camera.height);
+    for (int y = 0; y < roi_full.height; ++y) {
+      const int ly = std::min(int(std::floor((roi_full.y + y) * sy)), li.height - 1);
+      const uint8_t* lrow = li.Row<uint8_t>(ly);
+      uint8_t* dst = las_lock_full.Row<uint8_t>(y);
+      for (int x = 0; x < roi_full.width; ++x)
+        dst[x] = lrow[std::min(int(std::floor((roi_full.x + x) * sx)), li.width - 1)];
+    }
+  }
+  const Image dom_full_roi = Crop(context.full_domains[cam_idx], roi_full);
+
+  Image mask_roi_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, false);
+  Image dom_roi_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, false);
+  Image las_lock_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, false);
+  std::vector<int> full_sx(static_cast<size_t>(roi_w.width));
+  const double sx_f = double(roi_full.width) / double(roi_w.width);
+  const double sy_f = double(roi_full.height) / double(roi_w.height);
+  for (int x = 0; x < roi_w.width; ++x)
+    full_sx[size_t(x)] = std::min(int(std::floor((x + 0.5) * sx_f)), roi_full.width - 1);
+  for (int y = 0; y < roi_w.height; ++y) {
+    const int fy = std::min(int(std::floor((y + 0.5) * sy_f)), roi_full.height - 1);
+    const uint8_t* mrow = mask.Row<uint8_t>(roi_full.y + fy) + roi_full.x;
+    const uint8_t* drow = dom_full_roi.Row<uint8_t>(fy);
+    const uint8_t* lrow = las_lock_full.Row<uint8_t>(fy);
+    uint8_t* mw = mask_roi_w.Row<uint8_t>(y);
+    uint8_t* dw = dom_roi_w.Row<uint8_t>(y);
+    uint8_t* lw = las_lock_w.Row<uint8_t>(y);
+    for (int x = 0; x < roi_w.width; ++x) {
+      const int fx = full_sx[size_t(x)];
+      mw[x] = mrow[fx];
+      dw[x] = drow[fx];
+      lw[x] = lrow[fx];
+    }
+  }
+
+  const Image sky_roi_w = EqU8(mask_roi_w, 128);
+  const Image sky_padded_w = CopyMakeBorder(sky_roi_w, 1, 1, 1, 1, BorderMode::Constant, 0.0);
+  const Image dist_in_w = DistanceTransformL2(sky_padded_w);
+  const Image sky_core_w = GtF32(Crop(dist_in_w, {1, 1, roi_w.width, roi_w.height}), float(r_in));
+  if (CountNonZero(sky_core_w) < 16)
     return;
-  const Image bgr_roi = Crop(bgr, roi);
+  const Image editable_w =
+      AndU8(AndU8(NeqU8(dom_roi_w, 0), NeqU8(mask_roi_w, 0)), EqU8(las_lock_w, 0));
+  const Image dist_out_w = DistanceTransformL2(EqU8(sky_roi_w, 0));
+  const Image sky_outer_w = LeF32(dist_out_w, float(r_out));
+  const Image sky_fg_shell_w = LeF32(dist_out_w, float(r_fg));
+  const Image sky_canopy_w = LeF32(dist_out_w, float(r_canopy));
+  const Image mask_eq_255_w = EqU8(mask_roi_w, 255);
+  Image fg_seed_w = OrU8(AndU8(AndNotU8(sky_fg_shell_w, sky_outer_w), mask_eq_255_w),
+                         AndU8(AndU8(sky_outer_w, mask_eq_255_w), NeqU8(las_lock_w, 0)));
+  if (CountNonZero(fg_seed_w) < 16)
+    fg_seed_w = AndU8(mask_eq_255_w, NeqU8(dom_roi_w, 0));
+  if (CountNonZero(fg_seed_w) < 16)
+    return;
+
+  const Image bgr_roi_w = Crop(bgr, roi_w);
   std::array<Image, 3> mu_sky_ds, var_sky_ds, mu_fg_ds, var_fg_ds;
-  LocalColorStats(bgr_roi, sky_core, 2 * r_stat + 1, .03f * .03f, mu_sky_ds, var_sky_ds);
-  LocalColorStats(bgr_roi, fg_seed, 2 * r_stat + 1, .05f * .05f, mu_fg_ds, var_fg_ds);
-  const Image p_prior =
-      BoxFilterF32(sky_roi, 2 * r_gf + 1, 2 * r_gf + 1, true, BorderMode::Reflect101);
-  const Image band = AndU8(AndNotU8(sky_outer, sky_core), editable);
-  const auto ds_x_axes = BuildResizeAxis(mu_sky_ds[0].width, roi.width);
-  const auto ds_y_axes = BuildResizeAxis(mu_sky_ds[0].height, roi.height);
+  LocalColorStats(bgr_roi_w, sky_core_w, 2 * r_stat + 1, .03f * .03f, mu_sky_ds, var_sky_ds);
+  LocalColorStats(bgr_roi_w, fg_seed_w, 2 * r_stat + 1, .05f * .05f, mu_fg_ds, var_fg_ds);
+  const Image p_prior_w =
+      BoxFilterF32(sky_roi_w, 2 * r_gf + 1, 2 * r_gf + 1, true, BorderMode::Reflect101);
+  const Image band_w = AndU8(AndNotU8(sky_outer_w, sky_core_w), editable_w);
+  const auto ds_x_axes = BuildResizeAxis(mu_sky_ds[0].width, roi_w.width);
+  const auto ds_y_axes = BuildResizeAxis(mu_sky_ds[0].height, roi_w.height);
   const auto& lut = ByteToFloatLut();
-  Image p0 = Image::Create(roi.width, roi.height, 1, PixelType::F32, false);
-  for (int y = 0; y < roi.height; ++y) {
-    const uint8_t* bp = band.Row<uint8_t>(y);
-    const uint8_t* lp = las_lock.Row<uint8_t>(y);
-    const uint8_t* mp = mask_roi.Row<uint8_t>(y);
-    const uint8_t* dp = dom_roi.Row<uint8_t>(y);
-    const uint8_t* sp = sky_roi.Row<uint8_t>(y);
-    const float* pp = p_prior.Row<float>(y);
-    const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(y);
+  Image p0_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::F32, false);
+  for (int y = 0; y < roi_w.height; ++y) {
+    const uint8_t* bp = band_w.Row<uint8_t>(y);
+    const uint8_t* lp = las_lock_w.Row<uint8_t>(y);
+    const uint8_t* mp = mask_roi_w.Row<uint8_t>(y);
+    const uint8_t* dp = dom_roi_w.Row<uint8_t>(y);
+    const uint8_t* sp = sky_roi_w.Row<uint8_t>(y);
+    const float* pp = p_prior_w.Row<float>(y);
+    const uint8_t* bgr_p = bgr_roi_w.Row<uint8_t>(y);
     const AxisSample& ys = ds_y_axes[size_t(y)];
-    float* out = p0.Row<float>(y);
-    for (int x = 0; x < roi.width; ++x) {
+    float* out = p0_w.Row<float>(y);
+    for (int x = 0; x < roi_w.width; ++x) {
       if (bp[x]) {
         const AxisSample& xs = ds_x_axes[size_t(x)];
         const uint8_t* px = bgr_p + 3 * x;
@@ -440,35 +705,26 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       }
     }
   }
-  const Image alpha_sky = GuidedFilterColor(bgr_roi, p0, band, r_gf, 1e-3f);
-  for (int y = 0; y < roi.height; ++y) {
-    const uint8_t* bp = band.Row<uint8_t>(y);
-    const float* ap = alpha_sky.Row<float>(y);
-    uint8_t* mp = mask_roi.Row<uint8_t>(y);
-    uint8_t* dst_full = mask.Row<uint8_t>(roi.y + y) + roi.x;
-    for (int x = 0; x < roi.width; ++x) {
-      if (!bp[x])
-        continue;
-      const uint8_t next = ap[x] >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
-      if (mp[x] == 255 && next == 128)
-        ++counts.sky_edge_to_sky;
-      else if (mp[x] == 128 && next == 255)
-        ++counts.sky_edge_to_static;
-      mp[x] = next;
-      dst_full[x] = next;
-    }
+  const Image alpha_sky_w = GuidedFilterColor(bgr_roi_w, p0_w, band_w, r_gf, 1e-3f, false);
+  for (int y = 0; y < roi_w.height; ++y) {
+    const uint8_t* bp = band_w.Row<uint8_t>(y);
+    const float* ap = alpha_sky_w.Row<float>(y);
+    uint8_t* mp = mask_roi_w.Row<uint8_t>(y);
+    for (int x = 0; x < roi_w.width; ++x)
+      if (bp[x])
+        mp[x] = ap[x] >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
   }
-  // Tree canopy sky pores near the open sky, guarded by a dark-foliage border so glass facades are
-  // never touched.
-  const Image mask_is_255 = EqU8(mask_roi, 255);
-  const Image canopy_zone = AndU8(AndNotU8(sky_canopy, sky_outer), AndU8(editable, mask_is_255));
-  Image pore_cand = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
-  for (int y = 0; y < roi.height; ++y) {
-    const uint8_t* cz = canopy_zone.Row<uint8_t>(y);
-    const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(y);
+
+  const Image mask_is_255_w = EqU8(mask_roi_w, 255);
+  const Image canopy_zone_w =
+      AndU8(AndNotU8(sky_canopy_w, sky_outer_w), AndU8(editable_w, mask_is_255_w));
+  Image pore_cand_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, true);
+  for (int y = 0; y < roi_w.height; ++y) {
+    const uint8_t* cz = canopy_zone_w.Row<uint8_t>(y);
+    const uint8_t* bgr_p = bgr_roi_w.Row<uint8_t>(y);
     const AxisSample& ys = ds_y_axes[size_t(y)];
-    uint8_t* po = pore_cand.Row<uint8_t>(y);
-    for (int x = 0; x < roi.width; ++x) {
+    uint8_t* po = pore_cand_w.Row<uint8_t>(y);
+    for (int x = 0; x < roi_w.width; ++x) {
       if (!cz[x])
         continue;
       const uint8_t* px = bgr_p + 3 * x;
@@ -494,60 +750,90 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
         po[x] = 255;
     }
   }
-  if (CountNonZero(pore_cand) == 0)
-    return;
-  const ConnectedComponents cc = ConnectedComponentsWithStats(pore_cand, 8);
-  Image pore_to_sky = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
-  for (int k = 1; k < cc.count; ++k) {
-    const auto& st = cc.stats[size_t(k)];
-    if (st.area < 4 || st.area > max_pore_area)
-      continue;
-    const int bx = std::max(0, st.left - 5);
-    const int by = std::max(0, st.top - 5);
-    const int bx1 = std::min(roi.width, st.left + st.width + 5);
-    const int by1 = std::min(roi.height, st.top + st.height + 5);
-    const Rect pbox{bx, by, bx1 - bx, by1 - by};
-    const Image comp_patch = CropLabelEq(cc, pbox, k);
-    const Image outer9 = Dilate(comp_patch, 9, 9, MorphShape::Rect);
-    const Image mask_patch_255 = Crop(mask_is_255, pbox);
-    const Image border = AndU8(AndNotU8(outer9, comp_patch), mask_patch_255);
-    int border_total = 0, border_foliage = 0;
-    for (int py = 0; py < pbox.height; ++py) {
-      const uint8_t* br = border.Row<uint8_t>(py);
-      const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(pbox.y + py) + 3 * pbox.x;
-      for (int px = 0; px < pbox.width; ++px)
-        if (br[px]) {
-          ++border_total;
-          const uint8_t* c = bgr_p + 3 * px;
-          const float b = lut[c[0]], g = lut[c[1]], r = lut[c[2]];
-          const float lum = .114f * b + .587f * g + .299f * r;
-          if (lum < .45f && (2.f * g - r - b > .03f || lum < .28f))
-            ++border_foliage;
-        }
+  Image new_pore_sky_w;
+  if (CountNonZero(pore_cand_w) > 0) {
+    const ConnectedComponents cc = ConnectedComponentsWithStats(pore_cand_w, 8);
+    Image pore_to_sky_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, true);
+    for (int k = 1; k < cc.count; ++k) {
+      const auto& st = cc.stats[size_t(k)];
+      if (st.area < 2 || st.area > max_pore_area)
+        continue;
+      const int bx = std::max(0, st.left - 3);
+      const int by = std::max(0, st.top - 3);
+      const int bx1 = std::min(roi_w.width, st.left + st.width + 3);
+      const int by1 = std::min(roi_w.height, st.top + st.height + 3);
+      const Rect pbox{bx, by, bx1 - bx, by1 - by};
+      const Image comp_patch = CropLabelEq(cc, pbox, k);
+      const Image outer5 = Dilate(comp_patch, 5, 5, MorphShape::Rect);
+      const Image mask_patch_255 = Crop(mask_is_255_w, pbox);
+      const Image border = AndU8(AndNotU8(outer5, comp_patch), mask_patch_255);
+      int border_total = 0, border_foliage = 0;
+      for (int py = 0; py < pbox.height; ++py) {
+        const uint8_t* br = border.Row<uint8_t>(py);
+        const uint8_t* bgr_p = bgr_roi_w.Row<uint8_t>(pbox.y + py) + 3 * pbox.x;
+        for (int px = 0; px < pbox.width; ++px)
+          if (br[px]) {
+            ++border_total;
+            const uint8_t* c = bgr_p + 3 * px;
+            const float b = lut[c[0]], g = lut[c[1]], r = lut[c[2]];
+            const float lum = .114f * b + .587f * g + .299f * r;
+            if (lum < .45f && (2.f * g - r - b > .03f || lum < .28f))
+              ++border_foliage;
+          }
+      }
+      if (border_total < 6 ||
+          double(border_foliage) < SkyCanopyFoliageBorderShare * double(border_total))
+        continue;
+      const Image outer3 = Dilate(comp_patch, 3, 3, MorphShape::Rect);
+      const Image editable_patch = Crop(editable_w, pbox);
+      const Image halo_cand = AndU8(AndNotU8(outer3, comp_patch), AndU8(editable_patch, mask_patch_255));
+      Image halo = Image::Create(pbox.width, pbox.height, 1, PixelType::U8, true);
+      for (int py = 0; py < pbox.height; ++py) {
+        const uint8_t* hp = halo_cand.Row<uint8_t>(py);
+        const uint8_t* bgr_p = bgr_roi_w.Row<uint8_t>(pbox.y + py) + 3 * pbox.x;
+        uint8_t* ho = halo.Row<uint8_t>(py);
+        for (int px = 0; px < pbox.width; ++px)
+          if (hp[px]) {
+            const uint8_t* c = bgr_p + 3 * px;
+            if (.114f * lut[c[0]] + .587f * lut[c[1]] + .299f * lut[c[2]] >= .65f)
+              ho[px] = 255;
+          }
+      }
+      OrCropInPlace(pore_to_sky_w, pbox, OrU8(comp_patch, halo));
     }
-    if (border_total < 12 ||
-        double(border_foliage) < SkyCanopyFoliageBorderShare * double(border_total))
-      continue;
-    const Image outer3 = Dilate(comp_patch, 3, 3, MorphShape::Rect);
-    const Image editable_patch = Crop(editable, pbox);
-    const Image halo_cand = AndU8(AndNotU8(outer3, comp_patch), AndU8(editable_patch, mask_patch_255));
-    Image halo = Image::Create(pbox.width, pbox.height, 1, PixelType::U8, true);
-    for (int py = 0; py < pbox.height; ++py) {
-      const uint8_t* hp = halo_cand.Row<uint8_t>(py);
-      const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(pbox.y + py) + 3 * pbox.x;
-      uint8_t* ho = halo.Row<uint8_t>(py);
-      for (int px = 0; px < pbox.width; ++px)
-        if (hp[px]) {
-          const uint8_t* c = bgr_p + 3 * px;
-          if (.114f * lut[c[0]] + .587f * lut[c[1]] + .299f * lut[c[2]] >= .65f)
-            ho[px] = 255;
-        }
-    }
-    OrCropInPlace(pore_to_sky, pbox, OrU8(comp_patch, halo));
+    if (CountNonZero(pore_to_sky_w) > 0)
+      new_pore_sky_w = AndU8(pore_to_sky_w, mask_is_255_w);
   }
-  const Image new_pore_sky = AndU8(pore_to_sky, mask_is_255);
-  counts.sky_edge_to_sky += uint64_t(CountNonZero(new_pore_sky));
-  SetCropMaskWhere(mask, roi, new_pore_sky, 128);
+
+  const Image band_full = Resize(band_w, roi_full.width, roi_full.height, ResizeMode::Nearest);
+  const Image alpha_full = Resize(alpha_sky_w, roi_full.width, roi_full.height, ResizeMode::Linear);
+  const Image pore_full =
+      (!new_pore_sky_w.Empty() && CountNonZero(new_pore_sky_w) > 0)
+          ? Resize(new_pore_sky_w, roi_full.width, roi_full.height, ResizeMode::Nearest)
+          : Image{};
+  for (int y = 0; y < roi_full.height; ++y) {
+    const uint8_t* bf = band_full.Row<uint8_t>(y);
+    const float* af = alpha_full.Row<float>(y);
+    const uint8_t* pf = pore_full.Empty() ? nullptr : pore_full.Row<uint8_t>(y);
+    const uint8_t* df = dom_full_roi.Row<uint8_t>(y);
+    const uint8_t* lf = las_lock_full.Row<uint8_t>(y);
+    uint8_t* dst = mask.Row<uint8_t>(roi_full.y + y) + roi_full.x;
+    for (int x = 0; x < roi_full.width; ++x) {
+      if (!df[x] || !dst[x] || lf[x])
+        continue;
+      if (bf[x]) {
+        const uint8_t next = af[x] >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
+        if (dst[x] == 255 && next == 128)
+          ++counts.sky_edge_to_sky;
+        else if (dst[x] == 128 && next == 255)
+          ++counts.sky_edge_to_static;
+        dst[x] = next;
+      } else if (pf && pf[x] && dst[x] == 255) {
+        dst[x] = 128;
+        ++counts.sky_edge_to_sky;
+      }
+    }
+  }
 }
 
 }  // namespace geosun::static_masks_internal

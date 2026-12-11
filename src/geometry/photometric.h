@@ -81,4 +81,9 @@ void WriteDiffuseViewsArchive(const fs::path& path, const std::array<Photometric
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
                        const ShutterMotion* motion, const fs::path& diffuse_views_path,
                        int workers);
+// Recolors an in-memory 27-byte/vertex PLY payload in-place and publishes points3D.ply once.
+Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex_count,
+                             const fs::path& ply_path, const Reconstruction& model,
+                             const ShutterMotion* motion, const fs::path& diffuse_views_path,
+                             int workers);
 }  // namespace geosun

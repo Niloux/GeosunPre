@@ -193,8 +193,8 @@ double Quantile(std::vector<double> v, double f) {
   const double low = v[i];
   if (i == j)
     return low;
-  std::nth_element(v.begin() + i + 1, v.begin() + j, v.end());
-  return low + (at - i) * (v[j] - low);
+  const double high = *std::min_element(v.begin() + i + 1, v.end());
+  return low + (at - i) * (high - low);
 }
 Json Statistics(const std::vector<double>& v) {
   if (v.empty())

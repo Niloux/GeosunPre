@@ -24,12 +24,10 @@ namespace geosun {
 
 #ifdef GEOSUN_DELIVERY_MODE
 inline constexpr const char* kBundleMaskDir = ".gs/c0";
-inline constexpr const char* kBundleMaskFusedDir = ".gs/.c0_fused";
 inline constexpr const char* kBundleDepthDir = ".gs/c1";
 inline constexpr const char* kBundleNormalDir = ".gs/c2";
 #else
 inline constexpr const char* kBundleMaskDir = "masks";
-inline constexpr const char* kBundleMaskFusedDir = "masks_fused";
 inline constexpr const char* kBundleDepthDir = "depths";
 inline constexpr const char* kBundleNormalDir = "normals";
 #endif

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace geosun {
 namespace {
@@ -180,6 +181,18 @@ MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int si
   return lens;
 }
 struct MonocularEstimator::Workspace {
+  struct OutputSlot {
+    size_t capacity_pixels = 0;
+    HostBuffer dist, norm;
+    explicit OutputSlot(size_t pixels)
+        : capacity_pixels(pixels),
+          dist(pixels * sizeof(float)),
+          norm(pixels * 3 * sizeof(float)) {}
+  };
+  struct OutputPool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<OutputSlot>> free_slots;
+  };
   StreamHandle stream{};
   int faces = 0;
   int max_batch = 1;
@@ -191,11 +204,26 @@ struct MonocularEstimator::Workspace {
       d_to_camera, d_out_distance, d_out_normal, d_valid_counts;
   std::shared_ptr<DeviceBuffer> d_all_face_inputs, d_face_input;
   std::unique_ptr<HostBuffer> h_prefiltered, h_metric_scales, h_shifts, h_shift_ok,
-      h_to_camera, h_out_distance, h_out_normal, h_valid_counts;
+      h_to_camera, h_valid_counts;
+  std::shared_ptr<OutputPool> output_pool = std::make_shared<OutputPool>();
   explicit Workspace(StreamHandle s) : stream(s) {}
   ~Workspace() {
     if (stream)
       SynchronizeStream(stream);
+  }
+  std::unique_ptr<OutputSlot> AcquireSlot(size_t total_pixels) {
+    std::unique_ptr<OutputSlot> slot;
+    {
+      std::lock_guard<std::mutex> lock(output_pool->mu);
+      auto& free_list = output_pool->free_slots;
+      if (!free_list.empty()) {
+        slot = std::move(free_list.back());
+        free_list.pop_back();
+      }
+    }
+    if (!slot || slot->capacity_pixels < total_pixels)
+      slot = std::make_unique<OutputSlot>(total_pixels);
+    return slot;
   }
   void ReservePrefiltered(size_t bytes) {
     if (bytes <= prefiltered_capacity)
@@ -227,8 +255,6 @@ struct MonocularEstimator::Workspace {
     h_shifts = std::make_unique<HostBuffer>(size_t(count) * sizeof(double));
     h_shift_ok = std::make_unique<HostBuffer>(size_t(count));
     h_to_camera = std::make_unique<HostBuffer>(size_t(count) * 9 * sizeof(double));
-    h_out_distance = std::make_unique<HostBuffer>(total_pixels * sizeof(float));
-    h_out_normal = std::make_unique<HostBuffer>(total_pixels * 3 * sizeof(float));
     h_valid_counts = std::make_unique<HostBuffer>(size_t(count) * sizeof(uint32_t));
     faces = count;
     max_batch = batch_cap;
@@ -378,14 +404,15 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
       static_cast<float*>(workspace_->d_out_distance->data),
       static_cast<float*>(workspace_->d_out_normal->data),
       static_cast<uint32_t*>(workspace_->d_valid_counts->data), stream);
+  auto slot = workspace_->AcquireSlot(size_t(faces) * face_pixels);
   CopyD2HAsync(workspace_->h_metric_scales->data, metric_scales_ptr,
                size_t(faces) * sizeof(float), stream);
   CopyD2HAsync(workspace_->h_shifts->data, workspace_->d_shifts->data,
                size_t(faces) * sizeof(double), stream);
   CopyD2HAsync(workspace_->h_shift_ok->data, workspace_->d_shift_ok->data, size_t(faces), stream);
-  CopyD2HAsync(workspace_->h_out_distance->data, workspace_->d_out_distance->data,
+  CopyD2HAsync(slot->dist.data, workspace_->d_out_distance->data,
                size_t(faces) * face_pixels * sizeof(float), stream);
-  CopyD2HAsync(workspace_->h_out_normal->data, workspace_->d_out_normal->data,
+  CopyD2HAsync(slot->norm.data, workspace_->d_out_normal->data,
                size_t(faces) * face_pixels * 3 * sizeof(float), stream);
   CopyD2HAsync(workspace_->h_valid_counts->data, workspace_->d_valid_counts->data,
                size_t(faces) * sizeof(uint32_t), stream);
@@ -397,8 +424,17 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
     if (!std::isfinite(metric_scales[f]) || metric_scales[f] <= 0)
       throw std::runtime_error("Geometry engine returned an invalid metric scale");
   }
-  const auto* out_dist = static_cast<const float*>(workspace_->h_out_distance->data);
-  const auto* out_norm = static_cast<const float*>(workspace_->h_out_normal->data);
+  std::weak_ptr<Workspace::OutputPool> weak_pool = workspace_->output_pool;
+  std::shared_ptr<const Workspace::OutputSlot> backing(
+      slot.release(), [weak_pool](const Workspace::OutputSlot* p) {
+        std::unique_ptr<Workspace::OutputSlot> owned(const_cast<Workspace::OutputSlot*>(p));
+        if (auto pool = weak_pool.lock()) {
+          std::lock_guard<std::mutex> lock(pool->mu);
+          pool->free_slots.push_back(std::move(owned));
+        }
+      });
+  const auto* out_dist = static_cast<const float*>(backing->dist.data);
+  const auto* out_norm = static_cast<const float*>(backing->norm.data);
   const auto* valid_counts = static_cast<const uint32_t*>(workspace_->h_valid_counts->data);
   std::vector<FaceEstimate> estimates(faces);
   for (int f = 0; f < faces; ++f) {
@@ -406,35 +442,82 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
     e.metric_scale = metric_scales[f];
     e.shift = shift_ok[f] ? shifts[f] : 0.0;
     e.valid = valid_counts[f];
-    e.distance = Image::Create(size, size, 1, PixelType::F32, false);
-    std::memcpy(e.distance.bytes.data(), out_dist + size_t(f) * face_pixels,
-                face_pixels * sizeof(float));
-    e.normal = Image::Create(size, size, 3, PixelType::F32, false);
-    std::memcpy(e.normal.bytes.data(), out_norm + size_t(f) * face_pixels * 3,
-                face_pixels * 3 * sizeof(float));
+    e.distance_view =
+        ImageView{out_dist + size_t(f) * face_pixels, size, size, 1, PixelType::F32};
+    e.normal_view =
+        ImageView{out_norm + size_t(f) * face_pixels * 3, size, size, 3, PixelType::F32};
+    e.backing = backing;
   }
   return estimates;
 }
 namespace {
-bool SampleFace(const FaceEstimate& face, const FaceSample& sample, double& distance,
-                Eigen::Vector3d& normal) {
+double QuantileInPlace(std::vector<double>& v, double f) {
+  if (v.empty())
+    return INFINITY;
+  const double at = f * double(v.size() - 1);
+  const size_t i = size_t(at), j = std::min(i + 1, v.size() - 1);
+  std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(i), v.end());
+  const double low = v[i];
+  if (i == j)
+    return low;
+  const double high = *std::min_element(v.begin() + std::ptrdiff_t(i + 1), v.end());
+  return low + (at - double(i)) * (high - low);
+}
+
+// Evaluates non-decreasing quantile fractions in-place using incremental pivots (zero copy).
+template <size_t K>
+std::array<double, K> QuantilesInPlace(std::vector<double>& v, std::array<double, K> fs) {
+  std::array<double, K> out{};
+  if (v.empty()) {
+    out.fill(INFINITY);
+    return out;
+  }
+  const size_t n = v.size();
+  size_t last_pivot = 0;
+  bool has_pivot = false;
+  for (size_t q = 0; q < K; ++q) {
+    const double at = fs[q] * double(n - 1);
+    const size_t i = size_t(at), j = std::min(i + 1, n - 1);
+    if (!has_pivot || i > last_pivot) {
+      const size_t start = has_pivot ? (last_pivot + 1) : 0;
+      std::nth_element(v.begin() + std::ptrdiff_t(start), v.begin() + std::ptrdiff_t(i), v.end());
+      last_pivot = i;
+      has_pivot = true;
+    }
+    const double low = v[i];
+    if (i == j) {
+      out[q] = low;
+    } else {
+      const double high = *std::min_element(v.begin() + std::ptrdiff_t(i + 1), v.end());
+      out[q] = low + (at - double(i)) * (high - low);
+    }
+  }
+  return out;
+}
+
+bool SampleFace(const FaceEstimate& face, const FaceSample& sample, float& distance,
+                Eigen::Vector3f& normal) {
   const int x = int(sample.x), y = int(sample.y);
-  const double fx = sample.x - x, fy = sample.y - y;
-  const double corner[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
-  distance = 0;
+  const float fx = sample.x - float(x), fy = sample.y - float(y);
+  const float corner[4] = {(1.f - fx) * (1.f - fy), fx * (1.f - fy), (1.f - fx) * fy, fx * fy};
+  const ImageView dview = face.DistanceView();
+  const ImageView nview = face.NormalView();
+  distance = 0.f;
   normal.setZero();
   for (int c = 0; c < 4; ++c) {
     const int sy = y + c / 2, sx = x + c % 2;
-    const float d = face.distance.At<float>(sy, sx);
+    const float d = dview.Row<float>(sy)[sx];
     if (!(d > 0.f) || !std::isfinite(d))
       return false;
-    const float* value = &face.normal.At<float>(sy, sx, 0);
+    const float* value = nview.Row<float>(sy) + sx * 3;
     if (!std::isfinite(value[0]) || !std::isfinite(value[1]) || !std::isfinite(value[2]))
       return false;
     distance += corner[c] * d;
-    normal += corner[c] * Eigen::Vector3d(value[0], value[1], value[2]);
+    normal[0] += corner[c] * value[0];
+    normal[1] += corner[c] * value[1];
+    normal[2] += corner[c] * value[2];
   }
-  return std::isfinite(distance) && distance > 0.0;
+  return std::isfinite(distance) && distance > 0.f;
 }
 struct FacePixelSample {
   uint32_t pixel = 0;
@@ -528,7 +611,7 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
     if (!filter_init || p.conf >= 0.25)
       buf.push_back(p.d_las / p.d_face);
   }
-  const double a_init = Quantile(buf, 0.5);
+  const double a_init = QuantileInPlace(buf, 0.5);
   if (!std::isfinite(a_init) || a_init <= 0.05 || a_init >= 20.0)
     return;
 
@@ -553,7 +636,7 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
     if (!filter_scale || p.conf >= 0.25)
       ratios.push_back(p.d_las / p.d_face);
   }
-  const double a_scale = Quantile(ratios, 0.5);
+  const double a_scale = QuantileInPlace(ratios, 0.5);
   if (!std::isfinite(a_scale) || a_scale <= 0.05 || a_scale >= 20.0)
     return;
 
@@ -563,15 +646,16 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
     las_vals[k] = inliers[k].d_las;
     df_vals[k] = inliers[k].d_face;
   }
-  const double rel_scale = Quantile(errs, 0.5);
+  const double rel_scale = QuantileInPlace(errs, 0.5);
   out_a = a_scale;
   out_b = 0.0;
   out_aligned = true;
 
-  const double las_p10 = Quantile(las_vals, 0.10);
-  const double las_p50 = Quantile(las_vals, 0.50);
-  const double las_p90 = Quantile(las_vals, 0.90);
-  const double df_p01 = Quantile(df_vals, 0.01);
+  const auto las_qs = QuantilesInPlace<3>(las_vals, {0.10, 0.50, 0.90});
+  const double las_p10 = las_qs[0];
+  const double las_p50 = las_qs[1];
+  const double las_p90 = las_qs[2];
+  const double df_p01 = QuantileInPlace(df_vals, 0.01);
   if (!(las_p90 / std::max(las_p10, 0.1) >= 1.25 && las_p90 - las_p10 >= 0.40))
     return;
 
@@ -580,12 +664,13 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
   for (int iter = 0; iter < 8; ++iter) {
     for (size_t k = 0; k < inliers.size(); ++k)
       rel_err[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
-    const double scale = std::max(0.04, 2.0 * Quantile(rel_err, 0.5));
+    const double scale = std::max(0.04, 2.0 * QuantileInPlace(rel_err, 0.5));
+    const double inv_scale = 1.0 / scale;
     double sxx = 0.0, sx1 = 0.0, s11 = 0.0, sxy = 0.0, sy = 0.0;
     for (size_t k = 0; k < inliers.size(); ++k) {
-      const double u = rel_err[k] / scale;
-      const double w = inliers[k].conf / (1.0 + u * u);
       const double inv_y = 1.0 / inliers[k].d_las;
+      const double u = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) * inv_y * inv_scale;
+      const double w = inliers[k].conf / (1.0 + u * u);
       const double xn = inliers[k].d_face * inv_y;
       sxx += w * xn * xn;
       sx1 += w * xn * inv_y;
@@ -602,7 +687,7 @@ void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allow
 
   for (size_t k = 0; k < inliers.size(); ++k)
     errs[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
-  const double rel_affine = Quantile(errs, 0.5);
+  const double rel_affine = QuantileInPlace(errs, 0.5);
   if (std::isfinite(a) && std::isfinite(b) && a > 0.25 * a_scale && a < 2.5 * a_scale &&
       std::abs(b) <= std::min(2.0, 0.85 * las_p50) && (a * df_p01 + b) > 0.05 &&
       rel_affine < 0.98 * rel_scale) {
@@ -683,6 +768,22 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
        BilateralMaxPosLogShift},
   }};
 
+  std::vector<double> log_merged(pixels, 0.0);
+  std::vector<double> log_las(pixels, 0.0);
+  std::vector<uint8_t> base_ok(pixels, 0);
+  std::vector<uint8_t> las_has_val(pixels, 0);
+  for (size_t i = 0; i < pixels; ++i) {
+    if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) &&
+        merged[i] > 0.05) {
+      base_ok[i] = 1;
+      log_merged[i] = std::log(merged[i]);
+      if (las_clean_ptr[i] > 0.f && (!las_conf_ptr || las_conf_ptr[i] > 0.f)) {
+        las_has_val[i] = 1;
+        log_las[i] = std::log(double(las_clean_ptr[i]));
+      }
+    }
+  }
+
   std::vector<double> valid_log_d;
   std::vector<size_t> las_pixels;
   std::vector<size_t> last_inliers;
@@ -691,11 +792,10 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     las_pixels.clear();
     valid_log_d.reserve(pixels);
     for (size_t i = 0; i < pixels; ++i) {
-      if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-          !(merged[i] > 0.05))
+      if (!base_ok[i])
         continue;
-      valid_log_d.push_back(std::log(merged[i]));
-      if (las_clean_ptr[i] > 0.f && (!las_conf_ptr || las_conf_ptr[i] > 0.f))
+      valid_log_d.push_back(log_merged[i]);
+      if (las_has_val[i])
         las_pixels.push_back(i);
     }
     stats.las_valid_pixels = las_pixels.size();
@@ -703,8 +803,9 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
         valid_log_d.size() < MinimumBilateralLasSamples)
       break;
 
-    const double ld_min = Quantile(valid_log_d, 0.005);
-    const double ld_max = std::max(ld_min + 0.25, Quantile(valid_log_d, 0.995));
+    const auto ld_qs = QuantilesInPlace<2>(valid_log_d, {0.005, 0.995});
+    const double ld_min = ld_qs[0];
+    const double ld_max = std::max(ld_min + 0.25, ld_qs[1]);
     const int gz = std::clamp(int(std::ceil((ld_max - ld_min) / BilateralSigmaR)) + 3, 4, 48);
     const double sigma_r = (ld_max - ld_min) / double(std::max(1, gz - 3));
     const size_t stride_y = size_t(gx) * size_t(gz);
@@ -716,8 +817,8 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     inlier_pixels.reserve(las_pixels.size());
 
     for (const size_t i : las_pixels) {
-      const double d_base = merged[i];
-      const double r = std::log(double(las_clean_ptr[i]) / d_base);
+      const double lm = log_merged[i];
+      const double r = log_las[i] - lm;
       const double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
       const double neg_gate =
           c_pix >= double(BilateralNegGateMinConf) ? pass.neg_gate : BilateralPosLogGate;
@@ -729,7 +830,7 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
       const int y = int(i / size_t(w)), x = int(i % size_t(w));
       const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
       const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-      const double fz = std::clamp((std::log(d_base) - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
+      const double fz = std::clamp((lm - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
       const int iy = int(fy), ix = int(fx), iz = int(fz);
       const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
       const double wy[2] = {1.0 - dy, dy};
@@ -755,13 +856,12 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
       for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
           const size_t i = size_t(y) * size_t(w) + size_t(x);
-          if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-              !(merged[i] > 0.05))
+          if (!base_ok[i])
             continue;
           const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
           const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
           const double fz =
-              std::clamp((std::log(merged[i]) - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
+              std::clamp((log_merged[i] - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
           const int iy = int(fy), ix = int(fx), iz = int(fz);
           const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
           const double wy[2] = {1.0 - dy, dy};
@@ -784,11 +884,17 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
                   ? std::clamp(s_num / (s_den + BilateralDamping), -pass.max_neg_shift,
                                pass.max_pos_shift)
                   : 0.0;
-          merged[i] *= std::exp(s);
+          log_merged[i] += s;
         }
       stats.bilateral_applied = true;
     }
     last_inliers = std::move(inlier_pixels);
+  }
+
+  if (stats.bilateral_applied) {
+    for (size_t i = 0; i < pixels; ++i)
+      if (base_ok[i])
+        merged[i] = std::exp(log_merged[i]);
   }
 
   if (!last_inliers.empty()) {
@@ -797,7 +903,7 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
       const size_t i = last_inliers[k];
       abs_errs[k] = std::abs(merged[i] - double(las_clean_ptr[i]));
     }
-    stats.las_median_abs_err_m = Quantile(abs_errs, 0.5);
+    stats.las_median_abs_err_m = QuantileInPlace(abs_errs, 0.5);
   }
   return stats;
 }
@@ -832,14 +938,16 @@ float SmoothRamp(float v, float lo, float hi) {
 // stray hits, grazing surfaces, and see-through glass/specular mismatches against MoGe normals.
 std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
                                              const uint8_t* allowed_ptr, const float* las_clean_ptr,
-                                             const std::vector<uint32_t>* las_normal_codes,
+                                             const std::vector<Eigen::Vector3f>& decoded_las_n,
+                                             const std::vector<uint8_t>& decoded_las_n_valid,
                                              const std::vector<uint8_t>& has_normal,
                                              const std::vector<Eigen::Vector3f>& blended_normals) {
   const size_t pixels = size_t(w) * size_t(h);
   if (!las_clean_ptr)
     return {};
   const float* rays_ptr = rays.Data<float>();
-  const bool have_las_normals = las_normal_codes && las_normal_codes->size() == pixels;
+  const bool have_las_normals =
+      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
   std::vector<float> conf(pixels, 0.f);
   for (int y = 0; y < h; ++y) {
     const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
@@ -864,19 +972,14 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
       }
       const float w_coh = 0.15f + 0.85f * SmoothRamp(float(n_coh), 1.0f, 4.0f);
       float w_inc = 1.0f, w_norm = 1.0f;
-      if (have_las_normals) {
-        const uint32_t code = (*las_normal_codes)[i];
-        if (code != 0u) {
-          const Eigen::Vector3f n_las = DecodeOctahedralNormal(code);
-          if (n_las[0] != 0.f || n_las[1] != 0.f || n_las[2] != 0.f) {
-            const float* rp = rays_ptr + 3 * i;
-            const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
-            w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
-            if (has_normal[i]) {
-              const float cos_ang = n_las.dot(blended_normals[i]);
-              w_norm = 0.15f + 0.85f * SmoothRamp(cos_ang, 0.50f, 0.866f);
-            }
-          }
+      if (have_las_normals && decoded_las_n_valid[i]) {
+        const Eigen::Vector3f& n_las = decoded_las_n[i];
+        const float* rp = rays_ptr + 3 * i;
+        const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
+        w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
+        if (has_normal[i]) {
+          const float cos_ang = n_las.dot(blended_normals[i]);
+          w_norm = 0.15f + 0.85f * SmoothRamp(cos_ang, 0.50f, 0.866f);
         }
       }
       conf[i] = std::clamp(w_coh * w_inc * w_norm, 0.05f, 1.0f);
@@ -896,36 +999,32 @@ struct NormalFusionStats {
 
 NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t* allowed_ptr,
                                  const float* las_clean_ptr,
-                                 const std::vector<uint32_t>* las_normal_codes,
+                                 const std::vector<Eigen::Vector3f>& decoded_las_n,
+                                 const std::vector<uint8_t>& decoded_las_n_valid,
                                  const std::vector<double>& merged,
                                  const std::vector<double>& merged_weight,
                                  const std::vector<uint8_t>& has_normal,
                                  std::vector<Eigen::Vector3f>& blended_normals) {
   NormalFusionStats stats;
   const size_t pixels = size_t(w) * size_t(h);
-  if (!las_clean_ptr || !las_normal_codes || las_normal_codes->size() != pixels ||
+  if (!las_clean_ptr || decoded_las_n.size() != pixels || decoded_las_n_valid.size() != pixels ||
       rays.type != PixelType::F32 || rays.channels != 3 || rays.width != w || rays.height != h)
     return stats;
 
   const float* rays_ptr = rays.Data<float>();
 
   std::vector<uint8_t> las_ok(pixels, 0);
-  std::vector<Eigen::Vector3f> las_n(pixels, Eigen::Vector3f::Zero());
   std::vector<Eigen::Vector3f> las_p(pixels, Eigen::Vector3f::Zero());
   for (size_t i = 0; i < pixels; ++i) {
     const float d = las_clean_ptr[i];
-    const uint32_t code = (*las_normal_codes)[i];
-    if (!allowed_ptr[i] || !(d > 0.f) || code == 0u)
+    if (!allowed_ptr[i] || !(d > 0.f) || !decoded_las_n_valid[i])
       continue;
-    const Eigen::Vector3f n = DecodeOctahedralNormal(code);
-    if (n[0] == 0.f && n[1] == 0.f && n[2] == 0.f)
-      continue;
+    const Eigen::Vector3f& n = decoded_las_n[i];
     const float* rp = rays_ptr + 3 * i;
     const Eigen::Vector3f r(rp[0], rp[1], rp[2]);
     if (-(n.dot(r)) < 0.15f)
       continue;
     las_ok[i] = 1;
-    las_n[i] = n;
     las_p[i] = d * r;
     ++stats.las_normal_pixels;
   }
@@ -934,6 +1033,9 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
 
   constexpr float RadToDeg = 180.f / float(Pi);
   constexpr float Cos12Deg = 0.9781476f;
+  constexpr float Cos55Deg = 0.57357644f;
+  constexpr float ExpNeg016 = 0.85214378f;
+  constexpr float ExpPos016 = 1.17351087f;
   double weight_sum = 0.0;
   std::vector<double> angles_before;
   std::vector<double> angles_after;
@@ -951,16 +1053,19 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       const float d_p = las_clean_ptr[i];
       if (!(d_p < 30.0f))
         continue;
+      const float mf = float(merged[i]);
+      if (d_p <= ExpNeg016 * mf || d_p >= ExpPos016 * mf)
+        continue;
       const float w_dist = 1.f - SmoothRamp(d_p, 15.0f, 30.0f);
 
-      const float log_d = std::abs(std::log(d_p / float(merged[i])));
+      const float log_d = std::abs(std::log(d_p / mf));
       if (!(log_d < 0.16f))
         continue;
       const float w_depth = 1.f - SmoothRamp(log_d, 0.05f, 0.16f);
 
       const float plane_tol = std::max(0.025f, 0.008f * d_p);
       const float max_dd = 0.25f * d_p;
-      const Eigen::Vector3f& ni = las_n[i];
+      const Eigen::Vector3f& ni = decoded_las_n[i];
       const Eigen::Vector3f& pi = las_p[i];
       Eigen::Vector3f sn = Eigen::Vector3f::Zero();
       int n_in = 0;
@@ -975,7 +1080,7 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
             continue;
           if (std::abs((las_p[q] - pi).dot(ni)) > plane_tol)
             continue;
-          sn += las_n[q];
+          sn += decoded_las_n[q];
           ++n_in;
         }
       }
@@ -998,7 +1103,10 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       const float w_inc = SmoothRamp(cos_inc, 0.15f, 0.35f);
 
       const Eigen::Vector3f nm = blended_normals[i];
-      const float angle_before_deg = std::acos(std::clamp(nm.dot(ns), -1.f, 1.f)) * RadToDeg;
+      const float dot_before = nm.dot(ns);
+      if (!(dot_before > Cos55Deg))
+        continue;
+      const float angle_before_deg = std::acos(std::clamp(dot_before, -1.f, 1.f)) * RadToDeg;
       if (!(angle_before_deg < 55.0f))
         continue;
       const float w_agree = 1.f - SmoothRamp(angle_before_deg, 30.0f, 55.0f);
@@ -1009,25 +1117,20 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       if (!(w_blend > 1e-4f))
         continue;
 
-      Eigen::Vector3d nf(
-          (1.0 - double(w_blend)) * double(nm[0]) + double(w_blend) * double(ns[0]),
-          (1.0 - double(w_blend)) * double(nm[1]) + double(w_blend) * double(ns[1]),
-          (1.0 - double(w_blend)) * double(nm[2]) + double(w_blend) * double(ns[2]));
-      const double nf_len = nf.norm();
-      if (!(nf_len > 1e-6) || !std::isfinite(nf_len))
+      Eigen::Vector3f nf = (1.f - w_blend) * nm + w_blend * ns;
+      const float nf_len = nf.norm();
+      if (!(nf_len > 1e-6f) || !std::isfinite(nf_len))
         continue;
-      nf /= nf_len;
-      const Eigen::Vector3d re(r_exp[0], r_exp[1], r_exp[2]);
-      if (nf.dot(re) > 0.0)
+      nf *= (1.f / nf_len);
+      if (nf.dot(r_exp) > 0.f)
         nf = -nf;
-      blended_normals[i] = {float(nf.x()), float(nf.y()), float(nf.z())};
+      blended_normals[i] = nf;
 
       ++stats.fused_pixels;
       weight_sum += double(w_blend);
       if ((stats.fused_pixels & 7u) == 1u) {
         angles_before.push_back(double(angle_before_deg));
-        const float dot_after =
-            float(nf.x()) * ns[0] + float(nf.y()) * ns[1] + float(nf.z()) * ns[2];
+        const float dot_after = nf.dot(ns);
         angles_after.push_back(double(std::acos(std::clamp(dot_after, -1.f, 1.f)) * RadToDeg));
       }
     }
@@ -1036,9 +1139,10 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
   if (stats.fused_pixels > 0) {
     stats.mean_weight = weight_sum / double(stats.fused_pixels);
     if (!angles_before.empty()) {
-      stats.median_angle_before_deg = Quantile(angles_before, 0.5);
-      stats.p90_angle_before_deg = Quantile(std::move(angles_before), 0.9);
-      stats.median_angle_after_deg = Quantile(std::move(angles_after), 0.5);
+      const auto bq = QuantilesInPlace<2>(angles_before, {0.5, 0.9});
+      stats.median_angle_before_deg = bq[0];
+      stats.p90_angle_before_deg = bq[1];
+      stats.median_angle_after_deg = QuantileInPlace(angles_after, 0.5);
     }
   }
   return stats;
@@ -1051,7 +1155,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const Eigen::Vector3d* omega,
                                 int axis,
                                 const Image* las_depth,
-                                const std::vector<uint32_t>* las_normal_codes) {
+                                const std::vector<uint32_t>* las_normal_codes,
+                                bool need_moge_invalid) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
       allowed.channels != 1 || allowed.width != w || allowed.height != h)
@@ -1060,10 +1165,11 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const size_t face_count = faces.size();
   for (size_t f = 0; f < face_count; ++f) {
     const auto& face = faces[f];
-    if (face.distance.type != PixelType::F32 || face.distance.channels != 1 ||
-        face.normal.type != PixelType::F32 || face.normal.channels != 3 ||
-        face.distance.height != fsize || face.distance.width != fsize ||
-        face.normal.width != face.distance.width || face.normal.height != face.distance.height)
+    const ImageView dview = face.DistanceView();
+    const ImageView nview = face.NormalView();
+    if (dview.type != PixelType::F32 || dview.channels != 1 || nview.type != PixelType::F32 ||
+        nview.channels != 3 || dview.height != fsize || dview.width != fsize ||
+        nview.width != dview.width || nview.height != dview.height)
       throw std::runtime_error("Monocular face estimate differs from the lens plan");
   }
 
@@ -1082,7 +1188,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   std::vector<uint8_t> has_normal(pixels, 0);
   Image moge_invalid = Image::Create(w, h, 1, PixelType::U8, true);
 
-  std::vector<Eigen::Matrix3d> r_pos, face_rot_line;
+  std::vector<Eigen::Matrix3f> r_pos, face_rot_line;
   if (rolling) {
     const int axis_len = axis ? h : w;
     r_pos.resize(size_t(axis_len));
@@ -1091,42 +1197,54 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
       const Eigen::Vector3d w_rot = s * (*omega);
       const Eigen::Matrix3d r_neg_c = RodriguesMatrix(-w_rot);
-      r_pos[size_t(c)] = RodriguesMatrix(w_rot);
+      r_pos[size_t(c)] = RodriguesMatrix(w_rot).cast<float>();
       for (size_t f = 0; f < face_count; ++f)
-        face_rot_line[size_t(c) * face_count + f] = lens.faces[f].rotation * r_neg_c;
+        face_rot_line[size_t(c) * face_count + f] = (lens.faces[f].rotation * r_neg_c).cast<float>();
     }
   }
-  const double half_width = std::tan(Radians(lens.half_degrees));
-  const double half_fsize = 0.5 * double(fsize) - 0.5;
-  const double fsize_limit = double(fsize - 1);
+  const float half_width_f = float(std::tan(Radians(lens.half_degrees)));
+  const float inv_half_width_f = 1.f / half_width_f;
+  const float inv_feather_f = 1.f / float(FeatherBand);
+  const float focal_f = float(lens.focal);
+  const float half_fsize_f = 0.5f * float(fsize) - 0.5f;
+  const float fsize_limit_f = float(fsize - 1);
 
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
+      if (!need_moge_invalid && !allowed_ptr[i])
+        continue;
       const float* r_cv = &lens.rays.At<float>(y, x, 0);
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
         continue;
-      const Eigen::Vector3d r_exp(r_cv[0], r_cv[1], r_cv[2]);
+      const Eigen::Vector3f r_exp(r_cv[0], r_cv[1], r_cv[2]);
 
       std::array<FaceSample, MonocularLens::MaxSamples> samples;
       int count = 0;
       const int line = axis ? y : x;
       if (rolling) {
-        const Eigen::Matrix3d* rots = face_rot_line.data() + size_t(line) * face_count;
+        const Eigen::Matrix3f* rots = face_rot_line.data() + size_t(line) * face_count;
         for (size_t f = 0; f < face_count; ++f) {
-          const Eigen::Vector3d q = rots[f] * r_exp;
-          if (q.z() <= 0.0)
+          const Eigen::Matrix3f& rm = rots[f];
+          const float qz = rm(2, 0) * r_exp[0] + rm(2, 1) * r_exp[1] + rm(2, 2) * r_exp[2];
+          if (qz <= 0.f)
             continue;
-          const double xn = q.x() / q.z(), yn = q.y() / q.z();
-          const double t =
-              std::clamp((1.0 - std::max(std::abs(xn), std::abs(yn)) / half_width) / FeatherBand,
-                         0.0, 1.0);
-          const float weight = float(t * t);
+          const float qx = rm(0, 0) * r_exp[0] + rm(0, 1) * r_exp[1] + rm(0, 2) * r_exp[2];
+          const float qy = rm(1, 0) * r_exp[0] + rm(1, 1) * r_exp[1] + rm(1, 2) * r_exp[2];
+          const float max_q = std::max(std::abs(qx), std::abs(qy));
+          if (max_q >= half_width_f * qz)
+            continue;
+          const float inv_qz = 1.f / qz;
+          const float xn = qx * inv_qz, yn = qy * inv_qz;
+          const float t =
+              std::min(1.f, (1.f - std::max(std::abs(xn), std::abs(yn)) * inv_half_width_f) *
+                                inv_feather_f);
+          const float weight = t * t;
           if (!(weight > 0.f))
             continue;
-          const float fx = float(lens.focal * xn + half_fsize);
-          const float fy = float(lens.focal * yn + half_fsize);
-          if (fx >= 0.f && fy >= 0.f && fx < float(fsize_limit) && fy < float(fsize_limit)) {
+          const float fx = focal_f * xn + half_fsize_f;
+          const float fy = focal_f * yn + half_fsize_f;
+          if (fx >= 0.f && fy >= 0.f && fx < fsize_limit_f && fy < fsize_limit_f) {
             if (count < MonocularLens::MaxSamples || weight > samples[MonocularLens::MaxSamples - 1].weight) {
               int pos = std::min(count, MonocularLens::MaxSamples - 1);
               while (pos > 0 && samples[size_t(pos - 1)].weight < weight) {
@@ -1144,38 +1262,60 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         count = lens.counts[i];
       }
 
-      double w_sum = 0.0;
-      Eigen::Vector3d n_sum = Eigen::Vector3d::Zero();
+      float w_sum = 0.f;
+      Eigen::Vector3f n_sum = Eigen::Vector3f::Zero();
       for (int k = 0; k < count; ++k) {
         const auto& sample = samples[k];
-        double distance = 0.0;
-        Eigen::Vector3d n;
+        float distance = 0.f;
+        Eigen::Vector3f n;
         if (!SampleFace(faces[sample.face], sample, distance, n) || !(sample.weight > 0.f))
           continue;
-        face_samples[sample.face].push_back({uint32_t(i), float(distance), sample.weight});
+        face_samples[sample.face].push_back({uint32_t(i), distance, sample.weight});
         w_sum += sample.weight;
         n_sum += sample.weight * n;
       }
 
-      if (count > 0 && !(w_sum > 0.0))
+      if (need_moge_invalid && count > 0 && !(w_sum > 0.f))
         moge_invalid.At<uint8_t>(y, x) = 255;
 
-      if (!allowed_ptr[i] || !(w_sum > 0.0))
+      if (!allowed_ptr[i] || !(w_sum > 0.f))
         continue;
-      const double n_norm = n_sum.norm();
-      if (!(n_norm > 1e-6) || !std::isfinite(n_norm))
+      const float n_norm = n_sum.norm();
+      if (!(n_norm > 1e-6f) || !std::isfinite(n_norm))
         continue;
-      Eigen::Vector3d normal = n_sum / n_norm;
-      if (rolling)
-        normal = (r_pos[size_t(line)] * normal).normalized();
-      if (normal.dot(r_exp) > 0.0)
+      Eigen::Vector3f normal = n_sum * (1.f / n_norm);
+      if (rolling) {
+        normal = r_pos[size_t(line)] * normal;
+        const float r_len = normal.norm();
+        if (r_len > 1e-6f)
+          normal *= (1.f / r_len);
+      }
+      if (normal.dot(r_exp) > 0.f)
         normal = -normal;
-      blended_normals[i] = {float(normal.x()), float(normal.y()), float(normal.z())};
+      blended_normals[i] = normal;
       has_normal[i] = 1;
     }
 
+  std::vector<Eigen::Vector3f> decoded_las_n;
+  std::vector<uint8_t> decoded_las_n_valid;
+  if (las_clean_ptr && las_normal_codes && las_normal_codes->size() == pixels) {
+    decoded_las_n.assign(pixels, Eigen::Vector3f::Zero());
+    decoded_las_n_valid.assign(pixels, 0);
+    for (size_t i = 0; i < pixels; ++i) {
+      const uint32_t code = (*las_normal_codes)[i];
+      if (!allowed_ptr[i] || !(las_clean_ptr[i] > 0.f) || code == 0u)
+        continue;
+      const Eigen::Vector3f n = DecodeOctahedralNormal(code);
+      if (n[0] != 0.f || n[1] != 0.f || n[2] != 0.f) {
+        decoded_las_n[i] = n;
+        decoded_las_n_valid[i] = 1;
+      }
+    }
+  }
+
   const std::vector<float> las_conf = ComputeLasDepthConfidence(
-      w, h, lens.rays, allowed_ptr, las_clean_ptr, las_normal_codes, has_normal, blended_normals);
+      w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n, decoded_las_n_valid, has_normal,
+      blended_normals);
   const float* las_conf_ptr = las_conf.empty() ? nullptr : las_conf.data();
 
   // Align each face to cleaned LAS metric ray distance when supported, then merge remaining faces
@@ -1244,8 +1384,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const BilateralStats bilateral = ApplyBilateralLasRefinement(
       w, h, allowed_ptr, las_clean_ptr, las_conf_ptr, merged_weight, merged);
   const NormalFusionStats normal_fusion =
-      FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, las_normal_codes, merged,
-                     merged_weight, has_normal, blended_normals);
+      FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n,
+                     decoded_las_n_valid, merged, merged_weight, has_normal, blended_normals);
 
   std::vector<double> valid_depths;
   valid_depths.reserve(pixels);
@@ -1272,8 +1412,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   out.face_scales = face_a;
 
   if (!valid_depths.empty()) {
-    const double min_d = std::max(0.05, Quantile(valid_depths, 0.001));
-    const double max_d = std::max(min_d + 1e-3, Quantile(valid_depths, 0.999));
+    const auto d_qs = QuantilesInPlace<2>(valid_depths, {0.001, 0.999});
+    const double min_d = std::max(0.05, d_qs[0]);
+    const double max_d = std::max(min_d + 1e-3, d_qs[1]);
     out.min_distance = min_d;
     out.max_distance = max_d;
     const double denom = std::max(max_d - min_d, 1e-6);

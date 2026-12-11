@@ -236,6 +236,8 @@ class LasPointCache {
       reach->has_rgb = write_rgb;
       reach_data_ = reach;
     }
+    const int32_t inf32 = std::numeric_limits<int32_t>::max();
+    Vec3i min_kept_raw{inf32, inf32, inf32};
     const auto& coordinates = coordinates_file_;
     uint64_t excluded_count = 0, out_of_reach_count = 0;
     {
@@ -264,6 +266,9 @@ class LasPointCache {
             continue;
           }
           kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
+          min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
+                               std::min(min_kept_raw.y, point.raw[1]),
+                               std::min(min_kept_raw.z, point.raw[2])};
           if (write_rgb)
             kept_rgb.push_back(point.rgb);
           ++histogram[bin(point.raw[axis])];
@@ -303,6 +308,273 @@ class LasPointCache {
     const size_t budget = std::min(size_t(cache_mb) * 1024 * 1024, mem.free_bytes / 4);
     const size_t capacity = std::min(MaxSlabPoints, mem.free_bytes / 2 / SlabPointBytes),
                  own_capacity = capacity * 3 / 4;
+    const Vec3f scale{float(header.scale.x()), float(header.scale.y()), float(header.scale.z())};
+
+    fs::path slab_coords_path = coordinates_file_;
+    fs::path dedup_temp_file;
+    struct DedupTempGuard {
+      fs::path& path;
+      ~DedupTempGuard() {
+        if (!path.empty()) {
+          std::error_code ec;
+          fs::remove(path, ec);
+        }
+      }
+    } dedup_guard{dedup_temp_file};
+
+    const uint64_t vram_cap =
+        std::min<uint64_t>(uint64_t(budget / sizeof(Surfel)), 100000000ULL);
+    std::vector<Vec3i> chunk(PointChunk), own, rest;
+    if (vram_cap > 0 && count_ > vram_cap) {
+      constexpr size_t kMaxDedupSlabPoints = 14000000ULL;
+      constexpr uint64_t kProbeTarget = 10000000ULL;
+      constexpr uint64_t kDedupTarget = 10000000ULL;
+      auto axis_val = [&](const Vec3i& p) -> int32_t {
+        return axis == 0 ? p.x : axis == 1 ? p.y : p.z;
+      };
+      const int32_t min_kept_a = axis_val(min_kept_raw);
+      const double axis_scale = header.scale[axis];
+
+      // Pick a contiguous histogram range near the median point density for probing.
+      int mid_b = 0;
+      uint64_t prefix = 0;
+      for (; mid_b < SlabBins - 1; ++mid_b) {
+        prefix += histogram[size_t(mid_b)];
+        if (prefix >= count_ / 2)
+          break;
+      }
+      int p_first = mid_b, p_last = mid_b + 1;
+      uint64_t probe_hist_count = histogram[size_t(mid_b)];
+      while ((p_first > 0 || p_last < SlabBins) && probe_hist_count < kProbeTarget) {
+        bool grew = false;
+        if (p_first > 0 &&
+            (probe_hist_count + histogram[size_t(p_first - 1)] <= kMaxDedupSlabPoints ||
+             probe_hist_count == 0)) {
+          --p_first;
+          probe_hist_count += histogram[size_t(p_first)];
+          grew = true;
+        }
+        if (p_last < SlabBins &&
+            (probe_hist_count + histogram[size_t(p_last)] <= kMaxDedupSlabPoints ||
+             probe_hist_count == 0)) {
+          probe_hist_count += histogram[size_t(p_last)];
+          ++p_last;
+          grew = true;
+        }
+        if (!grew)
+          break;
+      }
+      std::vector<Vec3i> probe_pts;
+      probe_pts.reserve(static_cast<size_t>(std::min<uint64_t>(probe_hist_count, kMaxDedupSlabPoints)));
+      {
+        std::ifstream packed(coordinates_file_, std::ios::binary);
+        if (!packed)
+          throw std::runtime_error("Cannot read LAS coordinate cache for dedup probe");
+        for (uint64_t read = 0; read < count_; read += PointChunk) {
+          const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
+          if (!packed.read(reinterpret_cast<char*>(chunk.data()),
+                           std::streamsize(n * sizeof(Vec3i))))
+            throw std::runtime_error("Truncated LAS coordinate cache during dedup probe");
+          for (size_t i = 0; i < n; ++i) {
+            const int b = bin(axis_val(chunk[i]));
+            if (b >= p_first && b < p_last) {
+              probe_pts.push_back(chunk[i]);
+              if (probe_pts.size() >= kMaxDedupSlabPoints)
+                break;
+            }
+          }
+          if (probe_pts.size() >= kMaxDedupSlabPoints)
+            break;
+        }
+      }
+      const std::array<float, 3> kVoxels{0.005f, 0.0075f, 0.010f};
+      float chosen_voxel = kVoxels.back();
+      if (!probe_pts.empty()) {
+        for (float v : kVoxels) {
+          const auto probed =
+              DedupVoxelCentroids(probe_pts, min_kept_raw, scale, v, compute_.Handle());
+          const double est_total =
+              double(probed.size()) / double(probe_pts.size()) * double(count_);
+          if (est_total <= double(vram_cap) * 0.92) {
+            chosen_voxel = v;
+            break;
+          }
+        }
+      }
+      std::vector<Vec3i>().swap(probe_pts);
+
+      // Partition along voxel-aligned cuts so identical 3D voxels stay in one slab.
+      std::vector<int64_t> cut_vx;
+      uint64_t acc = 0;
+      for (int b = 0; b < SlabBins; ++b) {
+        if (acc > 0 && acc + histogram[size_t(b)] > kDedupTarget) {
+          const double raw_edge = lower + b * bin_width;
+          const int64_t vx =
+              int64_t(std::llround((raw_edge - double(min_kept_a)) * axis_scale / chosen_voxel));
+          if (cut_vx.empty() || vx > cut_vx.back())
+            cut_vx.push_back(vx);
+          acc = 0;
+        }
+        acc += histogram[size_t(b)];
+      }
+      cut_vx.push_back(std::numeric_limits<int64_t>::max());
+      const double inv_voxel = 1.0 / double(chosen_voxel);
+      auto slab_of = [&](const Vec3i& p) -> int {
+        const int64_t bin_a =
+            int64_t(std::floor(double(int64_t(axis_val(p)) - min_kept_a) * axis_scale * inv_voxel));
+        return int(std::upper_bound(cut_vx.begin(), cut_vx.end() - 1, bin_a) - cut_vx.begin());
+      };
+
+      dedup_temp_file = output / "las-dedup.cache";
+      std::vector<char> dedup_out_io(4ULL << 20);
+      std::ofstream dedup_out;
+      dedup_out.rdbuf()->pubsetbuf(dedup_out_io.data(), std::streamsize(dedup_out_io.size()));
+      dedup_out.open(dedup_temp_file, std::ios::binary);
+      if (!dedup_out)
+        throw std::runtime_error("Cannot create LAS dedup cache");
+      std::fill(histogram.begin(), histogram.end(), 0);
+      const uint64_t orig_count = count_;
+      uint64_t dedup_total = 0;
+
+      auto run_voxel_aligned_chunk = [&](auto& self, size_t begin, size_t end) -> void {
+        const size_t n = end - begin;
+        if (n == 0)
+          return;
+        if (n <= kMaxDedupSlabPoints) {
+          std::vector<Vec3i> slice;
+          if (!(begin == 0 && end == own.size()))
+            slice.assign(own.begin() + std::ptrdiff_t(begin), own.begin() + std::ptrdiff_t(end));
+          const std::vector<Vec3i>& input = (begin == 0 && end == own.size()) ? own : slice;
+          const auto out =
+              DedupVoxelCentroids(input, min_kept_raw, scale, chosen_voxel, compute_.Handle());
+          if (!out.empty()) {
+            dedup_out.write(reinterpret_cast<const char*>(out.data()),
+                            std::streamsize(out.size() * sizeof(Vec3i)));
+            if (!dedup_out)
+              throw std::runtime_error("Cannot write LAS dedup cache");
+            for (const auto& q : out)
+              ++histogram[size_t(bin(axis_val(q)))];
+            dedup_total += out.size();
+          }
+          return;
+        }
+        int64_t lo_va = std::numeric_limits<int64_t>::max(),
+                hi_va = std::numeric_limits<int64_t>::lowest();
+        for (size_t i = begin; i < end; ++i) {
+          const int64_t va = int64_t(
+              std::floor(double(int64_t(axis_val(own[i])) - min_kept_a) * axis_scale * inv_voxel));
+          lo_va = std::min(lo_va, va);
+          hi_va = std::max(hi_va, va);
+        }
+        if (lo_va == hi_va) {
+          for (size_t i = begin; i < end; i += kMaxDedupSlabPoints)
+            self(self, i, std::min(end, i + kMaxDedupSlabPoints));
+          return;
+        }
+        const int64_t mid_va = lo_va + (hi_va - lo_va) / 2;
+        const auto mid_it =
+            std::partition(own.begin() + std::ptrdiff_t(begin), own.begin() + std::ptrdiff_t(end),
+                           [&](const Vec3i& p) {
+                             const int64_t va = int64_t(std::floor(
+                                 double(int64_t(axis_val(p)) - min_kept_a) * axis_scale * inv_voxel));
+                             return va <= mid_va;
+                           });
+        const size_t mid = size_t(mid_it - own.begin());
+        self(self, begin, mid);
+        self(self, mid, end);
+      };
+
+      constexpr size_t kDedupGroup = 32;
+      for (size_t g_start = 0; g_start < cut_vx.size(); g_start += kDedupGroup) {
+        const size_t g_end = std::min(cut_vx.size(), g_start + kDedupGroup);
+        const size_t g_n = g_end - g_start;
+        struct DedupScratch {
+          fs::path path;
+          std::vector<char> io_buf;
+          std::ofstream out;
+          std::vector<Vec3i> buf;
+          size_t count = 0;
+          ~DedupScratch() {
+            out.close();
+            std::error_code ec;
+            if (!path.empty())
+              fs::remove(path, ec);
+          }
+        };
+        std::deque<DedupScratch> group(g_n);
+        constexpr size_t kBufPoints = 32768;
+        for (size_t s = 0; s < g_n; ++s) {
+          auto& sc = group[s];
+          sc.path = output / ("dedup-slab-" + std::to_string(g_start + s) + ".bin");
+          sc.io_buf.resize(1ULL << 20);
+          sc.out.rdbuf()->pubsetbuf(sc.io_buf.data(), std::streamsize(sc.io_buf.size()));
+          sc.out.open(sc.path, std::ios::binary);
+          if (!sc.out)
+            throw std::runtime_error("Cannot create LAS dedup slab cache");
+          sc.buf.reserve(kBufPoints);
+        }
+        {
+          std::ifstream packed(coordinates_file_, std::ios::binary);
+          if (!packed)
+            throw std::runtime_error("Cannot read LAS coordinate cache for dedup");
+          for (uint64_t read = 0; read < orig_count; read += PointChunk) {
+            const size_t n = size_t(std::min<uint64_t>(PointChunk, orig_count - read));
+            if (!packed.read(reinterpret_cast<char*>(chunk.data()),
+                             std::streamsize(n * sizeof(Vec3i))))
+              throw std::runtime_error("Truncated LAS coordinate cache during dedup");
+            for (size_t i = 0; i < n; ++i) {
+              const int s = slab_of(chunk[i]);
+              if (s < int(g_start) || s >= int(g_end))
+                continue;
+              auto& sc = group[size_t(s) - g_start];
+              sc.buf.push_back(chunk[i]);
+              ++sc.count;
+              if (sc.buf.size() == kBufPoints) {
+                sc.out.write(reinterpret_cast<const char*>(sc.buf.data()),
+                             std::streamsize(sc.buf.size() * sizeof(Vec3i)));
+                if (!sc.out)
+                  throw std::runtime_error("Cannot write LAS dedup slab cache");
+                sc.buf.clear();
+              }
+            }
+          }
+        }
+        for (size_t s = 0; s < g_n; ++s) {
+          auto& sc = group[s];
+          if (!sc.buf.empty()) {
+            sc.out.write(reinterpret_cast<const char*>(sc.buf.data()),
+                         std::streamsize(sc.buf.size() * sizeof(Vec3i)));
+            if (!sc.out)
+              throw std::runtime_error("Cannot write LAS dedup slab cache");
+            sc.buf.clear();
+          }
+          sc.out.close();
+          if (!sc.out)
+            throw std::runtime_error("Incomplete LAS dedup slab cache");
+          if (sc.count == 0)
+            continue;
+          own.resize(sc.count);
+          {
+            std::ifstream in_slab(sc.path, std::ios::binary);
+            if (!in_slab ||
+                !in_slab.read(reinterpret_cast<char*>(own.data()),
+                              std::streamsize(sc.count * sizeof(Vec3i))))
+              throw std::runtime_error("Cannot read LAS dedup slab cache");
+          }
+          std::error_code ec;
+          fs::remove(sc.path, ec);
+          run_voxel_aligned_chunk(run_voxel_aligned_chunk, 0, own.size());
+        }
+      }
+      dedup_out.close();
+      if (!dedup_out || dedup_total == 0)
+        throw std::runtime_error("Incomplete LAS dedup cache");
+      count_ = dedup_total;
+      slab_coords_path = dedup_temp_file;
+      Log("LAS voxel dedup (" + std::to_string(int(std::lround(chosen_voxel * 1000.f))) + "mm): " +
+          std::to_string(orig_count) + " -> " + std::to_string(count_) + " points");
+    }
+
     // Each slab is a run of histogram bins; its points own the surfels they produce.
     std::vector<std::pair<int, int>> slabs;
     uint64_t filled = 0;
@@ -331,40 +603,9 @@ class LasPointCache {
     // neighbours, whose spacing the stray test reads.
     const double halo = (2 * NormalRings + 1) * NormalCell / header.scale[axis];
     uint64_t stored = 0;
-    std::vector<Vec3i> chunk(PointChunk), own, rest;
-    for (const auto& [first, last] : slabs) {
-      const double lo = lower + first * bin_width,
-                   hi = last == SlabBins ? std::numeric_limits<double>::infinity()
-                                         : lower + last * bin_width;
-      own.clear();
-      rest.clear();
-      const int32_t inf32 = std::numeric_limits<int32_t>::max();
-      Vec3i origin{inf32, inf32, inf32};
-      std::ifstream packed(coordinates, std::ios::binary);
-      if (!packed)
-        throw std::runtime_error("Cannot read LAS coordinate cache");
-      for (uint64_t read = 0; read < count_; read += PointChunk) {
-        const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
-        if (!packed.read(reinterpret_cast<char*>(chunk.data()),
-                         std::streamsize(n * sizeof(Vec3i))))
-          throw std::runtime_error("Truncated LAS coordinate cache");
-        for (size_t i = 0; i < n; ++i) {
-          const auto& p = chunk[i];
-          const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z, b = bin(a);
-          const bool mine = b >= first && b < last;
-          if (!mine && (a < lo - halo || a >= hi + halo))
-            continue;
-          (mine ? own : rest).push_back(p);
-          origin = Vec3i{std::min(origin.x, p.x), std::min(origin.y, p.y), std::min(origin.z, p.z)};
-        }
-        if (own.size() + rest.size() > capacity)
-          throw std::runtime_error("LAS normal slab and halo exceed device capacity");
-      }
-      if (own.empty())
-        continue;
-      const size_t mine = own.size();
-      own.insert(own.end(), rest.begin(), rest.end());
-      const Vec3f scale{float(header.scale.x()), float(header.scale.y()), float(header.scale.z())};
+    auto commit_slab = [&](size_t mine, const Vec3i& origin) {
+      if (mine == 0)
+        return;
       const auto result = SlabSurfels(own, mine, origin, scale, compute_.Handle(), stats_);
       for (size_t base = 0; base < result.size(); base += PointChunk) {
         const size_t n = std::min(PointChunk, result.size() - base);
@@ -387,6 +628,175 @@ class LasPointCache {
       }
       stored += result.size();
       ++slabs_;
+    };
+
+    if (slabs.size() == 1) {
+      const auto [first, last] = slabs[0];
+      const double lo = lower + first * bin_width,
+                   hi = last == SlabBins ? std::numeric_limits<double>::infinity()
+                                         : lower + last * bin_width;
+      own.clear();
+      rest.clear();
+      Vec3i origin{inf32, inf32, inf32};
+      std::ifstream packed(slab_coords_path, std::ios::binary);
+      if (!packed)
+        throw std::runtime_error("Cannot read LAS coordinate cache");
+      for (uint64_t read = 0; read < count_; read += PointChunk) {
+        const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
+        if (!packed.read(reinterpret_cast<char*>(chunk.data()),
+                         std::streamsize(n * sizeof(Vec3i))))
+          throw std::runtime_error("Truncated LAS coordinate cache");
+        for (size_t i = 0; i < n; ++i) {
+          const auto& p = chunk[i];
+          const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z, b = bin(a);
+          const bool mine = b >= first && b < last;
+          if (!mine && (a < lo - halo || a >= hi + halo))
+            continue;
+          (mine ? own : rest).push_back(p);
+          origin = Vec3i{std::min(origin.x, p.x), std::min(origin.y, p.y), std::min(origin.z, p.z)};
+        }
+        if (own.size() + rest.size() > capacity)
+          throw std::runtime_error("LAS normal slab and halo exceed device capacity");
+      }
+      const size_t mine = own.size();
+      own.insert(own.end(), rest.begin(), rest.end());
+      commit_slab(mine, origin);
+    } else {
+      // Single sequential read partitions coordinates into per-slab own/halo scratch files in
+      // groups of up to 32 slabs to stay far below open-file limits.
+      constexpr size_t kSlabGroup = 32;
+      for (size_t g_start = 0; g_start < slabs.size(); g_start += kSlabGroup) {
+        const size_t g_end = std::min(slabs.size(), g_start + kSlabGroup);
+        const size_t g_n = g_end - g_start;
+        struct SlabScratch {
+          fs::path own_path, halo_path;
+          std::vector<char> own_io, halo_io;
+          std::ofstream own_out, halo_out;
+          std::vector<Vec3i> own_buf, halo_buf;
+          Vec3i origin{0, 0, 0};
+          size_t own_count = 0, halo_count = 0;
+          double lo = 0.0, hi = 0.0;
+          int first = 0, last = 0;
+          ~SlabScratch() {
+            own_out.close();
+            halo_out.close();
+            std::error_code ec;
+            if (!own_path.empty())
+              fs::remove(own_path, ec);
+            if (!halo_path.empty())
+              fs::remove(halo_path, ec);
+          }
+        };
+        std::deque<SlabScratch> group(g_n);
+        std::vector<int> bin_to_local(SlabBins, -1);
+        constexpr size_t kBufPoints = 32768;
+        for (size_t s = 0; s < g_n; ++s) {
+          const size_t abs_s = g_start + s;
+          auto& sc = group[s];
+          sc.first = slabs[abs_s].first;
+          sc.last = slabs[abs_s].second;
+          sc.lo = lower + sc.first * bin_width;
+          sc.hi = sc.last == SlabBins ? std::numeric_limits<double>::infinity()
+                                      : lower + sc.last * bin_width;
+          sc.origin = Vec3i{inf32, inf32, inf32};
+          sc.own_path = output / ("slab-" + std::to_string(abs_s) + "-own.bin");
+          sc.halo_path = output / ("slab-" + std::to_string(abs_s) + "-halo.bin");
+          sc.own_io.resize(1ULL << 20);
+          sc.halo_io.resize(1ULL << 19);
+          sc.own_out.rdbuf()->pubsetbuf(sc.own_io.data(), std::streamsize(sc.own_io.size()));
+          sc.halo_out.rdbuf()->pubsetbuf(sc.halo_io.data(), std::streamsize(sc.halo_io.size()));
+          sc.own_out.open(sc.own_path, std::ios::binary);
+          sc.halo_out.open(sc.halo_path, std::ios::binary);
+          if (!sc.own_out || !sc.halo_out)
+            throw std::runtime_error("Cannot create LAS slab partition cache");
+          sc.own_buf.reserve(kBufPoints);
+          sc.halo_buf.reserve(kBufPoints);
+          for (int b = sc.first; b < sc.last; ++b)
+            bin_to_local[size_t(b)] = int(s);
+        }
+        auto flush_vec = [](std::ofstream& os, std::vector<Vec3i>& v) {
+          if (v.empty())
+            return;
+          os.write(reinterpret_cast<const char*>(v.data()),
+                   std::streamsize(v.size() * sizeof(Vec3i)));
+          if (!os)
+            throw std::runtime_error("Cannot write LAS slab partition cache");
+          v.clear();
+        };
+        {
+          std::ifstream packed(slab_coords_path, std::ios::binary);
+          if (!packed)
+            throw std::runtime_error("Cannot read LAS coordinate cache");
+          for (uint64_t read = 0; read < count_; read += PointChunk) {
+            const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
+            if (!packed.read(reinterpret_cast<char*>(chunk.data()),
+                             std::streamsize(n * sizeof(Vec3i))))
+              throw std::runtime_error("Truncated LAS coordinate cache");
+            for (size_t i = 0; i < n; ++i) {
+              const auto& p = chunk[i];
+              const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z;
+              const int b = bin(a);
+              const int own_local = bin_to_local[size_t(b)];
+              if (own_local >= 0) {
+                auto& sc = group[size_t(own_local)];
+                sc.own_buf.push_back(p);
+                ++sc.own_count;
+                sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
+                                  std::min(sc.origin.z, p.z)};
+                if (sc.own_buf.size() == kBufPoints)
+                  flush_vec(sc.own_out, sc.own_buf);
+              }
+              for (size_t s = 0; s < g_n; ++s) {
+                if (int(s) == own_local)
+                  continue;
+                auto& sc = group[s];
+                if (a < sc.lo - halo)
+                  break;
+                if (a >= sc.hi + halo)
+                  continue;
+                sc.halo_buf.push_back(p);
+                ++sc.halo_count;
+                sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
+                                  std::min(sc.origin.z, p.z)};
+                if (sc.halo_buf.size() == kBufPoints)
+                  flush_vec(sc.halo_out, sc.halo_buf);
+              }
+            }
+          }
+        }
+        for (size_t s = 0; s < g_n; ++s) {
+          auto& sc = group[s];
+          flush_vec(sc.own_out, sc.own_buf);
+          flush_vec(sc.halo_out, sc.halo_buf);
+          sc.own_out.close();
+          sc.halo_out.close();
+          if (!sc.own_out || !sc.halo_out)
+            throw std::runtime_error("Incomplete LAS slab partition cache");
+          if (sc.own_count == 0)
+            continue;
+          if (sc.own_count + sc.halo_count > capacity)
+            throw std::runtime_error("LAS normal slab and halo exceed device capacity");
+          own.resize(sc.own_count + sc.halo_count);
+          {
+            std::ifstream in_own(sc.own_path, std::ios::binary);
+            if (!in_own ||
+                !in_own.read(reinterpret_cast<char*>(own.data()),
+                             std::streamsize(sc.own_count * sizeof(Vec3i))))
+              throw std::runtime_error("Cannot read LAS slab own partition");
+          }
+          if (sc.halo_count > 0) {
+            std::ifstream in_halo(sc.halo_path, std::ios::binary);
+            if (!in_halo ||
+                !in_halo.read(reinterpret_cast<char*>(own.data() + sc.own_count),
+                              std::streamsize(sc.halo_count * sizeof(Vec3i))))
+              throw std::runtime_error("Cannot read LAS slab halo partition");
+          }
+          std::error_code ec;
+          fs::remove(sc.own_path, ec);
+          fs::remove(sc.halo_path, ec);
+          commit_slab(sc.own_count, sc.origin);
+        }
+      }
     }
     if (!reach_data_)
       fs::remove(coordinates_file_);
@@ -489,58 +899,167 @@ fs::path StaticMaskPath(const fs::path& masks, uint32_t image) {
 struct SupervisionMasks {
   Image static_mask;
   Image allowed;
+  Image full_mask;
 };
+struct FootprintSpan {
+  int start = 0;
+  int end = 0;
+};
+std::vector<FootprintSpan> BuildFootprintOrSpans(int src_n, int dst_n) {
+  std::vector<FootprintSpan> spans(static_cast<size_t>(dst_n));
+  const double scale = double(src_n) / double(dst_n);
+  if (dst_n < src_n) {
+    for (int i = 0; i < dst_n; ++i) {
+      const double lo = i * scale;
+      const double hi = (i + 1) * scale;
+      const int s0 = std::max(0, int(std::floor(lo)));
+      const int s1 = std::min(src_n - 1, int(std::ceil(hi)) - 1);
+      int first = -1, last = -1;
+      for (int s = s0; s <= s1; ++s) {
+        const double overlap = std::min(hi, double(s + 1)) - std::max(lo, double(s));
+        if (overlap > 0.0) {
+          if (first < 0)
+            first = s;
+          last = s;
+        }
+      }
+      spans[size_t(i)] = first >= 0 ? FootprintSpan{first, last + 1} : FootprintSpan{s0, s0 + 1};
+    }
+  } else {
+    for (int i = 0; i < dst_n; ++i) {
+      const double fx = (i + 0.5) * scale - 0.5;
+      const int s0 = int(std::floor(fx));
+      const double a = fx - s0;
+      const int i0 = std::clamp(s0, 0, src_n - 1);
+      const int i1 = std::clamp(s0 + 1, 0, src_n - 1);
+      if (i1 == i0 + 1) {
+        const int first = (float(1.0 - a) > 0.f) ? i0 : i1;
+        const int end = (float(a) > 0.f) ? (i1 + 1) : (i0 + 1);
+        spans[size_t(i)] = {first, std::max(first + 1, end)};
+      } else {
+        spans[size_t(i)] = {i0, i0 + 1};
+      }
+    }
+  }
+  return spans;
+}
+struct LinearSpan {
+  int i0 = 0, i1 = 0;
+  float w0 = 1.0f, w1 = 0.0f;
+};
+std::vector<LinearSpan> BuildLinearSpans(int src_n, int dst_n) {
+  std::vector<LinearSpan> out(static_cast<size_t>(dst_n));
+  const double scale = double(src_n) / double(dst_n);
+  for (int i = 0; i < dst_n; ++i) {
+    const double fx = (i + 0.5) * scale - 0.5;
+    const int s0 = int(std::floor(fx));
+    const double a = fx - s0;
+    const int i0 = std::clamp(s0, 0, src_n - 1);
+    const int i1 = std::clamp(s0 + 1, 0, src_n - 1);
+    if (i1 == i0 + 1)
+      out[size_t(i)] = {i0, i1, float(1.0 - a), float(a)};
+    else
+      out[size_t(i)] = {i0, i0, 1.0f, 0.0f};
+  }
+  return out;
+}
+// Downsamples value_equal mask from src ROI (wx, wy, cw, ch) using separable footprint-OR.
+Image DownsampleEqMaskOrRoi(ImageView src, int wx, int wy, int cw, int ch, uint8_t target_val,
+                            int dst_w, int dst_h) {
+  const auto xs = BuildFootprintOrSpans(cw, dst_w);
+  const auto ys = BuildFootprintOrSpans(ch, dst_h);
+  std::vector<uint8_t> horiz(size_t(ch) * size_t(dst_w), 0);
+  for (int sy = 0; sy < ch; ++sy) {
+    const uint8_t* srow = src.Row<uint8_t>(wy + sy) + wx;
+    uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
+    for (int dx = 0; dx < dst_w; ++dx) {
+      uint8_t hit = 0;
+      for (int sx = xs[size_t(dx)].start; sx < xs[size_t(dx)].end; ++sx) {
+        if (srow[sx] == target_val) {
+          hit = 255;
+          break;
+        }
+      }
+      hrow[dx] = hit;
+    }
+  }
+  Image out = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
+  for (int dy = 0; dy < dst_h; ++dy) {
+    uint8_t* drow = out.Row<uint8_t>(dy);
+    const auto yspan = ys[size_t(dy)];
+    std::memcpy(drow, horiz.data() + size_t(yspan.start) * size_t(dst_w), size_t(dst_w));
+    for (int sy = yspan.start + 1; sy < yspan.end; ++sy) {
+      const uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
+      for (int dx = 0; dx < dst_w; ++dx)
+        drow[dx] |= hrow[dx];
+    }
+  }
+  return out;
+}
 SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& masks,
                                             uint32_t image, const Camera& camera,
                                             const SupervisionOptions& options) {
-  const Image raw = ReadImage(StaticMaskPath(masks, image), ImageReadMode::Gray);
-  Image ignore_full = Image::Create(raw.width, raw.height, 1, PixelType::U8, false);
-  Image sky_full = Image::Create(raw.width, raw.height, 1, PixelType::U8, false);
-  const size_t full_n = raw.Pixels();
-  for (size_t i = 0; i < full_n; ++i) {
-    ignore_full.bytes[i] = raw.bytes[i] == 0 ? 255 : 0;
-    sky_full.bytes[i] = raw.bytes[i] == 128 ? 255 : 0;
-  }
+  Image raw = ReadImage(StaticMaskPath(masks, image), ImageReadMode::Gray);
+  Image extra;
   if (!options.mask_dir.empty() && fs::exists(ExtraMask(options, scene.images[image].name))) {
-    const Image extra = ReadImage(ExtraMask(options, scene.images[image].name), ImageReadMode::Gray);
+    extra = ReadImage(ExtraMask(options, scene.images[image].name), ImageReadMode::Gray);
     if (extra.width != raw.width || extra.height != raw.height)
       throw std::runtime_error("Geometry exclusion mask must match its original image");
-    for (size_t i = 0; i < full_n; ++i)
-      if (extra.bytes[i] != 255)
-        ignore_full.bytes[i] = 255;
   }
-  Image ignore_crop = std::move(ignore_full);
-  Image sky_crop = std::move(sky_full);
+  int wx = 0, wy = 0, cw = raw.width, ch = raw.height;
   if (options.crop) {
     const auto& w = (*options.crop)[scene.images[image].camera];
     if (w.x + w.width > raw.width || w.y + w.height > raw.height)
       throw std::runtime_error("Crop window " + w.ToJson().dump() + " lies outside the " +
                                std::to_string(raw.width) + "x" + std::to_string(raw.height) +
                                " static mask of " + scene.images[image].name);
-    const Rect rect{w.x, w.y, w.width, w.height};
-    ignore_crop = Crop(ignore_crop, rect);
-    sky_crop = Crop(sky_crop, rect);
+    wx = w.x;
+    wy = w.y;
+    cw = w.width;
+    ch = w.height;
   }
-  // A map pixel is valid only when its whole footprint is. The invalid indicator is resampled,
-  // so a fully valid footprint sums exact zeros; resampling the valid one instead lets float
-  // area weights fall short of 1 on fixed columns of non-integer scales.
-  auto downsample_any = [&](const Image& src) -> Image {
-    Image f = Image::Create(src.width, src.height, 1, PixelType::F32, false);
-    float* fp = f.Data<float>();
-    const size_t n = src.Pixels();
-    for (size_t i = 0; i < n; ++i)
-      fp[i] = src.bytes[i] ? 1.f : 0.f;
-    const Image resized = Resize(f, camera.width, camera.height, ResizeMode::Area);
-    Image out = Image::Create(camera.width, camera.height, 1, PixelType::U8, false);
-    const float* rp = resized.Data<float>();
-    for (size_t i = 0; i < out.Pixels(); ++i)
-      out.bytes[i] = rp[i] > 0.f ? 255 : 0;
-    return out;
-  };
-  const Image ignore_grid = downsample_any(ignore_crop);
-  const Image sky_grid = downsample_any(sky_crop);
-  const size_t grid_n = size_t(camera.width) * size_t(camera.height);
-  Image static_mask = Image::Create(camera.width, camera.height, 1, PixelType::U8, false);
+  // A map pixel is valid only when its whole footprint is. The invalid indicator is resampled via
+  // exact separable footprint-OR, matching float32 Resize(Area) > 0 bit-for-bit without float buffers.
+  const int dst_w = camera.width, dst_h = camera.height;
+  const auto xs = BuildFootprintOrSpans(cw, dst_w);
+  const auto ys = BuildFootprintOrSpans(ch, dst_h);
+  std::vector<uint8_t> horiz(size_t(ch) * size_t(dst_w), 0);
+  for (int sy = 0; sy < ch; ++sy) {
+    const uint8_t* rrow = raw.Row<uint8_t>(wy + sy) + wx;
+    const uint8_t* erow = extra.Empty() ? nullptr : (extra.Row<uint8_t>(wy + sy) + wx);
+    uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
+    for (int dx = 0; dx < dst_w; ++dx) {
+      uint8_t bits = 0;
+      const auto xspan = xs[size_t(dx)];
+      for (int sx = xspan.start; sx < xspan.end; ++sx) {
+        const uint8_t rv = rrow[sx];
+        if (rv == 0 || (erow && erow[sx] != 255))
+          bits |= 1u;
+        if (rv == 128)
+          bits |= 2u;
+        if (bits == 3u)
+          break;
+      }
+      hrow[dx] = bits;
+    }
+  }
+  Image ignore_grid = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
+  Image sky_grid = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
+  for (int dy = 0; dy < dst_h; ++dy) {
+    const auto yspan = ys[size_t(dy)];
+    uint8_t* irow = ignore_grid.Row<uint8_t>(dy);
+    uint8_t* srow = sky_grid.Row<uint8_t>(dy);
+    const uint8_t* first_h = horiz.data() + size_t(yspan.start) * size_t(dst_w);
+    for (int dx = 0; dx < dst_w; ++dx) {
+      uint8_t bits = first_h[dx];
+      for (int sy = yspan.start + 1; sy < yspan.end && bits != 3u; ++sy)
+        bits |= horiz[size_t(sy) * size_t(dst_w) + size_t(dx)];
+      irow[dx] = (bits & 1u) ? 255 : 0;
+      srow[dx] = (bits & 2u) ? 255 : 0;
+    }
+  }
+  const size_t grid_n = size_t(dst_w) * size_t(dst_h);
+  Image static_mask = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
   for (size_t i = 0; i < grid_n; ++i)
     static_mask.bytes[i] = (ignore_grid.bytes[i] == 0 && sky_grid.bytes[i] == 0) ? 255 : 0;
   const int ig_k = 2 * options.boundary + 1;
@@ -552,10 +1071,13 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
     const int sky_k = 2 * sky_boundary + 1;
     dilated_sky = Dilate(sky_grid, sky_k, sky_k, MorphShape::Rect, BorderMode::Constant, 0.0);
   }
-  Image allowed = Image::Create(camera.width, camera.height, 1, PixelType::U8, false);
+  Image allowed = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
   for (size_t i = 0; i < grid_n; ++i)
     allowed.bytes[i] = (dilated_ignore.bytes[i] == 0 && dilated_sky.bytes[i] == 0) ? 255 : 0;
-  return {std::move(static_mask), std::move(allowed)};
+  Image full_mask;
+  if (options.fuse_moge_sky)
+    full_mask = options.crop ? Crop(raw, Rect{wx, wy, cw, ch}) : std::move(raw);
+  return {std::move(static_mask), std::move(allowed), std::move(full_mask)};
 }
 std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
   static const auto squares = [] {
@@ -700,7 +1222,7 @@ struct MaskFusionCounts {
 MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
                                  const Eigen::Vector3d* omega, int axis,
                                  const Image& moge_invalid, const Image* las_depth,
-                                 const Image* oob_grid, const fs::path& src_mask_path,
+                                 const Image* oob_grid, Image full_mask,
                                  const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (moge_invalid.type != PixelType::U8 || moge_invalid.channels != 1 ||
@@ -710,11 +1232,10 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
 #else
     throw std::runtime_error("MoGe invalid mask differs from supervision grid");
 #endif
-  Image full_mask = ReadImage(src_mask_path, ImageReadMode::Gray);
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
     throw std::runtime_error("Delivered static mask differs from camera dimensions: " +
-                             src_mask_path.u8string());
+                             dst_mask_path.u8string());
 
   const bool rolling = omega && !omega->isZero();
   std::vector<Eigen::Matrix3d> r_neg;
@@ -754,13 +1275,9 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  Image ignore_full = Image::Create(full_mask.width, full_mask.height, 1, PixelType::U8, false);
-  for (size_t i = 0; i < full_mask.Pixels(); ++i)
-    ignore_full.bytes[i] = full_mask.bytes[i] == 0 ? 255 : 0;
-  const Image ignore_down = Resize(ignore_full, w, h, ResizeMode::Area);
-  Image ignore_grid = Image::Create(w, h, 1, PixelType::U8, false);
-  for (size_t i = 0; i < ignore_grid.Pixels(); ++i)
-    ignore_grid.bytes[i] = ignore_down.bytes[i] > 0 ? 255 : 0;
+  const int full_w = full_mask.width, full_h = full_mask.height;
+  const size_t full_n = full_mask.Pixels();
+  const Image ignore_grid = DownsampleEqMaskOrRoi(full_mask, 0, 0, full_w, full_h, 0, w, h);
   const int k_sky = 2 * MogeSkyIgnoreMarginGridPx + 1;
   const Image ignore_rim =
       Dilate(ignore_grid, k_sky, k_sky, MorphShape::Ellipse, BorderMode::Constant, 0.0);
@@ -770,23 +1287,30 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
 
   const Image moge_sky_eroded =
       Erode(moge_sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
-  const Image moge_sky_up =
-      Resize(moge_sky_eroded, full_mask.width, full_mask.height, ResizeMode::Linear);
+  const bool apply_oob = oob_grid && !oob_grid->Empty() && CountNonZero(*oob_grid) > 0;
+  const auto x_lin = BuildLinearSpans(w, full_w);
+  const auto y_lin = BuildLinearSpans(h, full_h);
+  auto eval_lin_u8 = [&](const Image& grid, const LinearSpan& ys, const LinearSpan& xs) -> uint8_t {
+    const uint8_t* r0 = grid.Row<uint8_t>(ys.i0);
+    const uint8_t* r1 = grid.Row<uint8_t>(ys.i1);
+    const float h0 = xs.w0 * float(r0[xs.i0]) + xs.w1 * float(r0[xs.i1]);
+    const float h1 = xs.w0 * float(r1[xs.i0]) + xs.w1 * float(r1[xs.i1]);
+    return uint8_t(std::clamp(int(ys.w0 * h0 + ys.w1 * h1 + 0.5f), 0, 255));
+  };
   uint64_t promoted = 0;
-  const size_t full_n = full_mask.Pixels();
-  for (size_t i = 0; i < full_n; ++i) {
-    if (full_mask.bytes[i] == 255 && moge_sky_up.bytes[i] >= 128) {
-      full_mask.bytes[i] = 128;
-      ++promoted;
-    }
-  }
-
   uint64_t oob_ignored = 0;
-  if (oob_grid && !oob_grid->Empty() && CountNonZero(*oob_grid) > 0) {
-    const Image oob_up = Resize(*oob_grid, full_mask.width, full_mask.height, ResizeMode::Linear);
-    for (size_t i = 0; i < full_n; ++i) {
-      if (full_mask.bytes[i] == 255 && oob_up.bytes[i] >= 128) {
-        full_mask.bytes[i] = 0;
+  for (int y = 0; y < full_h; ++y) {
+    uint8_t* row = full_mask.Row<uint8_t>(y);
+    const auto& ys = y_lin[size_t(y)];
+    for (int x = 0; x < full_w; ++x) {
+      if (row[x] != 255)
+        continue;
+      const auto& xs = x_lin[size_t(x)];
+      if (eval_lin_u8(moge_sky_eroded, ys, xs) >= 128) {
+        row[x] = 128;
+        ++promoted;
+      } else if (apply_oob && eval_lin_u8(*oob_grid, ys, xs) >= 128) {
+        row[x] = 0;
         ++oob_ignored;
       }
     }
@@ -848,13 +1372,8 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  Image sky_full = Image::Create(full_mask.width, full_mask.height, 1, PixelType::U8, false);
-  for (size_t i = 0; i < full_n; ++i)
-    sky_full.bytes[i] = full_mask.bytes[i] == 128 ? 255 : 0;
-  const Image sky_down = Resize(sky_full, w, h, ResizeMode::Area);
-  Image sky_grid = Image::Create(w, h, 1, PixelType::U8, false);
-  for (size_t i = 0; i < sky_grid.Pixels(); ++i)
-    sky_grid.bytes[i] = sky_down.bytes[i] > 0 ? 255 : 0;
+  // Compute sky_grid AFTER MoGe sky promotion so newly promoted sky pixels expand the solid-band rim.
+  const Image sky_grid = DownsampleEqMaskOrRoi(full_mask, 0, 0, full_w, full_h, 128, w, h);
   const Image sky_dilated = Dilate(sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
   const bool has_oob = oob_grid && !oob_grid->Empty();
   for (size_t i = 0; i < solid_grid.Pixels(); ++i) {
@@ -862,16 +1381,25 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
       solid_grid.bytes[i] = 0;
   }
 
-  const Image solid_up = Resize(solid_grid, full_mask.width, full_mask.height, ResizeMode::Nearest);
+  const double sx_scale = double(w) / double(full_w);
+  const double sy_scale = double(h) / double(full_h);
+  std::vector<int> near_sx(static_cast<size_t>(full_w));
+  for (int x = 0; x < full_w; ++x)
+    near_sx[size_t(x)] = std::min(int(std::floor(x * sx_scale)), w - 1);
   uint64_t solid_keep = 0;
   uint64_t transition_keep = 0;
-  for (size_t i = 0; i < full_n; ++i) {
-    if (full_mask.bytes[i] == 255) {
-      if (solid_up.bytes[i] == 0) {
-        full_mask.bytes[i] = 192;
-        ++transition_keep;
-      } else {
-        ++solid_keep;
+  for (int y = 0; y < full_h; ++y) {
+    const int sy = std::min(int(std::floor(y * sy_scale)), h - 1);
+    const uint8_t* solid_row = solid_grid.Row<uint8_t>(sy);
+    uint8_t* row = full_mask.Row<uint8_t>(y);
+    for (int x = 0; x < full_w; ++x) {
+      if (row[x] == 255) {
+        if (solid_row[near_sx[size_t(x)]] == 0) {
+          row[x] = 192;
+          ++transition_keep;
+        } else {
+          ++solid_keep;
+        }
       }
     }
   }
@@ -1003,6 +1531,39 @@ Camera MapCamera(const Camera& source, int max_size) {
                               : double(camera.width) / source.width;
   return camera;
 }
+Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h) {
+  if (mask.Empty() || mask.channels != 1 || mask.type != PixelType::U8 || dst_w <= 0 || dst_h <= 0)
+    throw std::runtime_error("Invalid arguments for DownsampleMaskAnyOr");
+  const auto xs = BuildFootprintOrSpans(mask.width, dst_w);
+  const auto ys = BuildFootprintOrSpans(mask.height, dst_h);
+  std::vector<uint8_t> horiz(size_t(mask.height) * size_t(dst_w), 0);
+  for (int sy = 0; sy < mask.height; ++sy) {
+    const uint8_t* srow = mask.Row<uint8_t>(sy);
+    uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
+    for (int dx = 0; dx < dst_w; ++dx) {
+      uint8_t hit = 0;
+      for (int sx = xs[size_t(dx)].start; sx < xs[size_t(dx)].end; ++sx) {
+        if (srow[sx]) {
+          hit = 255;
+          break;
+        }
+      }
+      hrow[dx] = hit;
+    }
+  }
+  Image out = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
+  for (int dy = 0; dy < dst_h; ++dy) {
+    uint8_t* drow = out.Row<uint8_t>(dy);
+    const auto yspan = ys[size_t(dy)];
+    std::memcpy(drow, horiz.data() + size_t(yspan.start) * size_t(dst_w), size_t(dst_w));
+    for (int sy = yspan.start + 1; sy < yspan.end; ++sy) {
+      const uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
+      for (int dx = 0; dx < dst_w; ++dx)
+        drow[dx] |= hrow[dx];
+    }
+  }
+  return out;
+}
 SupervisionOptions ParseSupervisionOptions(const Arguments& args) {
   SupervisionOptions options;
   options.enabled = args.Get("--no-las-supervision") != "true";
@@ -1094,25 +1655,38 @@ Projection MakeProjection(const LasHeader& header, const Reconstruction& model,
                           const Camera& camera) {
   Projection p{};
   const auto& pose = model.images[id].pose;
-  // The LAS frame conversion folds into each camera, which projects file coordinates.
+  // Fold origin + ref_raw*scale in double before float conversion so GPU projection is camera-relative.
+  const Eigen::Vector3d center_file = WorkingToFile(header, pose.Center());
+  Eigen::Vector3d ref_vec = Eigen::Vector3d::Zero();
+  for (int k = 0; k < 3; ++k) {
+    const double raw_f = (center_file[k] - header.origin[k]) / header.scale[k];
+    const double rounded = std::isfinite(raw_f) ? std::round(raw_f) : 0.0;
+    const int64_t r64 = static_cast<int64_t>(std::clamp(
+        rounded, double(std::numeric_limits<int32_t>::lowest() + 1),
+        double(std::numeric_limits<int32_t>::max())));
+    p.ref_raw[k] = static_cast<int32_t>(r64);
+    ref_vec[k] = static_cast<double>(r64) * header.scale[k];
+  }
   const Eigen::Matrix3d frame = header.frame.scale * header.frame.rotation.toRotationMatrix(),
                         rotation = pose.Rotation().toRotationMatrix() * frame;
   const Eigen::Vector3d translation =
-      pose.Rotation().toRotationMatrix() * (frame * header.origin + header.frame.translation) +
+      pose.Rotation().toRotationMatrix() *
+          (frame * (header.origin + ref_vec) + header.frame.translation) +
       pose.Translation();
   for (int r = 0; r < 3; ++r) {
-    p.translation[r] = translation[r];
-    p.scales[r] = header.scale[r];
+    p.translation[r] = float(translation[r]);
+    p.scales[r] = float(header.scale[r]);
     for (int c = 0; c < 3; ++c)
-      p.rotation[r * 3 + c] = rotation(r, c);
+      p.rotation[r * 3 + c] = float(rotation(r, c));
   }
-  std::copy(camera.params.begin(), camera.params.end(), p.params);
+  for (int i = 0; i < 8; ++i)
+    p.params[i] = float(camera.params[i]);
   const double cos_max = std::cos(MaxTheta) - 1e-6;
   if (motion) {
     const Eigen::Vector3d moved = motion->readout[cid] * motion->velocity[id];
     for (int k = 0; k < 3; ++k) {
-      p.motion[k] = motion->rotation[id][k];
-      p.motion[3 + k] = moved[k];
+      p.motion[k] = float(motion->rotation[id][k]);
+      p.motion[3 + k] = float(moved[k]);
     }
     p.rolling = 1;
     p.axis = motion->axis;
@@ -1129,13 +1703,13 @@ Projection MakeProjection(const LasHeader& header, const Reconstruction& model,
                          .5;
     const double shift = max_s * moved.norm();
     const double rot = max_s * motion->rotation[id].norm();
-    p.max_q2 = std::pow(MaxDepth + shift + 1e-4, 2);
-    p.min_qz_slope = std::max(0., cos_max - rot);
-    p.qz_slack = (1. + cos_max + rot) * shift + 1e-4;
+    p.max_q2 = float(std::pow(MaxDepth + shift + 1e-3, 2));
+    p.min_qz_slope = float(std::max(0., cos_max - rot - 1e-5));
+    p.qz_slack = float((1. + cos_max + rot) * shift + 1e-3);
   } else {
-    p.max_q2 = (MaxDepth + 1e-4) * (MaxDepth + 1e-4);
-    p.min_qz_slope = cos_max;
-    p.qz_slack = 0;
+    p.max_q2 = float((MaxDepth + 1e-3) * (MaxDepth + 1e-3));
+    p.min_qz_slope = float(std::max(0., cos_max - 1e-5));
+    p.qz_slack = 0.f;
   }
   return p;
 }
@@ -1221,8 +1795,7 @@ namespace {
 void ProjectLasDepthsAndNormals(
     LasSurfelCache& cache, const LasHeader& header, const Reconstruction& model,
     const ShutterMotion* motion, int max_size,
-    const std::function<void(uint32_t, int, int, const std::vector<uint16_t>&,
-                             const std::vector<uint32_t>&)>& consume) {
+    const std::function<void(uint32_t, int, int, const uint16_t*, const uint32_t*)>& consume) {
   auto& points = cache.Impl();
   const auto stream = points.Handle();
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
@@ -1246,8 +1819,69 @@ void ProjectLasDepthsAndNormals(
         cameras(batch * sizeof(Projection)), rays(size_t(size) * sizeof(Vec3f)),
         depth_mm(size_t(size) * sizeof(uint16_t)), normals(size_t(size) * sizeof(uint32_t));
     CopyH2DAsync(rays.data, ray_host.data(), rays.bytes, stream);
-    std::vector<uint16_t> host_depth(static_cast<size_t>(size));
-    std::vector<uint32_t> host_normals(static_cast<size_t>(size));
+
+    constexpr size_t kWriterSlots = 4;
+    struct PinnedTransfer {
+      HostBuffer depth_mm, normals;
+      ComputeEvent ready;
+      uint32_t id = 0;
+      explicit PinnedTransfer(size_t n)
+          : depth_mm(n * sizeof(uint16_t)), normals(n * sizeof(uint32_t)) {}
+    };
+    std::deque<PinnedTransfer> slots;
+    for (size_t s = 0; s < kWriterSlots; ++s)
+      slots.emplace_back(static_cast<size_t>(size));
+    std::mutex mu;
+    std::condition_variable cv_writer, cv_free;
+    std::deque<size_t> ready_q, free_q;
+    for (size_t s = 0; s < kWriterSlots; ++s)
+      free_q.push_back(s);
+    bool stopping = false;
+    std::exception_ptr writer_err;
+    std::thread writer([&] {
+      EnsureCudaDeviceOnCurrentThread();
+      for (;;) {
+        size_t s = 0;
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          cv_writer.wait(lock, [&] { return !ready_q.empty() || stopping; });
+          if (ready_q.empty() && stopping)
+            return;
+          s = ready_q.front();
+          ready_q.pop_front();
+        }
+        try {
+          slots[s].ready.Synchronize();
+          consume(slots[s].id, w, h, static_cast<const uint16_t*>(slots[s].depth_mm.data),
+                  static_cast<const uint32_t*>(slots[s].normals.data));
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(mu);
+          if (!writer_err)
+            writer_err = std::current_exception();
+        }
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          free_q.push_back(s);
+        }
+        cv_free.notify_all();
+      }
+    });
+    struct WriterGuard {
+      std::mutex& mu;
+      std::condition_variable& cv;
+      bool& stopping;
+      std::thread& t;
+      ~WriterGuard() {
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          stopping = true;
+        }
+        cv.notify_all();
+        if (t.joinable())
+          t.join();
+      }
+    } writer_guard{mu, cv_writer, stopping, writer};
+
     for (size_t first = 0; first < images.size(); first += batch) {
       const size_t count = std::min(batch, images.size() - first);
       std::vector<Projection> projection(count);
@@ -1262,16 +1896,41 @@ void ProjectLasDepthsAndNormals(
                                        static_cast<uint64_t*>(packed.data), w, h, count,
                                        &batch_bounds);
       for (size_t j = 0; j < count; ++j) {
+        size_t s = 0;
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          cv_free.wait(lock, [&] { return !free_q.empty() || writer_err != nullptr; });
+          if (writer_err)
+            std::rethrow_exception(writer_err);
+          s = free_q.front();
+          free_q.pop_front();
+        }
         supervision_gpu::ResolveNearestWithNormals(
             static_cast<const uint64_t*>(packed.data) + j * size_t(size),
             static_cast<uint16_t*>(depth_mm.data), static_cast<uint32_t*>(normals.data),
             size_t(size), stream);
-        CopyD2HAsync(host_depth.data(), depth_mm.data, size_t(size) * sizeof(uint16_t), stream);
-        CopyD2HAsync(host_normals.data(), normals.data, size_t(size) * sizeof(uint32_t), stream);
-        SynchronizeStream(stream);
-        consume(images[first + j], w, h, host_depth, host_normals);
+        slots[s].id = images[first + j];
+        CopyD2HAsync(slots[s].depth_mm.data, depth_mm.data, size_t(size) * sizeof(uint16_t),
+                     stream);
+        CopyD2HAsync(slots[s].normals.data, normals.data, size_t(size) * sizeof(uint32_t), stream);
+        slots[s].ready.Record(stream);
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          ready_q.push_back(s);
+        }
+        cv_writer.notify_one();
       }
     }
+    SynchronizeStream(stream);
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      stopping = true;
+    }
+    cv_writer.notify_all();
+    if (writer.joinable())
+      writer.join();
+    if (writer_err)
+      std::rethrow_exception(writer_err);
   }
   SynchronizeStream(stream);
 }
@@ -1308,21 +1967,19 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     }
     throw;
   }
-  std::ofstream out(proj.las_proj_path, std::ios::binary);
+  std::vector<char> io_buf(4ULL << 20);
+  std::ofstream out;
+  out.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+  out.open(proj.las_proj_path, std::ios::binary);
   if (!out)
     throw std::runtime_error("Cannot create temporary LAS projection cache");
   uint64_t offset = 0;
   ProjectLasDepthsAndNormals(
       *active_cache, header, model, motion, options.max_size,
-      [&](uint32_t id, int mw, int mh, const std::vector<uint16_t>& depth_mm,
-          const std::vector<uint32_t>& normals) {
+      [&](uint32_t id, int mw, int mh, const uint16_t* depth_mm, const uint32_t* normals) {
         const size_t n = size_t(mw) * size_t(mh);
-        if (depth_mm.size() != n || normals.size() != n)
-          throw std::runtime_error("Unexpected projected LAS buffer size");
-        out.write(reinterpret_cast<const char*>(depth_mm.data()),
-                  std::streamsize(n * sizeof(uint16_t)));
-        out.write(reinterpret_cast<const char*>(normals.data()),
-                  std::streamsize(n * sizeof(uint32_t)));
+        out.write(reinterpret_cast<const char*>(depth_mm), std::streamsize(n * sizeof(uint16_t)));
+        out.write(reinterpret_cast<const char*>(normals), std::streamsize(n * sizeof(uint32_t)));
         if (!out)
           throw std::runtime_error("Cannot write temporary LAS projection cache");
         proj.records[id] = {offset, mw, mh, true};
@@ -1358,11 +2015,16 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   const fs::path las_proj_path = las_proj->las_proj_path;
   const double las_project_seconds = las_proj->seconds;
 
-  std::optional<RoiCropBox> roi_box;
-  if (options.fuse_moge_sky && options.ignore_out_of_box && roi_provider)
-    roi_box = roi_provider();
-  const bool apply_oob = options.fuse_moge_sky && options.ignore_out_of_box && roi_box &&
-                         roi_box->valid;
+  std::once_flag roi_once;
+  std::optional<RoiCropBox> lazy_roi_box;
+  const bool may_apply_oob = options.fuse_moge_sky && options.ignore_out_of_box && bool(roi_provider);
+  auto get_roi = [&]() -> const std::optional<RoiCropBox>& {
+    std::call_once(roi_once, [&] {
+      if (may_apply_oob)
+        lazy_roi_box = roi_provider();
+    });
+    return lazy_roi_box;
+  };
 
   std::vector<Json> rows(model.images.size());
   auto geometry = std::make_unique<Models>(options.geometry_models);
@@ -1373,8 +2035,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   size_t done = 0;
-  const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 2, 2, 10);
-  const size_t max_pending_writes = std::max<size_t>(12, size_t(write_workers) * 2);
+  const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 4, 4, 16);
+  const size_t max_pending_writes = std::max<size_t>(16, size_t(write_workers) * 2);
   SupervisionWritePool write_pool(write_workers, max_pending_writes);
   double estimate_seconds = 0, write_wait_seconds = 0, load_wait_seconds = 0;
   auto consume_written = [&](WrittenSupervision&& written) {
@@ -1397,6 +2059,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   };
   struct LoadedInput {
     Image allowed;
+    Image full_mask;
     int static_pixels = 0;
     Image prefiltered;
     Image las_depth;
@@ -1404,7 +2067,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   };
   // Lens plans outlive their camera's loop: the CPU blend/write tasks run concurrently.
   std::array<std::optional<MonocularLens>, 2> lens_plans;
-  constexpr size_t InputLookahead = 4;
+  const int load_workers =
+      std::clamp(int(std::thread::hardware_concurrency()) / 4, 4, 6);
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
     std::vector<uint32_t> images;
     for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -1418,29 +2082,99 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     lens = PlanMonocularLens(model.cameras[cid], camera, estimator->FaceSize(), FaceHalfDegrees);
     lenses.push_back({{"camera", cid}, {"plan", lens->ToJson()}});
 
-    std::deque<std::future<LoadedInput>> inputs;
-    struct DrainInputs {
-      std::deque<std::future<LoadedInput>>& queue;
-      ~DrainInputs() {
-        for (auto& item : queue)
-          if (item.valid())
-            item.wait();
+    struct InputSlot {
+      bool ready = false;
+      LoadedInput data;
+    };
+    class BoundedInputLoader {
+     public:
+      BoundedInputLoader(size_t count, size_t max_in_flight, int workers,
+                         const std::function<LoadedInput(size_t, std::ifstream&)>& load_fn,
+                         const fs::path& proj_path)
+          : max_in_flight_(std::max<size_t>(1, max_in_flight)), slots_(count) {
+        const int n = std::clamp(workers, 1, int(std::max<size_t>(1, count)));
+        threads_.reserve(size_t(n));
+        for (int t = 0; t < n; ++t) {
+          threads_.emplace_back([this, load_fn, proj_path] {
+            std::ifstream las_in;
+            if (!proj_path.empty())
+              las_in.open(proj_path, std::ios::binary);
+            for (;;) {
+              size_t idx = 0;
+              {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_slot_.wait(lock, [&] {
+                  return stopping_ || err_ ||
+                         (next_fetch_ < slots_.size() && next_fetch_ < next_consume_ + max_in_flight_);
+                });
+                if (stopping_ || err_ || next_fetch_ >= slots_.size())
+                  return;
+                idx = next_fetch_++;
+              }
+              try {
+                LoadedInput loaded = load_fn(idx, las_in);
+                std::lock_guard<std::mutex> lock(mu_);
+                slots_[idx].data = std::move(loaded);
+                slots_[idx].ready = true;
+              } catch (...) {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!err_)
+                  err_ = std::current_exception();
+              }
+              cv_ready_.notify_all();
+              cv_slot_.notify_all();
+            }
+          });
+        }
       }
-    } drain_inputs{inputs};
-    size_t requested = 0;
-    auto load_inputs = [&] {
-      for (; inputs.size() < InputLookahead && requested < images.size(); ++requested)
-        inputs.push_back(std::async(std::launch::async, [&, id = images[requested]] {
+      ~BoundedInputLoader() {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          stopping_ = true;
+        }
+        cv_slot_.notify_all();
+        for (auto& t : threads_)
+          if (t.joinable())
+            t.join();
+      }
+      LoadedInput Take(size_t idx) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_ready_.wait(lock, [&] { return slots_[idx].ready || err_ != nullptr; });
+        if (err_)
+          std::rethrow_exception(err_);
+        LoadedInput out = std::move(slots_[idx].data);
+        slots_[idx] = {};
+        next_consume_ = idx + 1;
+        lock.unlock();
+        cv_slot_.notify_all();
+        return out;
+      }
+
+     private:
+      size_t max_in_flight_;
+      std::vector<InputSlot> slots_;
+      std::mutex mu_;
+      std::condition_variable cv_slot_, cv_ready_;
+      size_t next_fetch_ = 0;
+      size_t next_consume_ = 0;
+      bool stopping_ = false;
+      std::exception_ptr err_;
+      std::vector<std::thread> threads_;
+    };
+
+    const size_t max_in_flight = std::max<size_t>(8, size_t(load_workers) + 2);
+    BoundedInputLoader loader(
+        images.size(), max_in_flight, load_workers,
+        [&](size_t k, std::ifstream& las_in) {
+          const uint32_t id = images[k];
           auto masks = BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options);
           const int static_count = int(CountNonZero(masks.static_mask));
-          Image allowed = std::move(masks.allowed);
           const fs::path photo_path = output / "images" / fs::u8path(scene.images[id].name);
-          Image photo = ReadImage(photo_path, ImageReadMode::Color);
+          Image photo = ReadImage(photo_path, ImageReadMode::ColorRgb);
           if (photo.Empty() || photo.width != model.cameras[cid].width ||
               photo.height != model.cameras[cid].height)
             throw std::runtime_error("Delivered image missing or differs from model camera: " +
                                      scene.images[id].name);
-          SwapRedBlueInPlace(photo);
           Image las_depth;
           std::vector<uint32_t> las_normal_codes;
           const auto& rec = las_records[id];
@@ -1448,36 +2182,37 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             if (rec.width != w || rec.height != h)
               throw std::runtime_error(
                   "Projected LAS dimensions differ from supervision grid");
-            std::ifstream in(las_proj_path, std::ios::binary);
-            if (!in)
-              throw std::runtime_error("Cannot read temporary LAS projection cache");
-            in.seekg(std::streamoff(rec.offset), std::ios::beg);
+            if (!las_in.is_open()) {
+              las_in.open(las_proj_path, std::ios::binary);
+              if (!las_in)
+                throw std::runtime_error("Cannot read temporary LAS projection cache");
+            }
+            las_in.clear();
+            las_in.seekg(std::streamoff(rec.offset), std::ios::beg);
             const size_t n = size_t(rec.width) * size_t(rec.height);
             std::vector<uint16_t> raw(n);
             las_normal_codes.resize(n);
-            if (!in.read(reinterpret_cast<char*>(raw.data()),
-                         std::streamsize(n * sizeof(uint16_t))) ||
-                !in.read(reinterpret_cast<char*>(las_normal_codes.data()),
-                         std::streamsize(n * sizeof(uint32_t))))
+            if (!las_in.read(reinterpret_cast<char*>(raw.data()),
+                             std::streamsize(n * sizeof(uint16_t))) ||
+                !las_in.read(reinterpret_cast<char*>(las_normal_codes.data()),
+                             std::streamsize(n * sizeof(uint32_t))))
               throw std::runtime_error("Truncated temporary LAS projection cache");
             las_depth = Image::Create(rec.width, rec.height, 1, PixelType::F32, false);
             float* dst = las_depth.Data<float>();
-            for (size_t k = 0; k < n; ++k)
-              dst[k] = raw[k] ? float(raw[k]) * 0.001f : 0.f;
+            for (size_t j = 0; j < n; ++j)
+              dst[j] = raw[j] ? float(raw[j]) * 0.001f : 0.f;
           }
-          return LoadedInput{std::move(allowed), static_count,
+          return LoadedInput{std::move(masks.allowed), std::move(masks.full_mask), static_count,
                              lens->Prefilter(photo), std::move(las_depth),
                              std::move(las_normal_codes)};
-        }));
-    };
-    load_inputs();
+        },
+        las_proj_path);
+
     for (size_t idx = 0; idx < images.size(); ++idx) {
       const uint32_t id = images[idx];
       const auto loading = Clock::now();
-      auto loaded = inputs.front().get();
+      auto loaded = loader.Take(idx);
       load_wait_seconds += Seconds(loading);
-      inputs.pop_front();
-      load_inputs();
 
       const bool rolling_moge = motion != nullptr;
       const Eigen::Vector3d omega = motion ? motion->rotation[id] : Eigen::Vector3d::Zero();
@@ -1491,8 +2226,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto dp = output / kBundleDepthDir / fs::u8path(name + ".png"),
                  np = output / kBundleNormalDir / fs::u8path(name + ".png");
       const bool fuse_sky = options.fuse_moge_sky;
-      const auto src_mask = output / kBundleMaskDir / fs::u8path(name + ".png"),
-                 dst_mask = output / kBundleMaskFusedDir / fs::u8path(name + ".png");
+      const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
       const Pose pose = model.images[id].pose;
       fs::create_directories(dp.parent_path());
       fs::create_directories(np.parent_path());
@@ -1500,8 +2234,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         fs::create_directories(dst_mask.parent_path());
       const auto waiting = Clock::now();
       write_pool.Enqueue(
-          [=, allowed = std::move(loaded.allowed), estimates = std::move(estimates),
-           las_depth = std::move(loaded.las_depth),
+          [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),
+           estimates = std::move(estimates), las_depth = std::move(loaded.las_depth),
            las_normal_codes = std::move(loaded.las_normal_codes),
            static_pixels = loaded.static_pixels]() mutable {
             const Eigen::Vector3d* omega_ptr = rolling_moge ? &omega : nullptr;
@@ -1509,21 +2243,26 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis,
-                                         las_ptr, las_norm_ptr);
+                                         las_ptr, las_norm_ptr, fuse_sky);
             Image oob_grid;
-            if (apply_oob) {
-              oob_grid = ComputeOutOfBoxGrid(*plan, pose, omega_ptr, axis, ssi.metric_depth,
-                                             las_ptr, *roi_box);
-              if (!oob_grid.Empty() && CountNonZero(oob_grid) > 0) {
-                uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-                uint8_t* np_u8 = ssi.normal_rgb.Data<uint8_t>();
-                const size_t grid_n = oob_grid.Pixels();
-                for (size_t k = 0; k < grid_n; ++k) {
-                  if (oob_grid.bytes[k]) {
-                    dp_u16[k] = 0;
-                    np_u8[3 * k] = 0;
-                    np_u8[3 * k + 1] = 0;
-                    np_u8[3 * k + 2] = 0;
+            bool row_apply_oob = false;
+            if (may_apply_oob) {
+              const auto& rbox = get_roi();
+              if (rbox && rbox->valid) {
+                row_apply_oob = true;
+                oob_grid = ComputeOutOfBoxGrid(*plan, pose, omega_ptr, axis, ssi.metric_depth,
+                                               las_ptr, *rbox);
+                if (!oob_grid.Empty() && CountNonZero(oob_grid) > 0) {
+                  uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
+                  uint8_t* np_u8 = ssi.normal_rgb.Data<uint8_t>();
+                  const size_t grid_n = oob_grid.Pixels();
+                  for (size_t k = 0; k < grid_n; ++k) {
+                    if (oob_grid.bytes[k]) {
+                      dp_u16[k] = 0;
+                      np_u8[3 * k] = 0;
+                      np_u8[3 * k + 1] = 0;
+                      np_u8[3 * k + 2] = 0;
+                    }
                   }
                 }
               }
@@ -1545,8 +2284,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                      sky_total = 0;
             if (fuse_sky) {
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
-              const auto counts = FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid,
-                                                  las_ptr, oob_ptr, src_mask, dst_mask);
+              const auto counts =
+                  FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr,
+                                  oob_ptr, std::move(full_mask), dst_mask);
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
               solid_keep = counts.solid_keep;
@@ -1555,7 +2295,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               row["moge_sky_promoted_pixels"] = sky_promoted;
               row["solid_keep_pixels"] = solid_keep;
               row["transition_keep_pixels"] = transition_keep;
-              if (apply_oob)
+              if (row_apply_oob)
                 row["out_of_box_ignored_pixels"] = oob_ignored;
             }
             return WrittenSupervision{id, std::move(row), sky_promoted, oob_ignored, solid_keep,
@@ -1568,6 +2308,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   const auto waiting_end = Clock::now();
   write_pool.DrainAll(consume_written);
   write_wait_seconds += Seconds(waiting_end);
+  const auto& final_roi = get_roi();
+  const bool apply_oob = may_apply_oob && final_roi && final_roi->valid;
   las_proj->Cleanup();
   const Json geometry_profile = geometry->Profile();
   estimator.reset();

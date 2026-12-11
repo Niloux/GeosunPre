@@ -49,6 +49,8 @@ SupervisionOptions ParseSupervisionOptions(const Arguments& args);
 void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& package);
 // Supervision-map camera: the longest side reduced to max_size, never enlarged.
 Camera MapCamera(const Camera& source, int max_size);
+// Exact separable 2-pass footprint-OR binary mask downsample matching float32 Resize(Area) > 0.
+Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);

@@ -345,6 +345,67 @@ ShutterMotion CropMotion(const ShutterMotion& motion, const Reconstruction& uncr
   return cropped;
 }
 int JpegMcuSize(const fs::path& path) {
+  {
+    std::ifstream stream(path, std::ios::binary);
+    if (stream) {
+      auto next_byte = [&]() -> int { return stream.get(); };
+      if (next_byte() == 0xff && next_byte() == 0xd8) {
+        for (;;) {
+          int b = next_byte();
+          if (b != 0xff)
+            break;
+          int marker;
+          do {
+            marker = next_byte();
+          } while (marker == 0xff);
+          if (marker < 0 || marker == 0xda || marker == 0xd9)
+            break;
+          if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7))
+            continue;
+          const int hi = next_byte();
+          const int lo = next_byte();
+          if (hi < 0 || lo < 0)
+            break;
+          const int seg_len = (hi << 8) | lo;
+          if (seg_len < 2)
+            break;
+          const bool is_sof =
+              (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+              (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+          if (is_sof && seg_len >= 8) {
+            uint8_t header[6]{};
+            if (!stream.read(reinterpret_cast<char*>(header), 6))
+              break;
+            const int num_comp = int(header[5]);
+            if (num_comp > 0 && seg_len >= 8 + 3 * num_comp) {
+              std::vector<uint8_t> comp(size_t(3 * num_comp));
+              if (stream.read(reinterpret_cast<char*>(comp.data()), std::streamsize(comp.size()))) {
+                int max_h = 1, max_v = 1;
+                bool valid = true;
+                for (int c = 0; c < num_comp; ++c) {
+                  const uint8_t hv = comp[size_t(3 * c + 1)];
+                  const int h = int(hv >> 4);
+                  const int v = int(hv & 0x0f);
+                  if (h <= 0 || h > 4 || v <= 0 || v > 4) {
+                    valid = false;
+                    break;
+                  }
+                  max_h = std::max(max_h, h);
+                  max_v = std::max(max_v, v);
+                }
+                if (valid)
+                  return std::max(max_h, max_v) * DCTSIZE;
+              }
+            }
+            break;
+          }
+          stream.seekg(std::streamoff(seg_len - 2), std::ios::cur);
+          if (!stream)
+            break;
+        }
+      }
+    }
+  }
   const auto bytes = ReadBytes(path);
   jpeg_decompress_struct info{};
   JpegError error{};
@@ -555,10 +616,54 @@ VignettingLut BuildVignettingLut(const Camera& cam,
   }
   return lut;
 }
+VignettingMap BuildVignettingMap(const Camera& cam,
+                                  const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb,
+                                  const std::optional<CropWindow>& window,
+                                  const VignettingLut* precomputed_lut) {
+  std::optional<VignettingLut> local_lut;
+  const VignettingLut* lut = precomputed_lut;
+  if (!lut) {
+    local_lut = BuildVignettingLut(cam, vig_coeffs_rgb);
+    lut = &*local_lut;
+  }
+  const int wx = window ? window->x : 0;
+  const int wy = window ? window->y : 0;
+  const int out_w = window ? window->width : cam.width;
+  const int out_h = window ? window->height : cam.height;
+  if (wx < 0 || wy < 0 || out_w <= 0 || out_h <= 0 || wx + out_w > cam.width ||
+      wy + out_h > cam.height)
+    throw std::runtime_error("Vignetting map window lies outside camera bounds");
+  const double fx = cam.params[0], fy = cam.params[1], cx = cam.params[2], cy = cam.params[3];
+  const double rd_sq_scale = lut->rd_sq_scale;
+  VignettingMap map;
+  map.width = out_w;
+  map.height = out_h;
+  map.inv_vig_rgb.resize(size_t(out_w) * size_t(out_h) * 3);
+  for (int y = 0; y < out_h; ++y) {
+    float* dst = map.inv_vig_rgb.data() + size_t(y) * size_t(out_w) * 3;
+    const double dy = (double(wy + y) + 0.5 - cy) / fy;
+    const double dy2 = dy * dy;
+    for (int x = 0; x < out_w; ++x) {
+      const double dx = (double(wx + x) + 0.5 - cx) / fx;
+      const double rd2 = dx * dx + dy2;
+      const double fidx = std::min(rd2 * rd_sq_scale, double(VignettingLut::kSize));
+      const int idx0 = std::min(int(fidx), VignettingLut::kSize - 1);
+      const float frac = float(fidx - double(idx0));
+      dst[size_t(x) * 3 + 0] = lut->inv_vig[0][size_t(idx0)] * (1.0f - frac) +
+                               lut->inv_vig[0][size_t(idx0 + 1)] * frac;
+      dst[size_t(x) * 3 + 1] = lut->inv_vig[1][size_t(idx0)] * (1.0f - frac) +
+                               lut->inv_vig[1][size_t(idx0 + 1)] * frac;
+      dst[size_t(x) * 3 + 2] = lut->inv_vig[2][size_t(idx0)] * (1.0f - frac) +
+                               lut->inv_vig[2][size_t(idx0 + 1)] * frac;
+    }
+  }
+  return map;
+}
 void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const std::optional<CropWindow>& window,
                           const PhotometricCorrection& correction, int jpeg_quality,
-                          const VignettingLut* precomputed_lut) {
+                          const VignettingLut* precomputed_lut,
+                          const VignettingMap* precomputed_map) {
   static const std::array<float, 256> kSrgbToLin = [] {
     std::array<float, 256> t{};
     for (int i = 0; i < 256; ++i) {
@@ -580,12 +685,6 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
 
   const auto& cam = correction.source_camera;
   const double fx = cam.params[0], fy = cam.params[1], cx = cam.params[2], cy = cam.params[3];
-  std::optional<VignettingLut> local_lut;
-  const VignettingLut* lut = precomputed_lut;
-  if (!lut) {
-    local_lut = BuildVignettingLut(cam, correction.vig_coeffs_rgb);
-    lut = &*local_lut;
-  }
 
   const auto bytes = ReadBytes(source);
   jpeg_decompress_struct in{};
@@ -628,9 +727,13 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   }
 
   decoded_rgb.resize(size_t(src_w) * size_t(src_h) * 3);
+  const size_t src_row_bytes = size_t(src_w) * 3;
+  JSAMPROW row_ptrs[16]{};
   while (in.output_scanline < in.output_height) {
-    JSAMPROW row_ptr = decoded_rgb.data() + size_t(in.output_scanline) * size_t(src_w) * 3;
-    jpeg_read_scanlines(&in, &row_ptr, 1);
+    const JDIMENSION batch = std::min<JDIMENSION>(16, in.output_height - in.output_scanline);
+    for (JDIMENSION k = 0; k < batch; ++k)
+      row_ptrs[k] = decoded_rgb.data() + size_t(in.output_scanline + k) * src_row_bytes;
+    jpeg_read_scanlines(&in, row_ptrs, batch);
   }
 
   out_rgb.resize(size_t(out_w) * size_t(out_h) * 3);
@@ -638,41 +741,71 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   const float g_r = float(exp_gain * correction.wb_gains[0]);
   const float g_g = float(exp_gain * correction.wb_gains[1]);
   const float g_b = float(exp_gain * correction.wb_gains[2]);
-  const double rd_sq_scale = lut->rd_sq_scale;
-  constexpr float kHighlightKnee = 0.92f;
-  constexpr float kHighlightHeadroom = 1.0f - kHighlightKnee;
-  for (int y = 0; y < out_h; ++y) {
-    const uint8_t* src_row = decoded_rgb.data() + (size_t(wy + y) * size_t(src_w) + size_t(wx)) * 3;
-    uint8_t* dst_row = out_rgb.data() + size_t(y) * size_t(out_w) * 3;
-    const double dy = (double(wy + y) + 0.5 - cy) / fy;
-    const double dy2 = dy * dy;
-    for (int x = 0; x < out_w; ++x) {
-      const double dx = (double(wx + x) + 0.5 - cx) / fx;
-      const double rd2 = dx * dx + dy2;
-      const double fidx = std::min(rd2 * rd_sq_scale, double(VignettingLut::kSize));
-      const int idx0 = std::min(int(fidx), VignettingLut::kSize - 1);
-      const float frac = float(fidx - double(idx0));
-      const float iv_r = lut->inv_vig[0][size_t(idx0)] * (1.0f - frac) +
-                         lut->inv_vig[0][size_t(idx0 + 1)] * frac;
-      const float iv_g = lut->inv_vig[1][size_t(idx0)] * (1.0f - frac) +
-                         lut->inv_vig[1][size_t(idx0 + 1)] * frac;
-      const float iv_b = lut->inv_vig[2][size_t(idx0)] * (1.0f - frac) +
-                         lut->inv_vig[2][size_t(idx0 + 1)] * frac;
+  auto soft_knee = [](float v) -> float {
+    constexpr float kKnee = 0.92f;
+    constexpr float kHeadroom = 1.0f - kKnee;
+    if (v <= kKnee)
+      return v;
+    const float over = v - kKnee;
+    return std::min(1.0f, kKnee + kHeadroom * (over / (over + kHeadroom)));
+  };
 
-      const size_t px_off = size_t(x) * 3;
-      auto soft_knee = [&](float v) -> float {
-        if (v <= kHighlightKnee)
-          return v;
-        const float over = v - kHighlightKnee;
-        return std::min(1.0f,
-                        kHighlightKnee + kHighlightHeadroom * (over / (over + kHighlightHeadroom)));
-      };
-      const float lr = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 0]] * g_r * iv_r));
-      const float lg = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 1]] * g_g * iv_g));
-      const float lb = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 2]] * g_b * iv_b));
-      dst_row[px_off + 0] = kLinToSrgb[size_t(lr * float(kLinLutSize) + 0.5f)];
-      dst_row[px_off + 1] = kLinToSrgb[size_t(lg * float(kLinLutSize) + 0.5f)];
-      dst_row[px_off + 2] = kLinToSrgb[size_t(lb * float(kLinLutSize) + 0.5f)];
+  const bool use_map = precomputed_map && precomputed_map->width == out_w &&
+                        precomputed_map->height == out_h &&
+                        precomputed_map->inv_vig_rgb.size() == size_t(out_w) * size_t(out_h) * 3;
+  if (use_map) {
+    for (int y = 0; y < out_h; ++y) {
+      const uint8_t* src_row = decoded_rgb.data() + (size_t(wy + y) * size_t(src_w) + size_t(wx)) * 3;
+      const float* iv_row = precomputed_map->inv_vig_rgb.data() + size_t(y) * size_t(out_w) * 3;
+      uint8_t* dst_row = out_rgb.data() + size_t(y) * size_t(out_w) * 3;
+      for (int x = 0; x < out_w; ++x) {
+        const size_t px_off = size_t(x) * 3;
+        const float lr =
+            soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 0]] * g_r * iv_row[px_off + 0]));
+        const float lg =
+            soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 1]] * g_g * iv_row[px_off + 1]));
+        const float lb =
+            soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 2]] * g_b * iv_row[px_off + 2]));
+        dst_row[px_off + 0] = kLinToSrgb[size_t(lr * float(kLinLutSize) + 0.5f)];
+        dst_row[px_off + 1] = kLinToSrgb[size_t(lg * float(kLinLutSize) + 0.5f)];
+        dst_row[px_off + 2] = kLinToSrgb[size_t(lb * float(kLinLutSize) + 0.5f)];
+      }
+    }
+  } else {
+    std::optional<VignettingLut> local_lut;
+    const VignettingLut* lut = precomputed_lut;
+    if (!lut) {
+      local_lut = BuildVignettingLut(cam, correction.vig_coeffs_rgb);
+      lut = &*local_lut;
+    }
+    const double rd_sq_scale = lut->rd_sq_scale;
+    for (int y = 0; y < out_h; ++y) {
+      const uint8_t* src_row =
+          decoded_rgb.data() + (size_t(wy + y) * size_t(src_w) + size_t(wx)) * 3;
+      uint8_t* dst_row = out_rgb.data() + size_t(y) * size_t(out_w) * 3;
+      const double dy = (double(wy + y) + 0.5 - cy) / fy;
+      const double dy2 = dy * dy;
+      for (int x = 0; x < out_w; ++x) {
+        const double dx = (double(wx + x) + 0.5 - cx) / fx;
+        const double rd2 = dx * dx + dy2;
+        const double fidx = std::min(rd2 * rd_sq_scale, double(VignettingLut::kSize));
+        const int idx0 = std::min(int(fidx), VignettingLut::kSize - 1);
+        const float frac = float(fidx - double(idx0));
+        const float iv_r = lut->inv_vig[0][size_t(idx0)] * (1.0f - frac) +
+                           lut->inv_vig[0][size_t(idx0 + 1)] * frac;
+        const float iv_g = lut->inv_vig[1][size_t(idx0)] * (1.0f - frac) +
+                           lut->inv_vig[1][size_t(idx0 + 1)] * frac;
+        const float iv_b = lut->inv_vig[2][size_t(idx0)] * (1.0f - frac) +
+                           lut->inv_vig[2][size_t(idx0 + 1)] * frac;
+
+        const size_t px_off = size_t(x) * 3;
+        const float lr = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 0]] * g_r * iv_r));
+        const float lg = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 1]] * g_g * iv_g));
+        const float lb = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 2]] * g_b * iv_b));
+        dst_row[px_off + 0] = kLinToSrgb[size_t(lr * float(kLinLutSize) + 0.5f)];
+        dst_row[px_off + 1] = kLinToSrgb[size_t(lg * float(kLinLutSize) + 0.5f)];
+        dst_row[px_off + 2] = kLinToSrgb[size_t(lb * float(kLinLutSize) + 0.5f)];
+      }
     }
   }
 
@@ -699,9 +832,12 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
       continue;
     jpeg_write_marker(&out, marker->marker, marker->data, marker->data_length);
   }
+  const size_t out_row_bytes = size_t(out_w) * 3;
   while (out.next_scanline < out.image_height) {
-    JSAMPROW row_ptr = out_rgb.data() + size_t(out.next_scanline) * size_t(out_w) * 3;
-    jpeg_write_scanlines(&out, &row_ptr, 1);
+    const JDIMENSION batch = std::min<JDIMENSION>(16, out.image_height - out.next_scanline);
+    for (JDIMENSION k = 0; k < batch; ++k)
+      row_ptrs[k] = out_rgb.data() + size_t(out.next_scanline + k) * out_row_bytes;
+    jpeg_write_scanlines(&out, row_ptrs, batch);
   }
   jpeg_finish_compress(&out);
   jpeg_finish_decompress(&in);
