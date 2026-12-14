@@ -508,3 +508,44 @@
   2. `树林` 与 `小场景` 在 `nightly_runs/2026-12-10` 缺少 `00974b659` 改动前同构基线，仅完成绝对红线与视觉核查（`normal_flip_gt90_frac` 分别为 `0.00644`、`0.00764`）。
   3. `GeosunPre` 半室内越框与无 LAS `moge_invalid` 忽略仅在封闭玻璃幕墙的 `厦门室内-semi-indoor` 完成零误伤校验，尚未在真正敞开大门、室外天空直连无 LAS 回波的半室内实景上触发实测。
 
+## 18. 夜间黄金基线 P0 红线根治：Phase 1-v8 + Phase 2-v2 全量回归与演进复盘（2026-12-13～12-14）
+
+- **背景与 3 项 P0 红线根因（基于 `baseline-v2-2026-12-12`，`fb4543a` + `4d88ce351`）**：
+  1. **`电力` SOG+Skybox 导出掉点（`sog_bg_psnr_drop_db = 0.3791 > 0.35 dB`）**：未去中心化大跨度坐标下 `log_transform` 量化跨度被 Skybox 极值点拉宽，叠加 SOG 码本量化偏差与向下截断误差；通过确定性分位数码本初始化 + 最近取整 + 收紧 Skybox 包络在标准 SOG 格式内压降近半。
+  2. **`树林` 裁框后远山谷地断层（`h05 = 0.0386 > 0.03`，`worst5 = 0.1078 > 0.10`）**：[supervision.cpp](../src/geometry/supervision.cpp) `FuseMogeSkyMask()` 将框外无 LAS 支撑且俯仰角 `< -0.05` 的远景强升为 `255 (Solid Keep)`，导致框外依赖体素点在 `CropBox` 裁切后直接露出黑洞；通过 `RayExitObbDistance` + `IsDistantNoLasBelowHorizon` 将框外/远距无 LAS 缓斜向下谷地保持在 `192 (Transition Keep)` 后从源头消除。
+  3. **`电力` 穿孔遮挡与掠射近景路面空洞（`h05 = 0.0778 > 0.03`，`worst5 = 0.2327 > 0.10`）**：3D 反投影实证表明重灾区在 `iter = 0` 具备充足地面 LAS 点，根因是射线穿透绿铁丝网等穿孔结构或操作员 `mask == 0` 盲区时，2D 表面深度/法向/方差/深度失真梯度误伤后排真实地面，且低掠射角真实地面缺少多视角平面保底；最终由 **Phase 1-v8 + Phase 2-v2** 通用双阶段方案协同根治，全程不引入任何场景硬编码规则。
+
+- **最终合入方案与工程验证（`GeosunPre` `79b0d83`；`GeosunSplat` `4f44a6b90` + `e37c4e9c0`）**：
+  1. **SOG/Skybox 量化与极小尺度数值防护**（`GeosunSplat` `4f44a6b90`）：确定性分位数 SOG 码本初始化与最近取整、收紧 Skybox 半径，同时在 [Utils.cuh](../../GeosunSplat/src/training/rasterization/gsplat/Utils.cuh) 的 `quat_scale_to_preci_half_vjp` 钳位 `fmaxf(scale, 1e-12f)` 根除极小尺度 `1/scale²` 溢出 `Inf -> NaN` 崩溃。
+  2. **Phase 1-v8 遮挡后景梯度防火墙与多视角验证**（`GeosunSplat` `e37c4e9c0`）：
+     - [Ops.h](../../GeosunSplat/src/training/rasterization/gsplat/Ops.h) 与 [depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu) 对 `prior_surface_depth` 采用带符号编码（`255`/未屏蔽像素为正值 `dc`，`192` 过渡区为负值 `-dc`）；`build_free_space_map_kernel` 对光滑玻璃/穿孔透射像素（`solid_ok && behind_smooth && has_d_med && !med_ok`）发出 `-2.0f` 哨兵（`kBehindGlassSentinel = -1.5f`），由 [depth_distortion_loss.cu](../../GeosunSplat/src/training/kernels/depth_distortion_loss.cu) `depth_distortion_kernel` 像素级跳过 `< -1.5f` 并清零 4 通道梯度（零 `v_render_a` 泄漏）。
+     - [RasterizeToPixelsFromWorld3DGSBwd.cu](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwd.cu) 逐像素/子瓦片双核对称计算 `detach_behind_prior = extra_depth.has_behind_surface() && is_behind_prior && splat_in_roi && ((T < kBehindPriorOccludedMaxT) || (bk_lim < kBehindGlassSentinel))`（`kBehindPriorOccludedMaxT = 0.25f`，且 `is_behind_prior` 要求 `d_prior > 0.f` 从而对 `192` 恒为假），仅切断被遮挡后景的 `v_d_vo`、`v_med`、`v_normal`、`depth_distortion` 位置梯度（`kDepthChannel` / `kDepthSqChannel`）与 `color_variance`（`v_rgb` + `v_alpha`，同时继续为前排更新 `cv_buf` / `s_cv_buf`）；光度 RGB、`alpha_grad`、加密、`kEdgeScoring` 与非玻璃像素 `depth_distortion v_alpha` 保持全速激活。`bk_back` 证据要求 `T >= kBehindEvidenceMinT`（`0.15f`），`bk_confirm` 使用 `fabsf(d_prior)`，[mrnf_retire_kernels.cu](../../GeosunSplat/src/training/kernels/mrnf_retire_kernels.cu) 设 `kFrontConfirmMinStepMass = 0.08f`。
+  3. **Phase 2-v2 `GrazingSurfelPrior` 掠射平面先验**（`GeosunSplat` `e37c4e9c0`）：在 [grazing_surfel_prior.cpp](../../GeosunSplat/src/training/components/grazing_surfel_prior.cpp) 与 [grazing_surfel_kernels.cu](../../GeosunSplat/src/training/kernels/grazing_surfel_kernels.cu) 基于 `points3D` 构建 `0.25 m` 体素平面面元并累计多视角掠射角观测（`cos < 0.35 / 0.15`），在不冻结坏点的前提下保护低掠射角真实地面/墙面（实测激活：`电力` `123,038` surfels / `27,093` 掠射 / `2,989` 强掠射；`展厅` `19,331 / 1,795 / 232`；`厦门室内` `10,161 / 241 / 127`；`树林` `9,122 / 831`）。
+  4. **GeosunPre 地平线外远景 `192` 护栏**（`GeosunPre` `79b0d83`）：在 [supervision.cpp](../src/geometry/supervision.cpp) 实现 `IsDistantNoLasBelowHorizon()`，并于 [unit_tests.cpp](../tests/unit_tests.cpp) 补充 `Supervision_OutdoorBelowHorizonNoLasValleyGuard`。
+  5. **编译与单测验收**：`geosunsplat_tests` **93/93 PASS**（Release `/W4` + NVCC 无新增警告）；`geosunpre_tests` **32/32 PASS** + `geosun_sdk_unit_tests` PASS（Ninja Release `/W4` 无新增警告）。
+
+- **5 场景全量回归对照（vs `baseline-v2-2026-12-12`，产物保留于 `D:\Dev\GeosunEval\nightly_runs\phase1v8-phase2v2-{dianli,shulin,indoor}`）**：
+
+| 场景 | 状态 (`基线 -> 当前`) | 改善 / 回归 / 红线 | `PSNR` (`PA-PSNR`) | `SSIM` | `FLIP` | `LPIPS` | `SOG` 跌落 (`bg` / `fg`) | `h05` | `w5` | `h09` | `norm°` | `std90` (m) | `giant05` (`g10`) | 耗时 (s) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`电力`** | `REDLINE -> IMPROVED` | `8` 改善 / `0` 回归 / `0` 红线 | `15.691 -> 16.070` (`16.094 -> 16.711`) | `0.4200 -> 0.4275` | `0.3742 -> 0.3667` | `0.4613 -> 0.4597` | `bg 0.3791 -> 0.2113` | **`0.0778 -> 0.0188` (`-75.8%`)** | **`0.2327 -> 0.0635` (`-72.7%`)** | `0.2928 -> 0.1470` | **`30.45 -> 22.14` (`-8.31°`)** | `0.972 -> 0.909` | `20453 -> 21610` (`3850 -> 3970`) | `928.4` (`949.8`) |
+| **`树林`** | `REDLINE -> IMPROVED` | `2` 改善 / `0` 回归 / `0` 红线 | `14.908 -> 14.802` (`15.239 -> 15.187`) | `0.3851 -> 0.3835` | `0.4104 -> 0.4158` | `0.4120 -> 0.4134` | `bg -0.0005 -> 0.0022` | **`0.0386 -> 0.0290` (`-24.9%`)** | `0.1078 -> 0.0608` | `0.1555 -> 0.1397` | **`31.31 -> 31.31` (`-0.004°`)** | `2.629 -> 2.665` (`+1.4%`) | `2890 -> 2835` (`602 -> 639`) | `949.0` (`922.0`) |
+| **`涵洞`** | `PASS -> IMPROVED` | `1` 改善 / `0` 回归 / `0` 红线 | `13.949 -> 13.944` (`14.539 -> 14.529`) | `0.4488 -> 0.4489` | `0.5014 -> 0.5015` | `0.5307 -> 0.5312` | `fg 0.0611 -> 0.0166` | `0.00061 -> 0.00033` | `0.00347 -> 0.00107` | **`0.0718 -> 0.0649`** | `25.06 -> 25.27` | `0.1188 -> 0.1501`（不显著） | `441 -> 693` (`21 -> 45`) | `519.4` (`508.4`) |
+| **`展厅`** | `PASS -> PASS` | `0` 改善 / `0` 回归 / `0` 红线 | `22.574 -> 22.520` (`24.025 -> 23.965`) | `0.8317 -> 0.8309` | `0.2457 -> 0.2465` | `0.2925 -> 0.2934` | `fg 0.0384 -> 0.0117` | `0.00052 -> 0.00056` | `0.00603 -> 0.00642` | `0.00803 -> 0.00634` | `15.68 -> 15.75` | `0.0882 -> 0.0965` | `1807 -> 2168` (`202 -> 348`) | `535.4` (`523.7`) |
+| **`厦门室内`** | `PASS -> PASS` | `0`（统计上 `PSNR/PA/FLIP` 显著微升） / `0` 回归 / `0` 红线 | `21.400 -> 21.431` (`23.394 -> 23.424`) | `0.8663 -> 0.8663` | `0.2812 -> 0.2802` | `0.3374 -> 0.3374` | `fg -0.0019 -> 0.0002` | `8.9e-7 -> 6.1e-7` | `1.06e-5 -> 8.8e-6` | `0.00162 -> 0.00161` | `11.47 -> 11.45` | `0.0607 -> 0.1130`（不显著） | `651 -> 1293` (`126 -> 295`) | `684.4` (`664.6`) |
+
+  - **局部波动与视觉核查**：
+    - `涵洞 std90`（`0.1188 -> 0.1501 m`，配对 `ci95_low = -0.027` 不显著）：`+0.0263 m` 集中于洞口外灌木单一块 `00043/44/45 L+R`，洞内岩壁锐利无雾团。
+    - `厦门室内 std90`（`0.0607 -> 0.1130 m`，配对 `ci95_low = -0.0466` 不显著）：增量来自外望玻璃大门块 `00039/40/41-R`（`+1.00 ~ +1.70 m`）与 `00445/446/447-L`（`+0.09 ~ +0.12 m`），系 `-2.0f` 哨兵刻意使玻璃门外庭院树木不被深度失真拉至玻璃平面；同时全场景 `PSNR +0.032*`（胜率 `72.2%`）、`PA-PSNR +0.030*`、`FLIP -0.0010*` 显著提升。
+    - 5 场景 `diag_*.png` 及 `厦门室内` 玻璃大门/展台视角（`00041-R`、`00213-R`）完成目检：`电力` 柱子上段完全实心无天空透底（`sky128 = 0.0065` vs 基线 `0.0061`）、铁丝网与路缘后方地面大面积闭合；`树林`/`涵洞`/`展厅`/`厦门室内` 干净无新增伪影。
+
+- **跨轮消融与已证伪方向索引（`fix-v2..v10` / `phase1-v1..v7` 避坑备忘）**：
+  1. **强行扩增 `scene_policy` 容量上限（`smoke-dianli-10k`）**：将 `max_cap` 由 `8.9M` 提至 `12.7M` 致峰值显存 `1.28×`、SOG 体积 `1.50×` 越过 `1.15×` 护栏，且 10k 步 `h05` 仍高达 `0.1166 (w5=0.3539)`，纯扩预算无法解决表面被监督误杀问题。
+  2. **按位姿聚类降权与过窄 Skybox（`fix-v2/v3`）**：位姿降权 `w=2/6` 导致 `电力` `PSNR -0.214 dB`、`SSIM 0.3901`、`LPIPS 0.4893` 而 `h05` 仍 `0.072–0.076`；`Skybox 1.5×` 损伤远景光度、`2.5×` 回拉使 `sog_bg` 反弹至 `0.3571 dB`。
+  3. **仅用 `prior_consistency_weight_` 清零穿透权重（`fix-v3`）**：`电力` `std90` 由 `0.972 m` 恶化至 `1.032 m`，表面竖直偏转未改善（`h05=0.0724`）。
+  4. **MRNF 全局宽松大球保底保护（`fix-v4..v7`）**：提高 `MRNF_KEEP_COVERED_SIZE_FACTOR`（`1.25f/1.0f`）、压低死峰阈值与加长豁免期会强行兜住针叶冠层与高空浮球，导致 `树林` `norm°` 稳定回归 `+0.80° ~ +3.24°`。
+  5. **全局双峰隔离或 `T < 0.25` 切断非玻璃像素 `depth_distortion v_alpha`（`fix-v8`、`phase1-v6/v7`）**：`fix-v8` `detach_bimodal_dist` 与 `phase1-v6/v7` 对非玻璃像素切断 `depth_distortion` 的不透明度梯度，均使双峰/漂浮大球失去抑制，导致 `树林 std90 +10.5%..+12.5%`、`g10` 扩增至 `2.5×`、`FLIP +0.0083..+0.0105`、`LPIPS +0.0084..+0.0162` 及 `sog_bg` 掉点 `0.20–0.36 dB`；仅切断深度/法向/方差及位置梯度并保留非玻璃像素 `v_alpha` 压缩方能兼顾两者。
+  6. **重权重面积归一化 `erank_reg = 0.05`（`fix-v9`）**：强行拉厚最小半轴、压缩主面尺度，造成 `电力`/`树林` 高频清晰度同步劣化（`LPIPS` 同幅回归 **`+0.0114`**，`树林 norm° +2.01°`）。
+  7. **`fix-v10` 阻断 `_renders` 累计叠加低观测免置换**：低透明度衰减点因 `_renders < MRNF_GHOST_MIN_RENDERS` 逃过置换与中期清理，形成 `825.7k`（`电力`）僵死占位池直至 `36k` 终局才删光，诱发 `电力 FLIP +0.0108` 回归与 `h05/worst5` 反弹至 `0.0548 / 0.1814`。
+  8. **光栅反向切分 `s_photo_dot/s_dist_dot` 及未区分 `192`/早停门控（`phase1-v1..v4`）**：在 `RasterizeToPixelsFromWorld3DGSBwd.cu` 内切分透射率累积点积会引入 `v_render_a` 泄漏，诱发柱子上段天空透底（`UP05 = 9.84%`）；同时若不对 `192` 过渡区做负符号 `-dc` 区分或不将 `detach_behind_prior` 门控在 `has_behind_surface()` 启动之后，会诱发 `树林 norm° +0.82°..+1.00°` 回归，而冻结被遮挡区 RGB/加密梯度则会令 `涵洞` / `树林` 大球倍增。
+
