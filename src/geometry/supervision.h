@@ -54,6 +54,11 @@ Camera MapCamera(const Camera& source, int max_size);
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
 // Upsamples a supervision-grid ignore mask and maps static 255 pixels to 0 (never 128/192).
 uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mask);
+// Returns true when an outdoor no-LAS shallow below-horizon pixel should stay in 192 (Transition Keep)
+// instead of being promoted into 255 (Solid Keep).
+bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
+                                  float raw_las_depth, bool moge_invalid, float metric_depth,
+                                  const RoiCropBox* roi_box);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);

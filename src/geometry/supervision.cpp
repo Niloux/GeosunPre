@@ -38,9 +38,12 @@ constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
-constexpr int MogeSkyFusionVersion = 1;
+constexpr int MogeSkyFusionVersion = 2;
 constexpr double MogeSkyMinWorldRayZ = -0.02;
 constexpr int MogeSkyIgnoreMarginGridPx = 2;
+constexpr double FarHorizonMinWorldRayZ = -0.35;
+constexpr double FarHorizonExitRatio = 0.50;
+constexpr double FarHorizonMinDepthM = 8.0;
 constexpr int OutOfBoxIgnoreVersion = 1;
 constexpr double OutOfBoxLasMarginM = 1.0;
 constexpr double OutOfBoxDepthMarginM = 1.5;
@@ -1126,6 +1129,29 @@ Json GeometryIdentity(const fs::path& root) {
 #endif
   return id;
 }
+double RayExitObbDistance(const Eigen::Vector3d& c_loc, const Eigen::Vector3d& box_h,
+                          const Eigen::Vector3d& d_loc) {
+  double t_enter = -std::numeric_limits<double>::infinity();
+  double t_exit = std::numeric_limits<double>::infinity();
+  for (int k = 0; k < 3; ++k) {
+    if (std::abs(d_loc[k]) < 1e-9) {
+      if (std::abs(c_loc[k]) > box_h[k])
+        return -1.0;
+    } else {
+      const double inv = 1.0 / d_loc[k];
+      double t0 = (-box_h[k] - c_loc[k]) * inv;
+      double t1 = (box_h[k] - c_loc[k]) * inv;
+      if (t0 > t1)
+        std::swap(t0, t1);
+      t_enter = std::max(t_enter, t0);
+      t_exit = std::min(t_exit, t1);
+      if (t_enter > t_exit)
+        return -1.0;
+    }
+  }
+  return t_exit > std::max(0.5, t_enter) ? t_exit : -1.0;
+}
+
 Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eigen::Vector3d* omega,
                           int axis, const Image& metric_depth, const Image* las_depth,
                           const RoiCropBox& box) {
@@ -1170,30 +1196,8 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eig
       }
       const Eigen::Vector3d dw = r_wc * r_ref;
       const Eigen::Vector3d d_loc(dw.x() * cy + dw.y() * sy, -dw.x() * sy + dw.y() * cy, dw.z());
-      double t_enter = -std::numeric_limits<double>::infinity();
-      double t_exit = std::numeric_limits<double>::infinity();
-      bool miss = false;
-      for (int k = 0; k < 3; ++k) {
-        if (std::abs(d_loc[k]) < 1e-9) {
-          if (std::abs(c_loc[k]) > box_h[k]) {
-            miss = true;
-            break;
-          }
-        } else {
-          const double inv = 1.0 / d_loc[k];
-          double t0 = (-box_h[k] - c_loc[k]) * inv;
-          double t1 = (box_h[k] - c_loc[k]) * inv;
-          if (t0 > t1)
-            std::swap(t0, t1);
-          t_enter = std::max(t_enter, t0);
-          t_exit = std::min(t_exit, t1);
-          if (t_enter > t_exit) {
-            miss = true;
-            break;
-          }
-        }
-      }
-      if (miss || !(t_exit > std::max(0.5, t_enter)))
+      const double t_exit = RayExitObbDistance(c_loc, box_h, d_loc);
+      if (!(t_exit > 0.0))
         continue;
       if (las_row && las_row[x] > 0.f && double(las_row[x]) <= t_exit + OutOfBoxLasMarginM)
         continue;
@@ -1297,9 +1301,28 @@ Image BuildIndoorSkyIgnoreGrid(const MonocularLens& lens, const Pose& pose,
   }
   return filtered;
 }
+bool IsDistantNoLasBelowHorizonLocal(const Eigen::Vector3d& c_loc,
+                                       const Eigen::Vector3d& box_h, double cy, double sy,
+                                       bool has_box, const Eigen::Vector3d& dw,
+                                       float raw_las_depth, bool moge_invalid, float metric_depth) {
+  if (raw_las_depth > 0.f)
+    return false;
+  if (!(dw.z() < -0.05 && dw.z() > FarHorizonMinWorldRayZ))
+    return false;
+  if (moge_invalid || !(metric_depth > 0.f))
+    return true;
+  if (!has_box)
+    return false;
+  const Eigen::Vector3d d_loc(dw.x() * cy + dw.y() * sy, -dw.x() * sy + dw.y() * cy, dw.z());
+  const double t_exit = RayExitObbDistance(c_loc, box_h, d_loc);
+  return t_exit > 0.0 && double(metric_depth) > FarHorizonExitRatio * t_exit &&
+         double(metric_depth) > FarHorizonMinDepthM;
+}
+
 MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
                                  const Eigen::Vector3d* omega, int axis,
                                  const Image& moge_invalid, const Image* las_depth,
+                                 const Image* metric_depth, const RoiCropBox* roi_box,
                                  const Image* oob_grid, Image full_mask,
                                  const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
@@ -1386,9 +1409,28 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   }
   const Image las_eroded = Erode(las_cont, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
 
+  const bool has_box = roi_box && roi_box->valid;
+  const Eigen::Vector3d box_h =
+      has_box ? Eigen::Vector3d(0.5 * (roi_box->max - roi_box->min)) : Eigen::Vector3d::Zero();
+  const double box_cy = has_box ? std::cos(roi_box->yaw_rad) : 1.0;
+  const double box_sy = has_box ? std::sin(roi_box->yaw_rad) : 0.0;
+  Eigen::Vector3d box_c_loc = Eigen::Vector3d::Zero();
+  if (has_box) {
+    const Eigen::Vector3d dp = pose.Center() - 0.5 * (roi_box->min + roi_box->max);
+    box_c_loc = Eigen::Vector3d(dp.x() * box_cy + dp.y() * box_sy,
+                                -dp.x() * box_sy + dp.y() * box_cy, dp.z());
+  }
+  const Eigen::Matrix3d r_wc = r_cw.transpose();
+  const bool has_raw_las_map = las_depth && !las_depth->Empty();
+  const bool has_md_map =
+      metric_depth && !metric_depth->Empty() && metric_depth->width == w && metric_depth->height == h;
+
   Image solid_grid = Image::Create(w, h, 1, PixelType::U8, true);
   for (int y = 0; y < h; ++y) {
     const uint8_t* las_row = las_eroded.Row<uint8_t>(y);
+    const float* raw_las_row = has_raw_las_map ? las_depth->Row<float>(y) : nullptr;
+    const float* md_row = has_md_map ? metric_depth->Row<float>(y) : nullptr;
+    const uint8_t* inv_row = moge_invalid.Row<uint8_t>(y);
     const float* ray_row = lens.rays.Row<float>(y);
     uint8_t* dst_row = solid_grid.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
@@ -1401,8 +1443,19 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
             const int line = axis ? y : x;
             r_ref = (r_neg[size_t(line)] * r_ref).normalized();
           }
-          if (up_cam.dot(r_ref) < -0.05)
-            is_solid = true;
+          const double ray_z = up_cam.dot(r_ref);
+          if (ray_z < -0.05) {
+            bool far_nolas_horizon = false;
+            if (ray_z > FarHorizonMinWorldRayZ && !(raw_las_row && raw_las_row[x] > 0.f)) {
+              const Eigen::Vector3d dw = r_wc * r_ref;
+              far_nolas_horizon = IsDistantNoLasBelowHorizonLocal(
+                  box_c_loc, box_h, box_cy, box_sy, has_box, dw,
+                  raw_las_row ? raw_las_row[x] : 0.f, inv_row[x] != 0,
+                  md_row ? md_row[x] : 0.f);
+            }
+            if (!far_nolas_horizon)
+              is_solid = true;
+          }
         }
       }
       if (is_solid)
@@ -1589,6 +1642,23 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
     }
   }
   return oob_ignored;
+}
+bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
+                                  float raw_las_depth, bool moge_invalid, float metric_depth,
+                                  const RoiCropBox* roi_box) {
+  const bool has_box = roi_box && roi_box->valid;
+  if (!has_box) {
+    return IsDistantNoLasBelowHorizonLocal(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), 1.0,
+                                             0.0, false, world_ray, raw_las_depth, moge_invalid,
+                                             metric_depth);
+  }
+  const Eigen::Vector3d box_h = 0.5 * (roi_box->max - roi_box->min);
+  const double box_cy = std::cos(roi_box->yaw_rad), box_sy = std::sin(roi_box->yaw_rad);
+  const Eigen::Vector3d dp = pose.Center() - 0.5 * (roi_box->min + roi_box->max);
+  const Eigen::Vector3d c_loc(dp.x() * box_cy + dp.y() * box_sy,
+                              -dp.x() * box_sy + dp.y() * box_cy, dp.z());
+  return IsDistantNoLasBelowHorizonLocal(c_loc, box_h, box_cy, box_sy, true, world_ray,
+                                           raw_las_depth, moge_invalid, metric_depth);
 }
 Camera MapCamera(const Camera& source, int max_size) {
   auto camera = source;
@@ -2315,11 +2385,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis,
                                          las_ptr, las_norm_ptr, write_mask);
             Image oob_grid;
+            const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;
             if (may_apply_oob) {
               const auto& rbox = get_roi();
               if (rbox && rbox->valid) {
                 row_apply_oob = true;
+                roi_ptr = &(*rbox);
                 oob_grid = ComputeOutOfBoxGrid(*plan, pose, omega_ptr, axis, ssi.metric_depth,
                                                las_ptr, *rbox);
               }
@@ -2365,7 +2437,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
               const auto counts =
                   FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr,
-                                  oob_ptr, std::move(full_mask), dst_mask);
+                                  &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
               solid_keep = counts.solid_keep;

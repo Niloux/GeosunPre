@@ -2177,6 +2177,32 @@ void TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore() {
   }
 }
 
+void TestSupervisionOutdoorBelowHorizonNoLasValleyGuard() {
+  Pose pose;
+  pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+  RoiCropBox box;
+  box.valid = true;
+  box.min = Eigen::Vector3d(-40.0, -40.0, -10.0);
+  box.max = Eigen::Vector3d(40.0, 40.0, 20.0);
+  box.yaw_rad = 0.0;
+
+  auto dir_z = [](double z) { return Eigen::Vector3d(std::sqrt(1.0 - z * z), 0.0, z); };
+  // 1. Steep downward no-LAS road must remain Solid Keep (255).
+  Require(!IsDistantNoLasBelowHorizon(pose, dir_z(-0.50), 0.f, false, 30.f, &box),
+          "Steep downward road must remain solid");
+  // 2. Shallow below-horizon with raw LAS hit must remain Solid Keep (255).
+  Require(!IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 25.f, false, 25.f, &box),
+          "Below-horizon with LAS hit must remain solid");
+  // 3. Shallow below-horizon near foreground without LAS must remain Solid Keep (255).
+  Require(!IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 0.f, false, 6.f, &box),
+          "Near foreground without LAS must remain solid");
+  // 4. Shallow below-horizon distant valley without LAS (or invalid MoGe) must stay Transition (192).
+  Require(IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 0.f, false, 25.f, &box),
+          "Distant no-LAS valley below horizon must stay in Transition band");
+  Require(IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 0.f, true, 0.f, &box),
+          "Invalid MoGe no-LAS valley below horizon must stay in Transition band");
+}
+
 void TestLasPlyParallelAndInMemoryRecolorParity() {
   TempDirGuard tmp("las_ply_recolor_parity");
   const Eigen::Vector3d origin(10.0, -5.0, 0.0);
@@ -2456,6 +2482,8 @@ int main() {
        geosun::TestSupervisionFootprintOrMatchesAreaResize},
       {"Supervision_IndoorOutOfBoxMapsStaticOnlyToIgnore",
        geosun::TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore},
+      {"Supervision_OutdoorBelowHorizonNoLasValleyGuard",
+       geosun::TestSupervisionOutdoorBelowHorizonNoLasValleyGuard},
       {"LasPly_ParallelAndInMemoryRecolorParity",
        geosun::TestLasPlyParallelAndInMemoryRecolorParity},
       {"SupervisionGpu_Fp32ProjectNearestParity",
