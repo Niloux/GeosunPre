@@ -657,3 +657,20 @@
 - **未验证项与剩余自然瓶颈**：
   1. 当前剩余主要 CPU/GPU 耗时已分布至 TRT 引擎（`~1,240 s`，受 `models/` 只读约束）与 `StaticMasks` `pass3` 半分辨率天空导向滤波 / `pass1`（4,004 图单卡多核合计 `pass3_cpu(sky=3149.5s, read=721.7s, write=85.5s)` 墙钟 `273.3 s`）；单盘 SSD 在并发写 `Export photos and masks` + `ExportLasPly` 时仍占主要 I/O 上限。
   2. `sfm` 阶段（受新 `ba_workers=16` 与 `SchurEliminator` 加速）及从 `prepare` 到 `export` 的连续全量 9 阶段尚未在 Round 2B 终版上重跑超大场景 `公园`，也尚未对 Delivery 二进制 `gs_pre.exe` 运行全流程实测或将 `公园-opt4-out` 交付 `GeosunSplat` 做下游 3DGS 训练对比。
+
+---
+
+## 21. 非刚性 LAS 下游自身 bug 修复与方案收敛（`厦门室内`，2026-12-15）
+
+- **问题定性与架构取舍**：
+  - `D:\Data\厦门室内\ResultOut\1.las` 存在前厅与背厅约 `~21 cm` 的 SLAM 内部非刚性块体错位。经实验验证与 Code Review 后，正式**否决并完全撤回“通过 SfM 在 `GeosunPre` 内反向时序变形 LAS（`LasTimeWarp`）”**——不为上游 LAS 误差在下游做失真兜底（避免撕厚锐利交叉通次 LAS 墙体并破坏下游结构清理）；代码库**仅保留并加固以下三项自身设计缺陷修复**：
+  1. **漫反射重着色单侧半球分群与局部平滑自适应容差（[photometric_diffuse.cpp](../src/geometry/photometric_diffuse.cpp)）**：
+     - 在 `DiffuseContext` 中仅按镜头预存 `~2 MB` 射线查表（使用 `Camera::Radius` 域预检免逐像素 `try/catch`），消除大场景 GB 级常驻法向内存与单线程耗时；遮挡/前景深度容差随 1 像素局部平滑步长自适应（`occ >= max(5 cm, 0.03*d) + 0.5*step_d`、`fg >= max(10 cm, 0.05*d) + 0.5*step_d`）；当存在对向半空间观测（`min dot(dir_a, dir_b) < -0.25`）时按低错位误差侧加权分割并**按需计算**局部深度平面主导法向一致性（`dot >= 0.25`），消除薄墙背侧蓝光透染。
+  2. **`GrazingSurfelPrior` 自由空间穿透拒绝与防早洞误杀（`GeosunSplat`：[grazing_surfel_kernels.hpp](../../GeosunSplat/src/training/kernels/grazing_surfel_kernels.hpp)、[grazing_surfel_kernels.cu](../../GeosunSplat/src/training/kernels/grazing_surfel_kernels.cu)、[grazing_surfel_prior.cpp](../../GeosunSplat/src/training/components/grazing_surfel_prior.cpp)、[trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp)、[trainer_step_densify.cpp](../../GeosunSplat/src/training/trainer_step_densify.cpp)）**：
+     - 对被相机先验深度平滑区域穿透的幽灵面元累计 `free_rejects`，并用统一函数 `compute_surfel_trust_weight` 对正则权重做平滑衰减（`free_rejects == nullptr` 保持 `1.0`）；当 `prior_surface_depth` 已命中（`hit_by_prior`）时跳过 `rendered_median_depth` 拒判，`rendered_median_depth` 拒判须同时满足 `rendered_alpha >= 0.85` 且在 `iter >= 3 * grazing_surfel_start_iter_` 后才开启。
+  3. **鱼眼边缘操作员语义区域生长、双边时序括号填补与并发 `MakeMasks`（[frontend.h](../src/frontend/frontend.h)、[frontend.cpp](../src/frontend/frontend.cpp)、[static_masks_internal.h](../src/geometry/static_masks_internal.h)）**：
+     - 新增 `GrowRimPeopleFromSemantic`（在鱼眼外圈环带结合 `sem_person` logits 按 `hi=2.0 / lo=-0.5` 受控生长且排除实检 `robot` 实例）与 `ApplyRimTemporalFill`（按相机滑窗执行 `dt <= 2.5 s` 双边括号填补，移除 `rim_curr` 全空时的单侧邻帧扩散）；把 `GroundingMaskCoarse` 卸载回 `coarse_pool` 并发执行恢复吞吐；`OperatorRimMinShare` 设为 `0.012`。
+
+- **验证记录**：
+  - `厦门室内` 全流程对比（[work/厦门室内-fix-v3-out](../work/厦门室内-fix-v3-out)，该次运行中时序变形未激活，等价于仅开启三项自身 bug 修复的预处理输出）：总耗时 **`811.55 s`**（基线 `863.78 s`，`masks 80.54 s`、`export 198.36 s`），`878/878` 全注册，`geosunpre check` **`passed: true`**，`cleanup.used = True`（重投影 `0.9935 / 2.1980 px`），`points3D.ply` `1,455,705` 点、`Diffuse PLY` 重着色率 **`76.31%`**，`rig_occluder` 占比 **`[1.17%, 2.04%]`**。
+  - **未验证项**：彻底撤回 `LasTimeWarp` 源码后已重建与全量单测并回读 `check`（详见下文命令行核验），但未再次从零重跑 `厦门室内`、`小场景`、`展厅`、`树林`、`公园`，也未以 [work/厦门室内-fix-v3-out](file:///D:/Dev/GeosunPre/work/厦门室内-fix-v3-out) 重新运行 40k 步 `GeosunSplat` 实训或编译 `GEOSUN_DELIVERY_MODE=1`。

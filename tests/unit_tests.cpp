@@ -1,4 +1,5 @@
 #include "alignment/alignment.h"
+#include "frontend/frontend.h"
 #include "core/image.h"
 #include "core/image_ops.h"
 #include "core/runtime.h"
@@ -1429,6 +1430,116 @@ void TestRecolorPlyDiffuseRejectsSkyCorner() {
   const Json report2 = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
   Require(report2.at("recolored_points").get<uint64_t>() == 0,
           "Point should not be recolored when <3 views have 4 valid bilinear corners");
+}
+
+void TestRecolorPlyDiffuseThinWallSingleSideHemisphere() {
+  const fs::path tmp_dir =
+      fs::temp_directory_path() /
+      ("geosunpre_thinwall_recolor_" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(tmp_dir);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+  } cleanup{tmp_dir};
+
+  Reconstruction model;
+  for (int c = 0; c < 2; ++c) {
+    Camera cam;
+    cam.label = c == 0 ? "L" : "R";
+    cam.width = 64;
+    cam.height = 64;
+    cam.params = {40.0, 40.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    cam.principal_offset = {0.0, 0.0};
+    model.cameras[c] = cam;
+  }
+  std::array<PhotometricCamGrid, 2> grids{};
+  for (int c = 0; c < 2; ++c) {
+    grids[c].width = 32;
+    grids[c].height = 32;
+    grids[c].scale_x = 0.5;
+    grids[c].scale_y = 0.5;
+  }
+
+  // 3 cm thin wall: front surface at z = +0.015 (white), back surface at z = -0.015 (dark blue).
+  // 3 front cameras at (x_i, 0, +3.0) looking toward -Z; 3 back cameras at (x_i, 0, -3.0) looking toward +Z.
+  std::vector<DiffuseViewRecord> records;
+  model.images.resize(6);
+  const std::array<double, 3> x_pos{-0.15, 0.0, 0.15};
+  const Eigen::Quaterniond q_front(Eigen::AngleAxisd(Pi, Eigen::Vector3d::UnitX()));
+  const Eigen::Quaterniond q_back = Eigen::Quaterniond::Identity();
+  for (uint32_t i = 0; i < 6; ++i) {
+    const bool is_front = (i < 3);
+    const Eigen::Quaterniond q = is_front ? q_front : q_back;
+    const Eigen::Vector3d C(x_pos[i % 3], 0.0, is_front ? 3.0 : -3.0);
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(q, -(q * C));
+
+    DiffuseViewRecord rec;
+    rec.image_id = i;
+    rec.camera_id = 0;
+    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
+    rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        rec.depth.At<float>(y, x) = 2.985f;
+        rec.diffuse_weight.At<uint8_t>(y, x) = 255;
+        uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
+        if (is_front) {
+          rgb[0] = 235;
+          rgb[1] = 235;
+          rgb[2] = 235;
+        } else {
+          rgb[0] = 20;
+          rgb[1] = 60;
+          rgb[2] = 220;
+        }
+      }
+    }
+    records.push_back(std::move(rec));
+  }
+
+  const fs::path views_path = tmp_dir / "diffuse_views.bin";
+  WriteDiffuseViewsArchive(views_path, grids, records);
+
+  const fs::path ply_path = tmp_dir / "points3D.ply";
+  {
+    std::ofstream out(ply_path, std::ios::binary);
+    out << "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+           "property float x\nproperty float y\nproperty float z\n"
+           "property float nx\nproperty float ny\nproperty float nz\n"
+           "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+           "end_header\n";
+    const float v0[6]{0.0f, 0.0f, 0.015f, 0.0f, 0.0f, 0.0f};
+    const float v1[6]{0.0f, 0.0f, -0.015f, 0.0f, 0.0f, 0.0f};
+    const uint8_t init_rgb[3]{100, 100, 100};
+    out.write(reinterpret_cast<const char*>(v0), sizeof(v0));
+    out.write(reinterpret_cast<const char*>(init_rgb), sizeof(init_rgb));
+    out.write(reinterpret_cast<const char*>(v1), sizeof(v1));
+    out.write(reinterpret_cast<const char*>(init_rgb), sizeof(init_rgb));
+  }
+
+  const Json report = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
+  Require(report.at("recolored_points").get<uint64_t>() == 2,
+          "Expected both front and back thin-wall vertices to recolor");
+
+  std::ifstream in(ply_path, std::ios::binary);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line == "end_header")
+      break;
+  }
+  uint8_t rgb0[3]{}, rgb1[3]{};
+  in.seekg(24, std::ios::cur);
+  in.read(reinterpret_cast<char*>(rgb0), 3);
+  in.seekg(24, std::ios::cur);
+  in.read(reinterpret_cast<char*>(rgb1), 3);
+  Require(rgb0[0] > 220 && rgb0[1] > 220 && rgb0[2] > 220 && std::abs(int(rgb0[2]) - int(rgb0[0])) < 10,
+          "Thin-wall front vertex must stay white without back-side blue bleed");
+  Require(rgb1[0] < 35 && rgb1[2] > 200,
+          "Thin-wall back vertex must stay blue without front-side white bleed");
 }
 
 void TestCameraCalibInputsAndValidation() {
@@ -3402,6 +3513,85 @@ void TestStaticMasksFusedDownsampleParity() {
   }
 }
 
+void TestFrontendRimSemanticAndTemporalFill() {
+  constexpr int S = 64;
+  Image dom = Image::Create(S, S, 1, PixelType::U8, false);
+  Image rim = Image::Create(S, S, 1, PixelType::U8, true);
+  Image outer = Image::Create(S, S, 1, PixelType::U8, true);
+  for (int y = 0; y < S; ++y) {
+    for (int x = 0; x < S; ++x) {
+      const double r = std::hypot(x - 31.5, y - 31.5);
+      const bool inside = r <= 28.0;
+      dom.At<uint8_t>(y, x) = inside ? 255 : 0;
+      if (!inside || r >= 24.0)
+        rim.At<uint8_t>(y, x) = 255;
+      if (inside && r >= 18.0)
+        outer.At<uint8_t>(y, x) = 255;
+    }
+  }
+
+  Image robot_union = Image::Create(S, S, 1, PixelType::U8, true);
+  Image people = Image::Create(S, S, 1, PixelType::U8, true);
+  // 1) Interior pedestrian at center (30..34, 30..34): must NOT enter rim_person or grow.
+  for (int y = 30; y < 34; ++y)
+    for (int x = 30; x < 34; ++x)
+      people.At<uint8_t>(y, x) = 255;
+  // 2) Rim operator seed near left rim (x=6..9, y=30..36)
+  for (int y = 30; y < 36; ++y)
+    for (int x = 6; x < 10; ++x)
+      people.At<uint8_t>(y, x) = 255;
+
+  std::vector<float> sem(S * S, -8.0f);
+  // Connected shirt extension in outer_band (x=10..13, y=30..36) with weak positive logit +0.5.
+  for (int y = 30; y < 36; ++y)
+    for (int x = 10; x < 14; ++x)
+      sem[size_t(y) * S + size_t(x)] = 0.5f;
+  // Disconnected patch in outer_band (y=8..11, x=30..33) must NOT be seeded if not in rim_zone.
+  for (int y = 8; y < 11; ++y)
+    for (int x = 30; x < 33; ++x)
+      sem[size_t(y) * S + size_t(x)] = 0.5f;
+  // Center background around interior pedestrian with weak logit must NOT grow (outside outer_band).
+  for (int y = 28; y < 36; ++y)
+    for (int x = 28; x < 36; ++x)
+      sem[size_t(y) * S + size_t(x)] = 1.0f;
+
+  Image rim_curr, sem_weak;
+  const size_t grown = GrowRimPeopleFromSemantic(
+      people, rim_curr, sem_weak, sem.data(), dom.View(), rim.View(), outer.View(),
+      robot_union.View(), 2.0f, -1.0f, 0.20);
+  Require(grown == 24, "Expected exactly 4x6=24 connected shirt pixels to grow");
+  Require(people.At<uint8_t>(32, 12) == 255, "Connected rim semantic shirt pixel must be masked");
+  Require(people.At<uint8_t>(9, 31) == 0, "Disconnected outer_band patch must not be masked");
+  Require(people.At<uint8_t>(29, 29) == 0, "Interior background outside outer_band must stay static");
+  Require(rim_curr.At<uint8_t>(32, 32) == 0, "Interior pedestrian must not enter rim_person");
+  Require(rim_curr.At<uint8_t>(32, 12) == 255, "Rim operator must appear in rim_person");
+
+  // Bilateral temporal bracket fill: prev & next have rim_person at (x=6..9, y=26..29) in outer_band, curr lost it.
+  Image rim_prev = rim_curr;
+  Image rim_next = rim_curr;
+  for (int y = 26; y < 30; ++y) {
+    for (int x = 6; x < 10; ++x) {
+      rim_prev.At<uint8_t>(y, x) = 255;
+      rim_next.At<uint8_t>(y, x) = 255;
+    }
+  }
+  Image transient = people;
+  const bool filled = ApplyRimTemporalFill(transient, rim_curr, sem_weak, &rim_prev, 1.0,
+                                           &rim_next, 1.0, outer.View(), 1);
+  Require(filled, "Expected bilateral temporal bracket fill to restore shrunken rim pixels");
+  Require(transient.At<uint8_t>(27, 8) == 255, "Bracketed rim pixel should be filled in transient");
+  Require(transient.At<uint8_t>(29, 29) == 0, "Interior background must remain untouched after temporal fill");
+
+  // Unilateral neighbor when rim_curr is completely empty must NOT smear pedestrian onto curr.
+  Image empty_rim = Image::Create(S, S, 1, PixelType::U8, true);
+  Image transient_empty = Image::Create(S, S, 1, PixelType::U8, true);
+  Image weak_all = outer;
+  const bool filled_unilateral = ApplyRimTemporalFill(
+      transient_empty, empty_rim, weak_all, &rim_prev, 1.0, nullptr, -1.0, outer.View(), 1);
+  Require(!filled_unilateral && CountNonZero(transient_empty) == 0,
+          "Unilateral neighbor must not fill empty rim_curr");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -3430,6 +3620,8 @@ int main() {
       {"Monocular_LasNormalFusionAndDepthAlignment",
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
+      {"RecolorPlyDiffuse_ThinWallSingleSideHemisphere",
+       geosun::TestRecolorPlyDiffuseThinWallSingleSideHemisphere},
       {"CameraCalib_InputsAndValidation", geosun::TestCameraCalibInputsAndValidation},
       {"SceneBundle_RoundtripAndBounds", geosun::TestSceneBundleRoundtripAndBounds},
       {"LasReachCache_BitExactPlyParity", geosun::TestLasReachCacheBitExactPlyParity},
@@ -3464,6 +3656,7 @@ int main() {
       {"Supervision_LasProjSparsePackParity", geosun::TestSupervisionLasProjSparsePackParity},
       {"Las_ExportLasPlyHashReduceParity", geosun::TestLasExportLasPlyHashReduceParity},
       {"StaticMasks_FusedDownsampleParity", geosun::TestStaticMasksFusedDownsampleParity},
+      {"Frontend_RimSemanticAndTemporalFill", geosun::TestFrontendRimSemanticAndTemporalFill},
   };
   for (const auto& c : cases) {
     try {

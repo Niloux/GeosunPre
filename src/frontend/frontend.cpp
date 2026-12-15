@@ -528,6 +528,12 @@ constexpr double kAccessoryMaxPersonRatio = .50;
 constexpr double kPocketMaxDomainShare = .03;
 constexpr double kPocketMinPeopleBorderShare = .35;
 constexpr int kTransientMarginRadius = 2;
+constexpr float kRimSemHiLogit = 2.0f;
+constexpr float kRimSemLoLogit = -0.5f;
+constexpr double kOperatorOuterBandRadiusFrac = 0.30;
+constexpr double kMaxRimOperatorGrowShare = 0.20;
+constexpr double kRimTemporalMaxDtS = 2.5;
+constexpr int kRimTemporalReachCells = 12;
 // A shadow is transient only within this many mask cells of a person; outdoors only high-confidence
 // cast shadows close to a person are hard-masked while softer moving shadows go to diffuse weights.
 constexpr int kShadowReachIndoor = 16;
@@ -540,6 +546,7 @@ constexpr double kShadowSmallShareOutdoor = .008;
 constexpr double kShadowMaxPersonAreaRatioOutdoor = .50;
 struct GroundingCounts {
   size_t persons = 0, rim_persons = 0, robots = 0, accessory_bridges = 0, filled_pockets = 0,
+         rim_semantic_grown = 0, rim_temporal_filled_frames = 0,
          shadows = 0, clipped_shadows = 0, distant_shadows = 0, skies = 0, sky_images = 0;
 };
 int GroundingSize(const Json& manifest) {
@@ -598,7 +605,7 @@ Rect FeatureRoi(const Camera& camera, ImageView domain) {
   return CenterSquareRoi(camera, padded_box, side);
 }
 struct GroundingResult {
-  Image transient, sky;
+  Image transient, sky, rim_person, sem_weak;
 };
 void OrMaskInPlace(Image& dst, ImageView src) {
   for (size_t i = 0; i < dst.bytes.size(); ++i)
@@ -618,10 +625,11 @@ size_t CountAndMask(ImageView a, ImageView b) {
 // least as confident robot detection is a humanoid exhibit and stays static.
 GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
                                     ImageView roi_domain_coarse, ImageView rim_zone,
-                                    GroundingCounts& counts) {
+                                    ImageView outer_band, GroundingCounts& counts) {
   const int k = int(outputs[0].shape[1]), size = int(outputs[2].shape[3]);
   if (roi_domain_coarse.width != size || roi_domain_coarse.height != size ||
-      rim_zone.width != size || rim_zone.height != size)
+      rim_zone.width != size || rim_zone.height != size ||
+      outer_band.width != size || outer_band.height != size)
     throw std::runtime_error("Grounding domain grid differs from mask output size");
   const float *scores = outputs[0].Floats(), *logits = outputs[2].Floats();
   const size_t cells = size_t(size) * size_t(size);
@@ -656,6 +664,11 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
   const double shadow_max_person_ratio =
       outdoor ? kShadowMaxPersonAreaRatioOutdoor : kShadowMaxPersonAreaRatioIndoor;
   const auto shadows = detections(1, shadow_score);
+  Image robot_union = Image::Create(size, size, 1, PixelType::U8, true);
+  for (const auto& [robot_score, robot_mask] : robots) {
+    (void)robot_score;
+    OrMaskInPlace(robot_union, robot_mask);
+  }
   Image people = Image::Create(size, size, 1, PixelType::U8, true);
   for (const auto& [score, mask] : persons) {
     const int area = int(CountNonZero(mask));
@@ -676,6 +689,16 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
     ++counts.persons;
     OrMaskInPlace(people, mask);
   }
+  const float* sem_person = nullptr;
+  if (outputs.size() >= 4 && outputs[3].shape.size() == 4 && outputs[3].shape[0] >= 1 &&
+      outputs[3].shape[2] == size && outputs[3].shape[3] == size &&
+      outputs[3].Count() >= cells) {
+    sem_person = outputs[3].Floats();
+  }
+  Image rim_person, sem_weak;
+  counts.rim_semantic_grown += GrowRimPeopleFromSemantic(
+      people, rim_person, sem_weak, sem_person, roi_domain_coarse, rim_zone, outer_band,
+      robot_union.View(), kRimSemHiLogit, kRimSemLoLogit, kMaxRimOperatorGrowShare);
   const int people_area = int(CountNonZero(people));
   if (people_area > 0) {
     const int close_k = 2 * kAccessoryCloseRadius + 1;
@@ -779,7 +802,7 @@ GroundingResult GroundingMaskCoarse(const std::vector<Tensor>& outputs,
   // Two cells of margin cover the coarse mask boundary, dark fringes, and soft shadow edges.
   const int margin_k = 2 * kTransientMarginRadius + 1;
   transient = Dilate(transient, margin_k, margin_k, MorphShape::Ellipse);
-  return {std::move(transient), std::move(sky)};
+  return {std::move(transient), std::move(sky), std::move(rim_person), std::move(sem_weak)};
 }
 Image ComposeFullMask(const GroundingResult& coarse, const Image& domain, const Rect& roi) {
   const Image transient = Resize(coarse.transient, roi.width, roi.height, ResizeMode::Linear);
@@ -979,6 +1002,169 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
   }
   return report;
 }
+size_t GrowRimPeopleFromSemantic(Image& people, Image& out_rim_person, Image& out_sem_weak,
+                                 const float* sem_person, ImageView roi_domain_coarse,
+                                 ImageView rim_zone, ImageView outer_band,
+                                 ImageView robot_union, float hi_logit, float lo_logit,
+                                 double max_grow_share) {
+  const int w = people.width, h = people.height;
+  const size_t cells = size_t(w) * size_t(h);
+  if (w <= 0 || h <= 0 || roi_domain_coarse.width != w || roi_domain_coarse.height != h ||
+      rim_zone.width != w || rim_zone.height != h || outer_band.width != w ||
+      outer_band.height != h || robot_union.width != w || robot_union.height != h) {
+    throw std::runtime_error("Invalid dimensions in GrowRimPeopleFromSemantic");
+  }
+  const uint8_t* rim_p = rim_zone.TypedData<uint8_t>();
+  const uint8_t* band_p = outer_band.TypedData<uint8_t>();
+  const uint8_t* robot_p = robot_union.TypedData<uint8_t>();
+  out_sem_weak = Image::Create(w, h, 1, PixelType::U8, true);
+  size_t grown_pixels = 0;
+
+  if (sem_person != nullptr) {
+    for (size_t i = 0; i < cells; ++i) {
+      if (band_p[i] != 0 && sem_person[i] >= lo_logit && robot_p[i] == 0)
+        out_sem_weak.bytes[i] = 255;
+    }
+
+    const ConnectedComponents ppl_cc = ConnectedComponentsWithStats(people, 8);
+    std::vector<uint8_t> touches_rim(size_t(ppl_cc.count), 0);
+    for (size_t i = 0; i < cells; ++i) {
+      const int lbl = ppl_cc.labels[i];
+      if (lbl > 0 && rim_p[i] != 0)
+        touches_rim[size_t(lbl)] = 1;
+    }
+
+    std::vector<uint8_t> visited(cells, 0);
+    std::vector<uint32_t> queue;
+    std::vector<uint32_t> added;
+    queue.reserve(1024);
+    added.reserve(1024);
+
+    for (size_t i = 0; i < cells; ++i) {
+      const int lbl = ppl_cc.labels[i];
+      const bool inst_seed = (lbl > 0 && touches_rim[size_t(lbl)] != 0);
+      const bool sem_seed = (rim_p[i] != 0 && sem_person[i] >= hi_logit && robot_p[i] == 0);
+      if (inst_seed || sem_seed) {
+        visited[i] = 1;
+        queue.push_back(uint32_t(i));
+        if (people.bytes[i] == 0)
+          added.push_back(uint32_t(i));
+      }
+    }
+
+    const size_t dom_area = std::max<size_t>(1, CountNonZero(roi_domain_coarse));
+    const size_t max_grow = size_t(std::lround(max_grow_share * double(dom_area)));
+    for (size_t head = 0; head < queue.size(); ++head) {
+      const uint32_t idx = queue[head];
+      const int cx = int(idx % uint32_t(w));
+      const int cy = int(idx / uint32_t(w));
+      for (int dy = -1; dy <= 1; ++dy) {
+        const int ny = cy + dy;
+        if (ny < 0 || ny >= h)
+          continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (dx == 0 && dy == 0)
+            continue;
+          const int nx = cx + dx;
+          if (nx < 0 || nx >= w)
+            continue;
+          const size_t nidx = size_t(ny) * size_t(w) + size_t(nx);
+          if (visited[nidx])
+            continue;
+          const int nlbl = ppl_cc.labels[nidx];
+          const bool traversable = (nlbl > 0 && touches_rim[size_t(nlbl)] != 0) ||
+                                   (out_sem_weak.bytes[nidx] != 0);
+          if (!traversable)
+            continue;
+          visited[nidx] = 1;
+          queue.push_back(uint32_t(nidx));
+          if (people.bytes[nidx] == 0) {
+            added.push_back(uint32_t(nidx));
+            if (added.size() > max_grow)
+              break;
+          }
+        }
+        if (added.size() > max_grow)
+          break;
+      }
+      if (added.size() > max_grow)
+        break;
+    }
+
+    if (!added.empty() && added.size() <= max_grow) {
+      for (const uint32_t i : added)
+        people.bytes[i] = 255;
+      grown_pixels = added.size();
+    }
+  }
+
+  out_rim_person = Image::Create(w, h, 1, PixelType::U8, true);
+  if (CountNonZero(people) > 0) {
+    const ConnectedComponents final_cc = ConnectedComponentsWithStats(people, 8);
+    std::vector<uint8_t> touches_rim(size_t(final_cc.count), 0);
+    for (size_t i = 0; i < cells; ++i) {
+      const int lbl = final_cc.labels[i];
+      if (lbl > 0 && rim_p[i] != 0)
+        touches_rim[size_t(lbl)] = 1;
+    }
+    for (size_t i = 0; i < cells; ++i) {
+      const int lbl = final_cc.labels[i];
+      if (lbl > 0 && touches_rim[size_t(lbl)] != 0)
+        out_rim_person.bytes[i] = 255;
+    }
+  }
+  return grown_pixels;
+}
+
+bool ApplyRimTemporalFill(Image& transient, const Image& rim_curr, const Image& sem_weak,
+                          const Image* rim_prev, double dt_prev_s,
+                          const Image* rim_next, double dt_next_s,
+                          ImageView outer_band, int margin_radius) {
+  const int w = transient.width, h = transient.height;
+  const size_t cells = size_t(w) * size_t(h);
+  const bool has_prev = (rim_prev != nullptr && dt_prev_s >= 0.0 && dt_prev_s <= kRimTemporalMaxDtS);
+  const bool has_next = (rim_next != nullptr && dt_next_s >= 0.0 && dt_next_s <= kRimTemporalMaxDtS);
+  if (!has_prev && !has_next)
+    return false;
+
+  const uint8_t* band_p = outer_band.TypedData<uint8_t>();
+  Image added = Image::Create(w, h, 1, PixelType::U8, true);
+  bool any_added = false;
+
+  if (has_prev && has_next) {
+    for (size_t i = 0; i < cells; ++i) {
+      if (band_p[i] != 0 && rim_prev->bytes[i] != 0 && rim_next->bytes[i] != 0 &&
+          transient.bytes[i] == 0) {
+        added.bytes[i] = 255;
+        any_added = true;
+      }
+    }
+  }
+
+  if (CountNonZero(sem_weak) > 0 && CountNonZero(rim_curr) > 0) {
+    const int rk = 2 * kRimTemporalReachCells + 1;
+    const Image reach_seed = Dilate(rim_curr, rk, rk, MorphShape::Ellipse);
+    for (size_t i = 0; i < cells; ++i) {
+      if (band_p[i] == 0 || sem_weak.bytes[i] == 0 || reach_seed.bytes[i] == 0 ||
+          transient.bytes[i] != 0)
+        continue;
+      const bool adj_hit =
+          (has_prev && rim_prev->bytes[i] != 0) || (has_next && rim_next->bytes[i] != 0);
+      if (adj_hit) {
+        added.bytes[i] = 255;
+        any_added = true;
+      }
+    }
+  }
+
+  if (!any_added)
+    return false;
+  const int mk = 2 * std::max(0, margin_radius) + 1;
+  const Image grown = (mk > 1) ? Dilate(added, mk, mk, MorphShape::Ellipse) : added;
+  OrMaskInPlace(transient, grown.View());
+  return true;
+}
+
 Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, int workers) {
   const auto started = Clock::now();
   FrontendTiming timing;
@@ -1005,7 +1191,10 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   const std::array<Rect, 2> rois{GroundingRoi(scene.cameras[0], domains[0]),
                                  GroundingRoi(scene.cameras[1], domains[1])};
   const int rim_k = 2 * kRimBandCells + 1;
-  std::array<Image, 2> roi_domains_coarse, rim_zones;
+  const int outer_cells = std::max(kRimBandCells + 2,
+                                   int(std::lround(kOperatorOuterBandRadiusFrac * 0.5 * mask_size)));
+  const int outer_k = 2 * outer_cells + 1;
+  std::array<Image, 2> roi_domains_coarse, rim_zones, outer_bands;
   for (int c = 0; c < 2; ++c) {
     const Image cropped = Crop(domains[c], rois[c]);
     const Image resized = Resize(cropped, mask_size, mask_size, ResizeMode::Area);
@@ -1017,18 +1206,116 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     Image rim = Image::Create(mask_size, mask_size, 1, PixelType::U8, false);
     for (size_t i = 0; i < n; ++i)
       rim.bytes[i] = (dom.bytes[i] == 0 || inner.bytes[i] == 0) ? 255 : 0;
+    const Image core = Erode(dom, outer_k, outer_k, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+    Image band = Image::Create(mask_size, mask_size, 1, PixelType::U8, false);
+    for (size_t i = 0; i < n; ++i)
+      band.bytes[i] = (dom.bytes[i] != 0 && core.bytes[i] == 0) ? 255 : 0;
     roi_domains_coarse[c] = std::move(dom);
     rim_zones[c] = std::move(rim);
+    outer_bands[c] = std::move(band);
   }
   GroundingCounts counts;
-  std::mutex counts_mu;
-  double postprocess_seconds = 0;
+  double temp_fill_seconds = 0;
   ImageReader reader(pending, work, grounding_size, rois,
                      {Point2i{scene.cameras[0].width, scene.cameras[0].height},
                       Point2i{scene.cameras[1].width, scene.cameras[1].height}});
   const int mask_writers =
       std::clamp(std::max(workers, int(std::thread::hardware_concurrency()) / 2), 1, 12);
+  const int coarse_threads = std::clamp(mask_writers / 2, 2, 4);
+  const size_t max_coarse_in_flight = std::max<size_t>(6, size_t(coarse_threads) * 2);
+  WriterPool coarse_pool(coarse_threads, max_coarse_in_flight);
   WriterPool writer(mask_writers, std::max<size_t>(16, size_t(mask_writers) * 2));
+
+  struct CoarseTaskResult {
+    Exposure record;
+    GroundingResult coarse;
+    GroundingCounts delta;
+  };
+  struct BufferedMaskFrame {
+    Exposure record;
+    GroundingResult coarse;
+  };
+  auto accum_counts = [&](const GroundingCounts& d) {
+    counts.persons += d.persons;
+    counts.rim_persons += d.rim_persons;
+    counts.robots += d.robots;
+    counts.accessory_bridges += d.accessory_bridges;
+    counts.filled_pockets += d.filled_pockets;
+    counts.rim_semantic_grown += d.rim_semantic_grown;
+    counts.rim_temporal_filled_frames += d.rim_temporal_filled_frames;
+    counts.shadows += d.shadows;
+    counts.clipped_shadows += d.clipped_shadows;
+    counts.distant_shadows += d.distant_shadows;
+    counts.skies += d.skies;
+    counts.sky_images += d.sky_images;
+  };
+
+  std::array<std::deque<std::future<CoarseTaskResult>>, 2> pending_coarse;
+  std::deque<uint32_t> submit_order;
+  std::array<std::deque<BufferedMaskFrame>, 2> queues;
+  std::array<Image, 2> prev_rim;
+  std::array<Exposure, 2> prev_record{};
+  std::array<bool, 2> has_prev{false, false};
+
+  auto flush_head = [&](uint32_t cam_id) {
+    auto& q = queues[cam_id];
+    BufferedMaskFrame curr = std::move(q.front());
+    q.pop_front();
+    const BufferedMaskFrame* next = q.empty() ? nullptr : &q.front();
+    const auto fill_started = Clock::now();
+    const double dt_prev =
+        has_prev[cam_id] ? ExposureDeltaSeconds(curr.record, prev_record[cam_id]) : -1.0;
+    const double dt_next =
+        next ? ExposureDeltaSeconds(next->record, curr.record) : -1.0;
+    Image next_prev_rim = std::move(curr.coarse.rim_person);
+    if (ApplyRimTemporalFill(curr.coarse.transient, next_prev_rim, curr.coarse.sem_weak,
+                             has_prev[cam_id] ? &prev_rim[cam_id] : nullptr, dt_prev,
+                             next ? &next->coarse.rim_person : nullptr, dt_next,
+                             outer_bands[cam_id].View(), kTransientMarginRadius)) {
+      ++counts.rim_temporal_filled_frames;
+    }
+    temp_fill_seconds += Seconds(fill_started);
+    curr.coarse.sem_weak = {};
+    curr.coarse.rim_person = {};
+    prev_rim[cam_id] = std::move(next_prev_rim);
+    prev_record[cam_id] = curr.record;
+    has_prev[cam_id] = true;
+
+    const auto path = MaskPath(work, curr.record.id);
+    const Image* domain = &domains[cam_id];
+    const Rect roi = rois[cam_id];
+    writer.Submit([path, coarse = std::move(curr.coarse), domain, roi] {
+      const Image mask = ComposeFullMask(coarse, *domain, roi);
+      const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
+      WriteImage(temporary, mask, 1);
+      PublishFile(temporary, path);
+    });
+  };
+
+  auto materialize_one = [&]() {
+    const uint32_t cid = submit_order.front();
+    submit_order.pop_front();
+    auto& pq = pending_coarse[cid];
+    auto task = pq.front().get();
+    pq.pop_front();
+    accum_counts(task.delta);
+    queues[cid].push_back({task.record, std::move(task.coarse)});
+    if (queues[cid].size() >= 2)
+      flush_head(cid);
+  };
+
+  auto drain_ready_coarse = [&]() {
+    while (!submit_order.empty()) {
+      const uint32_t cid = submit_order.front();
+      auto& front_fut = pending_coarse[cid].front();
+      if (submit_order.size() < max_coarse_in_flight &&
+          front_fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        break;
+      }
+      materialize_one();
+    }
+  };
+
   for (const auto& record : pending) {
     auto phase = Clock::now();
     auto image = reader.Next();
@@ -1041,43 +1328,36 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
         "grounding",
         {pixels.Normalize(grounding_size, grounding_size, {.5f, .5f, .5f}, {.5f, .5f, .5f})});
     timing.gpu_pipeline += Seconds(phase);
-    const auto path = MaskPath(work, record.id);
-    const Image* domain = &domains[record.camera];
-    const Image* roi_dom_c = &roi_domains_coarse[record.camera];
-    const Image* rim_z = &rim_zones[record.camera];
-    const Rect roi = rois[record.camera];
-    writer.Submit([path, outputs = std::move(outputs), domain, roi_dom_c, rim_z, roi, &counts,
-                   &counts_mu, &postprocess_seconds] {
-      GroundingCounts local_counts;
-      const auto post_started = Clock::now();
-      const auto coarse = GroundingMaskCoarse(outputs, *roi_dom_c, *rim_z, local_counts);
-      const double post_elapsed = Seconds(post_started);
-      {
-        std::lock_guard<std::mutex> lock(counts_mu);
-        counts.persons += local_counts.persons;
-        counts.rim_persons += local_counts.rim_persons;
-        counts.robots += local_counts.robots;
-        counts.accessory_bridges += local_counts.accessory_bridges;
-        counts.filled_pockets += local_counts.filled_pockets;
-        counts.shadows += local_counts.shadows;
-        counts.clipped_shadows += local_counts.clipped_shadows;
-        counts.distant_shadows += local_counts.distant_shadows;
-        counts.skies += local_counts.skies;
-        counts.sky_images += local_counts.sky_images;
-        postprocess_seconds += post_elapsed;
-      }
-      const Image mask = ComposeFullMask(coarse, *domain, roi);
-      const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
-      WriteImage(temporary, mask, 1);
-      PublishFile(temporary, path);
-    });
+
+    const uint32_t cam_id = record.camera;
+    const ImageView dom_view = roi_domains_coarse[cam_id].View();
+    const ImageView rim_view = rim_zones[cam_id].View();
+    const ImageView band_view = outer_bands[cam_id].View();
+    auto ptask = std::make_shared<std::packaged_task<CoarseTaskResult()>>(
+        [record, outputs = std::move(outputs), dom_view, rim_view, band_view]() mutable {
+          GroundingCounts delta{};
+          GroundingResult res =
+              GroundingMaskCoarse(outputs, dom_view, rim_view, band_view, delta);
+          return CoarseTaskResult{record, std::move(res), delta};
+        });
+    pending_coarse[cam_id].push_back(ptask->get_future());
+    submit_order.push_back(cam_id);
+    coarse_pool.Submit([ptask]() { (*ptask)(); });
+    drain_ready_coarse();
     ++timing.computed;
     if (record.id % 16 == 0)
       Log("Masks " + std::to_string(record.id + 1) + "/" + std::to_string(scene.images.size()));
   }
+  while (!submit_order.empty())
+    materialize_one();
+  coarse_pool.Finish();
+  for (uint32_t c = 0; c < 2; ++c) {
+    while (!queues[c].empty())
+      flush_head(c);
+  }
   writer.Finish();
-  timing.postprocess = postprocess_seconds;
-  timing.write = std::max(0.0, writer.seconds - postprocess_seconds);
+  timing.postprocess = coarse_pool.seconds + temp_fill_seconds;
+  timing.write = writer.seconds;
   auto report = timing.Report(started, &models);
   Json roi_json = Json::array();
   for (const auto& roi : rois)
@@ -1101,6 +1381,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
       {"rois", roi_json},
                          {"persons", counts.persons},
                          {"rim_persons", counts.rim_persons},
+                         {"rim_semantic_grown", counts.rim_semantic_grown},
+                         {"rim_temporal_filled_frames", counts.rim_temporal_filled_frames},
                          {"persons_kept_as_robots", counts.robots},
                          {"accessory_bridges", counts.accessory_bridges},
                          {"filled_pockets", counts.filled_pockets},
