@@ -8,14 +8,20 @@
 #include "geometry/monocular.h"
 #include "geometry/photometric.h"
 #include "geometry/solvers.h"
+#include "geometry/static_masks_internal.h"
 #include "geometry/supervision.h"
 #include "gpu/supervision_kernels.h"
+#include "io/cache.h"
 #include "io/colmap.h"
 #include "io/crop.h"
 #include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
 #include "sfm/optimization.h"
+#ifdef ERROR
+#undef ERROR
+#endif
+#include <ceres/ceres.h>
 #include "sfm/shutter.h"
 #include <array>
 #include <chrono>
@@ -2441,6 +2447,961 @@ void TestSupervisionGpuDedupVoxelCentroids() {
   }
 }
 
+void TestCacheReadFeatureRetrievalParityAndErrors() {
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / "geosunpre_test_read_feature_retrieval";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir);
+
+  auto make_features = [](uint32_t img_id, size_t n) {
+    FeatureSet fs_out;
+    fs_out.image = img_id;
+    fs_out.dimension = 256;
+    fs_out.pixels.resize(n);
+    fs_out.normalized.resize(n);
+    fs_out.scores.resize(n);
+    fs_out.descriptors.resize(n * 256);
+    fs_out.colors.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      fs_out.pixels[i] = {float(i) * 1.25f + 10.f, float(i) * 0.75f + 20.f};
+      fs_out.normalized[i] = {float(i) / float(n) - 0.5f, 0.5f - float(i) / float(n)};
+      fs_out.scores[i] = 0.01f * float(i + 1);
+      fs_out.colors[i] = {uint8_t(i & 255), uint8_t((i * 3) & 255), uint8_t((i * 7) & 255)};
+      for (size_t d = 0; d < 256; ++d)
+        fs_out.descriptors[i * 256 + d] = std::sin(float(i * 13 + d * 7 + img_id));
+    }
+    for (size_t d = 0; d < 256; ++d)
+      fs_out.retrieval[d] = std::cos(float(d * 11 + img_id * 5)) * 0.0625f;
+    return fs_out;
+  };
+
+  // Edge case: minimum N=32 and normal N=257
+  for (const auto [img_id, n] : std::vector<std::pair<uint32_t, size_t>>{{0u, 32u}, {7u, 257u}}) {
+    const fs::path p = tmp_dir / ("feat_" + std::to_string(img_id) + ".bin");
+    const FeatureSet expected = make_features(img_id, n);
+    WriteFeatures(p, expected);
+    const FeatureSet full = ReadFeatures(p);
+    const std::array<float, 256> fast = ReadFeatureRetrieval(p);
+    Require(full.retrieval == expected.retrieval, "ReadFeatures retrieval mismatch");
+    Require(std::memcmp(fast.data(), full.retrieval.data(), sizeof(fast)) == 0,
+            "ReadFeatureRetrieval bit-parity mismatch for N=" + std::to_string(n));
+  }
+
+  // Error path 1: truncated file
+  {
+    const fs::path p = tmp_dir / "truncated.bin";
+    WriteFeatures(p, make_features(1, 32));
+    const auto sz = fs::file_size(p);
+    fs::resize_file(p, sz - 4);
+    bool threw = false;
+    try {
+      (void)ReadFeatureRetrieval(p);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, "ReadFeatureRetrieval should throw on truncated feature file");
+  }
+
+  // Error path 2: trailing extra byte
+  {
+    const fs::path p = tmp_dir / "trailing.bin";
+    WriteFeatures(p, make_features(2, 32));
+    {
+      std::ofstream out(p, std::ios::binary | std::ios::app);
+      const char extra = 0x42;
+      out.write(&extra, 1);
+    }
+    bool threw = false;
+    try {
+      (void)ReadFeatureRetrieval(p);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, "ReadFeatureRetrieval should throw on trailing extra bytes");
+  }
+
+  // Error path 3: bad magic header
+  {
+    const fs::path p = tmp_dir / "bad_magic.bin";
+    WriteFeatures(p, make_features(3, 32));
+    {
+      std::fstream io(p, std::ios::binary | std::ios::in | std::ios::out);
+      io.seekp(8);
+      const char bad = 'X';
+      io.write(&bad, 1);
+    }
+    bool threw = false;
+    try {
+      (void)ReadFeatureRetrieval(p);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, "ReadFeatureRetrieval should throw on bad magic header");
+  }
+
+  // Error path 4: missing file
+  {
+    bool threw = false;
+    try {
+      (void)ReadFeatureRetrieval(tmp_dir / "does_not_exist.bin");
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, "ReadFeatureRetrieval should throw on missing file");
+  }
+
+  fs::remove_all(tmp_dir, ec);
+}
+
+void TestCoreImageOpsBoxFilterReferenceParityAndEdgeCases() {
+  auto map_idx = [](int i, int n, BorderMode mode) -> int {
+    if (i >= 0 && i < n)
+      return i;
+    if (mode == BorderMode::Constant)
+      return -1;
+    if (mode == BorderMode::Replicate)
+      return std::clamp(i, 0, n - 1);
+    if (n <= 1)
+      return 0;
+    const int p = 2 * (n - 1);
+    i %= p;
+    if (i < 0)
+      i += p;
+    return i < n ? i : p - i;
+  };
+  auto ref_box = [&](ImageView src, int kw, int kh, bool normalize, BorderMode mode) {
+    std::vector<double> out(size_t(src.width) * size_t(src.height), 0.0);
+    const int rx = kw / 2, ry = kh / 2;
+    const double inv = normalize ? 1.0 / (double(kw) * double(kh)) : 1.0;
+    auto read_px = [&](int y, int x) -> double {
+      if (y < 0 || x < 0)
+        return 0.0;
+      if (src.type == PixelType::U8)
+        return double(src.Row<uint8_t>(y)[x]);
+      if (src.type == PixelType::F32)
+        return double(src.Row<float>(y)[x]);
+      return src.Row<double>(y)[x];
+    };
+    for (int y = 0; y < src.height; ++y) {
+      for (int x = 0; x < src.width; ++x) {
+        double sum = 0.0;
+        for (int dy = -ry; dy <= ry; ++dy) {
+          const int sy = map_idx(y + dy, src.height, mode);
+          for (int dx = -rx; dx <= rx; ++dx) {
+            const int sx = map_idx(x + dx, src.width, mode);
+            sum += read_px(sy, sx);
+          }
+        }
+        out[size_t(y) * size_t(src.width) + size_t(x)] = sum * inv;
+      }
+    }
+    return out;
+  };
+
+  std::mt19937 rng(20261214);
+  std::uniform_real_distribution<double> u01(-5.0, 17.0);
+  const std::vector<std::tuple<int, int, int, int>> shapes = {
+      {1, 1, 1, 1},
+      {1, 1, 5, 5},      // kw > w and kh > h
+      {3, 5, 9, 11},     // kw > w and kh > h
+      {17, 19, 3, 5},    // small odd
+      {17, 19, 17, 19},  // kw == w, kh == h
+      {73, 41, 15, 21},  // wide interior + borders
+      {64, 37, 33, 1},   // 1D horizontal
+      {37, 64, 1, 33},   // 1D vertical
+  };
+  const std::vector<BorderMode> modes = {
+      BorderMode::Reflect101, BorderMode::Constant, BorderMode::Replicate};
+
+  for (const auto& [w, h, kw, kh] : shapes) {
+    Image img_u8 = Image::Create(w, h, 1, PixelType::U8);
+    Image img_f32 = Image::Create(w, h, 1, PixelType::F32);
+    Image img_f64 = Image::Create(w, h, 1, PixelType::F64);
+    for (int y = 0; y < h; ++y) {
+      uint8_t* ru = img_u8.Row<uint8_t>(y);
+      float* rf = img_f32.Row<float>(y);
+      double* rd = img_f64.Row<double>(y);
+      for (int x = 0; x < w; ++x) {
+        ru[x] = uint8_t((x * 37 + y * 91 + 13) & 255);
+        const double v = u01(rng);
+        rf[x] = float(v);
+        rd[x] = v;
+      }
+    }
+    for (const BorderMode mode : modes) {
+      for (const bool norm : {true, false}) {
+        const auto check_f32 = [&](ImageView src, const char* tag) {
+          const Image got = BoxFilterF32(src, kw, kh, norm, mode);
+          const auto exp = ref_box(src, kw, kh, norm, mode);
+          for (int y = 0; y < h; ++y) {
+            const float* row = got.Row<float>(y);
+            for (int x = 0; x < w; ++x) {
+              const double e = exp[size_t(y) * size_t(w) + size_t(x)];
+              const double tol = 1e-4 * std::max(1.0, std::abs(e));
+              RequireNearScalar(double(row[x]), e, tol,
+                                std::string("BoxFilterF32 parity mismatch ") + tag);
+            }
+          }
+        };
+        check_f32(img_u8.View(), "U8");
+        check_f32(img_f32.View(), "F32");
+        check_f32(img_f64.View(), "F64");
+
+        const Image got64 = BoxFilterF64(img_f64.View(), kw, kh, norm, mode);
+        const auto exp64 = ref_box(img_f64.View(), kw, kh, norm, mode);
+        for (int y = 0; y < h; ++y) {
+          const double* row = got64.Row<double>(y);
+          for (int x = 0; x < w; ++x) {
+            const double e = exp64[size_t(y) * size_t(w) + size_t(x)];
+            const double tol = 1e-11 * std::max(1.0, std::abs(e));
+            RequireNearScalar(row[x], e, tol, "BoxFilterF64 parity mismatch");
+          }
+        }
+      }
+    }
+  }
+}
+
+void TestModelFilterSubsetMatchesFullFilter() {
+  const Camera cam = MakeFisheyeCamera(0);
+  Reconstruction base;
+  base.cameras = {cam, cam};
+  base.images.resize(5);
+  const std::array<Eigen::Vector3d, 5> centers = {
+      Eigen::Vector3d(0.0, 0.0, 0.0),
+      Eigen::Vector3d(1.5, 0.0, 0.0),
+      Eigen::Vector3d(3.0, 0.0, 0.0),
+      Eigen::Vector3d(4.5, 0.0, 0.0),
+      Eigen::Vector3d(6.0, 0.0, 0.0),
+  };
+  for (uint32_t i = 0; i < 5; ++i) {
+    base.images[i].camera = 0;
+    base.images[i].registered = (i < 4);  // image 4 is unregistered
+    base.images[i].pose.Set(Eigen::Quaterniond::Identity(), -centers[i]);
+  }
+
+  auto add_pt = [&](const Eigen::Vector3d& xyz,
+                    const std::vector<std::pair<uint32_t, Eigen::Vector2d>>& obs_offsets) {
+    ModelPoint pt;
+    pt.xyz = xyz;
+    for (const auto& [img, off] : obs_offsets) {
+      const Eigen::Vector2d px = cam.Project(base.images[img].pose.Apply(xyz)) + off;
+      const uint32_t f = uint32_t(base.images[img].pixels.size());
+      base.images[img].pixels.push_back(px);
+      base.images[img].points.push_back(NoPoint);
+      pt.track.push_back({img, f});
+    }
+    base.points.push_back(std::move(pt));
+  };
+
+  // Point 0: good 3-view point across images 0, 1, 2
+  add_pt({1.5, 0.2, 6.0}, {{0, {0.1, -0.1}}, {1, {0.0, 0.2}}, {2, {-0.1, 0.0}}});
+  // Point 1: 3-view point with outlier in image 1 (inside subset {0,1}), should trim obs 1 and keep {0,2}
+  add_pt({1.5, -0.4, 6.5}, {{0, {0.0, 0.0}}, {1, {25.0, 0.0}}, {2, {0.1, 0.0}}});
+  // Point 2: 2-view point across {1, 3} with outlier in image 1 -> track drops to 1 -> must be fully erased, including ref in image 3!
+  add_pt({3.0, 0.5, 7.0}, {{1, {30.0, 0.0}}, {3, {0.0, 0.0}}});
+  // Point 3: low-parallax far point across {0, 1} -> must be erased by subset {0,1}
+  add_pt({0.75, 0.0, 400.0}, {{0, {0.0, 0.0}}, {1, {0.0, 0.0}}});
+  // Point 4: outlier point purely outside subset {0,1}, living on {2, 3}
+  add_pt({3.75, 0.1, 6.0}, {{2, {20.0, 0.0}}, {3, {0.0, 0.0}}});
+  // Point 5: 3-view point across {0, 2, 3} with observation in image 0 behind camera (z < 0),
+  // wait: let's add a point at z = -2 behind image 0's local frame? Better: image 0 looks +Z,
+  // place point 5 at (2.0, -0.2, 5.5) with good obs on {0, 2, 3} and check a second subset containing unregistered image 4 in subset_images is safely ignored.
+  add_pt({2.0, -0.2, 5.5}, {{0, {0.0, 0.0}}, {2, {0.0, 0.0}}, {3, {0.0, 0.0}}});
+  base.RebuildReferences();
+
+  // Case 1: empty subset or unregistered-only subset is a no-op
+  {
+    Reconstruction m = base;
+    m.FilterSubset({}, 6.0, 0.5);
+    m.FilterSubset({4}, 6.0, 0.5);
+    Require(m.Observations() == base.Observations(), "Empty/unregistered FilterSubset should not modify observations");
+  }
+
+  // Case 2: partial subset {0, 1} cleans points 1, 2, 3 while leaving point 4 untouched,
+  // and cleans image 3's point reference to erased point 2!
+  {
+    Reconstruction m = base;
+    m.FilterSubset({0, 1, 4}, 6.0, 0.5);
+    Require(m.points[0].track.size() == 3, "Point 0 should retain all 3 observations");
+    Require(m.points[1].track.size() == 2, "Point 1 should drop outlier in image 1");
+    Require(m.points[2].track.empty(), "Point 2 should be erased when track drops below 2");
+    Require(m.points[3].track.empty(), "Point 3 should be erased for low parallax");
+    Require(m.points[4].track.size() == 2, "Point 4 outside subset should remain untouched");
+    Require(m.points[5].track.size() == 3, "Point 5 valid track should remain intact");
+    // Verify image references strictly match RebuildReferences()
+    Reconstruction verify = m;
+    verify.RebuildReferences();
+    for (uint32_t i = 0; i < 5; ++i)
+      Require(m.images[i].points == verify.images[i].points,
+              "FilterSubset left inconsistent image.points refs on image " + std::to_string(i));
+  }
+
+  // Case 3: full registered subset {0, 1, 2, 3} must be bit-exact identical to Filter()
+  {
+    Reconstruction m_full = base;
+    Reconstruction m_sub = base;
+    m_full.Filter(6.0, 0.5, 1);
+    m_sub.FilterSubset({0, 1, 2, 3}, 6.0, 0.5);
+    Require(m_full.points.size() == m_sub.points.size(), "Point array size mismatch");
+    for (size_t p = 0; p < m_full.points.size(); ++p) {
+      Require(m_full.points[p].track.size() == m_sub.points[p].track.size(),
+              "Track size mismatch at point " + std::to_string(p));
+      for (size_t k = 0; k < m_full.points[p].track.size(); ++k) {
+        Require(m_full.points[p].track[k].image == m_sub.points[p].track[k].image &&
+                    m_full.points[p].track[k].feature == m_sub.points[p].track[k].feature,
+                "Track observation mismatch at point " + std::to_string(p));
+      }
+      RequireNearScalar(m_full.points[p].error, m_sub.points[p].error, 1e-12,
+                        "Point error mismatch at point " + std::to_string(p));
+    }
+    for (uint32_t i = 0; i < 5; ++i)
+      Require(m_full.images[i].points == m_sub.images[i].points,
+              "Full-subset FilterSubset refs mismatch on image " + std::to_string(i));
+  }
+}
+
+void TestOptimizationLocalVariableImagesFastPointLookup() {
+  const Camera cam = MakeFisheyeCamera(0);
+  Reconstruction model;
+  model.cameras = {cam, cam};
+  const uint32_t n_images = 6;
+  model.images.resize(n_images);
+  std::vector<Eigen::Vector3d> nav(n_images);
+  for (uint32_t i = 0; i < n_images; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    const Eigen::Vector3d c(double(i) * 1.2, 0.1 * double(i % 2), 0.0);
+    nav[i] = c;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c);
+  }
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<double> ux(-2.0, 8.0), uy(-2.0, 2.0), uz(4.0, 9.0);
+  for (int k = 0; k < 60; ++k) {
+    ModelPoint pt;
+    pt.xyz = {ux(rng), uy(rng), uz(rng)};
+    for (uint32_t i = 0; i < n_images; ++i) {
+      const Eigen::Vector3d v = model.images[i].pose.Apply(pt.xyz);
+      if (v.z() <= 1.0)
+        continue;
+      const uint32_t f = uint32_t(model.images[i].pixels.size());
+      model.images[i].pixels.push_back(cam.Project(v));
+      model.images[i].points.push_back(NoPoint);
+      pt.track.push_back({i, f});
+    }
+    if (pt.track.size() >= 2)
+      model.points.push_back(std::move(pt));
+  }
+  // Perturb pose of image 2 and point 0, then run local BA with variable_images = {2}
+  const Eigen::Vector3d gt_center2 = model.images[2].pose.Center();
+  model.images[2].pose.Set(
+      Eigen::Quaterniond(Eigen::AngleAxisd(0.02, Eigen::Vector3d::UnitY())),
+      -(Eigen::Quaterniond(Eigen::AngleAxisd(0.02, Eigen::Vector3d::UnitY())) *
+        (gt_center2 + Eigen::Vector3d(0.05, -0.04, 0.03))));
+  model.RebuildReferences();
+
+  const std::array<Camera, 2> initial = model.cameras;
+  const Json report = Optimize(model, initial, "fixed", 2, 30, {2}, {}, nav);
+  Require(report.at("observations").get<size_t>() > 0, "Local BA should include observations");
+  RequireNear(model.images[2].pose.Center(), gt_center2, 1e-2,
+              "Local BA with fast point lookup should recover perturbed camera center");
+
+  // Out-of-bounds selected_points and stale out-of-bounds image.points refs must be safely skipped
+  {
+    Reconstruction m_oob = model;
+    std::set<uint64_t> sel;
+    for (uint64_t pid = 0; pid < std::min<uint64_t>(10, m_oob.points.size()); ++pid)
+      sel.insert(pid);
+    sel.insert(m_oob.points.size() + 999);
+    const Json rep_sel = Optimize(m_oob, initial, "fixed", 2, 10, {2}, {}, nav, sel);
+    Require(rep_sel.at("observations").get<size_t>() > 0,
+            "selected_points with out-of-bounds pid should skip invalid pid safely");
+
+    Reconstruction m_stale = model;
+    m_stale.images[2].pixels.push_back(Eigen::Vector2d(100.0, 100.0));
+    m_stale.images[2].points.push_back(m_stale.points.size() + 77);
+    const Json rep_stale = Optimize(m_stale, initial, "fixed", 2, 10, {2}, {}, nav);
+    Require(rep_stale.at("observations").get<size_t>() > 0,
+            "variable_images fast lookup should ignore out-of-bounds stale pid safely");
+  }
+}
+
+void TestSupervisionGpuTiledMultiCameraParity() {
+  using namespace supervision_gpu;
+  ComputeStream stream;
+  const int w = 32, h = 32;
+  Camera cam;
+  cam.width = w;
+  cam.height = h;
+  cam.params = {16.0, 16.0, 16.0, 16.0, 0.0, 0.0, 0.0, 0.0};
+  std::vector<Vec3f> host_rays(static_cast<size_t>(w * h));
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const Eigen::Vector3d ray = cam.Ray(Eigen::Vector2d(double(x) + 0.5, double(y) + 0.5));
+      host_rays[static_cast<size_t>(y * w + x)] =
+          Vec3f{float(ray.x()), float(ray.y()), float(ray.z())};
+    }
+
+  const size_t n_cams = 37;  // > kProjectCamTile (32) to test full tile + partial tail tile
+  std::vector<Projection> cams(n_cams);
+  std::vector<Surfel> surfels;
+  const unsigned normal_z = (32768u << 16) | 32768u;
+  for (size_t c = 0; c < n_cams; ++c) {
+    Projection p{};
+    p.rotation[0] = 1.f;
+    p.rotation[4] = 1.f;
+    p.rotation[8] = 1.f;
+    for (int k = 0; k < 8; ++k)
+      p.params[k] = float(cam.params[k]);
+    p.scales[0] = p.scales[1] = p.scales[2] = 0.001f;
+    // Spread cameras along X by 4 m each (total 144 m > MaxDepth = 65.535 m) so tile AABB culls far surfels
+    p.ref_raw[0] = int32_t(c * 4000);
+    p.ref_raw[1] = -2000;
+    p.ref_raw[2] = 1000;
+    p.max_q2 = float(MaxDepth * MaxDepth);
+    cams[c] = p;
+    // Add in-front surfel with normal+radius, behind-camera surfel, and far surfel
+    surfels.push_back(Surfel{Vec3i{p.ref_raw[0], p.ref_raw[1], p.ref_raw[2] + 5000 + int32_t(c * 100)},
+                             normal_z, 0.04f});
+    surfels.push_back(Surfel{Vec3i{p.ref_raw[0] + 500, p.ref_raw[1] - 300, p.ref_raw[2] + 8000},
+                             0u, 0.0f});
+    surfels.push_back(Surfel{Vec3i{p.ref_raw[0], p.ref_raw[1], p.ref_raw[2] - 4000},
+                             normal_z, 0.03f});
+  }
+  // Very far surfel outside every tile AABB
+  surfels.push_back(Surfel{Vec3i{900000, 900000, 900000}, normal_z, 0.05f});
+
+  const size_t img_px = size_t(w * h);
+  DeviceBuffer d_pts(surfels.size() * sizeof(Surfel));
+  DeviceBuffer d_cams(n_cams * sizeof(Projection));
+  DeviceBuffer d_rays(host_rays.size() * sizeof(Vec3f));
+  DeviceBuffer d_nearest(n_cams * img_px * sizeof(float));
+  DeviceBuffer d_packed(n_cams * img_px * sizeof(uint64_t));
+  std::vector<float> init_nearest(n_cams * img_px, std::numeric_limits<float>::infinity());
+  std::vector<uint64_t> init_packed(n_cams * img_px, ~0ull);
+  CopyH2D(d_pts.data, surfels.data(), d_pts.bytes);
+  CopyH2D(d_cams.data, cams.data(), d_cams.bytes);
+  CopyH2D(d_rays.data, host_rays.data(), d_rays.bytes);
+  CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
+  CopyH2D(d_packed.data, init_packed.data(), d_packed.bytes);
+
+  ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
+                 static_cast<const Projection*>(d_cams.data),
+                 static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w, h,
+                 stream.Handle());
+  ProjectNearestWithNormals(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
+                            static_cast<const Projection*>(d_cams.data),
+                            static_cast<const Vec3f*>(d_rays.data),
+                            static_cast<uint64_t*>(d_packed.data), w, h, stream.Handle());
+  stream.Synchronize();
+
+  std::vector<float> batch_d(n_cams * img_px);
+  std::vector<uint64_t> batch_p(n_cams * img_px);
+  CopyD2HAsync(batch_d.data(), d_nearest.data, d_nearest.bytes, stream.Handle());
+  CopyD2HAsync(batch_p.data(), d_packed.data, d_packed.bytes, stream.Handle());
+  stream.Synchronize();
+
+  // Compare bit-for-bit against single-camera launches for representative cameras in tile 0 and tile 1
+  DeviceBuffer d_one_d(img_px * sizeof(float));
+  DeviceBuffer d_one_p(img_px * sizeof(uint64_t));
+  std::vector<float> one_d(img_px);
+  std::vector<uint64_t> one_p(img_px);
+  for (const size_t c : {size_t(0), size_t(15), size_t(31), size_t(32), size_t(36)}) {
+    CopyH2D(d_one_d.data, init_nearest.data(), d_one_d.bytes);
+    CopyH2D(d_one_p.data, init_packed.data(), d_one_p.bytes);
+    ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                   static_cast<const Projection*>(d_cams.data) + c,
+                   static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_one_d.data), w, h,
+                   stream.Handle());
+    ProjectNearestWithNormals(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                              static_cast<const Projection*>(d_cams.data) + c,
+                              static_cast<const Vec3f*>(d_rays.data),
+                              static_cast<uint64_t*>(d_one_p.data), w, h, stream.Handle());
+    CopyD2HAsync(one_d.data(), d_one_d.data, d_one_d.bytes, stream.Handle());
+    CopyD2HAsync(one_p.data(), d_one_p.data, d_one_p.bytes, stream.Handle());
+    stream.Synchronize();
+    Require(std::memcmp(one_d.data(), batch_d.data() + c * img_px, img_px * sizeof(float)) == 0,
+            "Tiled ProjectNearest bit-parity mismatch at camera " + std::to_string(c));
+    Require(std::memcmp(one_p.data(), batch_p.data() + c * img_px, img_px * sizeof(uint64_t)) == 0,
+            "Tiled ProjectNearestWithNormals bit-parity mismatch at camera " + std::to_string(c));
+    const float expected_center = 5.0f + float(c) * 0.1f;
+    RequireNearScalar(one_d[size_t(16 * w + 16)], expected_center, 1e-3,
+                      "Tiled ProjectNearest expected center depth mismatch");
+  }
+
+  // Edge case: huge max_q2 causing reach_f >= 2^32 must fall back to unbounded AABB (no int64 overflow)
+  {
+    std::vector<Projection> huge_cams = cams;
+    huge_cams[0].max_q2 = 1e30f;
+    CopyH2D(d_cams.data, huge_cams.data(), d_cams.bytes);
+    CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
+    ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
+                   static_cast<const Projection*>(d_cams.data),
+                   static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w,
+                   h, stream.Handle());
+    CopyD2HAsync(batch_d.data(), d_nearest.data, d_nearest.bytes, stream.Handle());
+    stream.Synchronize();
+    RequireNearScalar(batch_d[size_t(16 * w + 16)], 5.0f, 1e-3,
+                      "Huge max_q2 must not overflow tile AABB and cull camera 0");
+    RequireNearScalar(batch_d[size_t(15) * img_px + size_t(16 * w + 16)], 6.5f, 1e-3,
+                      "Huge max_q2 in tile 0 must not cull sibling cameras in tile 0");
+  }
+}
+
+struct ExplicitSchurSimpleReproj {
+  double ox, oy;
+  template <typename T>
+  bool operator()(const T* const cam, const T* const intr, const T* const pt, T* res) const {
+    // cam[0..2]: small-angle rotation (approx Rodrigues), cam[3..5]: translation
+    // intr[0..3]: fx, fy, cx, cy (mixed 4-DOF block alongside 6-DOF poses exercises non-square
+    // off-diagonal blocks r_sz != c_sz in CUDA explicit Schur CSR transposition).
+    const T p[3] = {pt[0] + cam[1] * pt[2] - cam[2] * pt[1] + cam[3],
+                    pt[1] + cam[2] * pt[0] - cam[0] * pt[2] + cam[4],
+                    pt[2] + cam[0] * pt[1] - cam[1] * pt[0] + cam[5]};
+    res[0] = intr[0] * (p[0] / p[2]) + intr[2] - T(ox);
+    res[1] = intr[1] * (p[1] / p[2]) + intr[3] - T(oy);
+    return true;
+  }
+};
+
+struct ExplicitSchurIntrPrior {
+  std::array<double, 4> target;
+  template <typename T>
+  bool operator()(const T* const intr, T* res) const {
+    for (int d = 0; d < 4; ++d)
+      res[d] = T(0.5) * (intr[d] - T(target[size_t(d)]));
+    return true;
+  }
+};
+
+void TestCeresExplicitSchurCudaParity() {
+  // Build a synthetic BA problem with 96 6-DOF cameras + shared 4-DOF intrinsics and 1200 points
+  // (chunks >= 1024, 568 variable Schur rows >= 512, mixed 6x4 / 4x6 off-diagonal blocks) to
+  // exercise SchurEliminator's flat CSR lookup, hot-block lock-free TLS accumulation, parallel
+  // preconditioner diagonal copy, CUDA explicit Schur CG, multi-step CSR reuse, and CPU parity.
+
+  constexpr int kCams = 96;
+  constexpr int kPts = 1200;
+  const std::array<double, 4> gt_intr = {500.0, 505.0, 12.0, -8.0};
+  std::vector<std::array<double, 6>> gt_cams(kCams);
+  for (int i = 0; i < kCams; ++i) {
+    const double ang = 2.0 * Pi * double(i) / double(kCams);
+    gt_cams[size_t(i)] = {0.01 * std::sin(ang), 0.01 * std::cos(ang), 0.005 * std::sin(2.0 * ang),
+                          -2.0 * std::cos(ang), -2.0 * std::sin(ang), 6.0 + 1.5 * std::cos(3.0 * ang)};
+  }
+  std::mt19937 rng(2026);
+  std::uniform_real_distribution<double> uxy(-1.5, 1.5), uz(-0.5, 0.5), n_cam(-0.015, 0.015),
+      n_pt(-0.05, 0.05);
+  std::vector<std::array<double, 3>> gt_pts(kPts);
+  for (int j = 0; j < kPts; ++j)
+    gt_pts[size_t(j)] = {uxy(rng), uxy(rng), uz(rng)};
+
+  struct Obs {
+    int cam, pt;
+    double ox, oy;
+  };
+  std::vector<Obs> obs;
+  obs.reserve(size_t(kPts) * 6);
+  for (int j = 0; j < kPts; ++j) {
+    for (int k = 0; k < 6; ++k) {
+      const int i = (j * 5 + k * 13) % kCams;
+      const auto& c = gt_cams[size_t(i)];
+      const auto& p = gt_pts[size_t(j)];
+      const double px = p[0] + c[1] * p[2] - c[2] * p[1] + c[3];
+      const double py = p[1] + c[2] * p[0] - c[0] * p[2] + c[4];
+      const double pz = p[2] + c[0] * p[1] - c[1] * p[0] + c[5];
+      obs.push_back({i, j, gt_intr[0] * px / pz + gt_intr[2], gt_intr[1] * py / pz + gt_intr[3]});
+    }
+  }
+
+  const std::array<double, 4> init_intr = {496.0, 509.0, 10.5, -6.5};
+  std::vector<std::array<double, 6>> init_cams = gt_cams;
+  std::vector<std::array<double, 3>> init_pts = gt_pts;
+  for (int i = 4; i < kCams; ++i)
+    for (int d = 0; d < 6; ++d)
+      init_cams[size_t(i)][size_t(d)] += n_cam(rng);
+  for (int j = 0; j < kPts; ++j)
+    for (int d = 0; d < 3; ++d)
+      init_pts[size_t(j)][size_t(d)] += n_pt(rng);
+
+  auto run_solve = [&](bool explicit_schur, int threads,
+                       std::vector<std::array<double, 6>>& cams_out,
+                       std::array<double, 4>& intr_out,
+                       std::vector<std::array<double, 3>>& pts_out) {
+    cams_out = init_cams;
+    intr_out = init_intr;
+    pts_out = init_pts;
+    ceres::Problem problem;
+    auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
+    for (const auto& o : obs) {
+      problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<ExplicitSchurSimpleReproj, 2, 6, 4, 3>(
+              new ExplicitSchurSimpleReproj{o.ox, o.oy}),
+          nullptr, cams_out[size_t(o.cam)].data(), intr_out.data(), pts_out[size_t(o.pt)].data());
+    }
+    problem.AddResidualBlock(
+        new ceres::AutoDiffCostFunction<ExplicitSchurIntrPrior, 4, 4>(
+            new ExplicitSchurIntrPrior{gt_intr}),
+        nullptr, intr_out.data());
+    for (int j = 0; j < kPts; ++j)
+      ordering->AddElementToGroup(pts_out[size_t(j)].data(), 0);
+    ordering->AddElementToGroup(intr_out.data(), 1);
+    for (int i = 0; i < kCams; ++i) {
+      ordering->AddElementToGroup(cams_out[size_t(i)].data(), 1);
+      if (i < 4)
+        problem.SetParameterBlockConstant(cams_out[size_t(i)].data());
+    }
+    ceres::Solver::Options opt;
+    opt.linear_solver_type = ceres::ITERATIVE_SCHUR;
+    opt.preconditioner_type = ceres::SCHUR_JACOBI;
+    opt.use_explicit_schur_complement = explicit_schur;
+    opt.linear_solver_ordering = ordering;
+    opt.max_num_iterations = 50;
+    opt.function_tolerance = 1e-10;
+    opt.num_threads = threads;
+    opt.minimizer_progress_to_stdout = false;
+    ceres::Solver::Summary summary;
+    ceres::Solve(opt, &problem, &summary);
+    Require(summary.termination_type == ceres::CONVERGENCE,
+            std::string("Ceres explicit_schur=") + (explicit_schur ? "true" : "false") +
+                " failed to converge: " + summary.BriefReport());
+    Require(summary.num_successful_steps >= 2,
+            "Ceres explicit Schur parity test should run >= 2 LM steps to exercise CSR reuse");
+    return summary.final_cost;
+  };
+
+  std::vector<std::array<double, 6>> cams_gpu, cams_gpu2, cams_gpu_1t, cams_cpu;
+  std::array<double, 4> intr_gpu{}, intr_gpu2{}, intr_gpu_1t{}, intr_cpu{};
+  std::vector<std::array<double, 3>> pts_gpu, pts_gpu2, pts_gpu_1t, pts_cpu;
+  const double cost_cpu = run_solve(false, 1, cams_cpu, intr_cpu, pts_cpu);
+  const double cost_gpu_1t = run_solve(true, 1, cams_gpu_1t, intr_gpu_1t, pts_gpu_1t);
+  const double cost_gpu = run_solve(true, 4, cams_gpu, intr_gpu, pts_gpu);
+  // Run a second time to confirm clean destructor cleanup and multi-threaded parity.
+  const double cost_gpu2 = run_solve(true, 4, cams_gpu2, intr_gpu2, pts_gpu2);
+
+  Require(cost_cpu < 1e-6 && cost_gpu_1t < 1e-6 && cost_gpu < 1e-6 && cost_gpu2 < 1e-6,
+          "Ceres Schur CG did not converge to near-zero cost");
+  double max_cam_diff = 0.0;
+  double max_1t_diff = 0.0;
+  double max_repeat_diff = 0.0;
+  for (int i = 0; i < kCams; ++i)
+    for (int d = 0; d < 6; ++d) {
+      max_cam_diff = std::max(max_cam_diff,
+                              std::abs(cams_gpu[size_t(i)][size_t(d)] - cams_cpu[size_t(i)][size_t(d)]));
+      max_1t_diff = std::max(max_1t_diff,
+                             std::abs(cams_gpu_1t[size_t(i)][size_t(d)] - cams_cpu[size_t(i)][size_t(d)]));
+      max_repeat_diff = std::max(max_repeat_diff,
+                                 std::abs(cams_gpu[size_t(i)][size_t(d)] - cams_gpu2[size_t(i)][size_t(d)]));
+    }
+  Require(max_cam_diff < 1e-4 && max_1t_diff < 1e-4,
+          "CUDA explicit Schur CG camera parameters diverged from implicit CPU CG: max_diff=" +
+              std::to_string(max_cam_diff));
+  double max_intr_diff = 0.0;
+  for (int d = 0; d < 4; ++d) {
+    max_intr_diff = std::max(max_intr_diff, std::abs(intr_gpu[size_t(d)] - intr_cpu[size_t(d)]));
+    max_repeat_diff = std::max(max_repeat_diff, std::abs(intr_gpu[size_t(d)] - intr_gpu2[size_t(d)]));
+  }
+  Require(max_intr_diff < 1e-3,
+          "CUDA explicit Schur CG mixed 4-DOF intrinsics diverged from CPU CG: max_diff=" +
+              std::to_string(max_intr_diff));
+  Require(std::abs(cost_gpu - cost_gpu2) < 1e-9 && max_repeat_diff < 1e-4,
+          "Multi-threaded SchurEliminator + CUDA CG drifted across repeated solves: "
+          "cost_gpu=" +
+              std::to_string(cost_gpu) + " cost_gpu2=" + std::to_string(cost_gpu2) +
+              " max_repeat_diff=" + std::to_string(max_repeat_diff));
+}
+
+void TestSupervisionLasCachePlanAndFallback() {
+  constexpr size_t GiB = size_t(1) << 30;
+  constexpr size_t MiB = size_t(1) << 20;
+
+  // 1. Residency budget rules across cache_mb and VRAM regimes.
+  Require(LasResidentBudgetBytes(0, 24 * GiB) == 0, "cache_mb=0 must disable GPU residency");
+  Require(LasResidentBudgetBytes(-1, 24 * GiB) == 0, "negative cache_mb must disable GPU residency");
+  Require(LasResidentBudgetBytes(1, 24 * GiB) == 1 * MiB,
+          "cache_mb=1 must honor explicit 1 MiB user cap");
+  Require(LasResidentBudgetBytes(2048, 24 * GiB) == 2048 * MiB,
+          "cache_mb=2048 must not trigger >=4096 adaptive boost");
+  Require(LasResidentBudgetBytes(4096, 24 * GiB) == (24 * GiB) * 60 / 100,
+          "cache_mb=4096 on 24 GiB must allow 60% adaptive residency (~14.4 GiB)");
+  Require(LasResidentBudgetBytes(4096, 6 * GiB) == 3 * GiB,
+          "cache_mb=4096 on 6 GiB must preserve 3 GiB headroom");
+  Require(LasResidentBudgetBytes(4096, 2 * GiB) == 512 * MiB,
+          "cache_mb=4096 on <=3 GiB must stay at free/4");
+
+  // 2. Post-resident < 2 GiB guard drops residency and expands slab capacity after release.
+  {
+    const auto tight = EvaluateLasSlabPlan(1900 * MiB, 1000, true);
+    Require(!tight.keep_resident, "Post-resident free VRAM < 2 GiB must release resident buffer");
+    const auto released = EvaluateLasSlabPlan(8 * GiB, 1000, false);
+    Require(!released.keep_resident && released.own_capacity > tight.own_capacity,
+            "Releasing resident buffer must increase slab own_capacity");
+  }
+
+  // 3. Skewed histogram bin exceeding post-resident own_capacity triggers resident release fallback.
+  {
+    const auto post = EvaluateLasSlabPlan(3 * GiB, 0, true);
+    Require(post.keep_resident && post.own_capacity > 0, "3 GiB free with max_bin=0 should keep resident");
+    const uint64_t skewed_max_bin = uint64_t(post.own_capacity) + 1;
+    const auto overloaded = EvaluateLasSlabPlan(3 * GiB, skewed_max_bin, true);
+    Require(!overloaded.keep_resident,
+            "max_bin > post-resident own_capacity must release resident buffer to fall back");
+    const auto fallback = EvaluateLasSlabPlan(10 * GiB, skewed_max_bin, false);
+    Require(skewed_max_bin <= fallback.own_capacity,
+            "Re-queried VRAM after releasing resident buffer must fit the skewed histogram bin");
+  }
+
+  // 4. Huge VRAM clamps capacity to MaxSlabPoints (64,000,000).
+  {
+    const auto huge = EvaluateLasSlabPlan(80 * GiB, 1000000, true);
+    Require(huge.keep_resident && huge.capacity == 64000000ULL && huge.own_capacity == 48000000ULL,
+            "Huge VRAM must clamp slab capacity to MaxSlabPoints");
+  }
+
+  // 5. Live LasSurfelCache smoke test in both GPU-resident (4096 MiB) and disk-streaming (1 MiB) modes.
+  {
+    const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_las_cache_modes";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+    const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+    std::vector<LasPoint> records;
+    records.reserve(60000);  // 60,000 * 20 B = 1.2 MB > 1 MiB -> forces disk-streaming at cache_mb=1
+    for (int i = 0; i < 60000; ++i) {
+      LasPoint p{};
+      const int gx = i % 300;
+      const int gy = i / 300;
+      p.raw = {gx * 20, gy * 20, 5000};
+      p.classification = 2;
+      p.rgb = {30000, 30000, 30000};
+      records.push_back(p);
+    }
+    const fs::path las_path = tmp / "plane.las";
+    WriteSyntheticLas12Format2(las_path, origin, scale, records);
+    const LasHeader header = ReadLasHeader(las_path);
+
+    {
+      LasSurfelCache gpu_cache(las_path, header, tmp / "scratch_gpu", 4096);
+      gpu_cache.Finish();
+    }
+    {
+      LasSurfelCache stream_cache(las_path, header, tmp / "scratch_stream", 1);
+      stream_cache.Finish();
+    }
+    fs::remove_all(tmp, ec);
+  }
+}
+
+void TestSupervisionLasProjSparsePackParity() {
+  std::vector<uint8_t> packed;
+  std::mt19937 rng(42);
+  for (const size_t n : std::vector<size_t>{0, 1, 63, 64, 65, 127, 128, 129, 1000, 320 * 240}) {
+    for (int mode = 0; mode < 4; ++mode) {
+      std::vector<uint16_t> depths(n, 0);
+      std::vector<uint32_t> normals(n, 0);
+      for (size_t i = 0; i < n; ++i) {
+        if (mode == 1) {
+          depths[i] = uint16_t(100 + (i % 60000));
+          normals[i] = uint32_t(0x80000000u | (i & 0x7FFFFFFFu));
+        } else if (mode == 2) {
+          if (i % 3 == 0)
+            depths[i] = uint16_t(500 + (i % 40000));
+          // normals stay 0
+        } else if (mode == 3) {
+          if ((rng() % 5) == 0) {
+            depths[i] = uint16_t(1 + (rng() % 65000));
+            if ((rng() % 3) != 0)
+              normals[i] = uint32_t(1 + (rng() % 0xFFFFFFFEu));
+          }
+        }
+      }
+      PackLasProjectionRecord(depths.data(), normals.data(), n, packed);
+      std::vector<float> out_d(n, -1.0f);
+      std::vector<uint32_t> out_n(n, 0xDEADBEEFu);
+      UnpackLasProjectionRecord(packed.data(), packed.size(), n, out_d.data(), out_n.data());
+      for (size_t i = 0; i < n; ++i) {
+        const float expected_d = depths[i] ? float(depths[i]) * 0.001f : 0.0f;
+        Require(out_d[i] == expected_d && out_n[i] == normals[i],
+                "Pack/UnpackLasProjectionRecord mismatch at n=" + std::to_string(n) +
+                    " mode=" + std::to_string(mode));
+      }
+    }
+  }
+
+  // Verify corruption detection.
+  std::vector<uint16_t> d65(65, 0);
+  std::vector<uint32_t> n65(65, 0);
+  d65[0] = 1500;
+  n65[64] = 0x12345678u;
+  PackLasProjectionRecord(d65.data(), n65.data(), 65, packed);
+  std::vector<float> od(65);
+  std::vector<uint32_t> on(65);
+  auto expect_throw = [&](const std::vector<uint8_t>& bad, const char* what) {
+    bool threw = false;
+    try {
+      UnpackLasProjectionRecord(bad.data(), bad.size(), 65, od.data(), on.data());
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    Require(threw, std::string("UnpackLasProjectionRecord failed to reject ") + what);
+  };
+  {
+    auto trunc = packed;
+    trunc.pop_back();
+    expect_throw(trunc, "truncated record");
+  }
+  {
+    auto bad_tail = packed;
+    // Flip bit 65 (invalid trailing bit in word 1) in depth_bits.
+    uint64_t word1 = 0;
+    std::memcpy(&word1, bad_tail.data() + 8 + sizeof(uint64_t), sizeof(uint64_t));
+    word1 |= uint64_t(1) << 1;
+    std::memcpy(bad_tail.data() + 8 + sizeof(uint64_t), &word1, sizeof(uint64_t));
+    expect_throw(bad_tail, "trailing bitmask out of range");
+  }
+  {
+    auto bad_cnt = packed;
+    uint32_t nd = 99;
+    std::memcpy(bad_cnt.data(), &nd, sizeof(uint32_t));
+    expect_throw(bad_cnt, "mismatched count header");
+  }
+}
+
+void TestLasExportLasPlyHashReduceParity() {
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_las_hash_reduce";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& w) -> std::array<int32_t, 3> {
+    return {int32_t(std::llround((w.x() - origin.x()) / scale.x())),
+            int32_t(std::llround((w.y() - origin.y()) / scale.y())),
+            int32_t(std::llround((w.z() - origin.z()) / scale.z()))};
+  };
+  // > 4096 points so multi-slice LocalAggTable path runs, with many duplicate voxel keys across
+  // slices and distance tiers, plus double-buffered reach_cache vs direct ScanLas parity.
+  std::vector<LasPoint> records;
+  records.reserve(20000);
+  for (int i = 0; i < 20000; ++i) {
+    LasPoint p{};
+    const int cluster = i % 750;
+    const double wx = -3.0 + 0.15 * (cluster % 40) + 0.002 * (i % 7);
+    const double wy = -2.0 + 0.15 * ((cluster / 40) % 20) + 0.002 * (i % 5);
+    const double wz = 3.0 + 0.6 * (cluster % 15);
+    p.raw = to_raw(Eigen::Vector3d(wx, wy, wz));
+    p.classification = 2;
+    p.rgb = {static_cast<uint16_t>((500 + i * 17) & 0xFFFF),
+             static_cast<uint16_t>((20000 + i * 31) & 0xFFFF),
+             static_cast<uint16_t>((40000 - i * 23) & 0xFFFF)};
+    records.push_back(p);
+  }
+  const fs::path las_path = tmp / "multi.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const LasHeader header = ReadLasHeader(las_path);
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  model.images.resize(2);
+  model.images[0].camera = 0;
+  model.images[0].registered = true;
+  model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-0.1, 0.0, 0.0));
+  model.images[1].camera = 1;
+  model.images[1].registered = true;
+  model.images[1].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0.1, 0.0, 0.0));
+
+  const fs::path ply_seq = tmp / "seq.ply";
+  const fs::path ply_par = tmp / "par.ply";
+  const fs::path ply_reach = tmp / "reach.ply";
+  const Json rep_seq = ExportLasPly(las_path, header, ply_seq, 0.25, &model, {}, {}, nullptr, 1);
+  const Json rep_par = ExportLasPly(las_path, header, ply_par, 0.25, &model, {}, {}, nullptr, 4);
+
+  LasReachData reach;
+  reach.coordinates_file = tmp / "coords.cache";
+  reach.rgb_file = tmp / "rgb.cache";
+  reach.source_metadata = FileMetadata(las_path);
+  reach.total_records = header.count;
+  reach.kept_count = records.size();
+  reach.has_rgb = true;
+  {
+    std::ofstream c_out(reach.coordinates_file, std::ios::binary);
+    std::ofstream r_out(reach.rgb_file, std::ios::binary);
+    for (const auto& p : records) {
+      c_out.write(reinterpret_cast<const char*>(p.raw.data()), sizeof(p.raw));
+      r_out.write(reinterpret_cast<const char*>(p.rgb.data()), sizeof(p.rgb));
+    }
+  }
+  const Json rep_reach =
+      ExportLasPly(las_path, header, ply_reach, 0.25, &model, {}, {}, &reach, 4);
+  Require(rep_seq.at("points") == rep_par.at("points") &&
+              rep_seq.at("points") == rep_reach.at("points") &&
+              rep_seq.at("voxel_points_before_cap") == rep_par.at("voxel_points_before_cap") &&
+              rep_seq.at("voxel_points_before_cap") == rep_reach.at("voxel_points_before_cap"),
+          "Hash-reduced ExportLasPly counts differ from sequential / reach_cache baseline");
+
+  auto read_file_bytes = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    Require(bool(in), "Cannot read PLY file: " + p.string());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+  const auto b_seq = read_file_bytes(ply_seq);
+  const auto b_par = read_file_bytes(ply_par);
+  const auto b_reach = read_file_bytes(ply_reach);
+  Require(b_seq == b_par && b_seq == b_reach,
+          "Hash-reduced multi-worker / reach_cache PLY output is not byte-identical");
+  fs::remove_all(tmp, ec);
+}
+
+void TestStaticMasksFusedDownsampleParity() {
+  using namespace static_masks_internal;
+  std::mt19937 rng(777);
+  struct DimCase {
+    int sw, sh, dw, dh;
+  };
+  for (const auto& dc : std::vector<DimCase>{
+           {137, 103, 41, 33}, {120, 80, 120, 80}, {300, 400, 50, 66}, {300, 400, 100, 128}}) {
+    Image mask = Image::Create(dc.sw, dc.sh, 1, PixelType::U8, false);
+    Image domain = Image::Create(dc.sw, dc.sh, 1, PixelType::U8, false);
+    const std::array<uint8_t, 3> vals{0, 128, 255};
+    for (size_t i = 0; i < mask.bytes.size(); ++i) {
+      mask.bytes[i] = vals[rng() % 3];
+      domain.bytes[i] = (rng() % 4 == 0) ? 0 : 255;
+    }
+
+    // 1. Nearest with domain, == 0 and == 255
+    {
+      const Image ref = Resize(AndU8(EqU8(mask, 0), domain), dc.dw, dc.dh, ResizeMode::Nearest);
+      const Image got = SampleMaskPredicateNearest(mask, &domain, 0, true, dc.dw, dc.dh);
+      Require(ref.bytes == got.bytes, "SampleMaskPredicateNearest (==0 with domain) mismatch");
+    }
+    {
+      const Image ref = Resize(AndU8(EqU8(mask, 255), domain), dc.dw, dc.dh, ResizeMode::Nearest);
+      const Image got = SampleMaskPredicateNearest(mask, &domain, 255, true, dc.dw, dc.dh);
+      Require(ref.bytes == got.bytes, "SampleMaskPredicateNearest (==255 with domain) mismatch");
+    }
+    // 2. Area with domain (== 0), without domain (== 128), and without domain (!= 255)
+    {
+      const Image ref = Resize(AndU8(EqU8(mask, 0), domain), dc.dw, dc.dh, ResizeMode::Area);
+      const Image got = DownsampleMaskPredicateArea(mask, &domain, 0, true, dc.dw, dc.dh);
+      Require(ref.bytes == got.bytes, "DownsampleMaskPredicateArea (==0 with domain) mismatch");
+    }
+    {
+      const Image ref = Resize(EqU8(mask, 128), dc.dw, dc.dh, ResizeMode::Area);
+      const Image got = DownsampleMaskPredicateArea(mask, nullptr, 128, true, dc.dw, dc.dh);
+      Require(ref.bytes == got.bytes, "DownsampleMaskPredicateArea (==128) mismatch");
+    }
+    {
+      const Image ref = Resize(NeqU8(mask, 255), dc.dw, dc.dh, ResizeMode::Area);
+      const Image got = DownsampleMaskPredicateArea(mask, nullptr, 255, false, dc.dw, dc.dh);
+      Require(ref.bytes == got.bytes, "DownsampleMaskPredicateArea (!=255) mismatch");
+    }
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -2489,6 +3450,20 @@ int main() {
       {"SupervisionGpu_Fp32ProjectNearestParity",
        geosun::TestSupervisionGpuFp32ProjectNearestParity},
       {"SupervisionGpu_DedupVoxelCentroids", geosun::TestSupervisionGpuDedupVoxelCentroids},
+      {"Cache_ReadFeatureRetrievalParityAndErrors",
+       geosun::TestCacheReadFeatureRetrievalParityAndErrors},
+      {"CoreImageOps_BoxFilterReferenceParityAndEdgeCases",
+       geosun::TestCoreImageOpsBoxFilterReferenceParityAndEdgeCases},
+      {"Model_FilterSubsetMatchesFullFilter", geosun::TestModelFilterSubsetMatchesFullFilter},
+      {"Optimization_LocalVariableImagesFastPointLookup",
+       geosun::TestOptimizationLocalVariableImagesFastPointLookup},
+      {"SupervisionGpu_TiledMultiCameraParity",
+       geosun::TestSupervisionGpuTiledMultiCameraParity},
+      {"Ceres_ExplicitSchurCudaParity", geosun::TestCeresExplicitSchurCudaParity},
+      {"Supervision_LasCachePlanAndFallback", geosun::TestSupervisionLasCachePlanAndFallback},
+      {"Supervision_LasProjSparsePackParity", geosun::TestSupervisionLasProjSparsePackParity},
+      {"Las_ExportLasPlyHashReduceParity", geosun::TestLasExportLasPlyHashReduceParity},
+      {"StaticMasks_FusedDownsampleParity", geosun::TestStaticMasksFusedDownsampleParity},
   };
   for (const auto& c : cases) {
     try {

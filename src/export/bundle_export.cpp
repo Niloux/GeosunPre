@@ -189,7 +189,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     options.ignore_out_of_box = options.enabled && options.static_masks && include_ply;
     timed("static masks");
   }
-  // Photos and masks are independent files; their decoding and writing run on all cores.
+  // Photos and masks are independent files; cap at 16 so concurrent LAS PLY export is not starved.
   const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   std::vector<const Exposure*> registered;
   for (const auto& e : scene.images)
@@ -284,7 +284,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                 ply_max_points);
   };
   const int ply_workers =
-      include_ply ? std::clamp(int(std::thread::hardware_concurrency()) / 4, 2, 6) : 1;
+      include_ply ? std::clamp(int(std::thread::hardware_concurrency()) / 3, 4, 8) : 1;
   const int recolor_workers =
       options.enabled ? std::clamp(int(std::thread::hardware_concurrency()) / 4, 2, 6) : workers;
   const fs::path diffuse_views_path = masks / "diffuse_views.bin";
@@ -382,7 +382,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                                &vig_luts[size_t(c)]);
     }
   }
-  const int photo_workers = (include_ply || options.enabled) ? std::max(1, workers - 4) : workers;
+  const int photo_workers =
+      (include_ply || options.enabled) ? std::max(1, std::min(workers - 4, 10)) : workers;
   std::vector<Json> rows(registered.size());
   ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];

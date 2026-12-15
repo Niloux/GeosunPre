@@ -5,12 +5,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <queue>
 #include <random>
 #include <sstream>
@@ -77,12 +80,14 @@ std::vector<Aggregate> Reduce(std::vector<Aggregate> records) {
   records.resize(out);
   return records;
 }
+constexpr unsigned kPlyBuckets = 256;
+static_assert((kPlyBuckets & (kPlyBuckets - 1)) == 0, "kPlyBuckets must be power of 2");
 unsigned Bucket(uint64_t key) {
   key >>= 3;
   key ^= key >> 33;
   key *= 0xff51afd7ed558ccdULL;
   key ^= key >> 33;
-  return unsigned(key & 127);
+  return unsigned(key & (kPlyBuckets - 1));
 }
 uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, bool is_corridor,
                                  double cell_size, const double z_scale[3], bool has_rgb,
@@ -115,7 +120,10 @@ std::string Number(unsigned i) {
   return s.str();
 }
 void WriteRecords(const fs::path& file, const std::vector<Aggregate>& records) {
-  std::ofstream stream(file, std::ios::binary);
+  std::vector<char> io_buf(256ULL << 10);
+  std::ofstream stream;
+  stream.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+  stream.open(file, std::ios::binary);
   stream.write(reinterpret_cast<const char*>(records.data()),
                std::streamsize(records.size() * sizeof(Aggregate)));
   stream.close();
@@ -124,10 +132,12 @@ void WriteRecords(const fs::path& file, const std::vector<Aggregate>& records) {
 }
 void MergeBucket(const fs::path& bucket, const fs::path& workspace,
                  const std::function<void(const Aggregate&)>& emit) {
-  // Sorting is capped at 128 MiB, even if one disk partition becomes very
-  // large.
-  constexpr size_t limit = 1500000;
-  std::ifstream input(bucket, std::ios::binary);
+  // Sorting is capped per worker, even if one disk partition becomes very large.
+  constexpr size_t limit = 3000000;
+  std::vector<char> in_io(256ULL << 10);
+  std::ifstream input;
+  input.rdbuf()->pubsetbuf(in_io.data(), std::streamsize(in_io.size()));
+  input.open(bucket, std::ios::binary);
   auto remaining = fs::file_size(bucket);
   if (remaining % sizeof(Aggregate))
     throw std::runtime_error("Truncated voxel partition");
@@ -150,17 +160,41 @@ void MergeBucket(const fs::path& bucket, const fs::path& workspace,
     WriteRecords(path, Reduce(std::move(records)));
     runs.push_back(path);
   }
+  struct BufferedRunReader {
+    std::ifstream stream;
+    std::vector<Aggregate> buf;
+    size_t pos = 0;
+    size_t count = 0;
+    explicit BufferedRunReader(const fs::path& p)
+        : stream(p, std::ios::binary), buf(4096) {}
+    bool Next(Aggregate& out) {
+      if (pos >= count) {
+        stream.read(reinterpret_cast<char*>(buf.data()),
+                    std::streamsize(buf.size() * sizeof(Aggregate)));
+        const std::streamsize got = stream.gcount();
+        if (got < 0 || got % std::streamsize(sizeof(Aggregate)) != 0)
+          throw std::runtime_error("Truncated voxel sort run");
+        count = size_t(got) / sizeof(Aggregate);
+        pos = 0;
+        if (count == 0)
+          return false;
+      }
+      out = buf[pos++];
+      return true;
+    }
+  };
   struct Item {
     Aggregate value;
     size_t run;
   };
   auto later = [](const Item& a, const Item& b) { return a.value.key > b.value.key; };
   std::priority_queue<Item, std::vector<Item>, decltype(later)> queue(later);
-  std::vector<std::ifstream> streams;
+  std::vector<std::unique_ptr<BufferedRunReader>> streams;
+  streams.reserve(runs.size());
   for (const auto& run : runs) {
-    streams.emplace_back(run, std::ios::binary);
+    streams.push_back(std::make_unique<BufferedRunReader>(run));
     Aggregate value;
-    if (streams.back().read(reinterpret_cast<char*>(&value), sizeof(value)))
+    if (streams.back()->Next(value))
       queue.push({value, streams.size() - 1});
     else
       throw std::runtime_error("Cannot read voxel sort run");
@@ -179,11 +213,8 @@ void MergeBucket(const fs::path& bucket, const fs::path& workspace,
       have = true;
     }
     Aggregate next;
-    auto& stream = streams[item.run];
-    if (stream.read(reinterpret_cast<char*>(&next), sizeof(next)))
+    if (streams[item.run]->Next(next))
       queue.push({next, item.run});
-    else if (!stream.eof() || stream.gcount())
-      throw std::runtime_error("Truncated voxel sort run");
   }
   if (have)
     emit(current);
@@ -258,9 +289,12 @@ void ConvertLasFrame(LasHeader& h, const Similarity& frame, const std::string& n
 void ScanLas(const fs::path& path, const LasHeader& h,
              const std::function<void(uint64_t, const std::vector<LasPoint>&)>& consume) {
   const auto before = FileMetadata(path);
-  std::ifstream stream(path, std::ios::binary);
+  std::vector<char> io_buf(8ULL << 20);
+  std::ifstream stream;
+  stream.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+  stream.open(path, std::ios::binary);
   stream.seekg(h.offset);
-  constexpr uint64_t chunk = 500000;
+  constexpr uint64_t chunk = 1000000;
   std::vector<uint8_t> bytes;
   std::vector<LasPoint> points;
   for (uint64_t start = 0; start < h.count; start += chunk) {
@@ -746,10 +780,12 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   std::vector<Eigen::Vector3d> cam_centers;
   Eigen::Vector3d vis_lo = Eigen::Vector3d::Zero(), vis_hi = Eigen::Vector3d::Zero();
   bool vis_empty = false;
-  double cell_m = 0.5, half_diag = 0, cam_cell_m = MaxPlyRange + 1.0;
+  double cell_m = 0.5, half_diag = 0, cam_cell_m = MaxPlyRange + 1.0, cam_cell_10 = 11.0,
+         cam_cell_20 = 21.0;
   std::array<int64_t, 3> vis_shape{};
   std::unique_ptr<std::atomic<uint8_t>[]> coarse;
-  std::unordered_map<CamCellKey, std::vector<size_t>, CamCellHash> cam_grid;
+  std::unordered_map<CamCellKey, std::vector<size_t>, CamCellHash> cam_grid, cam_grid_10,
+      cam_grid_20;
   if (model) {
     if (!model->Registered())
       throw std::runtime_error("Cannot filter initialization PLY without registered cameras");
@@ -797,19 +833,44 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       for (size_t i = 0; i < size_t(vis_cells); ++i)
         coarse[i].store(0xFF, std::memory_order_relaxed);
       half_diag = 0.5 * std::sqrt(3.0) * cell_m;
+      cam_cell_10 = 10.0 + half_diag + 1e-6;
+      cam_cell_20 = 20.0 + half_diag + 1e-6;
       cam_cell_m = MaxPlyRange + half_diag + 1e-6;
       for (size_t vk = 0; vk < views.size(); ++vk) {
         const auto& c = views[vk].center;
-        const CamCellKey ckey{int64_t(std::floor(c.x() / cam_cell_m)),
-                              int64_t(std::floor(c.y() / cam_cell_m)),
-                              int64_t(std::floor(c.z() / cam_cell_m))};
-        cam_grid[ckey].push_back(vk);
+        cam_grid_10[{int64_t(std::floor(c.x() / cam_cell_10)),
+                     int64_t(std::floor(c.y() / cam_cell_10)),
+                     int64_t(std::floor(c.z() / cam_cell_10))}]
+            .push_back(vk);
+        cam_grid_20[{int64_t(std::floor(c.x() / cam_cell_20)),
+                     int64_t(std::floor(c.y() / cam_cell_20)),
+                     int64_t(std::floor(c.z() / cam_cell_20))}]
+            .push_back(vk);
+        cam_grid[{int64_t(std::floor(c.x() / cam_cell_m)),
+                  int64_t(std::floor(c.y() / cam_cell_m)),
+                  int64_t(std::floor(c.z() / cam_cell_m))}]
+            .push_back(vk);
       }
     }
   }
   constexpr double CorridorNearRangeM = 5.0;
   const double half_fov = FieldOfViewDegrees * Pi / 360.0;
   const double sin_half_fov = std::sin(half_fov), cos_half_fov = std::cos(half_fov);
+  // Visit center cell (0,0,0) first, then face/edge/corner neighbors to tighten distance bounds early.
+  std::array<std::array<int64_t, 3>, 27> neighbor_offsets{};
+  {
+    size_t ni = 0;
+    for (int64_t dz = -1; dz <= 1; ++dz)
+      for (int64_t dy = -1; dy <= 1; ++dy)
+        for (int64_t dx = -1; dx <= 1; ++dx)
+          neighbor_offsets[ni++] = {dx, dy, dz};
+    std::sort(neighbor_offsets.begin(), neighbor_offsets.end(),
+              [](const auto& a, const auto& b) {
+                const int64_t da = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+                const int64_t db = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+                return da < db;
+              });
+  }
   auto classify = [&](const Eigen::Vector3d& xyz, int& level, uint16_t& corridor) -> bool {
     if (!model) {
       level = 0;
@@ -829,47 +890,63 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       const Eigen::Vector3d c_world(vis_lo.x() + (cell[0] + .5) * cell_m,
                                     vis_lo.y() + (cell[1] + .5) * cell_m,
                                     vis_lo.z() + (cell[2] + .5) * cell_m);
-      const int64_t gx = int64_t(std::floor(c_world.x() / cam_cell_m));
-      const int64_t gy = int64_t(std::floor(c_world.y() / cam_cell_m));
-      const int64_t gz = int64_t(std::floor(c_world.z() / cam_cell_m));
       double best_dist = MaxPlyRange + 1.0;
-      for (int64_t dz = -1; dz <= 1 && best_dist > CorridorNearRangeM; ++dz) {
-        for (int64_t dy = -1; dy <= 1 && best_dist > CorridorNearRangeM; ++dy) {
-          for (int64_t dx = -1; dx <= 1 && best_dist > CorridorNearRangeM; ++dx) {
-            const auto git = cam_grid.find({gx + dx, gy + dy, gz + dz});
-            if (git == cam_grid.end())
+      auto search_tier = [&](const auto& grid, double g_cell, double max_tier_dist,
+                             double stop_dist) {
+        const int64_t gx = int64_t(std::floor(c_world.x() / g_cell));
+        const int64_t gy = int64_t(std::floor(c_world.y() / g_cell));
+        const int64_t gz = int64_t(std::floor(c_world.z() / g_cell));
+        for (const auto& off : neighbor_offsets) {
+          if (best_dist <= stop_dist)
+            break;
+          const auto git = grid.find({gx + off[0], gy + off[1], gz + off[2]});
+          if (git == grid.end())
+            continue;
+          for (const size_t vk : git->second) {
+            const auto& view = views[vk];
+            const double search_cap =
+                (best_dist <= max_tier_dist) ? stop_dist : max_tier_dist;
+            const double d_cap = search_cap + half_diag + 1e-6;
+            if ((c_world - view.center).squaredNorm() > d_cap * d_cap)
               continue;
-            for (const size_t vk : git->second) {
-              const auto& view = views[vk];
-              const Eigen::Vector3d v = view.rotation * c_world + view.translation;
-              const double dist = v.norm();
-              const double eff_dist = std::max(0.0, dist - half_diag);
-              if (eff_dist > MaxPlyRange || eff_dist >= best_dist)
+            const Eigen::Vector3d v = view.rotation * c_world + view.translation;
+            const double dist = v.norm();
+            const double eff_dist = std::max(0.0, dist - half_diag);
+            if (eff_dist > max_tier_dist || eff_dist >= best_dist)
+              continue;
+            if (dist > half_diag) {
+              const double rho = std::hypot(v.x(), v.y());
+              const double theta = std::atan2(rho, v.z());
+              const double alpha = std::asin(std::min(1.0, half_diag / dist));
+              if (theta - alpha > half_fov)
                 continue;
-              if (dist > half_diag) {
-                const double rho = std::hypot(v.x(), v.y());
-                const double theta = std::atan2(rho, v.z());
-                const double alpha = std::asin(std::min(1.0, half_diag / dist));
-                if (theta - alpha > half_fov)
-                  continue;
-                Eigen::Vector3d probe = v;
-                if (theta > half_fov && rho > 1e-12)
-                  probe = Eigen::Vector3d(v.x() / rho * sin_half_fov, v.y() / rho * sin_half_fov,
-                                          cos_half_fov);
-                const auto& cam = model->cameras[view.camera];
-                const Eigen::Vector2d px = cam.Project(probe);
-                const double margin_px =
-                    std::max(cam.params[0], cam.params[1]) * half_diag / std::max(0.2, v.z());
-                if (px.x() + margin_px < 0 || px.x() - margin_px >= cam.width ||
-                    px.y() + margin_px < 0 || px.y() - margin_px >= cam.height)
-                  continue;
-              }
-              best_dist = eff_dist;
-              if (best_dist <= CorridorNearRangeM)
-                break;
+              Eigen::Vector3d probe = v;
+              if (theta > half_fov && rho > 1e-12)
+                probe = Eigen::Vector3d(v.x() / rho * sin_half_fov, v.y() / rho * sin_half_fov,
+                                        cos_half_fov);
+              const auto& cam = model->cameras[view.camera];
+              const Eigen::Vector2d px = cam.Project(probe);
+              const double margin_px =
+                  std::max(cam.params[0], cam.params[1]) * half_diag / std::max(0.2, v.z());
+              if (px.x() + margin_px < 0 || px.x() - margin_px >= cam.width ||
+                  px.y() + margin_px < 0 || px.y() - margin_px >= cam.height)
+                continue;
             }
+            best_dist = eff_dist;
+            if (best_dist <= stop_dist)
+              break;
           }
         }
+      };
+      // Tier 1 (<= 10 m): resolves states 1 (<= 5 m) and 2 (<= 10 m) exactly without scanning far grids.
+      search_tier(cam_grid_10, cam_cell_10, 10.0, CorridorNearRangeM);
+      if (best_dist > 10.0) {
+        // Tier 2 (<= 20 m): any hit resolves state 3 immediately.
+        search_tier(cam_grid_20, cam_cell_20, 20.0, 20.0);
+      }
+      if (best_dist > 20.0) {
+        // Tier 3 (<= 50 m): any hit <= 40 m resolves state 4 immediately; else <= 50 m gives state 5.
+        search_tier(cam_grid, cam_cell_m, MaxPlyRange, 40.0);
       }
       if (best_dist <= CorridorNearRangeM)
         state = 1;
@@ -891,10 +968,10 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     corridor = (state == 1) ? 1 : 0;
     return true;
   };
-  constexpr size_t kBucketIoBytes = 65536;
-  std::vector<char> bucket_io_buf(128 * kBucketIoBytes);
-  std::vector<std::ofstream> buckets(128);
-  for (unsigned i = 0; i < 128; ++i) {
+  constexpr size_t kBucketIoBytes = 131072;
+  std::vector<char> bucket_io_buf(size_t(kPlyBuckets) * kBucketIoBytes);
+  std::vector<std::ofstream> buckets(kPlyBuckets);
+  for (unsigned i = 0; i < kPlyBuckets; ++i) {
     buckets[i].rdbuf()->pubsetbuf(bucket_io_buf.data() + size_t(i) * kBucketIoBytes,
                                   std::streamsize(kBucketIoBytes));
     buckets[i].open(workspace / (Number(i) + ".bin"), std::ios::binary);
@@ -902,22 +979,92 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       throw std::runtime_error("Cannot open LAS voxel bucket partition");
   }
   uint64_t accepted = 0, rejected = 0, culled = 0, rgb_max = 0, vertices = 0;
+  constexpr uint64_t kEmptyAggKey = std::numeric_limits<uint64_t>::max();
+  struct LocalAggTable {
+    std::vector<Aggregate> slots;
+    size_t count = 0;
+
+    static uint64_t HashKey(uint64_t key) noexcept {
+      key ^= key >> 33;
+      key *= 0xff51afd7ed558ccdULL;
+      key ^= key >> 33;
+      return key;
+    }
+    static size_t NextPow2(size_t n) noexcept {
+      size_t p = 1024;
+      while (p < n)
+        p <<= 1;
+      return p;
+    }
+    void Reset(size_t expected_entries) {
+      const size_t min_cap = NextPow2(std::max<size_t>(1024, expected_entries));
+      if (slots.size() < min_cap)
+        slots.resize(min_cap);
+      for (auto& s : slots)
+        s.key = kEmptyAggKey;
+      count = 0;
+    }
+    void Rehash(size_t new_cap) {
+      std::vector<Aggregate> next(new_cap);
+      for (auto& s : next)
+        s.key = kEmptyAggKey;
+      const size_t mask = new_cap - 1;
+      for (const auto& s : slots) {
+        if (s.key == kEmptyAggKey)
+          continue;
+        size_t idx = size_t(HashKey(s.key)) & mask;
+        while (next[idx].key != kEmptyAggKey)
+          idx = (idx + 1) & mask;
+        next[idx] = s;
+      }
+      slots.swap(next);
+    }
+    void InsertOrAdd(const Aggregate& a) {
+      if ((count + 1) * 10 >= slots.size() * 6)
+        Rehash(slots.size() * 2);
+      const size_t mask = slots.size() - 1;
+      size_t idx = size_t(HashKey(a.key)) & mask;
+      for (;;) {
+        auto& slot = slots[idx];
+        if (slot.key == kEmptyAggKey) {
+          slot = a;
+          ++count;
+          return;
+        }
+        if (slot.key == a.key) {
+          Add(slot, a);
+          return;
+        }
+        idx = (idx + 1) & mask;
+      }
+    }
+  };
   struct SliceResult {
-    std::array<std::vector<Aggregate>, 128> groups;
+    std::array<std::vector<Aggregate>, kPlyBuckets> groups;
     uint64_t accepted = 0, rejected = 0, culled = 0, rgb_max = 0;
   };
+  std::vector<LocalAggTable> slice_tables;
+  std::vector<SliceResult> results;
+  double bucket_write_s = 0.0;
+  const auto scan_started = std::chrono::steady_clock::now();
   auto process_chunk = [&](uint64_t start, const std::vector<LasPoint>& block,
                            uint64_t total_records) {
     const size_t total = block.size();
     const size_t slices =
         total >= 4096 ? size_t(std::clamp(n_workers, 1, 16)) : size_t(1);
-    std::vector<SliceResult> results(slices);
+    if (slice_tables.size() < slices)
+      slice_tables.resize(slices);
+    if (results.size() < slices)
+      results.resize(slices);
     auto run_slice = [&](size_t s) {
       const size_t s_lo = total * s / slices;
       const size_t s_hi = total * (s + 1) / slices;
       auto& sr = results[s];
-      std::vector<Aggregate> values;
-      values.reserve(s_hi - s_lo);
+      sr.accepted = sr.rejected = sr.culled = sr.rgb_max = 0;
+      for (auto& g : sr.groups)
+        g.clear();
+      auto& table = slice_tables[s];
+      table.Reset(s_hi - s_lo);
       for (size_t k = s_lo; k < s_hi; ++k) {
         const auto& p = block[k];
         if (!KeepLasPoint(p)) {
@@ -955,6 +1102,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         }
         Aggregate a{};
         a.key = (uint64_t(level) << 60) | (linear_key << 3) | sub;
+        if (a.key == kEmptyAggKey)
+          throw std::runtime_error("LAS voxel key collided with sentinel");
         a.count = 1;
         a.corridor = corridor;
         a.min_lum = a.max_lum =
@@ -965,26 +1114,31 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           a.min_raw[j] = a.max_raw[j] = p.raw[j];
           sr.rgb_max = std::max<uint64_t>(sr.rgb_max, p.rgb[j]);
         }
-        values.push_back(a);
+        table.InsertOrAdd(a);
       }
-      const auto reduced = Reduce(std::move(values));
-      for (const auto& value : reduced)
-        sr.groups[Bucket(value.key)].push_back(value);
+      for (const auto& slot : table.slots) {
+        if (slot.key != kEmptyAggKey)
+          sr.groups[Bucket(slot.key)].push_back(slot);
+      }
     };
     if (slices == 1)
       run_slice(0);
     else
       ParallelFor(slices, int(slices), 1, run_slice);
 
-    for (const auto& sr : results) {
+    for (size_t s = 0; s < slices; ++s) {
+      const auto& sr = results[s];
       accepted += sr.accepted;
       rejected += sr.rejected;
       culled += sr.culled;
       rgb_max = std::max(rgb_max, sr.rgb_max);
     }
-    for (unsigned i = 0; i < 128; ++i) {
+    const auto bw_started = std::chrono::steady_clock::now();
+    const int write_threads = std::clamp(n_workers, 1, 16);
+    ParallelFor(kPlyBuckets, write_threads, 4, [&](size_t i) {
       auto& stream = buckets[i];
-      for (const auto& sr : results) {
+      for (size_t s = 0; s < slices; ++s) {
+        const auto& sr = results[s];
         if (sr.groups[i].empty())
           continue;
         stream.write(reinterpret_cast<const char*>(sr.groups[i].data()),
@@ -992,9 +1146,13 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         if (!stream)
           throw std::runtime_error("Cannot write LAS voxel partition");
       }
-    }
-    if (start == 0 || (start + block.size()) % 10000000 == 0 || start + block.size() == total_records)
-      Log("Native LAS initialization " + std::to_string(start + block.size()) + "/" +
+    });
+    bucket_write_s +=
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - bw_started).count();
+    const uint64_t end_pos = start + block.size();
+    if (start == 0 || (end_pos / 10000000ULL) > (start / 10000000ULL) ||
+        end_pos == total_records)
+      Log("Native LAS initialization " + std::to_string(end_pos) + "/" +
           std::to_string(total_records));
   };
   if (reach_cache && model) {
@@ -1006,39 +1164,121 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     rejected = reach_cache->excluded_count;
     culled = reach_cache->out_of_reach_count;
     {
-      std::ifstream coords_in(reach_cache->coordinates_file, std::ios::binary);
-      if (!coords_in)
-        throw std::runtime_error("Cannot open LAS reach coordinate cache");
-      std::ifstream rgb_in;
-      if (need_rgb) {
-        rgb_in.open(reach_cache->rgb_file, std::ios::binary);
-        if (!rgb_in)
-          throw std::runtime_error("Cannot open LAS reach RGB cache");
-      }
-      constexpr size_t kReachChunk = 500000;
-      std::vector<std::array<int32_t, 3>> raw_buf(kReachChunk);
-      std::vector<std::array<uint16_t, 3>> rgb_buf(need_rgb ? kReachChunk : 0);
-      std::vector<LasPoint> block;
-      block.reserve(kReachChunk);
-      uint64_t offset = 0;
-      while (offset < reach_cache->kept_count) {
-        const size_t n = size_t(std::min<uint64_t>(kReachChunk, reach_cache->kept_count - offset));
-        if (!coords_in.read(reinterpret_cast<char*>(raw_buf.data()),
-                            std::streamsize(n * sizeof(std::array<int32_t, 3>))))
-          throw std::runtime_error("Truncated LAS reach coordinate cache");
-        if (need_rgb &&
-            !rgb_in.read(reinterpret_cast<char*>(rgb_buf.data()),
-                         std::streamsize(n * sizeof(std::array<uint16_t, 3>))))
-          throw std::runtime_error("Truncated LAS reach RGB cache");
-        block.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-          block[i].raw = raw_buf[i];
-          block[i].rgb = need_rgb ? rgb_buf[i] : std::array<uint16_t, 3>{0, 0, 0};
-          block[i].classification = 0;
+      constexpr size_t kReachChunk = 4000000;
+      struct ReachBatch {
+        std::vector<LasPoint> points;
+        uint64_t start = 0;
+        bool ready = false;
+      };
+      std::array<ReachBatch, 2> slots;
+      std::mutex mu;
+      std::condition_variable cv_prod, cv_cons;
+      bool done = false;
+      bool stop = false;
+      std::exception_ptr read_err;
+      std::thread reader([&] {
+        try {
+          std::vector<char> coords_io(4ULL << 20);
+          std::ifstream coords_in;
+          coords_in.rdbuf()->pubsetbuf(coords_io.data(), std::streamsize(coords_io.size()));
+          coords_in.open(reach_cache->coordinates_file, std::ios::binary);
+          if (!coords_in)
+            throw std::runtime_error("Cannot open LAS reach coordinate cache");
+          std::vector<char> rgb_io(need_rgb ? (4ULL << 20) : 0);
+          std::ifstream rgb_in;
+          if (need_rgb) {
+            rgb_in.rdbuf()->pubsetbuf(rgb_io.data(), std::streamsize(rgb_io.size()));
+            rgb_in.open(reach_cache->rgb_file, std::ios::binary);
+            if (!rgb_in)
+              throw std::runtime_error("Cannot open LAS reach RGB cache");
+          }
+          std::vector<std::array<int32_t, 3>> raw_buf(kReachChunk);
+          std::vector<std::array<uint16_t, 3>> rgb_buf(need_rgb ? kReachChunk : 0);
+          uint64_t offset = 0;
+          size_t slot_idx = 0;
+          while (offset < reach_cache->kept_count) {
+            {
+              std::unique_lock<std::mutex> lock(mu);
+              cv_prod.wait(lock, [&] { return stop || !slots[slot_idx].ready; });
+              if (stop)
+                return;
+            }
+            const size_t n =
+                size_t(std::min<uint64_t>(kReachChunk, reach_cache->kept_count - offset));
+            if (!coords_in.read(reinterpret_cast<char*>(raw_buf.data()),
+                                std::streamsize(n * sizeof(std::array<int32_t, 3>))))
+              throw std::runtime_error("Truncated LAS reach coordinate cache");
+            if (need_rgb &&
+                !rgb_in.read(reinterpret_cast<char*>(rgb_buf.data()),
+                             std::streamsize(n * sizeof(std::array<uint16_t, 3>))))
+              throw std::runtime_error("Truncated LAS reach RGB cache");
+            auto& pts = slots[slot_idx].points;
+            pts.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+              pts[i].raw = raw_buf[i];
+              pts[i].rgb = need_rgb ? rgb_buf[i] : std::array<uint16_t, 3>{0, 0, 0};
+              pts[i].classification = 0;
+            }
+            slots[slot_idx].start = offset;
+            {
+              std::lock_guard<std::mutex> lock(mu);
+              slots[slot_idx].ready = true;
+            }
+            cv_cons.notify_one();
+            offset += n;
+            slot_idx ^= 1;
+          }
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(mu);
+          if (!read_err)
+            read_err = std::current_exception();
         }
-        process_chunk(offset, block, reach_cache->kept_count);
-        offset += n;
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          done = true;
+        }
+        cv_cons.notify_all();
+      });
+      struct ReaderJoinGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& stop;
+        std::thread& t;
+        ~ReaderJoinGuard() {
+          {
+            std::lock_guard<std::mutex> lock(mu);
+            stop = true;
+          }
+          cv.notify_all();
+          if (t.joinable())
+            t.join();
+        }
+      } reader_guard{mu, cv_prod, stop, reader};
+
+      size_t cons_idx = 0;
+      for (;;) {
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          cv_cons.wait(lock, [&] {
+            return slots[cons_idx].ready || done || read_err != nullptr;
+          });
+          if (read_err)
+            std::rethrow_exception(read_err);
+          if (!slots[cons_idx].ready && done)
+            break;
+        }
+        process_chunk(slots[cons_idx].start, slots[cons_idx].points, reach_cache->kept_count);
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          slots[cons_idx].ready = false;
+        }
+        cv_prod.notify_one();
+        cons_idx ^= 1;
       }
+      if (reader.joinable())
+        reader.join();
+      if (read_err)
+        std::rethrow_exception(read_err);
     }
   } else {
     ScanLas(las, h, [&](uint64_t start, const std::vector<LasPoint>& block) {
@@ -1050,6 +1290,10 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     if (!stream)
       throw std::runtime_error("Incomplete voxel partition write");
   }
+  const double scan_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - scan_started).count();
+  std::vector<SliceResult>().swap(results);
+  std::vector<LocalAggTable>().swap(slice_tables);
   if (!accepted)
     throw std::runtime_error("No usable LAS records for initialization");
   const bool rgb = h.format == 2 || h.format == 3;
@@ -1075,13 +1319,16 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     uint64_t coarse_l0 = 0;
     std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
   };
-  std::vector<BucketResult> bucket_results(128);
+  std::vector<BucketResult> bucket_results(kPlyBuckets);
   std::atomic<uint64_t> mem_scored_total{0};
-  constexpr uint64_t kMaxInMemScoredVertices = 16000000ULL;
+  constexpr uint64_t kMaxInMemScoredVertices = 64000000ULL;
   uint64_t fine_corridor_count = 0, fine_mid_count = 0, coarse_mid_count = 0,
            coarse_l0_count = 0, coarse_rest_count = 0;
   std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
+  double merge_s = 0.0;
   if (model) {
+    const auto merge_started = std::chrono::steady_clock::now();
+    std::atomic<uint64_t> coarse_l0_seen{0};
     auto make_scored = [&](const Aggregate& v, uint8_t lvl, bool is_corridor,
                            double cell_size) -> ScoredVertex {
       ScoredVertex sv{};
@@ -1102,7 +1349,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       sv.pad = is_corridor ? 1 : 0;
       return sv;
     };
-    ParallelFor(128, n_workers, 1, [&](size_t i) {
+    const int merge_workers = std::clamp(n_workers, 1, 4);
+    ParallelFor(kPlyBuckets, merge_workers, 1, [&](size_t i) {
       auto& br = bucket_results[i];
       std::array<std::vector<ScoredVertex>, 4> stage_bufs;
       std::array<std::ofstream, 4> spill_outs;
@@ -1173,16 +1421,22 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             ++br.corridor_hist[bin];
           }
         } else {
-          for (const auto& child : parent_children) {
-            const auto sv = make_scored(child, 0, false, 0.5 * voxel);
-            emit_sv(size_t(StreamKind::FineMid), sv);
-            ++br.fine_all_hist[sv.score_q >> 6];
+          if (coarse_l0_seen.load(std::memory_order_relaxed) < MaxPlyPoints) {
+            for (const auto& child : parent_children) {
+              const auto sv = make_scored(child, 0, false, 0.5 * voxel);
+              emit_sv(size_t(StreamKind::FineMid), sv);
+              ++br.fine_all_hist[sv.score_q >> 6];
+            }
+          } else {
+            br.counts[size_t(StreamKind::FineMid)] += parent_children.size();
           }
           const auto sv_coarse = make_scored(parent_agg, 0, false, voxel);
           emit_sv(size_t(StreamKind::CoarseMid), sv_coarse);
           ++br.corridor_hist[sv_coarse.score_q >> 6];
         }
         ++br.coarse_l0;
+        if ((br.coarse_l0 & 1023ULL) == 0)
+          coarse_l0_seen.fetch_add(1024, std::memory_order_relaxed);
         parent_children.clear();
         has_parent = false;
       };
@@ -1231,12 +1485,14 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       }
     }
     vertices = coarse_l0_count + coarse_rest_count;
+    merge_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - merge_started).count();
   } else {
     std::vector<char> dest_io(4ULL << 20);
     std::ofstream destination;
     destination.rdbuf()->pubsetbuf(dest_io.data(), std::streamsize(dest_io.size()));
     destination.open(payload, std::ios::binary);
-    for (unsigned i = 0; i < 128; ++i)
+    for (unsigned i = 0; i < kPlyBuckets; ++i)
       MergeBucket(workspace / (Number(i) + ".bin"), workspace, [&](const Aggregate& v) {
         std::array<uint8_t, 27> vertex{};
         Eigen::Vector3d mean;
@@ -1313,7 +1569,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     target_buf->resize(size_t(total_vertices) * 27ULL);
   size_t emit_byte_offset = 0;
 
+  double subsample_s = 0.0;
   if (model) {
+    const auto subsample_started = std::chrono::steady_clock::now();
     minimum = Eigen::Vector3d::Constant(INFINITY);
     maximum = Eigen::Vector3d::Constant(-INFINITY);
     const auto& selected_hist = use_fine_all ? fine_all_hist : corridor_hist;
@@ -1411,7 +1669,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       std::vector<ScoredVertex> spill_read_buf(131072);
       for (const StreamKind kind : stream_order) {
         const size_t sk = size_t(kind);
-        for (size_t i = 0; i < 128; ++i) {
+        for (size_t i = 0; i < kPlyBuckets; ++i) {
           auto& st = bucket_results[i].streams[sk];
           if (!st.spilled) {
             if (!st.mem.empty()) {
@@ -1438,14 +1696,27 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     }
     if (emitted != las_vertices || emit_byte_offset != target_buf->size())
       throw std::runtime_error("Unexpected PLY subsample count");
+    subsample_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - subsample_started).count();
   }
 
   RoiCropBox roi_box;
   Json roi = nullptr;
   if (model) {
+    const auto roi_started = std::chrono::steady_clock::now();
     roi = ComputeRoiCropBox(roi_samples, cam_centers, &roi_box);
     if (on_roi_ready)
       on_roi_ready(roi_box);
+    const double roi_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - roi_started).count();
+    (void)scan_s;
+    (void)bucket_write_s;
+    (void)merge_s;
+    (void)subsample_s;
+    (void)roi_s;
+    Log("LAS PLY timing: scan=" + std::to_string(scan_s) + "s (bucket_write=" +
+        std::to_string(bucket_write_s) + "s), merge=" + std::to_string(merge_s) +
+        "s, subsample=" + std::to_string(subsample_s) + "s, roi=" + std::to_string(roi_s) + "s");
   }
 
   uint64_t ply_size_bytes = 0;

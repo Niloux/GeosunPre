@@ -6,6 +6,7 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 namespace geosun {
 namespace {
@@ -536,56 +537,91 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       shutter_cameras[cid][8] = shutter->readout[cid];
     }
   }
-  for (auto& p : m.points)
-    if (p.track.size() >= 2) {
-      const uint64_t pid = uint64_t(&p - m.points.data());
-      if (!selected_points.empty() && !selected_points.count(pid))
-        continue;
-      if (!variable_images.empty() &&
-          std::none_of(p.track.begin(), p.track.end(),
-                       [&](const auto& o) { return variable_images.count(o.image) != 0; }))
-        continue;
-      const bool point_fixed = fixed_points.count(pid) != 0;
-      for (const auto& o : p.track) {
-        ++observations;
-        auto& image = m.images[o.image];
-        const Eigen::Vector3d p_cam = image.pose.Apply(p.xyz);
-        const double depth = p_cam.z();
-        if (depth <= 1e-6)
-          throw std::runtime_error("BA requires initial depth > 1e-6 (point " + std::to_string(pid) +
-                                   ", image " + std::to_string(o.image) + ")");
-        const bool need_depth_guard = !point_fixed && (!metric || (p.track.size() == 2 && depth < 1.0));
-        const Eigen::Vector2d pixel = image.pixels[o.feature];
-        if (shutter) {
-          const double s = shutter->Fraction(m.cameras[image.camera], pixel);
-          const double exposed_depth = shutter->Apply(o.image, image.camera, s, p_cam).z();
-          if (exposed_depth <= 1e-6)
-            throw std::runtime_error("Shutter BA requires initial exposed depth > 1e-6 (point " +
-                                     std::to_string(pid) + ", image " + std::to_string(o.image) +
-                                     ")");
-          problem.AddResidualBlock(new ShutterReprojection(pixel, shutter->velocity[o.image], s),
-                                   loss, shutter_images[o.image].data(), p.xyz.data(),
-                                   shutter_cameras[image.camera].data());
-          if (need_depth_guard)
-            problem.AddResidualBlock(new Depth<10>(.05 * depth, 1000 / depth), nullptr,
-                                     shutter_images[o.image].data(), p.xyz.data());
-        } else {
-          problem.AddResidualBlock(new Reprojection(pixel), loss, image.pose.params.data(),
-                                   p.xyz.data(), m.cameras[image.camera].params.data());
-          if (need_depth_guard)
-            problem.AddResidualBlock(new Depth<7>(.05 * depth, 1000 / depth), nullptr,
-                                     image.pose.params.data(), p.xyz.data());
-        }
-        used_images.insert(o.image);
-        used_cameras.insert(image.camera);
-      }
-      if (point_fixed) {
-        problem.SetParameterBlockConstant(p.xyz.data());
-      } else {
-        ordering->AddElementToGroup(p.xyz.data(), 0);
-        has_variable_points = true;
+  std::vector<uint64_t> candidate_points;
+  const std::vector<uint64_t>* active_points = nullptr;
+  if (!selected_points.empty()) {
+    candidate_points.reserve(selected_points.size());
+    for (const uint64_t pid : selected_points)
+      if (pid < m.points.size())
+        candidate_points.push_back(pid);
+    active_points = &candidate_points;
+  } else if (!variable_images.empty()) {
+    bool refs_ready = true;
+    for (const uint32_t id : variable_images) {
+      if (id >= m.images.size() || m.images[id].points.size() != m.images[id].pixels.size()) {
+        refs_ready = false;
+        break;
       }
     }
+    if (refs_ready) {
+      for (const uint32_t id : variable_images)
+        for (const uint64_t pid : m.images[id].points)
+          if (pid != NoPoint && pid < m.points.size())
+            candidate_points.push_back(pid);
+      std::sort(candidate_points.begin(), candidate_points.end());
+      candidate_points.erase(std::unique(candidate_points.begin(), candidate_points.end()),
+                             candidate_points.end());
+      active_points = &candidate_points;
+    }
+  }
+  auto add_point = [&](uint64_t pid) {
+    if (pid >= m.points.size())
+      return;
+    auto& p = m.points[pid];
+    if (p.track.size() < 2)
+      return;
+    if (!variable_images.empty() &&
+        std::none_of(p.track.begin(), p.track.end(),
+                     [&](const auto& o) { return variable_images.count(o.image) != 0; }))
+      return;
+    const bool point_fixed = fixed_points.count(pid) != 0;
+    for (const auto& o : p.track) {
+      ++observations;
+      auto& image = m.images[o.image];
+      const Eigen::Vector3d p_cam = image.pose.Apply(p.xyz);
+      const double depth = p_cam.z();
+      if (depth <= 1e-6)
+        throw std::runtime_error("BA requires initial depth > 1e-6 (point " + std::to_string(pid) +
+                                 ", image " + std::to_string(o.image) + ")");
+      const bool need_depth_guard = !point_fixed && (!metric || (p.track.size() == 2 && depth < 1.0));
+      const Eigen::Vector2d pixel = image.pixels[o.feature];
+      if (shutter) {
+        const double s = shutter->Fraction(m.cameras[image.camera], pixel);
+        const double exposed_depth = shutter->Apply(o.image, image.camera, s, p_cam).z();
+        if (exposed_depth <= 1e-6)
+          throw std::runtime_error("Shutter BA requires initial exposed depth > 1e-6 (point " +
+                                   std::to_string(pid) + ", image " + std::to_string(o.image) +
+                                   ")");
+        problem.AddResidualBlock(new ShutterReprojection(pixel, shutter->velocity[o.image], s),
+                                 loss, shutter_images[o.image].data(), p.xyz.data(),
+                                 shutter_cameras[image.camera].data());
+        if (need_depth_guard)
+          problem.AddResidualBlock(new Depth<10>(.05 * depth, 1000 / depth), nullptr,
+                                   shutter_images[o.image].data(), p.xyz.data());
+      } else {
+        problem.AddResidualBlock(new Reprojection(pixel), loss, image.pose.params.data(),
+                                 p.xyz.data(), m.cameras[image.camera].params.data());
+        if (need_depth_guard)
+          problem.AddResidualBlock(new Depth<7>(.05 * depth, 1000 / depth), nullptr,
+                                   image.pose.params.data(), p.xyz.data());
+      }
+      used_images.insert(o.image);
+      used_cameras.insert(image.camera);
+    }
+    if (point_fixed) {
+      problem.SetParameterBlockConstant(p.xyz.data());
+    } else {
+      ordering->AddElementToGroup(p.xyz.data(), 0);
+      has_variable_points = true;
+    }
+  };
+  if (active_points) {
+    for (const uint64_t pid : *active_points)
+      add_point(pid);
+  } else {
+    for (uint64_t pid = 0; pid < m.points.size(); ++pid)
+      add_point(pid);
+  }
   if (fixed_rig_and_readout && !frames.empty()) {
     for (const auto& f : frames) {
       if (!m.images[f.left].registered || !m.images[f.right].registered)
@@ -821,7 +857,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       problem.SetParameterBlockConstant(rig.params.data());
   }
   ceres::Solver::Options options;
-  options.num_threads = workers;
+  options.num_threads =
+      std::clamp(workers, 1, std::max(1, int(std::thread::hardware_concurrency())));
   options.max_num_iterations = iterations;
   options.logging_type = ceres::SILENT;
   const bool global_large =
@@ -850,7 +887,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   } else if (iterative) {
     options.preconditioner_type = ceres::SCHUR_JACOBI;
   }
-  options.use_explicit_schur_complement = iterative && used_images.size() <= 4096;
+  options.use_explicit_schur_complement = iterative;
   options.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
   options.linear_solver_ordering = has_variable_points ? ordering : nullptr;
   // Below 1e-6 the final refinements only creep: in the shutter BA the last half of the
@@ -976,7 +1013,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     progress.early_fp64_promote = false;
     options.linear_solver_type = ceres::ITERATIVE_SCHUR;
     options.preconditioner_type = ceres::SCHUR_JACOBI;
-    options.use_explicit_schur_complement = used_images.size() <= 4096;
+    options.use_explicit_schur_complement = true;
     summary = ceres::Solver::Summary();
     ceres::Solve(options, &problem, &summary);
   }

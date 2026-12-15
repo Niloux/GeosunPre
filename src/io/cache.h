@@ -73,6 +73,7 @@ class MatchArchiveWriter {
 };
 void WriteFeatures(const fs::path& path, const FeatureSet& features);
 FeatureSet ReadFeatures(const fs::path& path);
+std::array<float, 256> ReadFeatureRetrieval(const fs::path& path);
 MatchArchiveIndex IndexMatchArchive(const fs::path& path, bool truncate_incomplete);
 MatchSet ReadMatchRecord(std::ifstream& stream, uint64_t offset, uint32_t expected_a,
                          uint32_t expected_b);

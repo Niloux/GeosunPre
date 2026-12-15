@@ -2,6 +2,7 @@
 #include "geometry/camera.h"
 #include <array>
 #include <cstdint>
+#include <set>
 #include <vector>
 
 namespace geosun {
@@ -101,6 +102,8 @@ struct Reconstruction {
   void Apply(const Similarity& transform);
   void RebuildReferences();
   void Filter(double max_error = 6, double min_angle_degrees = .5, int workers = 0);
+  void FilterSubset(const std::set<uint32_t>& subset_images, double max_error = 6,
+                    double min_angle_degrees = .5);
   // Mean reprojection distance of a point over its track, 0 for an empty track.
   double PointError(const ModelPoint& point) const;
 };

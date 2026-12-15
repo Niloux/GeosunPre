@@ -6,6 +6,7 @@
 #include <list>
 #include <numeric>
 #include <set>
+#include <unordered_map>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -33,60 +34,6 @@ bool FacesAway(const Scene& scene, const std::vector<Eigen::Vector3d>& velocitie
   return scene.images[a].camera == scene.images[b].camera && va.norm() > moving_m_s &&
          vb.norm() > moving_m_s && va.dot(vb) < -.5 * va.norm() * vb.norm();
 }
-std::vector<uint32_t> NavigationRevisitCandidates(const Scene& scene,
-                                                  const std::vector<Eigen::Vector3d>& positions,
-                                                  const std::vector<Eigen::Vector3d>& velocities,
-                                                  uint32_t image) {
-  constexpr double same_radius_m = 5., cross_radius_m = 4., minimum_seconds = 10.;
-  constexpr size_t maximum_candidates = 6, maximum_cross_candidates = 2;
-  std::vector<std::pair<double, uint32_t>> same_nearby, cross_nearby;
-  const auto& exposure = scene.images[image];
-  for (uint32_t id = 0; id < scene.images.size(); ++id) {
-    const auto& other = scene.images[id];
-    const double seconds = ExposureDeltaSeconds(exposure, other);
-    if (std::abs(seconds) <= minimum_seconds)
-      continue;
-    const double squared_distance = (positions[image] - positions[id]).squaredNorm();
-    if (other.camera == exposure.camera) {
-      if (squared_distance <= same_radius_m * same_radius_m &&
-          !FacesAway(scene, velocities, image, id))
-        same_nearby.emplace_back(squared_distance, id);
-    } else if (squared_distance <= cross_radius_m * cross_radius_m) {
-      cross_nearby.emplace_back(squared_distance, id);
-    }
-  }
-  std::sort(same_nearby.begin(), same_nearby.end());
-  std::sort(cross_nearby.begin(), cross_nearby.end());
-  std::vector<uint32_t> candidates;
-  auto select_diverse = [&](const std::vector<std::pair<double, uint32_t>>& nearby, size_t cap) {
-    std::vector<uint32_t> chosen;
-    auto pick_pass = [&](double min_dt, bool check_dist) {
-      for (const auto& entry : nearby) {
-        if (chosen.size() >= cap)
-          break;
-        const uint32_t id = entry.second;
-        if (std::find(chosen.begin(), chosen.end(), id) != chosen.end())
-          continue;
-        const auto& candidate = scene.images[id];
-        const bool duplicate = std::any_of(chosen.begin(), chosen.end(), [&](uint32_t prev_id) {
-          const double dt = std::abs(ExposureDeltaSeconds(candidate, scene.images[prev_id]));
-          return dt < min_dt ||
-                 (check_dist && (positions[id] - positions[prev_id]).squaredNorm() < 1.);
-        });
-        if (!duplicate)
-          chosen.push_back(id);
-      }
-    };
-    pick_pass(12., false);
-    pick_pass(2.5, true);
-    candidates.insert(candidates.end(), chosen.begin(), chosen.end());
-  };
-  select_diverse(same_nearby, maximum_candidates - 1);
-  if (candidates.size() < maximum_candidates)
-    select_diverse(cross_nearby,
-                   std::min(maximum_cross_candidates, maximum_candidates - candidates.size()));
-  return candidates;
-}
 struct FrontendTiming {
   size_t computed = 0, reused = 0;
   double decode = 0, preprocess = 0, wait = 0, gpu_pipeline = 0, postprocess = 0, write = 0;
@@ -107,7 +54,7 @@ struct FrontendTiming {
 };
 struct PreparedImage {
   uint32_t id;
-  Image rgb, mask, grounding;
+  Image rgb, mask, grounding, det_mask;
   double decode = 0, preprocess = 0;
 };
 class ImageReader {
@@ -117,74 +64,142 @@ class ImageReader {
   const int grounding;
   const std::array<Rect, 2> grounding_rois;
   const std::array<Point2i, 2> camera_sizes;
-  size_t next = 0;
-  std::deque<std::future<PreparedImage>> ready;
-  // Four photos in flight keep the GPU fed with a few full-size photos in memory.
-  void Fill() {
-    while (ready.size() < 4 && next < images.size()) {
-      const auto record = images[next++];
-      ready.push_back(std::async(std::launch::async, [this, record] {
-        PreparedImage image;
-        image.id = record.id;
-        auto started = Clock::now();
-        const Rect& roi = grounding_rois[record.camera];
-        const bool use_half =
-            grounding > 0 && roi.width >= 2 * grounding && roi.height >= 2 * grounding;
-        image.rgb = ReadImage(
-            record.source, use_half ? ImageReadMode::ColorHalf : ImageReadMode::Color);
-        image.decode = Seconds(started);
-        started = Clock::now();
-        SwapRedBlueInPlace(image.rgb);
-        if (grounding) {
-          Rect scaled_roi = roi;
-          const Point2i cam_sz = camera_sizes[record.camera];
-          if (!scaled_roi.Empty() && cam_sz.x > 0 && cam_sz.y > 0 &&
-              (image.rgb.width != cam_sz.x || image.rgb.height != cam_sz.y)) {
-            const double sx = double(image.rgb.width) / double(cam_sz.x);
-            const double sy = double(image.rgb.height) / double(cam_sz.y);
-            const int x0 = std::clamp(int(std::lround(roi.x * sx)), 0, image.rgb.width - 1);
-            const int y0 = std::clamp(int(std::lround(roi.y * sy)), 0, image.rgb.height - 1);
-            const int rw = std::clamp(int(std::lround(roi.width * sx)), 1, image.rgb.width - x0);
-            const int rh = std::clamp(int(std::lround(roi.height * sy)), 1, image.rgb.height - y0);
-            scaled_roi = {x0, y0, rw, rh};
-          }
-          if (scaled_roi.Empty()) {
-            image.grounding = Resize(image.rgb, grounding, grounding, ResizeMode::Area);
-          } else {
-            const Image cropped = Crop(image.rgb, scaled_roi);
-            image.grounding = Resize(cropped, grounding, grounding, ResizeMode::Area);
-          }
-          image.rgb = {};
-        } else {
-          image.mask = ReadImage(MaskPath(work, record.id), ImageReadMode::Gray);
-          if (!roi.Empty()) {
-            if (image.rgb.width != image.mask.width || image.rgb.height != image.mask.height)
-              throw std::runtime_error("Mask size differs from photo: " + record.name);
-            image.rgb = Crop(image.rgb, roi);
-            image.mask = Crop(image.mask, roi);
-          }
-        }
-        image.preprocess = Seconds(started);
-        return image;
-      }));
+  const std::array<std::array<int, 2>, 2> det_sizes;
+  size_t max_in_flight = 8;
+  std::vector<PreparedImage> slots;
+  std::vector<uint8_t> ready_flags;
+  size_t next_fetch = 0, next_consume = 0;
+  bool stopping = false;
+  std::exception_ptr error;
+  std::mutex mu;
+  std::condition_variable cv_work, cv_ready;
+  std::vector<std::thread> workers;
+
+  PreparedImage LoadOne(const Exposure& record) const {
+    PreparedImage image;
+    image.id = record.id;
+    auto started = Clock::now();
+    const Rect& roi = grounding_rois[record.camera];
+    const bool use_half =
+        grounding > 0 && roi.width >= 2 * grounding && roi.height >= 2 * grounding;
+    image.rgb =
+        ReadImage(record.source, use_half ? ImageReadMode::ColorHalf : ImageReadMode::Color);
+    image.decode = Seconds(started);
+    started = Clock::now();
+    SwapRedBlueInPlace(image.rgb);
+    if (grounding) {
+      Rect scaled_roi = roi;
+      const Point2i cam_sz = camera_sizes[record.camera];
+      if (!scaled_roi.Empty() && cam_sz.x > 0 && cam_sz.y > 0 &&
+          (image.rgb.width != cam_sz.x || image.rgb.height != cam_sz.y)) {
+        const double sx = double(image.rgb.width) / double(cam_sz.x);
+        const double sy = double(image.rgb.height) / double(cam_sz.y);
+        const int x0 = std::clamp(int(std::lround(roi.x * sx)), 0, image.rgb.width - 1);
+        const int y0 = std::clamp(int(std::lround(roi.y * sy)), 0, image.rgb.height - 1);
+        const int rw = std::clamp(int(std::lround(roi.width * sx)), 1, image.rgb.width - x0);
+        const int rh = std::clamp(int(std::lround(roi.height * sy)), 1, image.rgb.height - y0);
+        scaled_roi = {x0, y0, rw, rh};
+      }
+      if (scaled_roi.Empty()) {
+        image.grounding = Resize(image.rgb, grounding, grounding, ResizeMode::Area);
+      } else {
+        const Image cropped = Crop(image.rgb, scaled_roi);
+        image.grounding = Resize(cropped, grounding, grounding, ResizeMode::Area);
+      }
+      image.rgb = {};
+    } else {
+      image.mask = ReadImage(MaskPath(work, record.id), ImageReadMode::Gray);
+      if (!roi.Empty()) {
+        if (image.rgb.width != image.mask.width || image.rgb.height != image.mask.height)
+          throw std::runtime_error("Mask size differs from photo: " + record.name);
+        image.rgb = Crop(image.rgb, roi);
+        image.mask = Crop(image.mask, roi);
+      }
+      const auto& dsz = det_sizes[record.camera];
+      if (dsz[0] > 0 && dsz[1] > 0) {
+        Image static_bin =
+            Image::Create(image.mask.width, image.mask.height, 1, PixelType::U8, false);
+        for (size_t i = 0; i < static_bin.bytes.size(); ++i)
+          static_bin.bytes[i] = image.mask.bytes[i] == 255 ? 255 : 0;
+        image.det_mask = Resize(static_bin, dsz[0], dsz[1], ResizeMode::Area);
+        for (uint8_t& v : image.det_mask.bytes)
+          v = v > 0 ? 1 : 0;
+      }
+    }
+    image.preprocess = Seconds(started);
+    return image;
+  }
+
+  void WorkerLoop() {
+    for (;;) {
+      size_t idx = 0;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv_work.wait(lock, [&] {
+          return stopping || error != nullptr ||
+                 (next_fetch < images.size() && next_fetch < next_consume + max_in_flight);
+        });
+        if (stopping || error != nullptr || next_fetch >= images.size())
+          return;
+        idx = next_fetch++;
+      }
+      try {
+        PreparedImage loaded = LoadOne(images[idx]);
+        std::lock_guard<std::mutex> lock(mu);
+        slots[idx % max_in_flight] = std::move(loaded);
+        ready_flags[idx % max_in_flight] = 1;
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!error)
+          error = std::current_exception();
+      }
+      cv_ready.notify_all();
+      cv_work.notify_all();
     }
   }
 
  public:
   ImageReader(const std::vector<Exposure>& records, fs::path path, int grounding_size = 0,
-              std::array<Rect, 2> rois = {}, std::array<Point2i, 2> cam_sizes = {})
+              std::array<Rect, 2> rois = {}, std::array<Point2i, 2> cam_sizes = {},
+              std::array<std::array<int, 2>, 2> detector_sizes = {})
       : images(records),
         work(std::move(path)),
         grounding(grounding_size),
         grounding_rois(rois),
-        camera_sizes(cam_sizes) {
-    Fill();
+        camera_sizes(cam_sizes),
+        det_sizes(detector_sizes) {
+    const int hw = std::clamp(int(std::thread::hardware_concurrency()) / 2, 4, 8);
+    const int n_threads = std::clamp(hw, 1, int(std::max<size_t>(1, images.size())));
+    max_in_flight = std::max<size_t>(6, size_t(n_threads) + 2);
+    slots.resize(max_in_flight);
+    ready_flags.assign(max_in_flight, 0);
+    workers.reserve(size_t(n_threads));
+    for (int i = 0; i < n_threads; ++i)
+      workers.emplace_back([this] { WorkerLoop(); });
+  }
+  ~ImageReader() {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      stopping = true;
+    }
+    cv_work.notify_all();
+    for (auto& w : workers)
+      if (w.joinable())
+        w.join();
   }
   PreparedImage Next() {
-    auto image = ready.front().get();
-    ready.pop_front();
-    Fill();
-    return image;
+    std::unique_lock<std::mutex> lock(mu);
+    const size_t slot = next_consume % max_in_flight;
+    cv_ready.wait(lock, [&] { return ready_flags[slot] != 0 || error != nullptr; });
+    if (error)
+      std::rethrow_exception(error);
+    PreparedImage out = std::move(slots[slot]);
+    slots[slot] = {};
+    ready_flags[slot] = 0;
+    ++next_consume;
+    lock.unlock();
+    cv_work.notify_all();
+    return out;
   }
 };
 class WriterPool {
@@ -230,7 +245,7 @@ class WriterPool {
   double seconds = 0;
 
   explicit WriterPool(int threads = 4, size_t max_queue = 0) {
-    const int n = std::clamp(threads, 1, 8);
+    const int n = std::clamp(threads, 1, 12);
     max_queue_ = max_queue ? max_queue : std::max<size_t>(8, size_t(n) * 2);
     workers_.reserve(size_t(n));
     for (int i = 0; i < n; ++i)
@@ -323,10 +338,15 @@ class FeatureCache {
     double seconds;
   };
   std::map<uint32_t, std::future<Loaded>> pending;
+  size_t max_entries = 96;
 
  public:
   explicit FeatureCache(fs::path path)
-      : work(std::move(path)), pinned(kKeypointsBytes + kDescriptorsBytes + kMaskBytes) {}
+      : work(std::move(path)), pinned(kKeypointsBytes + kDescriptorsBytes + kMaskBytes) {
+    DeviceMemoryInfo mem;
+    if (TryQueryDeviceMemory(mem) && mem.free_bytes >= (size_t(6) << 30))
+      max_entries = 256;
+  }
   ~FeatureCache() {
     for (auto& job : pending)
       if (job.second.valid())
@@ -350,7 +370,7 @@ class FeatureCache {
       order.splice(order.begin(), order, it->second.position);
       return it->second;
     }
-    if (entries.size() >= 96) {
+    if (entries.size() >= max_entries) {
       const auto evicted = entries.find(order.back());
       auto recycle = [](std::shared_ptr<DeviceBuffer>& buf,
                         std::vector<std::shared_ptr<DeviceBuffer>>& pool) {
@@ -1001,10 +1021,14 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     rim_zones[c] = std::move(rim);
   }
   GroundingCounts counts;
+  std::mutex counts_mu;
+  double postprocess_seconds = 0;
   ImageReader reader(pending, work, grounding_size, rois,
                      {Point2i{scene.cameras[0].width, scene.cameras[0].height},
                       Point2i{scene.cameras[1].width, scene.cameras[1].height}});
-  WriterPool writer(workers);
+  const int mask_writers =
+      std::clamp(std::max(workers, int(std::thread::hardware_concurrency()) / 2), 1, 12);
+  WriterPool writer(mask_writers, std::max<size_t>(16, size_t(mask_writers) * 2));
   for (const auto& record : pending) {
     auto phase = Clock::now();
     auto image = reader.Next();
@@ -1013,18 +1037,35 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     timing.preprocess += image.preprocess;
     phase = Clock::now();
     pixels.Upload(image.grounding);
-    const auto outputs = models.Predict(
+    auto outputs = models.Predict(
         "grounding",
         {pixels.Normalize(grounding_size, grounding_size, {.5f, .5f, .5f}, {.5f, .5f, .5f})});
     timing.gpu_pipeline += Seconds(phase);
-    phase = Clock::now();
-    auto coarse = GroundingMaskCoarse(outputs, roi_domains_coarse[record.camera],
-                                      rim_zones[record.camera], counts);
-    timing.postprocess += Seconds(phase);
     const auto path = MaskPath(work, record.id);
     const Image* domain = &domains[record.camera];
+    const Image* roi_dom_c = &roi_domains_coarse[record.camera];
+    const Image* rim_z = &rim_zones[record.camera];
     const Rect roi = rois[record.camera];
-    writer.Submit([path, coarse = std::move(coarse), domain, roi] {
+    writer.Submit([path, outputs = std::move(outputs), domain, roi_dom_c, rim_z, roi, &counts,
+                   &counts_mu, &postprocess_seconds] {
+      GroundingCounts local_counts;
+      const auto post_started = Clock::now();
+      const auto coarse = GroundingMaskCoarse(outputs, *roi_dom_c, *rim_z, local_counts);
+      const double post_elapsed = Seconds(post_started);
+      {
+        std::lock_guard<std::mutex> lock(counts_mu);
+        counts.persons += local_counts.persons;
+        counts.rim_persons += local_counts.rim_persons;
+        counts.robots += local_counts.robots;
+        counts.accessory_bridges += local_counts.accessory_bridges;
+        counts.filled_pockets += local_counts.filled_pockets;
+        counts.shadows += local_counts.shadows;
+        counts.clipped_shadows += local_counts.clipped_shadows;
+        counts.distant_shadows += local_counts.distant_shadows;
+        counts.skies += local_counts.skies;
+        counts.sky_images += local_counts.sky_images;
+        postprocess_seconds += post_elapsed;
+      }
       const Image mask = ComposeFullMask(coarse, *domain, roi);
       const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
       WriteImage(temporary, mask, 1);
@@ -1035,7 +1076,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
       Log("Masks " + std::to_string(record.id + 1) + "/" + std::to_string(scene.images.size()));
   }
   writer.Finish();
-  timing.write = writer.seconds;
+  timing.postprocess = postprocess_seconds;
+  timing.write = std::max(0.0, writer.seconds - postprocess_seconds);
   auto report = timing.Report(started, &models);
   Json roi_json = Json::array();
   for (const auto& roi : rois)
@@ -1098,12 +1140,15 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
   Models models(root);
   ImagePreprocessor pixels(models.Stream());
   KeypointDetector keypoint_detector;
-  ImageReader reader(pending, work, 0, rois);
+  const std::array<std::array<int, 2>, 2> det_sizes{
+      models.DetectorSize(rois[0].width, rois[0].height),
+      models.DetectorSize(rois[1].width, rois[1].height)};
+  ImageReader reader(pending, work, 0, rois, {}, det_sizes);
   WriterPool writer;
   for (const auto& record : pending) {
     const auto& camera = scene.cameras[record.camera];
     const Rect& roi = rois[record.camera];
-    const auto size = models.DetectorSize(roi.width, roi.height);
+    const auto size = det_sizes[record.camera];
     const int width = size[0], height = size[1];
     auto phase = Clock::now();
     auto image = reader.Next();
@@ -1111,16 +1156,10 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    Image static_bin = Image::Create(image.mask.width, image.mask.height, 1, PixelType::U8, false);
-    for (size_t i = 0; i < static_bin.bytes.size(); ++i)
-      static_bin.bytes[i] = image.mask.bytes[i] == 255 ? 255 : 0;
-    Image det_mask = Resize(static_bin, width, height, ResizeMode::Area);
-    for (uint8_t& v : det_mask.bytes)
-      v = v > 0 ? 1 : 0;
     pixels.Upload(image.rgb);
     const auto detected = models.Predict("detector", {pixels.Normalize(width, height)}, true)[0];
     const auto raw = keypoint_detector.Detect(detected, width, height, 12288, models.Stream(),
-                                              det_mask.bytes.data());
+                                              image.det_mask.bytes.data());
     timing.gpu_pipeline += Seconds(phase);
     phase = Clock::now();
     std::vector<std::array<float, 3>> candidates;
@@ -1141,6 +1180,10 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
       throw std::runtime_error("Too few static features: " + record.name);
     FeatureSet f;
     f.image = record.id;
+    f.pixels.reserve(selected.size());
+    f.normalized.reserve(selected.size());
+    f.scores.reserve(selected.size());
+    f.colors.reserve(selected.size());
     for (size_t i : selected) {
       const auto& p = candidates[i];
       const int rx = int(p[0]) - roi.x, ry = int(p[1]) - roi.y;
@@ -1154,28 +1197,29 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     }
     timing.postprocess += Seconds(phase);
     phase = Clock::now();
-    const auto description = models.Predict(
+    auto description = models.Predict(
         "descriptor", {pixels.Normalize(784, 784),
                        Tensor::Float({1, int64_t(selected.size()), 2}, f.normalized[0].data(),
                                      selected.size() * 2)})[0];
     if (description.shape != std::vector<int64_t>{1, int64_t(selected.size()), 256})
       throw std::runtime_error("Unexpected descriptor output dimensions");
     timing.gpu_pipeline += Seconds(phase);
-    phase = Clock::now();
-    f.descriptors.assign(description.Floats(), description.Floats() + description.Count());
-    std::array<double, 256> mean{};
-    for (size_t k = 0; k < selected.size(); ++k)
-      for (int d = 0; d < 256; ++d)
-        mean[d] += f.descriptors[k * 256 + d];
-    double norm = 0;
-    for (double x : mean)
-      norm += x * x;
-    norm = std::max(1e-12, std::sqrt(norm));
-    for (int d = 0; d < 256; ++d)
-      f.retrieval[d] = float(mean[d] / norm);
-    timing.postprocess += Seconds(phase);
     const auto path = FeaturePath(work, record.id);
-    writer.Submit([path, f = std::move(f)] { WriteFeatures(path, f); });
+    const size_t n_sel = selected.size();
+    writer.Submit([path, f = std::move(f), description = std::move(description), n_sel]() mutable {
+      f.descriptors.assign(description.Floats(), description.Floats() + description.Count());
+      std::array<double, 256> mean{};
+      for (size_t k = 0; k < n_sel; ++k)
+        for (int d = 0; d < 256; ++d)
+          mean[d] += f.descriptors[k * 256 + d];
+      double norm = 0;
+      for (double x : mean)
+        norm += x * x;
+      norm = std::max(1e-12, std::sqrt(norm));
+      for (int d = 0; d < 256; ++d)
+        f.retrieval[d] = float(mean[d] / norm);
+      WriteFeatures(path, f);
+    });
     ++timing.computed;
     if (record.id % 16 == 0)
       Log("Features " + std::to_string(record.id + 1) + "/" + std::to_string(scene.images.size()));
@@ -1192,11 +1236,12 @@ std::set<std::pair<uint32_t, uint32_t>> CandidatePairs(const Scene& scene, const
                                                        const std::set<uint32_t>& repair,
                                                        size_t& navigation_added_pairs) {
   const uint32_t n = uint32_t(scene.images.size());
+  const int cp_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   Eigen::Matrix<float, Eigen::Dynamic, 256, Eigen::RowMajor> retrieval_mat(n, 256);
-  for (uint32_t id = 0; id < n; ++id) {
-    const auto r = ReadFeatures(FeaturePath(work, id)).retrieval;
-    std::copy_n(r.data(), 256, retrieval_mat.row(id).data());
-  }
+  ParallelFor(n, cp_workers, 16, [&](size_t id) {
+    const auto r = ReadFeatureRetrieval(FeaturePath(work, uint32_t(id)));
+    std::copy_n(r.data(), 256, retrieval_mat.row(Eigen::Index(id)).data());
+  });
   std::array<std::vector<uint32_t>, 2> lens_images;
   std::vector<size_t> lens_rank(n, 0);
   for (uint32_t id = 0; id < n; ++id) {
@@ -1217,12 +1262,46 @@ std::set<std::pair<uint32_t, uint32_t>> CandidatePairs(const Scene& scene, const
     for (const auto& p : previous.at("pairs"))
       add(p[0], p[1]);
   }
-  for (uint32_t id = 0; id < n; ++id) {
+
+  // 3D spatial grid (cell size 20 m) accelerates radius <= 20 m candidate lookup from O(N^2) to
+  // O(N * k) with identical candidate sets.
+  struct CellKey {
+    int x, y, z;
+    bool operator==(const CellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+  };
+  struct CellHash {
+    size_t operator()(const CellKey& k) const {
+      uint64_t h = uint64_t(uint32_t(k.x)) * 73856093ULL ^
+                   uint64_t(uint32_t(k.y)) * 19349663ULL ^
+                   uint64_t(uint32_t(k.z)) * 83492791ULL;
+      return size_t(h ^ (h >> 33));
+    }
+  };
+  constexpr double kGridCell = 20.0;
+  std::unordered_map<CellKey, std::vector<uint32_t>, CellHash> spatial_grid;
+  spatial_grid.reserve(size_t(n));
+  auto cell_of = [&](const Eigen::Vector3d& p) -> CellKey {
+    return {int(std::floor(p.x() / kGridCell)), int(std::floor(p.y() / kGridCell)),
+            int(std::floor(p.z() / kGridCell))};
+  };
+  for (uint32_t id = 0; id < n; ++id)
+    spatial_grid[cell_of(positions[id])].push_back(id);
+
+  // Precompute per-image independent candidate lists in parallel; merge sequentially in id order
+  // so symmetric pair suppression matches the sequential order bit-for-bit.
+  struct PerImageCandidates {
+    std::vector<uint32_t> temporal_and_cross;
+    std::vector<uint32_t> nav_revisit;
+    std::vector<std::pair<double, uint32_t>> loop_options, mid_options;
+    std::vector<uint32_t> repair_selected;
+  };
+  std::vector<PerImageCandidates> per_image(n);
+  ParallelFor(n, cp_workers, 8, [&](size_t idx_id) {
+    const uint32_t id = uint32_t(idx_id);
     if (!repair.empty() && !repair.count(id))
-      continue;
+      return;
+    auto& out = per_image[id];
     const uint32_t cam = scene.images[id].camera;
-    // Same-lens temporal neighbors: interleaved L/R ordering halves a global index span, so step
-    // along each lens independently. Keep short-window pairs even when backing out of a dead end.
     const auto& same = lens_images.at(cam);
     const size_t rank = lens_rank[id], same_span = repair.empty() ? 8 : 24;
     for (size_t idx = rank > same_span ? rank - same_span : 0;
@@ -1234,9 +1313,8 @@ std::set<std::pair<uint32_t, uint32_t>> CandidatePairs(const Scene& scene, const
           ((step > 5 && step != 8) ||
            (positions[id] - positions[same[idx]]).squaredNorm() > 15. * 15.))
         continue;
-      add(id, same[idx]);
+      out.temporal_and_cross.push_back(same[idx]);
     }
-    // Cross-lens temporal neighbors by exposure timestamp, without assuming L/R synchronization.
     const auto& opposite = lens_images.at(1 - cam);
     const double max_dt = repair.empty() ? 2.5 : 12.0;
     std::vector<std::pair<double, uint32_t>> cross;
@@ -1250,58 +1328,93 @@ std::set<std::pair<uint32_t, uint32_t>> CandidatePairs(const Scene& scene, const
     }
     std::sort(cross.begin(), cross.end());
     for (size_t i = 0; i < std::min<size_t>(repair.empty() ? 4 : 12, cross.size()); ++i)
-      add(id, cross[i].second);
-    // Revisited surfaces can have poor global descriptor similarity because
-    // their scale and the surrounding scene changed. Navigation supplies
-    // independent candidates; matching and ray-space verification still decide
-    // whether the images actually overlap. Do not assume L/R synchronization.
-    for (uint32_t candidate : NavigationRevisitCandidates(scene, positions, velocities, id)) {
-      const auto before = pairs.size();
-      add(id, candidate);
-      navigation_added_pairs += pairs.size() - before;
+      out.temporal_and_cross.push_back(cross[i].second);
+
+    // Gather all images within 20 m (covers both <= 5 m nav revisits and <= 20 m retrieval).
+    std::vector<uint32_t> nearby_20m;
+    const CellKey ck = cell_of(positions[id]);
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+          const auto it = spatial_grid.find({ck.x + dx, ck.y + dy, ck.z + dz});
+          if (it == spatial_grid.end())
+            continue;
+          for (const uint32_t j : it->second)
+            if ((positions[id] - positions[j]).squaredNorm() <= 20. * 20.)
+              nearby_20m.push_back(j);
+        }
+    std::sort(nearby_20m.begin(), nearby_20m.end());
+
+    // Navigation revisit candidates (identical criteria to NavigationRevisitCandidates).
+    {
+      constexpr double same_radius_m = 5., cross_radius_m = 4., minimum_seconds = 10.;
+      constexpr size_t maximum_candidates = 6, maximum_cross_candidates = 2;
+      std::vector<std::pair<double, uint32_t>> same_nearby, cross_nearby;
+      const auto& exposure = scene.images[id];
+      for (const uint32_t other_id : nearby_20m) {
+        const auto& other = scene.images[other_id];
+        const double seconds = ExposureDeltaSeconds(exposure, other);
+        if (std::abs(seconds) <= minimum_seconds)
+          continue;
+        const double squared_distance = (positions[id] - positions[other_id]).squaredNorm();
+        if (other.camera == exposure.camera) {
+          if (squared_distance <= same_radius_m * same_radius_m &&
+              !FacesAway(scene, velocities, id, other_id))
+            same_nearby.emplace_back(squared_distance, other_id);
+        } else if (squared_distance <= cross_radius_m * cross_radius_m) {
+          cross_nearby.emplace_back(squared_distance, other_id);
+        }
+      }
+      std::sort(same_nearby.begin(), same_nearby.end());
+      std::sort(cross_nearby.begin(), cross_nearby.end());
+      auto select_diverse = [&](const std::vector<std::pair<double, uint32_t>>& nearby,
+                                size_t cap) {
+        std::vector<uint32_t> chosen;
+        auto pick_pass = [&](double min_dt, bool check_dist) {
+          for (const auto& entry : nearby) {
+            if (chosen.size() >= cap)
+              break;
+            const uint32_t cid = entry.second;
+            if (std::find(chosen.begin(), chosen.end(), cid) != chosen.end())
+              continue;
+            const auto& candidate = scene.images[cid];
+            const bool duplicate = std::any_of(chosen.begin(), chosen.end(), [&](uint32_t prev_id) {
+              const double dt = std::abs(ExposureDeltaSeconds(candidate, scene.images[prev_id]));
+              return dt < min_dt ||
+                     (check_dist && (positions[cid] - positions[prev_id]).squaredNorm() < 1.);
+            });
+            if (!duplicate)
+              chosen.push_back(cid);
+          }
+        };
+        pick_pass(12., false);
+        pick_pass(2.5, true);
+        out.nav_revisit.insert(out.nav_revisit.end(), chosen.begin(), chosen.end());
+      };
+      select_diverse(same_nearby, maximum_candidates - 1);
+      if (out.nav_revisit.size() < maximum_candidates)
+        select_diverse(
+            cross_nearby,
+            std::min(maximum_cross_candidates, maximum_candidates - out.nav_revisit.size()));
     }
-    const Eigen::VectorXf sims = retrieval_mat * retrieval_mat.row(id).transpose();
+
     if (repair.empty()) {
-      std::vector<std::pair<double, uint32_t>> loop_options, mid_options;
-      for (uint32_t j = 0; j < n; ++j) {
+      const auto row_id = retrieval_mat.row(Eigen::Index(id));
+      for (const uint32_t j : nearby_20m) {
         const bool same_cam = cam == scene.images[j].camera;
         const size_t same_step =
             lens_rank[id] > lens_rank[j] ? lens_rank[id] - lens_rank[j] : lens_rank[j] - lens_rank[id];
         const double abs_dt = std::abs(ExposureDeltaSeconds(scene.images[id], scene.images[j]));
         if ((same_cam ? (same_step <= 5 || same_step == 8) : abs_dt <= 2.5) ||
-            (abs_dt > 10. && FacesAway(scene, velocities, id, j)) ||
-            (positions[id] - positions[j]).squaredNorm() > 20. * 20. ||
-            pairs.count({std::min(id, j), std::max(id, j)}))
+            (abs_dt > 10. && FacesAway(scene, velocities, id, j)))
           continue;
-        const double similarity = double(sims[j]);
-        (abs_dt > 30. ? loop_options : mid_options).emplace_back(similarity, j);
+        const double similarity = double(retrieval_mat.row(Eigen::Index(j)).dot(row_id));
+        (abs_dt > 30. ? out.loop_options : out.mid_options).emplace_back(similarity, j);
       }
-      std::sort(loop_options.rbegin(), loop_options.rend());
-      std::sort(mid_options.rbegin(), mid_options.rend());
-      std::vector<uint32_t> selected;
-      auto pick_from = [&](const std::vector<std::pair<double, uint32_t>>& options,
-                           size_t target_total) {
-        for (size_t k = 0; k < std::min<size_t>(8, options.size()) && selected.size() < target_total;
-             ++k) {
-          const auto j = options[k].second;
-          if (std::find(selected.begin(), selected.end(), j) != selected.end())
-            continue;
-          const auto& candidate = scene.images[j];
-          const bool duplicate = std::any_of(selected.begin(), selected.end(), [&](uint32_t p) {
-            const auto& previous = scene.images[p];
-            const double seconds = ExposureDeltaSeconds(candidate, previous);
-            return candidate.camera == previous.camera && std::abs(seconds) < 2.;
-          });
-          if (duplicate)
-            continue;
-          selected.push_back(j);
-          add(id, j);
-        }
-      };
-      pick_from(loop_options, 2);
-      pick_from(mid_options, 3);
-      pick_from(loop_options, 3);
+      std::sort(out.loop_options.rbegin(), out.loop_options.rend());
+      std::sort(out.mid_options.rbegin(), out.mid_options.rend());
     } else {
+      const Eigen::VectorXf sims = retrieval_mat * retrieval_mat.row(Eigen::Index(id)).transpose();
       for (const auto range : std::vector<std::array<size_t, 2>>{{6, 24}, {24, 80}, {80, n}}) {
         std::vector<std::pair<double, uint32_t>> options;
         for (uint32_t j = 0; j < n; ++j) {
@@ -1318,8 +1431,61 @@ std::set<std::pair<uint32_t, uint32_t>> CandidatePairs(const Scene& scene, const
         }
         std::sort(options.rbegin(), options.rend());
         for (size_t k = 0; k < std::min<size_t>(12, options.size()); ++k)
-          add(id, options[k].second);
+          out.repair_selected.push_back(options[k].second);
       }
+    }
+  });
+
+  for (uint32_t id = 0; id < n; ++id) {
+    if (!repair.empty() && !repair.count(id))
+      continue;
+    const auto& out = per_image[id];
+    for (const uint32_t j : out.temporal_and_cross)
+      add(id, j);
+    for (const uint32_t candidate : out.nav_revisit) {
+      const auto before = pairs.size();
+      add(id, candidate);
+      navigation_added_pairs += pairs.size() - before;
+    }
+    if (repair.empty()) {
+      auto top8_unused = [&](const std::vector<std::pair<double, uint32_t>>& src) {
+        std::vector<uint32_t> avail;
+        avail.reserve(8);
+        for (const auto& entry : src) {
+          if (avail.size() >= 8)
+            break;
+          const uint32_t j = entry.second;
+          if (!pairs.count({std::min(id, j), std::max(id, j)}))
+            avail.push_back(j);
+        }
+        return avail;
+      };
+      const auto loop_avail = top8_unused(out.loop_options);
+      const auto mid_avail = top8_unused(out.mid_options);
+      std::vector<uint32_t> selected;
+      auto pick_from = [&](const std::vector<uint32_t>& options, size_t target_total) {
+        for (size_t k = 0; k < options.size() && selected.size() < target_total; ++k) {
+          const auto j = options[k];
+          if (std::find(selected.begin(), selected.end(), j) != selected.end())
+            continue;
+          const auto& candidate = scene.images[j];
+          const bool duplicate = std::any_of(selected.begin(), selected.end(), [&](uint32_t p) {
+            const auto& previous = scene.images[p];
+            const double seconds = ExposureDeltaSeconds(candidate, previous);
+            return candidate.camera == previous.camera && std::abs(seconds) < 2.;
+          });
+          if (duplicate)
+            continue;
+          selected.push_back(j);
+          add(id, j);
+        }
+      };
+      pick_from(loop_avail, 2);
+      pick_from(mid_avail, 3);
+      pick_from(loop_avail, 3);
+    } else {
+      for (const uint32_t j : out.repair_selected)
+        add(id, j);
     }
   }
   return pairs;

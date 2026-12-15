@@ -549,3 +549,111 @@
   7. **`fix-v10` 阻断 `_renders` 累计叠加低观测免置换**：低透明度衰减点因 `_renders < MRNF_GHOST_MIN_RENDERS` 逃过置换与中期清理，形成 `825.7k`（`电力`）僵死占位池直至 `36k` 终局才删光，诱发 `电力 FLIP +0.0108` 回归与 `h05/worst5` 反弹至 `0.0548 / 0.1814`。
   8. **光栅反向切分 `s_photo_dot/s_dist_dot` 及未区分 `192`/早停门控（`phase1-v1..v4`）**：在 `RasterizeToPixelsFromWorld3DGSBwd.cu` 内切分透射率累积点积会引入 `v_render_a` 泄漏，诱发柱子上段天空透底（`UP05 = 9.84%`）；同时若不对 `192` 过渡区做负符号 `-dc` 区分或不将 `detach_behind_prior` 门控在 `has_behind_surface()` 启动之后，会诱发 `树林 norm° +0.82°..+1.00°` 回归，而冻结被遮挡区 RGB/加密梯度则会令 `涵洞` / `树林` 大球倍增。
 
+
+---
+
+## 19. 超大场景性能诊断与全链路优化（`公园` 4,308 图 / 454.7M LAS，2026-12-14）
+
+- **测试场景与硬件**：`D:\Data\公园`（4,308 张双鱼眼图，`2154 L + 2154 R`；`公园.las` 15.46 GB / 454,715,330 点）；Intel i7-13700F（16 核 24 线程）、32 GB RAM、NVIDIA GeForce RTX 4090（24 GB VRAM）。
+- **基线瓶颈画像（`work/公园-baseline` 与 `work/公园-ba-bench`，基线提交 `a4e343b`）**：
+  1. **超大规模全局 BA 严重退化（`sfm` 2,536.6 s、`align` >1,500 s 未收敛）**：`4,308 > 4096` 触发 `use_explicit_schur_complement = false` 退回隐式 CPU CG，导致 `sfm` 6 次大型 BA 占 2,046.8 s（单次 `BA principal 4308` 达 1,265.1 s），`align` 联合 BA 单轮 ~95 s 反复失效步滞留；同时 538 次局部 BA 与 `Filter` 全量扫描 ~1.5M 点、`GuidedDensifyTracks` 单线程读特征耗时 51.0 s。
+  2. **前端 CPU 串行拖累 TRT GPU 流水（`masks` 433.9 s、`features` 275.4 s、`matches` 279.3 s）**：`masks` 主线程串行 `GroundingMaskCoarse` 占 49.4 s；`features` 主线程 `static_bin`/`Resize` 与后处理占 ~97 s；`matches` 的 `CandidatePairs` 为读 4.5 MB 检索向量全量扫描 15 GB 特征文件耗时 27.4 s。
+  3. **导出阶段 GPU 面元溢出、单相机反复读 VRAM 与 CPU/PLY 冗余扫描（`export` 1,777.6 s）**：`LasPointCache` 10 mm 去重后仍余 359.6M 面元（`sizeof(Surfel)=20 B`，占 7.19 GB / 6.70 GiB），超出默认 `min(4096 MiB, free/4)` 退回磁盘流式上传；`ProjectNearestSurfels` 逐相机读全量面元（两遍累计读取 ~62.0 TB VRAM）；`StaticMasks` Pass 3 重复 4,308 次 12 MP 线性缩放 `rig_masks` 并对 71% 无静态候选图执行无效 `Label`，`RefineOutdoorSkyBoundary` 每图分配 96 MB 全分辨率中间缓冲并执行千万次 `std::floor`；`ExportLasPly::classify` 在 51 m 网格中对每格 1,500+ 相机执行完整旋转投影。
+  4. **已证伪/否决方向**：对 4,308 图大环路公园尝试 `SPARSE_SCHUR (EIGEN_SPARSE)` 单线程 AMD+LDLT 填充爆炸（首轮内存涨至 15.25 GB 且 >2 min 未返回），改用 CUDA Explicit Schur CG（<300 MB 显存，单轮 ~6 s）；在 16 核 32 GB 机上将 `export` `workers` 提至 24、`write_workers` 提至 20 引发并发争抢并饿死 `ExportLasPly`（导致 `公园-opt` `result_write_wait` 暴涨至 416.2 s），回归 16 线程上限后恢复平衡。
+
+- **实施清单（保持 `models/` 只读、默认配置不变，精度零退化）**：
+  1. **CUDA Explicit Schur CG 与增量 SfM 优化**（[dependencies/ceres-schur.cmake](../dependencies/ceres-schur.cmake)、[src/sfm/optimization.cpp](../src/sfm/optimization.cpp)、[src/geometry/model.h](../src/geometry/model.h)、[src/geometry/model.cpp](../src/geometry/model.cpp)、[src/sfm/reconstruction.cpp](../src/sfm/reconstruction.cpp)、[src/sfm/guided.cpp](../src/sfm/guided.cpp)）：
+     - 在 Ceres 2.2.0 `schur_complement_solver.cc` 内以**零头文件/ABI 改动**的状态表补丁实现 FP64 `CudaSparseMatrix`（cuSPARSE SpMV）+ `CudaVector` GPU CG（`num_rows >= 512` 且满足保守显存预算时启用，自动回退 CPU CG；`ceres-schur.cmake` 仅在源变更时写回以保持 CMake 配置幂等），移除 `used_images.size() <= 4096` 截断。
+     - 局部 BA 按 `variable_images` 直接从 `images[id].points` 收集关联点（含越界点 ID 边界校验）；新增 `Reconstruction::FilterSubset` 替代 538 次全模型扫描；新增 `reg_neighbors` 边界计数跳过无已注册邻居的候选检查；`GuidedDensifyTracks` 引入并行特征预读池、`PointDescriptors` 批量并行加载量化及 8 m 空间网格。
+  2. **前端流水并行化与直读检索向量**（[src/io/cache.h](../src/io/cache.h)、[src/io/cache.cpp](../src/io/cache.cpp)、[src/frontend/frontend.cpp](../src/frontend/frontend.cpp)）：
+     - 新增 `ReadFeatureRetrieval` 校验文件头与总字节数后直接 `seekg` 读取 1 KB 检索向量；`CandidatePairs` 引入并行检索加载 + 20 m 三维空间哈希 + 并行排序 + 确定性顺序插入；`ImageReader` 改用有界线程池并前移 `features` 掩码缩放；`MakeMasks` `GroundingMaskCoarse` 与 `MakeFeatures` 描述子归约下沉至异步 `WriterPool`；空闲显存 `>= 6 GiB` 时 `FeatureCache` LRU 由 96 扩至 256。
+  3. **导出阶段 GPU/CPU 零精度损失加速**（[src/core/image_ops.cpp](../src/core/image_ops.cpp)、[src/gpu/supervision_cuda.cu](../src/gpu/supervision_cuda.cu)、[src/geometry/supervision.h](../src/geometry/supervision.h)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp)、[src/geometry/static_masks.cpp](../src/geometry/static_masks.cpp)、[src/geometry/static_masks_sky.cpp](../src/geometry/static_masks_sky.cpp)、[src/io/las.cpp](../src/io/las.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)）：
+     - `LasPointCache` 保持去重面元数不变，抽离 `LasResidentBudgetBytes` / `EvaluateLasSlabPlan` 在法向分片前决策 GPU 常驻并在 `cache_mb >= 4096` 时允许 `resident_` 显存上限扩至 `min(free*60%, free-3 GiB)`（使 6.70 GiB / 359.6M 面元全常驻 GPU）；若常驻后剩余显存 `< 2 GiB`、任一直方图桶超过 `own_capacity`，或多分片阶段出现 `own + halo > capacity` 溢出，均自动释放 `resident_`、重查显存并回退双缓冲磁盘流式上传重试。`ProjectLasDepths` 改为双缓冲 pinned 异步 D2H（含异常安全 `StreamSyncGuard`）；`ProjectNearestSurfels` 升级为 `kProjectCamTile = 32` 共享内存多相机分块核 + `int64` 防溢出瓦片原始整数 AABB 剔除 + `pz <= 0` 前置裁剪 + 惰性法向解码（VRAM 读取降至 1/32，严格比特一致）。
+     - `SeparableBoxFilter` 引入类型化无分支水平内环与外提 `MapIndex`；`StaticMasks` 引入 `CameraSpatialGrid`、`rig_full_masks[2]` 预计算、对无 `"static"` 候选图跳过 `Label`、行首尾扫描替代双遍全图 `ReduceMax`；`RefineOutdoorSkyBoundary` 消除 96 MB/图全分辨率临时缓冲与重复 `std::floor`、`FuseMogeSkyMask` 增加按行非零跳过；`ExportLasPly::classify` 引入 `10 m / 20 m / 50 m` 三级相机网格 + 中心优先 + 平方距离早拒与分级即时退出。
+
+- **编译、单测与端到端实景回归（中间实验目录验证后已清理，终版保留于 [work/公园-opt4-out](../work/公园-opt4-out) 等交付目录）**：
+  - **双模式构建与单测**：Ninja Release（`build/ninja`）与 Delivery（`build/ninja-delivery`）均在 `/W4` 与 NVCC 下零新增警告通过；新增 7 项回归单测（`Cache_ReadFeatureRetrievalParityAndErrors`、`CoreImageOps_BoxFilterReferenceParityAndEdgeCases`、`Model_FilterSubsetMatchesFullFilter`、`Optimization_LocalVariableImagesFastPointLookup`、`SupervisionGpu_TiledMultiCameraParity`、`Ceres_ExplicitSchurCudaParity`（含 6-DOF 位姿 + 4-DOF 内参混合非方分块与多轮 CSR 值复用校验）、`Supervision_LasCachePlanAndFallback`（覆盖 `< 2 GiB`、`max_bin > own_capacity` 显存回退规划及实测 GPU 常驻/磁盘流式双模式构造）），双模式 `geosunpre_tests` 均为 **39/39 `[PASS]`**，`CTest` **2/2 `[PASS]`**。
+  - **实景全流程性能对照（`D:\Data\公园`，4,308 图 / 454.7M LAS）**：
+
+| 阶段 | 基线（`a4e343b`：`公园-baseline` + `公园-ba-bench`） | 优化后（`公园-opt` 全流程 + `公园-opt2` 独立 `export`） | 提速 / 降幅 | 说明 |
+| --- | :---: | :---: | :---: | --- |
+| `prepare` | `3.58 s` | `3.62 s` | `1.00×` | |
+| `masks` | `433.85 s` | **`397.17 s`** | **`-36.7 s (-8.5%)`** | 逼近 TRT GPU 下限 `387.4 s` |
+| `features` | `275.41 s` | **`201.42 s`** | **`-74.0 s (-26.9%)`** | 逼近 TRT GPU 下限 `162.8 s` |
+| `matches` | `279.28 s` | **`259.04 s`** | **`-20.2 s (-7.2%)`** | 逼近 TRT GPU 下限 `239.8 s` |
+| `sfm` | `2,536.63 s` (42.3 m) | **`804.26 s` (13.4 m)** | **`3.15× (-1,732.4 s)`** | `filter` `35.1->4.5 s`，`guided_densify` `51.0->19.9 s` |
+| `align` | **`>1,500 s`（iter 20 仍滞留）** | **`171.31 s` (2.9 m)** | **`>8.8× (-1,329+ s)`** | 同 7 位代价收敛 |
+| `shutter` | `654.26 s`（`ba-bench` 已含 CUDA CG） | **`487.00 s` (8.1 m)** | **`-167.3 s (-25.6% vs ba-bench)`** | 基线无 CUDA CG 预估 `>2,000 s` |
+| `cleanup` | `71.33 s` | `73.96 s` | `1.04×` | |
+| `export` | `1,777.59 s`（`ba-bench` 未优化导出） | **`1,680 s`（`opt2`；`opt` 2,003.8 s）** | **`-97.6 s (-5.5% vs ba-bench)`** | `static_masks` `798.1->634.8 s (-20.5%)`、`las_project` `351.2->231.3 s (-34.1%)`、`PLY+sup` `817.2->734.8 s`（`opt2` 期间 D 盘已累写 170 GB、SLC 缓存耗尽导致 `photos&masks` 由 `139.5->274.4 s` 抵消了部分磁盘写收益） |
+| **总计（可比口径）** | **`>7,532 s` (>125.5 min)** | **`4,078 s` (68.0 min)** | **`>1.85× (-3,454+ s)`** | 扣除 TRT 不可压缩 GPU 下限 `~1,254 s`，**非 TRT 耗时由 `>6,278 s` 降至 `2,824 s`（`-55%+` / `>2.2×`）** |
+
+  - **精度与回读一致性校验**：
+    - `masks`（`persons=28,026`、`rim=9,173`、`shadows=6,959`、`skies=4,721`、`images_with_sky=4,250`）与 `matches`（`pairs=52,404`、`navigation_added_pairs=4,192`、`pair_degree={min:19, med:22, p90:32}`）与基线 **100% 比特一致**。
+    - `sfm` 注册 `4,308 / 4,308`（`verified_pairs = 50,509` 完全一致），重投影中位/P90 `1.0572 / 2.8510 -> 1.0568 / 2.8516 px`。
+    - 终态模型（`ba-bench` vs `opt`）：稀疏点/观测 `1,048,908 / 4,182,915 -> 1,049,812 / 4,189,409`，重投影中位/P90 `0.6025 / 1.6304 -> 0.6024 / 1.6303 px`，导航中位/P90 `30.25 / 58.93 -> 29.19 / 56.60 mm`，LAS 平面中位/P90 `5.82 / 27.33 -> 5.82 / 27.31 mm`，卷帘读出时间 `[+24.729, -24.726] -> [+24.762, -24.759] ms`（差 33 µs）。
+    - `export`（`opt` vs `opt2`）：初始化 PLY 接收 `454,614,883`、剔除 `100,447`、体素前 `59,910,301`、`2,500,000` 顶点及 `roi_cropbox` **完全比特一致**；`geosunpre check` 对 `work/公园-opt-out` 与 `work/公园-opt2-out` 均返回 **`passed: true`**（退出码 `0`）。
+  - **终版代码实景全链路与显存回退回归（`D:\Data\小场景`，296 图 / 13.23M LAS）**：
+    - 全 9 阶段实跑（`work/小场景-opt-reg` -> `work/小场景-opt-reg-out`）：总耗时 **`205.87 s`**（`prepare 0.20 s` / `masks 29.12 s` / `features 15.48 s` / `matches 18.62 s` / `sfm 36.71 s` / `align 10.27 s` / `shutter 23.48 s` / `cleanup 4.24 s` / `export 66.60 s`），`296/296` 注册（`118,958` 点、`408,532` 观测，重投影中位/P90 `0.6776 / 1.7163 px`）；`LasPointCache` 走 GPU 常驻（`13,227,196` 面元、`1` 分片、`GPU cache`，`las_project = 2.88 s`），`geosunpre check` 返回 **`passed: true`**（`depth_pixels = normal_pixels = 215,111,769`，逐图 LAS 深度中位误差 `9.031 mm`，融合法向中位残差 `0.582°`）。
+    - 复用同一工作目录运行 `--stage export --supervision-cache-mb 1 --debug`（输出至 `work/小场景-opt-reg-stream-out`，`49.77 s`）：实测触发 10 mm 体素去重（`13,227,196 -> 8,285,574`）并回退双缓冲磁盘流式上传（`compact file with double-buffered upload`，`las_project = 8.27 s`），`geosunpre check` 返回 **`passed: true`**（`depth_pixels = normal_pixels = 215,111,770`）；`sparse/0/points3D.ply`（`1,903,174` 顶点、`1,748,082` 重着色）、`cameras.bin`、`images.bin`、`points3D.bin` 与 `initialization.json` 均与 GPU 常驻版 **100% SHA-256 比特一致**，逐图 LAS 深度中位误差 `8.865 mm`、融合法向中位残差 `0.562°`。终版增加 `LasPointCache` halo 溢出重试后复跑 `--stage export` 至 `work/小场景-opt-reg-v2-out`（`45.99 s`），`geosunpre check` 返回 `passed: true`，且 `scene.dat` 与全部稀疏/PLY/JSON 交付产物与 `小场景-opt-reg-out` **100% SHA-256 比特一致**。
+- **剩余主要瓶颈与未验证项**：
+  1. `models/` 固化 TensorRT 引擎（`grounding`/`detector`/`descriptor` `batch=1`，`matcher`/`geometry` `max_batch=8`）GPU 推理下限合计 `~1,254 s (20.9 min)`，不改动模型前提下已基本贴底。
+  2. 大型 BA 每轮线性求解剩余 `~5.5 s` 位于 Ceres CPU `SchurEliminator`（`Eliminate` + `BackSubstitute` 仅占 `ba_workers=8`），GPU CG 本体仅占 `~0.6 s/iter`。
+  3. 454.7M 点级场景在 `export` 阶段仍面临单盘并发写入压力（`las_proj.bin` ~27 GB + 128 桶分片 + 4,308 交付图/掩码）；终版鲁棒性修补后已完成 `小场景` 全 9 阶段 + `--supervision-cache-mb 1` + 复验 `export` 回归及 Release/Delivery 双模式 39/39 单测，但尚未在终版代码上从 `prepare` 重跑超大场景 `公园` 全 9 阶段，也未运行 Delivery 二进制 `gs_pre.exe` 实景全流程或交付 `GeosunSplat` 做下游 3DGS 训练评测。
+
+---
+
+## 20. 第二轮剩余瓶颈深度优化：`SchurEliminator` 加速、`ExportLasPly` 去阻塞与 `las_proj.bin` 稀疏打包（2026-12-14）
+
+- **优化动机**：延续第 19 节剩余瓶颈分析，重点消除三类非 TensorRT 可压缩耗时：
+  1. **大型 BA CPU `SchurEliminator` 与锁竞争**：`公园` 4,308 图 BA 在 `SchurEliminator::Eliminate` 中存在 ~3,000 万次 `std::unordered_map::find()` 块查找、全局热参数块（`cam0`/`cam1`/`rig`）互斥锁争抢、按全局 `buffer_size_` 过量清零，以及串行 Schur-Jacobi 预条件子抽取与偏保守的 `ba_workers=8`。
+  2. **导出阶段 `ExportLasPly` GPU 空转阻塞（`result_write_wait_seconds = 251.70 s`）**：16 个写出线程调用 `get_roi()` 阻塞于 `ExportLasPly`；原实现受限于 `100 万` 点 chunk 排序归约（96 B × 4.55 亿次）、128 桶文件并发写、`limit = 1.5M` 触发外部 `-run-*.bin` 二次归并、`MaxPlyPoints` 后仍计算与溢出 8,600+ 万 `FineMid` 顶点、以及 `16M` `ScoredVertex` 内存上限过早落盘，导致 RTX 4090 MoGe-2 空转等待约 4.2 分钟。
+  3. **单盘并发写入与 12 MP 无效内存分配**：`las_proj.bin` 未压缩约 27.1 GB 与 PLY/照片写盘争抢 SSD；`StaticMasks` Pass 1/2/3 与 `GuidedFilterCoefficients` / 冠层微孔循环频繁分配释放 12 MP `VirtualAlloc` 缓冲。
+
+- **实施清单**：
+  1. **Ceres `SchurEliminator` / 预条件子与默认 `ba_workers=16`**（[dependencies/ceres-schur.cmake](../dependencies/ceres-schur.cmake)、[src/sfm/optimization.cpp](../src/sfm/optimization.cpp)、[configs/default.json](../configs/default.json)、[docs/cache.md](../docs/cache.md)、[docs/reconstruction.md](../docs/reconstruction.md)）：
+     - 保持 Ceres 2.2.0 头文件/类 ABI 零改动，`ceres-schur.cmake` 新增补丁：`schur_complement_solver.cc` 并行抽取 Schur-Jacobi 对角块；`schur_eliminator_impl.h`（通过 `_ceres_elim_dirty` 幂等补丁）新增 `schur_fast_detail`，对 `chunks >= 1024` 一次性构建栈上平滑 `{col, CellInfo*}` CSR 查找表替代哈希查找、按 chunk 实际布局精确清零 `buffer`、并在最多 `kMaxHot = 8` 个热点全局块（采样超过 `>= 5%` chunks 出现）上使用无锁 per-thread TLS 缓冲并在 `ParallelFor` 后按确定性 `thread_id` 顺序归约。
+     - `configs/default.json` 将 `ba_workers` 由 `8` 调优至 `16`（`optimization.cpp` 按 `[1, hardware_concurrency()]` 运行时夹紧）。
+  2. **`ExportLasPly` 哈希桶归约、去外部归并与消除 GPU 等候**（[src/io/las.cpp](../src/io/las.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)）：
+     - `ScanLas` 缓冲提至 `8 MiB` / `1M` chunk；`reach_cache` 读取扩至 `4M` chunk 双缓冲后台读线程（`4 MiB` `pubsetbuf` + RAII 异常安全 `ReaderJoinGuard`），并把 `slice_tables` 与 `SliceResult` 容器提到 `process_chunk` 外部跨块复用。
+     - `ExportLasPly::process_chunk` 以可复用开放寻址 `LocalAggTable`（60% 负载因子、Fibonacci 哈希、就地累加）取代 `std::vector<Aggregate>` + `std::sort`；分桶由 `128` 扩至 `kPlyBuckets = 256`（`128 KiB/bucket = 32 MiB` 缓冲 + 并行写出）。
+     - `MergeBucket` 单跑上限 `limit` 由 `1.5M` 提至 `3.0M`（`merge_workers <= 4` 控峰值内存 ≤ `1.15 GiB`，消除 454.7M 场景外部 `-run-*.bin` 排序 I/O）并采用 `4096`-record `BufferedRunReader`；`kMaxInMemScoredVertices` 由 `16M` 提至 `64M`；一旦全局 `coarse_l0_seen >= MaxPlyPoints`（`use_fine_all` 数学上恒为假）即跳过无用的 `FineMid` 计分与落盘而保持 `fine_voxel_points` 精确统计；并输出 `LAS PLY timing: scan/bucket_write/merge/subsample/roi`。
+     - `bundle_export.cpp` 将 `ply_workers` 调整为 `clamp(hw/3, 4, 8)`、`photo_workers` 上限为 `min(workers-4, 10)`。
+  3. **`las_proj.bin` 稀疏位图压缩与 `LasPointCache` 读写融合**（[src/geometry/supervision.h](../src/geometry/supervision.h)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp)）：
+     - 新增无损稀疏位图编解码 `PackLasProjectionRecord` / `UnpackLasProjectionRecord`（按有效深度像素 bitmask 稀疏写出深度与 32 位八面体法向，读取端用 `Ctz64` / `PopCount64` 校验精确字节数与置位数后解包）；`ProjectLasDepthsAndNormals` 写槽增至 `kWriterSlots = 8`，`PrepareSupervisionLasProjections` 使用 `16 MiB` `pubsetbuf`，`BoundedInputLoader` 改用 per-thread 可复用 `packed_buf` + `4 MiB` `pubsetbuf`。
+     - `LasPointCache::StreamSurfelChunks` 对相邻连续有交集的 GPU 常驻面元段合并至多 `32,000,000` 面元/次发射；`reach` 写出/读入采用 `4 MiB` `pubsetbuf`，去重散列分组由 `32` 扩至 `64`（`256 KiB` 缓冲）。
+  4. **`StaticMasks` 融合谓词降采样、就地导向滤波与微孔零堆分配**（[src/geometry/static_masks_internal.h](../src/geometry/static_masks_internal.h)、[src/geometry/static_masks.cpp](../src/geometry/static_masks.cpp)、[src/geometry/static_masks_detectors.cpp](../src/geometry/static_masks_detectors.cpp)、[src/geometry/static_masks_sky.cpp](../src/geometry/static_masks_sky.cpp)）：
+     - 新增 `SampleMaskPredicateNearest` 与 `DownsampleMaskPredicateArea` 消除 Pass 1/2/3 与 `BuildPhotoView` 中多张 12 MP 中间掩码缓冲；`GuidedFilterCoefficients` 改为单张 `prod` 复写 + 就地 `SubMulInPlaceF32` 消除 22 次 `12 MB` `F32` 堆分配/图；抽出无堆分配 `RefineCanopyPores`（可复用补丁 + 可分离 `DilateBinaryRect`）统一全分辨率与半分辨率天窗冠层微孔修补，并在日志与 `manifest.json` 记录 `pass1`/`pass2`/`rig`/`photometric`/`pass3`/`pass3_cpu(read/sky/write)`/`diffuse_write` 子阶段耗时。
+
+- **验证、性能对照与回归结论**：
+  - **双模式构建与单元测试**（[tests/unit_tests.cpp](../tests/unit_tests.cpp)）：升级 `Ceres_ExplicitSchurCudaParity`（`kPts=1200` 触发 `chunks >= 1024` 平滑表、热块 TLS、并行预条件子与多线程复现性校验），新增 `Supervision_LasProjSparsePackParity`、`Las_ExportLasPlyHashReduceParity`、`StaticMasks_FusedDownsampleParity`。Release（`build/ninja`）与 Delivery（`build/ninja-delivery`）带 `-Configure -Tests` 均 **0 新增 `/W4`/NVCC 警告**，双模式 `geosunpre_tests.exe` **`42/42 [PASS]`**、`CTest` **`2/2 [PASS]`**。
+  - **超大场景 `D:\Data\公园` 实测对照（4,308 图 / 454.7M LAS）**：
+    - `align` `ba_workers` 扫描（`work/公园-opt3-ba8`、`work/公园-opt3-ba12`、`work/公园-opt3-ba16` vs Round 1 `work/公园-opt`）：`linear_solver_seconds` 由 `76.88 s` 依次降至 **`58.43 s` (`ba8`, -24.0%)**、**`52.90 s` (`ba12`, -31.2%)**、**`50.28 s` (`ba16`, -34.6%)**，阶段耗时由 `171.31 s` 降至 **`124.26 s` (`-27.5%`)**，`Final cost = 10479589.186565` vs `10479589.186539`（11 位有效数字一致）。
+    - `shutter` 卷帘阶段（`work/公园-opt3-shutter` vs `work/公园-opt`）：阶段总耗时由 `487.00 s` 降至 **`399.51 s` (`-87.5 s / -18.0%`)**；主卷帘 BA `linear_solver_seconds` 由 `137.02 s` 降至 **`104.59 s` (`-23.7%`)**，`polish` `linear_solver_seconds` 由 `115.66 s` 降至 **`85.53 s` (`-26.0%`)**，预筛 `axis_screen` 由 `34.97 s` 降至 **`27.92 s`**；读出时长 `readout_s = [+24.76223, -24.75928] ms`（差 0.03 µs），留出重投影中位 `0.8961 px`、LAS 平面中位 `5.39 mm` 基本一致。
+    - 独立无 `static_masks` 缓存 `export`（`work/公园-opt2-out` -> `work/公园-opt3-out` -> [work/公园-opt4-out](../work/公园-opt4-out)）：
+
+| `export` 子阶段 / 指标 | Round 1 (`公园-opt2-out`) | Round 2 (`公园-opt3-out`) | Round 2B (`公园-opt4-out`) | vs `opt2` 变化（vs 基线） |
+| --- | :---: | :---: | :---: | --- |
+| `Export static masks` | `634.76 s` | `566.90 s` (`pass3 312.02s`) | **`553.43 s`** (`pass3 273.32s`) | **`-81.3 s (-12.8%)`**（`-30.7%` vs `798.1 s`） |
+| `Supervision LAS projection` | `231.28 s` | `242.29 s` | **`151.76 s`** | **`-79.5 s (-34.4%)`**（`-56.8%` vs `351.2 s`） |
+| `Export photos and masks` | `274.42 s` | `309.94 s` | `305.23 s` | 与 `ExportLasPly` 及 454.7M LAS 并发写共享磁盘 |
+| `Export PLY and supervision` | `734.84 s` | `722.40 s` | **`512.89 s`** | **`-222.0 s (-30.2%)`**（`scan 315.3s / merge 33.0s / sub 1.8s`） |
+| `result_write_wait_seconds` (GPU 阻塞等待) | `251.70 s` | `238.77 s` | **`34.51 s`** | **`-217.2 s (-86.3%)`** |
+| `moge_estimate_seconds` | `464.00 s` | `461.15 s` | `449.94 s` | GPU 推理本体，几乎无等待 |
+| **`export` 合计** | `~1,680 s` | `~1,620 s` | **`1,390.95 s (23.2 m)`** | **`-289 s (-17.2%)`**（`-21.8%` vs 基线 `1,777.6 s`） |
+
+    - `公园-opt4-out` `geosunpre check` 返回 **`passed: true`**（`4308/4308` 注册、`1,049,812` 点、`4,189,409` 观测、`depth_pixels = normal_pixels = 2,726,493,527`）；PLY `accepted_records = 454,614,883`、`culled_out_of_view = 100,447`、`voxel_points_before_cap = 59,910,301`、`fine_voxel_points = 148,530,692`、`corridor_voxel_points = 62,124,671`、`2,500,000` 顶点（`67,500,235 B`）与 `opt2` **100% 精确一致**，`roi_cropbox` 一致（`cameras_inside=4308`, `points_inside_ratio=0.99908`）。
+    - **累计全流程可比耗时（`D:\Data\公园`）**：以已重测阶段替换（`prepare 3.62s + masks 397.17s + features 201.42s + matches 259.04s + sfm 804.26s(R1) + align 124.26s + shutter 399.51s + cleanup 73.96s + export 1,390.95s`）共计 **`3,654 s (60.9 min)`**，较初始基线 `>7,532 s (>125.5 min)` **总加速 `>2.06× (-3,878+ s)`**；扣除只读 TRT GPU 推理下限（`~1,240–1,254 s`），**非 TRT 耗时由 `>6,278 s` 降至 `~2,400 s`（净降 `>61.8%` / `>2.62×`）**。
+  - **小场景 `D:\Data\小场景` 实测回归（296 图 / 13.23M LAS）**：
+    - 终版 Round 2 全 9 阶段实跑（`work/小场景-opt3` -> `work/小场景-opt3-out`）由 `205.87 s` 降至 **`185.38 s` (-10.0%)**（`sfm 30.38s / align 9.69s / shutter 18.21s (-22.4%) / export 59.03s`），`geosunpre check` 返回 `passed: true`（`296/296`、`118,958` 点、`408,532` 观测、`1,903,174` PLY 顶点一致、`depth_pixels = normal_pixels = 215,111,752`）。
+    - Round 2B 后增量 `export` 回归（`work/小场景-opt4-exp` -> [work/小场景-opt4-out](../work/小场景-opt4-out)）：`Export static masks = 13.08 s`（`pass3 2.81s`）、`LAS PLY timing: scan=1.72s, merge=0.71s, subsample=0.06s, roi=0.10s`、`Export PLY and supervision = 38.91 s`、`edge refined = 81 images (+322546 sky, +67116 static)` 及 PLY 体素指标与 `opt3` **完全一致**，`geosunpre check` 返回 **`passed: true`**。
+  - **跨场景全 9 阶段从零端到端回归（`展厅` + `树林` + `厦门室内`，2026-12-15，均返回 `geosunpre check` `passed: true`）**：
+
+| 场景（覆盖分支） | 历史参考耗时 | 本轮从零 9 阶段实测（保留本地） | 注册 / 点云 / 重投影（`median / p90`） | `export`（`static_masks` / `las_proj` / `write_wait`） | 关键特性与精度校验 |
+| --- | --- | --- | --- | --- | --- |
+| `展厅`（室内、`sky_kept=false`、`rig=sync`、`1.00 GB` LAS） | 全流程 `576.77 s`（[第 9 节](#9-展厅清晰度根因定位后-geosunpre-四项核心修复与实景对照2026-12-07)，`work/展厅-prefixed`） | **`404.97 s`**（**-29.8%**，[work/展厅-reg-out](../work/展厅-reg-out)） | `588/588` / `153,552` 点 / `0.8202 / 1.9810 px` | **`105.92 s`**（`19.11 s` / `14.17 s` / `0.74 s`） | `readout=[24.556, 24.543] ms`（差 `15 µs`）、`val_after=1.0137 px`、`plane_after=5.50 mm`、`depth_err p50=13.44 mm`、`norm p50=0.851°`、`PLY 1,983,364`（`78.61%` 重着色） |
+| `树林`（室外冠层、`sky_kept=true`、`rig=async`、`24.0M` LAS） | 仅 `export`：基线 `~335 s` / `树林-export-opt` `193.59 s`（第 16 节） | 全流程 **`415.17 s`**；`export` **`149.30 s`**（**-55.4% vs 基线**，**-22.9% vs opt**，[work/树林-reg-out](../work/树林-reg-out)） | `635/635` / `168,345` 点 / `0.9220 / 1.9694 px` | **`149.30 s`**（`53.06 s`（`pass3 34.23s`） / `11.82 s` / `0.61 s`） | `shutter` 触发 `GlobalRigFallback`（`used=false`）、`PLY 2,500,000`（`78.43%` 重着色）、`depth_px=420,300,775`、`depth_err p50=180.14 mm`、`norm p50=6.072°` |
+| `厦门室内`（室内大 LAS `221.1M` -> `49.6M` 5mm 去重、`rig_rescue`） | 仅 `export`：基线 `~510 s` / `厦门室内-export-opt` `295.43 s`（第 16 节） | 全流程 **`863.78 s`**；`export` **`248.91 s`**（**-51.2% vs 基线**，**-15.7% vs opt**，[work/厦门室内-reg-out](../work/厦门室内-reg-out)） | `878/878`（`rig_rescue 11/11`） / `169,217` 点 / `0.9968 / 2.1973 px` | **`248.91 s`**（`65.24 s` / `51.81 s` / `20.46 s`，PLY `scan 71.40s / merge 4.73s`） | 2 slabs GPU 常驻、`readout=[+22.930, -22.932] ms`、`plane_after=10.76 mm`、`PLY 1,455,725`（`82.41%` 重着色）、`depth_px=635,911,219`、`depth_err p50=9.68 mm`、`norm p50=0.575°` |
+- **未验证项与剩余自然瓶颈**：
+  1. 当前剩余主要 CPU/GPU 耗时已分布至 TRT 引擎（`~1,240 s`，受 `models/` 只读约束）与 `StaticMasks` `pass3` 半分辨率天空导向滤波 / `pass1`（4,004 图单卡多核合计 `pass3_cpu(sky=3149.5s, read=721.7s, write=85.5s)` 墙钟 `273.3 s`）；单盘 SSD 在并发写 `Export photos and masks` + `ExportLasPly` 时仍占主要 I/O 上限。
+  2. `sfm` 阶段（受新 `ba_workers=16` 与 `SchurEliminator` 加速）及从 `prepare` 到 `export` 的连续全量 9 阶段尚未在 Round 2B 终版上重跑超大场景 `公园`，也尚未对 Delivery 二进制 `gs_pre.exe` 运行全流程实测或将 `公园-opt4-out` 交付 `GeosunSplat` 做下游 3DGS 训练对比。

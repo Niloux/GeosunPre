@@ -294,10 +294,10 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                              context.scene.images[id].name);
 
   const Image& full_domain = context.full_domains[cid];
-  const Image static_full = AndU8(EqU8(full_mask, 255), full_domain);
   if (bgr.height >= 8 && bgr.width >= 8) {
     const Image gray_bgr = BgrToGray(bgr);
-    const Image static_sharp = Resize(static_full, bgr.width, bgr.height, ResizeMode::Nearest);
+    const Image static_sharp =
+        SampleMaskPredicateNearest(full_mask, &full_domain, 255, true, bgr.width, bgr.height);
     Image gray_f = Image::Create(bgr.width, bgr.height, 1, PixelType::F32, false);
     float* gp = gray_f.Data<float>();
     for (size_t i = 0; i < gray_bgr.Pixels(); ++i)
@@ -370,10 +370,11 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
   data.grad_srgb = MagnitudeF32(gx, gy);
 
   const Image& grid_domain = grid.domain;
-  const Image static_resized = Resize(static_full, grid.width, grid.height, ResizeMode::Area);
+  const Image static_resized =
+      DownsampleMaskPredicateArea(full_mask, &full_domain, 255, true, grid.width, grid.height);
   data.static_mask = AndU8(GeU8(static_resized, 252), grid_domain);
-  const Image sky_resized = Resize(AndU8(EqU8(full_mask, 128), full_domain), grid.width,
-                                   grid.height, ResizeMode::Area);
+  const Image sky_resized =
+      DownsampleMaskPredicateArea(full_mask, &full_domain, 128, true, grid.width, grid.height);
   view.raw_sky_small = AndU8(GeU8(sky_resized, 128), grid_domain);
 
   context.photo_data[id] = std::move(data);

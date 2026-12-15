@@ -251,6 +251,11 @@ inline Image LabelEq(const ConnectedComponents& cc, int32_t label) {
   return CropLabelEq(cc, {0, 0, cc.width, cc.height}, label);
 }
 
+Image SampleMaskPredicateNearest(ImageView mask, const Image* optional_domain, uint8_t target_val,
+                                 bool match_equal, int dst_w, int dst_h);
+Image DownsampleMaskPredicateArea(ImageView mask, const Image* optional_domain, uint8_t target_val,
+                                  bool match_equal, int dst_w, int dst_h);
+
 void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                     const Image& depth_1024);
 void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& written);

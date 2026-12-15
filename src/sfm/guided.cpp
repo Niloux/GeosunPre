@@ -3,9 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <set>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace geosun {
@@ -63,7 +67,8 @@ class PointDescriptors {
     valid_.assign(n_pts, 0);
     if (!n_pts)
       return;
-    std::vector<float> sum_descs(n_pts * 256, 0.f);
+    std::vector<uint32_t> active_imgs;
+    active_imgs.reserve(m.images.size());
     for (uint32_t img = 0; img < uint32_t(m.images.size()); ++img) {
       if (!m.images[img].registered)
         continue;
@@ -71,38 +76,56 @@ class PointDescriptors {
       const bool any_point = std::any_of(pt_refs.begin(), pt_refs.end(), [&](uint64_t pid) {
         return pid != NoPoint && pid < n_pts && !m.points[pid].track.empty();
       });
-      if (!any_point)
-        continue;
-      FeatureSet fs = ReadFeatures(FeaturePath(work, img));
-      for (size_t cf = 0; cf < pt_refs.size(); ++cf) {
-        const uint64_t pid = pt_refs[cf];
-        if (pid == NoPoint || pid >= n_pts || m.points[pid].track.empty())
-          continue;
-        const uint32_t old_f = compaction.new_to_old[img][cf];
-        const float* src = fs.descriptors.data() + size_t(old_f) * 256;
-        float sq = 0.f;
-        for (int j = 0; j < 256; ++j)
-          sq += src[j] * src[j];
-        if (sq <= 1e-12f)
-          continue;
-        const float inv = 1.f / std::sqrt(sq);
-        float* dst = sum_descs.data() + size_t(pid) * 256;
-        for (int j = 0; j < 256; ++j)
-          dst[j] += src[j] * inv;
-        valid_[pid] = 1;
+      if (any_point)
+        active_imgs.push_back(img);
+    }
+    const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+    std::vector<float> sum_descs(n_pts * 256, 0.f);
+    // Load feature files in parallel batches, then accumulate sequentially in ascending image order
+    // so floating-point summation is strictly deterministic while hiding disk I/O latency.
+    constexpr size_t kBatch = 32;
+    std::vector<FeatureSet> batch_fs;
+    for (size_t base = 0; base < active_imgs.size(); base += kBatch) {
+      const size_t count = std::min(kBatch, active_imgs.size() - base);
+      batch_fs.resize(count);
+      ParallelFor(count, workers, 1, [&](size_t k) {
+        batch_fs[k] = ReadFeatures(FeaturePath(work, active_imgs[base + k]));
+      });
+      for (size_t k = 0; k < count; ++k) {
+        const uint32_t img = active_imgs[base + k];
+        const auto& pt_refs = m.images[img].points;
+        const auto& fs = batch_fs[k];
+        for (size_t cf = 0; cf < pt_refs.size(); ++cf) {
+          const uint64_t pid = pt_refs[cf];
+          if (pid == NoPoint || pid >= n_pts || m.points[pid].track.empty())
+            continue;
+          const uint32_t old_f = compaction.new_to_old[img][cf];
+          const float* src = fs.descriptors.data() + size_t(old_f) * 256;
+          float sq = 0.f;
+          for (int j = 0; j < 256; ++j)
+            sq += src[j] * src[j];
+          if (sq <= 1e-12f)
+            continue;
+          const float inv = 1.f / std::sqrt(sq);
+          float* dst = sum_descs.data() + size_t(pid) * 256;
+          for (int j = 0; j < 256; ++j)
+            dst[j] += src[j] * inv;
+          valid_[pid] = 1;
+        }
       }
+      batch_fs.clear();
     }
     data_.assign(n_pts * 256, 0);
-    for (size_t pid = 0; pid < n_pts; ++pid) {
+    ParallelFor(n_pts, workers, 4096, [&](size_t pid) {
       if (!valid_[pid])
-        continue;
+        return;
       const float* src = sum_descs.data() + pid * 256;
       float sq = 0.f;
       for (int j = 0; j < 256; ++j)
         sq += src[j] * src[j];
       if (sq <= 1e-12f) {
         valid_[pid] = 0;
-        continue;
+        return;
       }
       const float scale = 32767.f / std::sqrt(sq);
       int16_t* dst = data_.data() + pid * 256;
@@ -110,7 +133,7 @@ class PointDescriptors {
         const long q = std::lround(src[j] * scale);
         dst[j] = int16_t(std::clamp(q, -32767L, 32767L));
       }
-    }
+    });
   }
 
   float Cosine(uint64_t pid, const float* unit_desc) const {
@@ -147,12 +170,17 @@ std::vector<GuidedMatch> FindGuidedMatches(
     const fs::path& work, const Reconstruction& model, const FeatureCompaction& compaction,
     const PointDescriptors& pt_descs, const std::vector<Eigen::Vector3d>& centers,
     const std::vector<uint64_t>& candidate_pids, uint32_t u, const Pose& pose_u,
-    const GuidedMatchConfig& cfg) {
+    const GuidedMatchConfig& cfg, const ImageFeatures* preloaded_u = nullptr) {
   std::vector<GuidedMatch> proposals;
   const auto& cam = model.cameras[model.images[u].camera];
   const double radius_sq = cam.Radius() * cam.Radius();
-  const Eigen::Vector3d center_u = pose_u.Center();
-  const ImageFeatures fd_u = ImageFeatures::Load(work, cam, u);
+  const Eigen::Matrix3d R_u = pose_u.Rotation().toRotationMatrix();
+  const Eigen::Vector3d t_u = pose_u.Translation();
+  const Eigen::Vector3d center_u = -(R_u.transpose() * t_u);
+  ImageFeatures owned_u;
+  if (!preloaded_u)
+    owned_u = ImageFeatures::Load(work, cam, u);
+  const ImageFeatures& fd_u = preloaded_u ? *preloaded_u : owned_u;
   const int cell_rad = int(std::ceil(cfg.search_px / ImageFeatures::CellSize));
   const double max_err_sq = cfg.search_px * cfg.search_px;
 
@@ -165,7 +193,7 @@ std::vector<GuidedMatch> FindGuidedMatches(
     const double dist = diff_u.norm();
     if (dist < 0.15 || dist > 60.0)
       continue;
-    const Eigen::Vector3d v = pose_u.Apply(pt.xyz);
+    const Eigen::Vector3d v = R_u * pt.xyz + t_u;
     if (v.z() <= 0.15)
       continue;
     const Eigen::Vector2d px_pred = cam.Project(v);
@@ -485,9 +513,109 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
   size_t added_observations = 0;
   size_t restored_features = 0;
 
+  struct CellKey {
+    int x, y, z;
+    bool operator==(const CellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+  };
+  struct CellHash {
+    size_t operator()(const CellKey& k) const {
+      const uint64_t h = uint64_t(uint32_t(k.x)) * 73856093ULL ^
+                         uint64_t(uint32_t(k.y)) * 19349663ULL ^
+                         uint64_t(uint32_t(k.z)) * 83492791ULL;
+      return size_t(h ^ (h >> 33));
+    }
+  };
+  constexpr double kSpatialCell = 8.0;
+  auto cell_of = [&](const Eigen::Vector3d& p) -> CellKey {
+    return {int(std::floor(p.x() / kSpatialCell)), int(std::floor(p.y() / kSpatialCell)),
+            int(std::floor(p.z() / kSpatialCell))};
+  };
+  std::unordered_map<CellKey, std::vector<uint32_t>, CellHash> center_grid;
+  std::vector<uint32_t> reg_order;
+  reg_order.reserve(n);
   for (uint32_t u = 0; u < n; ++u) {
     if (!m.images[u].registered)
       continue;
+    reg_order.push_back(u);
+    center_grid[cell_of(centers[u])].push_back(u);
+  }
+
+  // Bounded background prefetch pool for ImageFeatures::Load (hides disk I/O + L2 normalization).
+  const int prefetch_threads =
+      std::clamp(int(std::thread::hardware_concurrency()) / 2, 2, 8);
+  const size_t max_in_flight = std::max<size_t>(8, size_t(prefetch_threads) * 2);
+  std::vector<ImageFeatures> prefetched(max_in_flight);
+  std::vector<uint8_t> prefetched_ready(max_in_flight, 0);
+  size_t next_load = 0, next_take = 0;
+  bool stopping = false;
+  std::exception_ptr load_err;
+  std::mutex load_mu;
+  std::condition_variable cv_load, cv_ready;
+  std::vector<std::thread> loaders;
+  loaders.reserve(size_t(prefetch_threads));
+  for (int t = 0; t < prefetch_threads; ++t) {
+    loaders.emplace_back([&] {
+      for (;;) {
+        size_t idx = 0;
+        {
+          std::unique_lock<std::mutex> lock(load_mu);
+          cv_load.wait(lock, [&] {
+            return stopping || load_err != nullptr ||
+                   (next_load < reg_order.size() && next_load < next_take + max_in_flight);
+          });
+          if (stopping || load_err != nullptr || next_load >= reg_order.size())
+            return;
+          idx = next_load++;
+        }
+        try {
+          const uint32_t u = reg_order[idx];
+          ImageFeatures feat = ImageFeatures::Load(work, m.cameras[m.images[u].camera], u);
+          std::lock_guard<std::mutex> lock(load_mu);
+          prefetched[idx % max_in_flight] = std::move(feat);
+          prefetched_ready[idx % max_in_flight] = 1;
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(load_mu);
+          if (!load_err)
+            load_err = std::current_exception();
+        }
+        cv_ready.notify_all();
+        cv_load.notify_all();
+      }
+    });
+  }
+  struct LoaderGuard {
+    std::mutex& mu;
+    std::condition_variable& cv;
+    bool& stopping;
+    std::vector<std::thread>& threads;
+    ~LoaderGuard() {
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        stopping = true;
+      }
+      cv.notify_all();
+      for (auto& t : threads)
+        if (t.joinable())
+          t.join();
+    }
+  } loader_guard{load_mu, cv_load, stopping, loaders};
+
+  for (size_t ridx = 0; ridx < reg_order.size(); ++ridx) {
+    const uint32_t u = reg_order[ridx];
+    ImageFeatures fd_u;
+    {
+      std::unique_lock<std::mutex> lock(load_mu);
+      const size_t slot = ridx % max_in_flight;
+      cv_ready.wait(lock, [&] { return prefetched_ready[slot] != 0 || load_err != nullptr; });
+      if (load_err)
+        std::rethrow_exception(load_err);
+      fd_u = std::move(prefetched[slot]);
+      prefetched[slot] = {};
+      prefetched_ready[slot] = 0;
+      next_take = ridx + 1;
+    }
+    cv_load.notify_all();
+
     std::vector<uint32_t> neighbors;
     for (const size_t pidx : adjacency[u]) {
       const uint32_t nbr = pairs[pidx].a == u ? pairs[pidx].b : pairs[pidx].a;
@@ -495,13 +623,21 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
         neighbors.push_back(nbr);
     }
     std::vector<std::pair<double, uint32_t>> near_spatial;
-    for (uint32_t v = 0; v < n; ++v) {
-      if (v == u || !m.images[v].registered)
-        continue;
-      const double d2 = (centers[v] - centers[u]).squaredNorm();
-      if (d2 <= 64.0)
-        near_spatial.emplace_back(d2, v);
-    }
+    const CellKey ck = cell_of(centers[u]);
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+          const auto it = center_grid.find({ck.x + dx, ck.y + dy, ck.z + dz});
+          if (it == center_grid.end())
+            continue;
+          for (const uint32_t v : it->second) {
+            if (v == u)
+              continue;
+            const double d2 = (centers[v] - centers[u]).squaredNorm();
+            if (d2 <= 64.0)
+              near_spatial.emplace_back(d2, v);
+          }
+        }
     std::sort(near_spatial.begin(), near_spatial.end());
     for (size_t i = 0; i < std::min<size_t>(16, near_spatial.size()); ++i)
       neighbors.push_back(near_spatial[i].second);
@@ -535,7 +671,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
       continue;
 
     auto proposals = FindGuidedMatches(work, m, compaction, pt_descs, centers, candidate_pids, u,
-                                       m.images[u].pose, cfg);
+                                       m.images[u].pose, cfg, &fd_u);
     std::sort(proposals.begin(), proposals.end(), [](const GuidedMatch& a, const GuidedMatch& b) {
       if (a.cos != b.cos)
         return a.cos > b.cos;

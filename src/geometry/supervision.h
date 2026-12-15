@@ -50,6 +50,16 @@ SupervisionOptions ParseSupervisionOptions(const Arguments& args);
 void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& package);
 // Supervision-map camera: the longest side reduced to max_size, never enlarged.
 Camera MapCamera(const Camera& source, int max_size);
+struct LasSlabPlan {
+  bool keep_resident = false;
+  size_t capacity = 0;
+  size_t own_capacity = 0;
+};
+// Computes the GPU residency byte budget for LAS surfels given `--supervision-cache-mb` and free VRAM.
+size_t LasResidentBudgetBytes(int cache_mb, size_t free_bytes);
+// Evaluates normal-estimation slab capacities and whether a resident surfel buffer can be kept.
+// Returns `keep_resident = false` when post-resident free VRAM < 2 GiB or `max_bin > own_capacity`.
+LasSlabPlan EvaluateLasSlabPlan(size_t free_bytes, uint64_t max_bin, bool has_resident);
 // Exact separable 2-pass footprint-OR binary mask downsample matching float32 Resize(Area) > 0.
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
 // Upsamples a supervision-grid ignore mask and maps static 255 pixels to 0 (never 128/192).
@@ -65,6 +75,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
 struct SupervisionLasProjections {
   struct Record {
     uint64_t offset = 0;
+    uint64_t bytes = 0;
     int width = 0, height = 0;
     bool valid = false;
   };
@@ -107,6 +118,12 @@ struct SupervisionLasProjections {
   }
   ~SupervisionLasProjections() { Cleanup(); }
 };
+// Losslessly packs and unpacks a dense (depth_mm, normals) projection frame using bitmasks
+// so empty sky/margin pixels do not hit scratch disk.
+void PackLasProjectionRecord(const uint16_t* depth_mm, const uint32_t* normals, size_t n,
+                             std::vector<uint8_t>& out);
+void UnpackLasProjectionRecord(const uint8_t* data, size_t bytes, size_t n, float* depth_m_out,
+                               uint32_t* normals_out);
 // Pre-projects LAS depths and normals to a temporary scratch file and finishes surfel_cache.
 SupervisionLasProjections PrepareSupervisionLasProjections(
     const Scene& scene, const Reconstruction& model, const fs::path& output,

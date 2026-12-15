@@ -128,6 +128,40 @@ FeatureSet ReadFeatures(const fs::path& path) {
       throw std::runtime_error("Nonfinite cached feature");
   return f;
 }
+std::array<float, 256> ReadFeatureRetrieval(const fs::path& path) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream)
+    throw std::runtime_error("Cannot read: " + path.u8string());
+  const uint64_t file_size = fs::file_size(path);
+  char header[39]{};
+  if (file_size < sizeof(header) || !stream.read(header, sizeof(header)))
+    throw std::runtime_error("Truncated feature cache header: " + path.u8string());
+  uint64_t magic_len = 0;
+  std::memcpy(&magic_len, header, 8);
+  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0)
+    throw std::runtime_error("Unsupported feature cache");
+  uint32_t dimension = 0;
+  uint64_t n = 0;
+  std::memcpy(&dimension, header + 27, 4);
+  std::memcpy(&n, header + 31, 8);
+  if (dimension != 256 || n < 32 || n > 3072)
+    throw std::runtime_error("Invalid feature dimensions");
+  const uint64_t retrieval_offset =
+      sizeof(header) + n * (sizeof(std::array<float, 2>) * 2 + sizeof(float)) +
+      n * uint64_t(dimension) * sizeof(float);
+  const uint64_t expected_size =
+      retrieval_offset + sizeof(std::array<float, 256>) + n * sizeof(std::array<uint8_t, 3>);
+  if (file_size != expected_size)
+    throw std::runtime_error("Unexpected feature cache size");
+  stream.seekg(std::streamoff(retrieval_offset), std::ios::beg);
+  std::array<float, 256> retrieval{};
+  if (!stream.read(reinterpret_cast<char*>(retrieval.data()), sizeof(retrieval)))
+    throw std::runtime_error("Cannot read cached feature retrieval");
+  for (float x : retrieval)
+    if (!std::isfinite(x))
+      throw std::runtime_error("Nonfinite cached feature retrieval");
+  return retrieval;
+}
 namespace {
 constexpr char MatchArchiveMagic[8] = {'G', 'S', 'M', 'A', 'T', 'C', 'H', '1'};
 constexpr uint32_t MatchArchiveEndTag = 0x4D454E44u;

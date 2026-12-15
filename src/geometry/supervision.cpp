@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <fstream>
@@ -16,6 +17,9 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace geosun {
 namespace {
@@ -244,11 +248,16 @@ class LasPointCache {
     const auto& coordinates = coordinates_file_;
     uint64_t excluded_count = 0, out_of_reach_count = 0;
     {
-      std::ofstream packed(coordinates, std::ios::binary);
+      std::vector<char> packed_io(4ULL << 20);
+      std::ofstream packed;
+      packed.rdbuf()->pubsetbuf(packed_io.data(), std::streamsize(packed_io.size()));
+      packed.open(coordinates, std::ios::binary);
       if (!packed)
         throw std::runtime_error("Cannot create LAS coordinate cache");
+      std::vector<char> rgb_io(write_rgb ? (4ULL << 20) : 0);
       std::ofstream rgb_out;
       if (write_rgb) {
+        rgb_out.rdbuf()->pubsetbuf(rgb_io.data(), std::streamsize(rgb_io.size()));
         rgb_out.open(reach->rgb_file, std::ios::binary);
         if (!rgb_out)
           throw std::runtime_error("Cannot create LAS RGB cache");
@@ -309,8 +318,6 @@ class LasPointCache {
     }
     const auto mem = QueryDeviceMemory();
     const size_t budget = std::min(size_t(cache_mb) * 1024 * 1024, mem.free_bytes / 4);
-    const size_t capacity = std::min(MaxSlabPoints, mem.free_bytes / 2 / SlabPointBytes),
-                 own_capacity = capacity * 3 / 4;
     const Vec3f scale{float(header.scale.x()), float(header.scale.y()), float(header.scale.z())};
 
     fs::path slab_coords_path = coordinates_file_;
@@ -370,7 +377,10 @@ class LasPointCache {
       std::vector<Vec3i> probe_pts;
       probe_pts.reserve(static_cast<size_t>(std::min<uint64_t>(probe_hist_count, kMaxDedupSlabPoints)));
       {
-        std::ifstream packed(coordinates_file_, std::ios::binary);
+        std::vector<char> probe_io(4ULL << 20);
+        std::ifstream packed;
+        packed.rdbuf()->pubsetbuf(probe_io.data(), std::streamsize(probe_io.size()));
+        packed.open(coordinates_file_, std::ios::binary);
         if (!packed)
           throw std::runtime_error("Cannot read LAS coordinate cache for dedup probe");
         for (uint64_t read = 0; read < count_; read += PointChunk) {
@@ -487,7 +497,7 @@ class LasPointCache {
         self(self, mid, end);
       };
 
-      constexpr size_t kDedupGroup = 32;
+      constexpr size_t kDedupGroup = 64;
       for (size_t g_start = 0; g_start < cut_vx.size(); g_start += kDedupGroup) {
         const size_t g_end = std::min(cut_vx.size(), g_start + kDedupGroup);
         const size_t g_n = g_end - g_start;
@@ -509,7 +519,7 @@ class LasPointCache {
         for (size_t s = 0; s < g_n; ++s) {
           auto& sc = group[s];
           sc.path = output / ("dedup-slab-" + std::to_string(g_start + s) + ".bin");
-          sc.io_buf.resize(1ULL << 20);
+          sc.io_buf.resize(256ULL << 10);
           sc.out.rdbuf()->pubsetbuf(sc.io_buf.data(), std::streamsize(sc.io_buf.size()));
           sc.out.open(sc.path, std::ios::binary);
           if (!sc.out)
@@ -517,7 +527,10 @@ class LasPointCache {
           sc.buf.reserve(kBufPoints);
         }
         {
-          std::ifstream packed(coordinates_file_, std::ios::binary);
+          std::vector<char> scatter_io(4ULL << 20);
+          std::ifstream packed;
+          packed.rdbuf()->pubsetbuf(scatter_io.data(), std::streamsize(scatter_io.size()));
+          packed.open(coordinates_file_, std::ios::binary);
           if (!packed)
             throw std::runtime_error("Cannot read LAS coordinate cache for dedup");
           for (uint64_t read = 0; read < orig_count; read += PointChunk) {
@@ -578,156 +591,101 @@ class LasPointCache {
           std::to_string(orig_count) + " -> " + std::to_string(count_) + " points");
     }
 
-    // Each slab is a run of histogram bins; its points own the surfels they produce.
-    std::vector<std::pair<int, int>> slabs;
-    uint64_t filled = 0;
-    for (int b = 0, first = 0; b < SlabBins; ++b) {
-      if (histogram[b] > own_capacity)
-        throw std::runtime_error("LAS normal slab bin exceeds device capacity");
-      if (filled + histogram[b] > own_capacity) {
-        slabs.emplace_back(first, b);
-        first = b;
-        filled = 0;
+    // Decide GPU residency BEFORE sizing normal-estimation slabs so slab buffers never overcommit
+    // VRAM on top of a large resident surfel buffer (e.g. 12-24 GB GPUs).
+    const auto live_mem = QueryDeviceMemory();
+    const size_t resident_bytes = size_t(count_) * sizeof(Surfel);
+    const size_t resident_limit = LasResidentBudgetBytes(cache_mb, live_mem.free_bytes);
+    if (resident_bytes <= resident_limit) {
+      try {
+        resident_ = std::make_unique<DeviceBuffer>(resident_bytes);
+      } catch (const std::exception&) {
+        resident_.reset();
       }
-      filled += histogram[b];
-      if (b == SlabBins - 1)
-        slabs.emplace_back(first, SlabBins);
     }
-    if (size_t(count_) * sizeof(Surfel) <= budget)
-      resident_ = std::make_unique<DeviceBuffer>(size_t(count_) * sizeof(Surfel));
-    std::ofstream surfels;
-    if (!resident_) {
-      file_ = output / "las-surfels.cache";
-      surfels.open(file_, std::ios::binary);
-      if (!surfels)
-        throw std::runtime_error("Cannot create LAS surfel cache");
+    const uint64_t max_bin = *std::max_element(histogram.begin(), histogram.end());
+    auto slab_plan = EvaluateLasSlabPlan(QueryDeviceMemory().free_bytes, max_bin, bool(resident_));
+    if (resident_ && !slab_plan.keep_resident) {
+      resident_.reset();
+      slab_plan = EvaluateLasSlabPlan(QueryDeviceMemory().free_bytes, max_bin, false);
     }
+
     // Halo points hold every neighbour of an own point together with that neighbour's own
     // neighbours, whose spacing the stray test reads.
     const double halo = (2 * NormalRings + 1) * NormalCell / header.scale[axis];
+    struct SlabOverflowRetry {};
+    std::ofstream surfels;
     uint64_t stored = 0;
-    auto commit_slab = [&](size_t mine, const Vec3i& origin) {
-      if (mine == 0)
-        return;
-      const auto result = SlabSurfels(own, mine, origin, scale, compute_.Handle(), stats_);
-      for (size_t base = 0; base < result.size(); base += PointChunk) {
-        const size_t n = std::min(PointChunk, result.size() - base);
-        Vec3i cmin = result[base].raw, cmax = result[base].raw;
-        for (size_t k = 1; k < n; ++k) {
-          const auto& raw = result[base + k].raw;
-          cmin = Vec3i{std::min(cmin.x, raw.x), std::min(cmin.y, raw.y), std::min(cmin.z, raw.z)};
-          cmax = Vec3i{std::max(cmax.x, raw.x), std::max(cmax.y, raw.y), std::max(cmax.z, raw.z)};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const size_t capacity = slab_plan.capacity;
+      const size_t own_capacity = slab_plan.own_capacity;
+      // Each slab is a run of histogram bins; its points own the surfels they produce.
+      std::vector<std::pair<int, int>> slabs;
+      uint64_t filled = 0;
+      for (int b = 0, first = 0; b < SlabBins; ++b) {
+        if (histogram[b] > own_capacity)
+          throw std::runtime_error("LAS normal slab bin exceeds device capacity");
+        if (filled + histogram[b] > own_capacity) {
+          slabs.emplace_back(first, b);
+          first = b;
+          filled = 0;
         }
-        chunks_.push_back({stored + base, uint32_t(n), {cmin, cmax}});
+        filled += histogram[b];
+        if (b == SlabBins - 1)
+          slabs.emplace_back(first, SlabBins);
       }
-      if (resident_)
-        CopyH2D(static_cast<Surfel*>(resident_->data) + stored, result.data(),
-                result.size() * sizeof(Surfel));
-      else {
-        surfels.write(reinterpret_cast<const char*>(result.data()),
-                      std::streamsize(result.size() * sizeof(Surfel)));
+      chunks_.clear();
+      stats_ = {};
+      stored = 0;
+      slabs_ = 0;
+      if (!resident_) {
+        file_ = output / "las-surfels.cache";
+        surfels.open(file_, std::ios::binary | std::ios::trunc);
         if (!surfels)
-          throw std::runtime_error("Cannot write LAS surfel cache");
+          throw std::runtime_error("Cannot create LAS surfel cache");
       }
-      stored += result.size();
-      ++slabs_;
-    };
-
-    if (slabs.size() == 1) {
-      const auto [first, last] = slabs[0];
-      const double lo = lower + first * bin_width,
-                   hi = last == SlabBins ? std::numeric_limits<double>::infinity()
-                                         : lower + last * bin_width;
-      own.clear();
-      rest.clear();
-      Vec3i origin{inf32, inf32, inf32};
-      std::ifstream packed(slab_coords_path, std::ios::binary);
-      if (!packed)
-        throw std::runtime_error("Cannot read LAS coordinate cache");
-      for (uint64_t read = 0; read < count_; read += PointChunk) {
-        const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
-        if (!packed.read(reinterpret_cast<char*>(chunk.data()),
-                         std::streamsize(n * sizeof(Vec3i))))
-          throw std::runtime_error("Truncated LAS coordinate cache");
-        for (size_t i = 0; i < n; ++i) {
-          const auto& p = chunk[i];
-          const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z, b = bin(a);
-          const bool mine = b >= first && b < last;
-          if (!mine && (a < lo - halo || a >= hi + halo))
-            continue;
-          (mine ? own : rest).push_back(p);
-          origin = Vec3i{std::min(origin.x, p.x), std::min(origin.y, p.y), std::min(origin.z, p.z)};
-        }
-        if (own.size() + rest.size() > capacity)
-          throw std::runtime_error("LAS normal slab and halo exceed device capacity");
-      }
-      const size_t mine = own.size();
-      own.insert(own.end(), rest.begin(), rest.end());
-      commit_slab(mine, origin);
-    } else {
-      // Single sequential read partitions coordinates into per-slab own/halo scratch files in
-      // groups of up to 32 slabs to stay far below open-file limits.
-      constexpr size_t kSlabGroup = 32;
-      for (size_t g_start = 0; g_start < slabs.size(); g_start += kSlabGroup) {
-        const size_t g_end = std::min(slabs.size(), g_start + kSlabGroup);
-        const size_t g_n = g_end - g_start;
-        struct SlabScratch {
-          fs::path own_path, halo_path;
-          std::vector<char> own_io, halo_io;
-          std::ofstream own_out, halo_out;
-          std::vector<Vec3i> own_buf, halo_buf;
-          Vec3i origin{0, 0, 0};
-          size_t own_count = 0, halo_count = 0;
-          double lo = 0.0, hi = 0.0;
-          int first = 0, last = 0;
-          ~SlabScratch() {
-            own_out.close();
-            halo_out.close();
-            std::error_code ec;
-            if (!own_path.empty())
-              fs::remove(own_path, ec);
-            if (!halo_path.empty())
-              fs::remove(halo_path, ec);
+      auto commit_slab = [&](size_t mine, const Vec3i& origin) {
+        if (mine == 0)
+          return;
+        const auto result = SlabSurfels(own, mine, origin, scale, compute_.Handle(), stats_);
+        for (size_t base = 0; base < result.size(); base += PointChunk) {
+          const size_t n = std::min(PointChunk, result.size() - base);
+          Vec3i cmin = result[base].raw, cmax = result[base].raw;
+          for (size_t k = 1; k < n; ++k) {
+            const auto& raw = result[base + k].raw;
+            cmin =
+                Vec3i{std::min(cmin.x, raw.x), std::min(cmin.y, raw.y), std::min(cmin.z, raw.z)};
+            cmax =
+                Vec3i{std::max(cmax.x, raw.x), std::max(cmax.y, raw.y), std::max(cmax.z, raw.z)};
           }
-        };
-        std::deque<SlabScratch> group(g_n);
-        std::vector<int> bin_to_local(SlabBins, -1);
-        constexpr size_t kBufPoints = 32768;
-        for (size_t s = 0; s < g_n; ++s) {
-          const size_t abs_s = g_start + s;
-          auto& sc = group[s];
-          sc.first = slabs[abs_s].first;
-          sc.last = slabs[abs_s].second;
-          sc.lo = lower + sc.first * bin_width;
-          sc.hi = sc.last == SlabBins ? std::numeric_limits<double>::infinity()
-                                      : lower + sc.last * bin_width;
-          sc.origin = Vec3i{inf32, inf32, inf32};
-          sc.own_path = output / ("slab-" + std::to_string(abs_s) + "-own.bin");
-          sc.halo_path = output / ("slab-" + std::to_string(abs_s) + "-halo.bin");
-          sc.own_io.resize(1ULL << 20);
-          sc.halo_io.resize(1ULL << 19);
-          sc.own_out.rdbuf()->pubsetbuf(sc.own_io.data(), std::streamsize(sc.own_io.size()));
-          sc.halo_out.rdbuf()->pubsetbuf(sc.halo_io.data(), std::streamsize(sc.halo_io.size()));
-          sc.own_out.open(sc.own_path, std::ios::binary);
-          sc.halo_out.open(sc.halo_path, std::ios::binary);
-          if (!sc.own_out || !sc.halo_out)
-            throw std::runtime_error("Cannot create LAS slab partition cache");
-          sc.own_buf.reserve(kBufPoints);
-          sc.halo_buf.reserve(kBufPoints);
-          for (int b = sc.first; b < sc.last; ++b)
-            bin_to_local[size_t(b)] = int(s);
+          chunks_.push_back({stored + base, uint32_t(n), {cmin, cmax}});
         }
-        auto flush_vec = [](std::ofstream& os, std::vector<Vec3i>& v) {
-          if (v.empty())
-            return;
-          os.write(reinterpret_cast<const char*>(v.data()),
-                   std::streamsize(v.size() * sizeof(Vec3i)));
-          if (!os)
-            throw std::runtime_error("Cannot write LAS slab partition cache");
-          v.clear();
-        };
-        {
-          std::ifstream packed(slab_coords_path, std::ios::binary);
+        if (resident_)
+          CopyH2D(static_cast<Surfel*>(resident_->data) + stored, result.data(),
+                  result.size() * sizeof(Surfel));
+        else {
+          surfels.write(reinterpret_cast<const char*>(result.data()),
+                        std::streamsize(result.size() * sizeof(Surfel)));
+          if (!surfels)
+            throw std::runtime_error("Cannot write LAS surfel cache");
+        }
+        stored += result.size();
+        ++slabs_;
+      };
+
+      try {
+        if (slabs.size() == 1) {
+          const auto [first, last] = slabs[0];
+          const double lo = lower + first * bin_width,
+                       hi = last == SlabBins ? std::numeric_limits<double>::infinity()
+                                             : lower + last * bin_width;
+          own.clear();
+          rest.clear();
+          Vec3i origin{inf32, inf32, inf32};
+          std::vector<char> slab_io(4ULL << 20);
+          std::ifstream packed;
+          packed.rdbuf()->pubsetbuf(slab_io.data(), std::streamsize(slab_io.size()));
+          packed.open(slab_coords_path, std::ios::binary);
           if (!packed)
             throw std::runtime_error("Cannot read LAS coordinate cache");
           for (uint64_t read = 0; read < count_; read += PointChunk) {
@@ -737,68 +695,171 @@ class LasPointCache {
               throw std::runtime_error("Truncated LAS coordinate cache");
             for (size_t i = 0; i < n; ++i) {
               const auto& p = chunk[i];
-              const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z;
-              const int b = bin(a);
-              const int own_local = bin_to_local[size_t(b)];
-              if (own_local >= 0) {
-                auto& sc = group[size_t(own_local)];
-                sc.own_buf.push_back(p);
-                ++sc.own_count;
-                sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
-                                  std::min(sc.origin.z, p.z)};
-                if (sc.own_buf.size() == kBufPoints)
-                  flush_vec(sc.own_out, sc.own_buf);
+              const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z, b = bin(a);
+              const bool mine = b >= first && b < last;
+              if (!mine && (a < lo - halo || a >= hi + halo))
+                continue;
+              (mine ? own : rest).push_back(p);
+              origin =
+                  Vec3i{std::min(origin.x, p.x), std::min(origin.y, p.y), std::min(origin.z, p.z)};
+            }
+            if (own.size() + rest.size() > capacity) {
+              if (resident_)
+                throw SlabOverflowRetry{};
+              throw std::runtime_error("LAS normal slab and halo exceed device capacity");
+            }
+          }
+          const size_t mine = own.size();
+          own.insert(own.end(), rest.begin(), rest.end());
+          commit_slab(mine, origin);
+        } else {
+          // Single sequential read partitions coordinates into per-slab own/halo scratch files in
+          // groups of up to 32 slabs to stay far below open-file limits.
+          constexpr size_t kSlabGroup = 32;
+          for (size_t g_start = 0; g_start < slabs.size(); g_start += kSlabGroup) {
+            const size_t g_end = std::min(slabs.size(), g_start + kSlabGroup);
+            const size_t g_n = g_end - g_start;
+            struct SlabScratch {
+              fs::path own_path, halo_path;
+              std::vector<char> own_io, halo_io;
+              std::ofstream own_out, halo_out;
+              std::vector<Vec3i> own_buf, halo_buf;
+              Vec3i origin{0, 0, 0};
+              size_t own_count = 0, halo_count = 0;
+              double lo = 0.0, hi = 0.0;
+              int first = 0, last = 0;
+              ~SlabScratch() {
+                own_out.close();
+                halo_out.close();
+                std::error_code ec;
+                if (!own_path.empty())
+                  fs::remove(own_path, ec);
+                if (!halo_path.empty())
+                  fs::remove(halo_path, ec);
               }
-              for (size_t s = 0; s < g_n; ++s) {
-                if (int(s) == own_local)
-                  continue;
-                auto& sc = group[s];
-                if (a < sc.lo - halo)
-                  break;
-                if (a >= sc.hi + halo)
-                  continue;
-                sc.halo_buf.push_back(p);
-                ++sc.halo_count;
-                sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
-                                  std::min(sc.origin.z, p.z)};
-                if (sc.halo_buf.size() == kBufPoints)
-                  flush_vec(sc.halo_out, sc.halo_buf);
+            };
+            std::deque<SlabScratch> group(g_n);
+            std::vector<int> bin_to_local(SlabBins, -1);
+            constexpr size_t kBufPoints = 32768;
+            for (size_t s = 0; s < g_n; ++s) {
+              const size_t abs_s = g_start + s;
+              auto& sc = group[s];
+              sc.first = slabs[abs_s].first;
+              sc.last = slabs[abs_s].second;
+              sc.lo = lower + sc.first * bin_width;
+              sc.hi = sc.last == SlabBins ? std::numeric_limits<double>::infinity()
+                                          : lower + sc.last * bin_width;
+              sc.origin = Vec3i{inf32, inf32, inf32};
+              sc.own_path = output / ("slab-" + std::to_string(abs_s) + "-own.bin");
+              sc.halo_path = output / ("slab-" + std::to_string(abs_s) + "-halo.bin");
+              sc.own_io.resize(1ULL << 20);
+              sc.halo_io.resize(1ULL << 19);
+              sc.own_out.rdbuf()->pubsetbuf(sc.own_io.data(), std::streamsize(sc.own_io.size()));
+              sc.halo_out.rdbuf()->pubsetbuf(sc.halo_io.data(), std::streamsize(sc.halo_io.size()));
+              sc.own_out.open(sc.own_path, std::ios::binary);
+              sc.halo_out.open(sc.halo_path, std::ios::binary);
+              if (!sc.own_out || !sc.halo_out)
+                throw std::runtime_error("Cannot create LAS slab partition cache");
+              sc.own_buf.reserve(kBufPoints);
+              sc.halo_buf.reserve(kBufPoints);
+              for (int b = sc.first; b < sc.last; ++b)
+                bin_to_local[size_t(b)] = int(s);
+            }
+            auto flush_vec = [](std::ofstream& os, std::vector<Vec3i>& v) {
+              if (v.empty())
+                return;
+              os.write(reinterpret_cast<const char*>(v.data()),
+                       std::streamsize(v.size() * sizeof(Vec3i)));
+              if (!os)
+                throw std::runtime_error("Cannot write LAS slab partition cache");
+              v.clear();
+            };
+            {
+              std::vector<char> slab_io(4ULL << 20);
+              std::ifstream packed;
+              packed.rdbuf()->pubsetbuf(slab_io.data(), std::streamsize(slab_io.size()));
+              packed.open(slab_coords_path, std::ios::binary);
+              if (!packed)
+                throw std::runtime_error("Cannot read LAS coordinate cache");
+              for (uint64_t read = 0; read < count_; read += PointChunk) {
+                const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
+                if (!packed.read(reinterpret_cast<char*>(chunk.data()),
+                                 std::streamsize(n * sizeof(Vec3i))))
+                  throw std::runtime_error("Truncated LAS coordinate cache");
+                for (size_t i = 0; i < n; ++i) {
+                  const auto& p = chunk[i];
+                  const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z;
+                  const int b = bin(a);
+                  const int own_local = bin_to_local[size_t(b)];
+                  if (own_local >= 0) {
+                    auto& sc = group[size_t(own_local)];
+                    sc.own_buf.push_back(p);
+                    ++sc.own_count;
+                    sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
+                                      std::min(sc.origin.z, p.z)};
+                    if (sc.own_buf.size() == kBufPoints)
+                      flush_vec(sc.own_out, sc.own_buf);
+                  }
+                  for (size_t s = 0; s < g_n; ++s) {
+                    if (int(s) == own_local)
+                      continue;
+                    auto& sc = group[s];
+                    if (a < sc.lo - halo)
+                      break;
+                    if (a >= sc.hi + halo)
+                      continue;
+                    sc.halo_buf.push_back(p);
+                    ++sc.halo_count;
+                    sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
+                                      std::min(sc.origin.z, p.z)};
+                    if (sc.halo_buf.size() == kBufPoints)
+                      flush_vec(sc.halo_out, sc.halo_buf);
+                  }
+                }
               }
+            }
+            for (size_t s = 0; s < g_n; ++s) {
+              auto& sc = group[s];
+              flush_vec(sc.own_out, sc.own_buf);
+              flush_vec(sc.halo_out, sc.halo_buf);
+              sc.own_out.close();
+              sc.halo_out.close();
+              if (!sc.own_out || !sc.halo_out)
+                throw std::runtime_error("Incomplete LAS slab partition cache");
+              if (sc.own_count == 0)
+                continue;
+              if (sc.own_count + sc.halo_count > capacity) {
+                if (resident_)
+                  throw SlabOverflowRetry{};
+                throw std::runtime_error("LAS normal slab and halo exceed device capacity");
+              }
+              own.resize(sc.own_count + sc.halo_count);
+              {
+                std::ifstream in_own(sc.own_path, std::ios::binary);
+                if (!in_own ||
+                    !in_own.read(reinterpret_cast<char*>(own.data()),
+                                 std::streamsize(sc.own_count * sizeof(Vec3i))))
+                  throw std::runtime_error("Cannot read LAS slab own partition");
+              }
+              if (sc.halo_count > 0) {
+                std::ifstream in_halo(sc.halo_path, std::ios::binary);
+                if (!in_halo ||
+                    !in_halo.read(reinterpret_cast<char*>(own.data() + sc.own_count),
+                                  std::streamsize(sc.halo_count * sizeof(Vec3i))))
+                  throw std::runtime_error("Cannot read LAS slab halo partition");
+              }
+              std::error_code ec;
+              fs::remove(sc.own_path, ec);
+              fs::remove(sc.halo_path, ec);
+              commit_slab(sc.own_count, sc.origin);
             }
           }
         }
-        for (size_t s = 0; s < g_n; ++s) {
-          auto& sc = group[s];
-          flush_vec(sc.own_out, sc.own_buf);
-          flush_vec(sc.halo_out, sc.halo_buf);
-          sc.own_out.close();
-          sc.halo_out.close();
-          if (!sc.own_out || !sc.halo_out)
-            throw std::runtime_error("Incomplete LAS slab partition cache");
-          if (sc.own_count == 0)
-            continue;
-          if (sc.own_count + sc.halo_count > capacity)
-            throw std::runtime_error("LAS normal slab and halo exceed device capacity");
-          own.resize(sc.own_count + sc.halo_count);
-          {
-            std::ifstream in_own(sc.own_path, std::ios::binary);
-            if (!in_own ||
-                !in_own.read(reinterpret_cast<char*>(own.data()),
-                             std::streamsize(sc.own_count * sizeof(Vec3i))))
-              throw std::runtime_error("Cannot read LAS slab own partition");
-          }
-          if (sc.halo_count > 0) {
-            std::ifstream in_halo(sc.halo_path, std::ios::binary);
-            if (!in_halo ||
-                !in_halo.read(reinterpret_cast<char*>(own.data() + sc.own_count),
-                              std::streamsize(sc.halo_count * sizeof(Vec3i))))
-              throw std::runtime_error("Cannot read LAS slab halo partition");
-          }
-          std::error_code ec;
-          fs::remove(sc.own_path, ec);
-          fs::remove(sc.halo_path, ec);
-          commit_slab(sc.own_count, sc.origin);
-        }
+        break;
+      } catch (const SlabOverflowRetry&) {
+        compute_.Synchronize();
+        resident_.reset();
+        slab_plan = EvaluateLasSlabPlan(QueryDeviceMemory().free_bytes, max_bin, false);
       }
     }
     if (!reach_data_)
@@ -820,47 +881,60 @@ class LasPointCache {
  private:
   template <class Run>
   void StreamSurfelChunks(const RawBounds* batch_bounds, Run&& run) {
-    std::ifstream packed;
-    if (!resident_) {
-      packed.open(file_, std::ios::binary);
-      if (!packed)
-        throw std::runtime_error("Cannot read LAS surfel cache");
+    if (resident_) {
+      const Surfel* base = static_cast<const Surfel*>(resident_->data);
+      constexpr uint64_t kMaxCoalescedCount = 32000000ULL;
+      bool have_run = false;
+      uint64_t run_offset = 0;
+      uint64_t run_count = 0;
+      for (const auto& chunk : chunks_) {
+        if (batch_bounds && !Overlaps(chunk.bounds, *batch_bounds))
+          continue;
+        if (have_run && chunk.offset == run_offset + run_count &&
+            run_count + chunk.count <= kMaxCoalescedCount) {
+          run_count += chunk.count;
+        } else {
+          if (have_run)
+            run(base + run_offset, uint32_t(run_count));
+          run_offset = chunk.offset;
+          run_count = chunk.count;
+          have_run = true;
+        }
+      }
+      if (have_run)
+        run(base + run_offset, uint32_t(run_count));
+      return;
     }
+    std::ifstream packed(file_, std::ios::binary);
+    if (!packed)
+      throw std::runtime_error("Cannot read LAS surfel cache");
     size_t index = 0;
     uint64_t file_offset = 0;
     for (const auto& chunk : chunks_) {
       if (batch_bounds && !Overlaps(chunk.bounds, *batch_bounds))
         continue;
-      const Surfel* points;
-      PointTransfer* transfer = nullptr;
-      if (resident_)
-        points = static_cast<const Surfel*>(resident_->data) + chunk.offset;
-      else {
-        transfer = transfers_[index++ % transfers_.size()].get();
-        if (transfer->used)
-          transfer->copied.Synchronize();
-        if (file_offset != chunk.offset) {
-          packed.seekg(std::streamoff(chunk.offset * sizeof(Surfel)), std::ios::beg);
-          if (!packed)
-            throw std::runtime_error("Cannot seek LAS surfel cache");
-          file_offset = chunk.offset;
-        }
-        const size_t bytes = size_t(chunk.count) * sizeof(Surfel);
-        if (!packed.read(reinterpret_cast<char*>(transfer->host.data), std::streamsize(bytes)))
-          throw std::runtime_error("Truncated LAS surfel cache");
-        file_offset += chunk.count;
-        if (transfer->used)
-          upload_.Wait(transfer->consumed);
-        CopyH2DAsync(transfer->device.data, transfer->host.data, bytes, upload_.Handle());
-        transfer->copied.Record(upload_.Handle());
-        compute_.Wait(transfer->copied);
-        points = static_cast<const Surfel*>(transfer->device.data);
+      PointTransfer* transfer = transfers_[index++ % transfers_.size()].get();
+      if (transfer->used)
+        transfer->copied.Synchronize();
+      if (file_offset != chunk.offset) {
+        packed.seekg(std::streamoff(chunk.offset * sizeof(Surfel)), std::ios::beg);
+        if (!packed)
+          throw std::runtime_error("Cannot seek LAS surfel cache");
+        file_offset = chunk.offset;
       }
+      const size_t bytes = size_t(chunk.count) * sizeof(Surfel);
+      if (!packed.read(reinterpret_cast<char*>(transfer->host.data), std::streamsize(bytes)))
+        throw std::runtime_error("Truncated LAS surfel cache");
+      file_offset += chunk.count;
+      if (transfer->used)
+        upload_.Wait(transfer->consumed);
+      CopyH2DAsync(transfer->device.data, transfer->host.data, bytes, upload_.Handle());
+      transfer->copied.Record(upload_.Handle());
+      compute_.Wait(transfer->copied);
+      const Surfel* points = static_cast<const Surfel*>(transfer->device.data);
       run(points, chunk.count);
-      if (transfer) {
-        transfer->consumed.Record(compute_.Handle());
-        transfer->used = true;
-      }
+      transfer->consumed.Record(compute_.Handle());
+      transfer->used = true;
     }
   }
 
@@ -1348,31 +1422,61 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   const size_t full_n = full_mask.Pixels();
   const Image moge_sky_eroded =
       BuildUpperMogeNoLasGrid(lens, pose, omega, axis, moge_invalid, las_depth, full_mask);
+  const bool apply_moge = CountNonZero(moge_sky_eroded) > 0;
   const bool apply_oob = oob_grid && !oob_grid->Empty() && CountNonZero(*oob_grid) > 0;
-  const auto x_lin = BuildLinearSpans(w, full_w);
-  const auto y_lin = BuildLinearSpans(h, full_h);
-  auto eval_lin_u8 = [&](const Image& grid, const LinearSpan& ys, const LinearSpan& xs) -> uint8_t {
-    const uint8_t* r0 = grid.Row<uint8_t>(ys.i0);
-    const uint8_t* r1 = grid.Row<uint8_t>(ys.i1);
-    const float h0 = xs.w0 * float(r0[xs.i0]) + xs.w1 * float(r0[xs.i1]);
-    const float h1 = xs.w0 * float(r1[xs.i0]) + xs.w1 * float(r1[xs.i1]);
-    return uint8_t(std::clamp(int(ys.w0 * h0 + ys.w1 * h1 + 0.5f), 0, 255));
-  };
   uint64_t promoted = 0;
   uint64_t oob_ignored = 0;
-  for (int y = 0; y < full_h; ++y) {
-    uint8_t* row = full_mask.Row<uint8_t>(y);
-    const auto& ys = y_lin[size_t(y)];
-    for (int x = 0; x < full_w; ++x) {
-      if (row[x] != 255)
+  if (apply_moge || apply_oob) {
+    std::vector<uint8_t> moge_row_nz(size_t(h), 0), oob_row_nz(size_t(h), 0);
+    if (apply_moge) {
+      for (int gy = 0; gy < h; ++gy) {
+        const uint8_t* r = moge_sky_eroded.Row<uint8_t>(gy);
+        for (int gx = 0; gx < w; ++gx)
+          if (r[gx]) {
+            moge_row_nz[size_t(gy)] = 1;
+            break;
+          }
+      }
+    }
+    if (apply_oob) {
+      for (int gy = 0; gy < h; ++gy) {
+        const uint8_t* r = oob_grid->Row<uint8_t>(gy);
+        for (int gx = 0; gx < w; ++gx)
+          if (r[gx]) {
+            oob_row_nz[size_t(gy)] = 1;
+            break;
+          }
+      }
+    }
+    const auto x_lin = BuildLinearSpans(w, full_w);
+    const auto y_lin = BuildLinearSpans(h, full_h);
+    auto eval_lin_u8 = [&](const Image& grid, const LinearSpan& ys, const LinearSpan& xs) -> uint8_t {
+      const uint8_t* r0 = grid.Row<uint8_t>(ys.i0);
+      const uint8_t* r1 = grid.Row<uint8_t>(ys.i1);
+      const float h0 = xs.w0 * float(r0[xs.i0]) + xs.w1 * float(r0[xs.i1]);
+      const float h1 = xs.w0 * float(r1[xs.i0]) + xs.w1 * float(r1[xs.i1]);
+      return uint8_t(std::clamp(int(ys.w0 * h0 + ys.w1 * h1 + 0.5f), 0, 255));
+    };
+    for (int y = 0; y < full_h; ++y) {
+      const auto& ys = y_lin[size_t(y)];
+      const bool row_moge =
+          apply_moge && (moge_row_nz[size_t(ys.i0)] != 0 || moge_row_nz[size_t(ys.i1)] != 0);
+      const bool row_oob =
+          apply_oob && (oob_row_nz[size_t(ys.i0)] != 0 || oob_row_nz[size_t(ys.i1)] != 0);
+      if (!row_moge && !row_oob)
         continue;
-      const auto& xs = x_lin[size_t(x)];
-      if (eval_lin_u8(moge_sky_eroded, ys, xs) >= 128) {
-        row[x] = 128;
-        ++promoted;
-      } else if (apply_oob && eval_lin_u8(*oob_grid, ys, xs) >= 128) {
-        row[x] = 0;
-        ++oob_ignored;
+      uint8_t* row = full_mask.Row<uint8_t>(y);
+      for (int x = 0; x < full_w; ++x) {
+        if (row[x] != 255)
+          continue;
+        const auto& xs = x_lin[size_t(x)];
+        if (row_moge && eval_lin_u8(moge_sky_eroded, ys, xs) >= 128) {
+          row[x] = 128;
+          ++promoted;
+        } else if (row_oob && eval_lin_u8(*oob_grid, ys, xs) >= 128) {
+          row[x] = 0;
+          ++oob_ignored;
+        }
       }
     }
   }
@@ -1670,6 +1774,171 @@ Camera MapCamera(const Camera& source, int max_size) {
                               : double(camera.width) / source.width;
   return camera;
 }
+size_t LasResidentBudgetBytes(int cache_mb, size_t free_bytes) {
+  if (cache_mb <= 0)
+    return 0;
+  size_t limit = std::min(size_t(cache_mb) * 1024 * 1024, free_bytes / 4);
+  if (cache_mb >= 4096 && free_bytes > (size_t(3) << 30)) {
+    const size_t adaptive = std::min(free_bytes * 60 / 100, free_bytes - (size_t(3) << 30));
+    limit = std::max(limit, adaptive);
+  }
+  return limit;
+}
+LasSlabPlan EvaluateLasSlabPlan(size_t free_bytes, uint64_t max_bin, bool has_resident) {
+  LasSlabPlan plan;
+  plan.capacity = std::min(MaxSlabPoints, free_bytes / 2 / SlabPointBytes);
+  plan.own_capacity = plan.capacity * 3 / 4;
+  plan.keep_resident =
+      has_resident && free_bytes >= (size_t(2) << 30) && max_bin <= plan.own_capacity;
+  return plan;
+}
+namespace {
+int Ctz64(uint64_t x) noexcept {
+#ifdef _MSC_VER
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, x);
+  return int(idx);
+#else
+  return __builtin_ctzll(x);
+#endif
+}
+int PopCount64(uint64_t x) noexcept {
+#ifdef _MSC_VER
+  return int(__popcnt64(x));
+#else
+  return __builtin_popcountll(x);
+#endif
+}
+}  // namespace
+void PackLasProjectionRecord(const uint16_t* depth_mm, const uint32_t* normals, size_t n,
+                             std::vector<uint8_t>& out) {
+  if (n > size_t(std::numeric_limits<uint32_t>::max()))
+    throw std::runtime_error("LAS projection record exceeds 32-bit pixel count");
+  const size_t n_words = (n + 63) / 64;
+  const size_t header_bytes = 8 + 2 * n_words * sizeof(uint64_t);
+  out.resize(header_bytes);
+  if (header_bytes)
+    std::memset(out.data(), 0, header_bytes);
+  auto* depth_bits = reinterpret_cast<uint64_t*>(out.data() + 8);
+  auto* normal_bits = depth_bits + n_words;
+  uint32_t n_depths = 0;
+  uint32_t n_normals = 0;
+  for (size_t w = 0; w < n_words; ++w) {
+    const size_t base = w * 64;
+    const size_t cnt = std::min<size_t>(64, n - base);
+    uint64_t db = 0;
+    uint64_t nb = 0;
+    for (size_t b = 0; b < cnt; ++b) {
+      if (depth_mm[base + b] != 0) {
+        db |= uint64_t(1) << b;
+        ++n_depths;
+      }
+      if (normals[base + b] != 0) {
+        nb |= uint64_t(1) << b;
+        ++n_normals;
+      }
+    }
+    std::memcpy(depth_bits + w, &db, sizeof(uint64_t));
+    std::memcpy(normal_bits + w, &nb, sizeof(uint64_t));
+  }
+  std::memcpy(out.data(), &n_depths, sizeof(uint32_t));
+  std::memcpy(out.data() + 4, &n_normals, sizeof(uint32_t));
+  const size_t total_bytes =
+      header_bytes + size_t(n_depths) * sizeof(uint16_t) + size_t(n_normals) * sizeof(uint32_t);
+  out.resize(total_bytes);
+  uint8_t* dst_d = out.data() + header_bytes;
+  uint8_t* dst_n = dst_d + size_t(n_depths) * sizeof(uint16_t);
+  size_t di = 0;
+  size_t ni = 0;
+  for (size_t w = 0; w < n_words; ++w) {
+    const size_t base = w * 64;
+    uint64_t db = 0;
+    uint64_t nb = 0;
+    std::memcpy(&db, out.data() + 8 + w * sizeof(uint64_t), sizeof(uint64_t));
+    std::memcpy(&nb, out.data() + 8 + (n_words + w) * sizeof(uint64_t), sizeof(uint64_t));
+    while (db) {
+      const int bit = Ctz64(db);
+      std::memcpy(dst_d + di * sizeof(uint16_t), &depth_mm[base + size_t(bit)], sizeof(uint16_t));
+      ++di;
+      db &= db - 1;
+    }
+    while (nb) {
+      const int bit = Ctz64(nb);
+      std::memcpy(dst_n + ni * sizeof(uint32_t), &normals[base + size_t(bit)], sizeof(uint32_t));
+      ++ni;
+      nb &= nb - 1;
+    }
+  }
+}
+void UnpackLasProjectionRecord(const uint8_t* data, size_t bytes, size_t n, float* depth_m_out,
+                               uint32_t* normals_out) {
+  const size_t n_words = (n + 63) / 64;
+  const size_t header_bytes = 8 + 2 * n_words * sizeof(uint64_t);
+  if (bytes < header_bytes || (!data && bytes > 0))
+    throw std::runtime_error("Truncated temporary LAS projection cache");
+  if (n > 0) {
+    std::fill(depth_m_out, depth_m_out + n, 0.0f);
+    std::memset(normals_out, 0, n * sizeof(uint32_t));
+  }
+  if (n == 0) {
+    if (bytes != 8)
+      throw std::runtime_error("Corrupt empty temporary LAS projection record");
+    uint32_t n_depths = 0, n_normals = 0;
+    std::memcpy(&n_depths, data, sizeof(uint32_t));
+    std::memcpy(&n_normals, data + 4, sizeof(uint32_t));
+    if (n_depths != 0 || n_normals != 0)
+      throw std::runtime_error("Corrupt empty temporary LAS projection counts");
+    return;
+  }
+  uint32_t n_depths = 0, n_normals = 0;
+  std::memcpy(&n_depths, data, sizeof(uint32_t));
+  std::memcpy(&n_normals, data + 4, sizeof(uint32_t));
+  const uint64_t expected_bytes = uint64_t(header_bytes) +
+                                  uint64_t(n_depths) * sizeof(uint16_t) +
+                                  uint64_t(n_normals) * sizeof(uint32_t);
+  if (uint64_t(bytes) != expected_bytes)
+    throw std::runtime_error("Corrupt temporary LAS projection record size");
+  const uint64_t tail_mask =
+      (n & 63) == 0 ? std::numeric_limits<uint64_t>::max() : ((uint64_t(1) << (n & 63)) - 1);
+  uint64_t bit_depths = 0, bit_normals = 0;
+  for (size_t w = 0; w < n_words; ++w) {
+    uint64_t db = 0, nb = 0;
+    std::memcpy(&db, data + 8 + w * sizeof(uint64_t), sizeof(uint64_t));
+    std::memcpy(&nb, data + 8 + (n_words + w) * sizeof(uint64_t), sizeof(uint64_t));
+    if (w + 1 == n_words && ((db & ~tail_mask) != 0 || (nb & ~tail_mask) != 0))
+      throw std::runtime_error("Corrupt temporary LAS projection trailing bitmask");
+    bit_depths += uint64_t(PopCount64(db));
+    bit_normals += uint64_t(PopCount64(nb));
+  }
+  if (bit_depths != n_depths || bit_normals != n_normals)
+    throw std::runtime_error("Corrupt temporary LAS projection bitmask counts");
+  const uint8_t* src_d = data + header_bytes;
+  const uint8_t* src_n = src_d + size_t(n_depths) * sizeof(uint16_t);
+  size_t di = 0;
+  size_t ni = 0;
+  for (size_t w = 0; w < n_words; ++w) {
+    const size_t base = w * 64;
+    uint64_t db = 0, nb = 0;
+    std::memcpy(&db, data + 8 + w * sizeof(uint64_t), sizeof(uint64_t));
+    std::memcpy(&nb, data + 8 + (n_words + w) * sizeof(uint64_t), sizeof(uint64_t));
+    while (db) {
+      const int bit = Ctz64(db);
+      uint16_t raw_d = 0;
+      std::memcpy(&raw_d, src_d + di * sizeof(uint16_t), sizeof(uint16_t));
+      depth_m_out[base + size_t(bit)] = float(raw_d) * 0.001f;
+      ++di;
+      db &= db - 1;
+    }
+    while (nb) {
+      const int bit = Ctz64(nb);
+      uint32_t code = 0;
+      std::memcpy(&code, src_n + ni * sizeof(uint32_t), sizeof(uint32_t));
+      normals_out[base + size_t(bit)] = code;
+      ++ni;
+      nb &= nb - 1;
+    }
+  }
+}
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h) {
   if (mask.Empty() || mask.channels != 1 || mask.type != PixelType::U8 || dst_w <= 0 || dst_h <= 0)
     throw std::runtime_error("Invalid arguments for DownsampleMaskAnyOr");
@@ -1905,6 +2174,17 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
     DeviceBuffer nearest(batch * pixel_bytes), cameras(batch * sizeof(Projection)),
         rays(size_t(size) * sizeof(Vec3f));
     CopyH2DAsync(rays.data, ray_host.data(), rays.bytes, stream);
+    std::array<HostBuffer, 2> pinned{HostBuffer(pixel_bytes), HostBuffer(pixel_bytes)};
+    std::array<ComputeEvent, 2> events;
+    struct StreamSyncGuard {
+      StreamHandle stream;
+      ~StreamSyncGuard() {
+        try {
+          SynchronizeStream(stream);
+        } catch (...) {
+        }
+      }
+    } sync_guard{stream};
     for (size_t first = 0; first < images.size(); first += batch) {
       const size_t count = std::min(batch, images.size() - first);
       std::vector<Projection> projection(count);
@@ -1919,12 +2199,25 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
                             static_cast<float*>(nearest.data), w, h, count, &batch_bounds);
       ResolveNearest(static_cast<float*>(nearest.data), count * size_t(size), stream);
       for (size_t j = 0; j < count; ++j) {
+        const size_t slot = j & 1;
+        CopyD2HAsync(pinned[slot].data,
+                     static_cast<const float*>(nearest.data) + j * size_t(size), pixel_bytes,
+                     stream);
+        events[slot].Record(stream);
+        if (j > 0) {
+          const size_t prev = (j - 1) & 1;
+          events[prev].Synchronize();
+          Image result = Image::Create(w, h, 1, PixelType::F32, false);
+          std::memcpy(result.bytes.data(), pinned[prev].data, pixel_bytes);
+          consume(images[first + j - 1], std::move(result));
+        }
+      }
+      if (count > 0) {
+        const size_t last = (count - 1) & 1;
+        events[last].Synchronize();
         Image result = Image::Create(w, h, 1, PixelType::F32, false);
-        CopyD2HAsync(result.bytes.data(),
-                     static_cast<const float*>(nearest.data) + j * size_t(size),
-                     size_t(size) * sizeof(float), stream);
-        SynchronizeStream(stream);
-        consume(images[first + j], std::move(result));
+        std::memcpy(result.bytes.data(), pinned[last].data, pixel_bytes);
+        consume(images[first + count - 1], std::move(result));
       }
     }
   }
@@ -1959,7 +2252,7 @@ void ProjectLasDepthsAndNormals(
         depth_mm(size_t(size) * sizeof(uint16_t)), normals(size_t(size) * sizeof(uint32_t));
     CopyH2DAsync(rays.data, ray_host.data(), rays.bytes, stream);
 
-    constexpr size_t kWriterSlots = 4;
+    constexpr size_t kWriterSlots = 8;
     struct PinnedTransfer {
       HostBuffer depth_mm, normals;
       ComputeEvent ready;
@@ -2106,23 +2399,26 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     }
     throw;
   }
-  std::vector<char> io_buf(4ULL << 20);
+  std::vector<char> io_buf(16ULL << 20);
   std::ofstream out;
   out.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
   out.open(proj.las_proj_path, std::ios::binary);
   if (!out)
     throw std::runtime_error("Cannot create temporary LAS projection cache");
   uint64_t offset = 0;
+  std::vector<uint8_t> packed_buf;
   ProjectLasDepthsAndNormals(
       *active_cache, header, model, motion, options.max_size,
       [&](uint32_t id, int mw, int mh, const uint16_t* depth_mm, const uint32_t* normals) {
         const size_t n = size_t(mw) * size_t(mh);
-        out.write(reinterpret_cast<const char*>(depth_mm), std::streamsize(n * sizeof(uint16_t)));
-        out.write(reinterpret_cast<const char*>(normals), std::streamsize(n * sizeof(uint32_t)));
+        PackLasProjectionRecord(depth_mm, normals, n, packed_buf);
+        out.write(reinterpret_cast<const char*>(packed_buf.data()),
+                  std::streamsize(packed_buf.size()));
         if (!out)
           throw std::runtime_error("Cannot write temporary LAS projection cache");
-        proj.records[id] = {offset, mw, mh, true};
-        offset += uint64_t(n * (sizeof(uint16_t) + sizeof(uint32_t)));
+        const uint64_t rec_bytes = uint64_t(packed_buf.size());
+        proj.records[id] = {offset, rec_bytes, mw, mh, true};
+        offset += rec_bytes;
       });
   out.close();
   if (!out)
@@ -2227,17 +2523,21 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     };
     class BoundedInputLoader {
      public:
-      BoundedInputLoader(size_t count, size_t max_in_flight, int workers,
-                         const std::function<LoadedInput(size_t, std::ifstream&)>& load_fn,
-                         const fs::path& proj_path)
+      BoundedInputLoader(
+          size_t count, size_t max_in_flight, int workers,
+          const std::function<LoadedInput(size_t, std::ifstream&, std::vector<uint8_t>&)>& load_fn,
+          const fs::path& proj_path)
           : max_in_flight_(std::max<size_t>(1, max_in_flight)), slots_(count) {
         const int n = std::clamp(workers, 1, int(std::max<size_t>(1, count)));
         threads_.reserve(size_t(n));
         for (int t = 0; t < n; ++t) {
           threads_.emplace_back([this, load_fn, proj_path] {
+            std::vector<char> las_io(4ULL << 20);
             std::ifstream las_in;
+            las_in.rdbuf()->pubsetbuf(las_io.data(), std::streamsize(las_io.size()));
             if (!proj_path.empty())
               las_in.open(proj_path, std::ios::binary);
+            std::vector<uint8_t> packed_buf;
             for (;;) {
               size_t idx = 0;
               {
@@ -2251,7 +2551,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                 idx = next_fetch_++;
               }
               try {
-                LoadedInput loaded = load_fn(idx, las_in);
+                LoadedInput loaded = load_fn(idx, las_in, packed_buf);
                 std::lock_guard<std::mutex> lock(mu_);
                 slots_[idx].data = std::move(loaded);
                 slots_[idx].ready = true;
@@ -2304,7 +2604,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     const size_t max_in_flight = std::max<size_t>(8, size_t(load_workers) + 2);
     BoundedInputLoader loader(
         images.size(), max_in_flight, load_workers,
-        [&](size_t k, std::ifstream& las_in) {
+        [&](size_t k, std::ifstream& las_in, std::vector<uint8_t>& packed_buf) {
           const uint32_t id = images[k];
           auto masks = BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options);
           const int static_count = int(CountNonZero(masks.static_mask));
@@ -2329,17 +2629,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             las_in.clear();
             las_in.seekg(std::streamoff(rec.offset), std::ios::beg);
             const size_t n = size_t(rec.width) * size_t(rec.height);
-            std::vector<uint16_t> raw(n);
-            las_normal_codes.resize(n);
-            if (!las_in.read(reinterpret_cast<char*>(raw.data()),
-                             std::streamsize(n * sizeof(uint16_t))) ||
-                !las_in.read(reinterpret_cast<char*>(las_normal_codes.data()),
-                             std::streamsize(n * sizeof(uint32_t))))
+            packed_buf.resize(size_t(rec.bytes));
+            if (rec.bytes > 0 && !las_in.read(reinterpret_cast<char*>(packed_buf.data()),
+                                              std::streamsize(rec.bytes)))
               throw std::runtime_error("Truncated temporary LAS projection cache");
             las_depth = Image::Create(rec.width, rec.height, 1, PixelType::F32, false);
-            float* dst = las_depth.Data<float>();
-            for (size_t j = 0; j < n; ++j)
-              dst[j] = raw[j] ? float(raw[j]) * 0.001f : 0.f;
+            las_normal_codes.resize(n);
+            UnpackLasProjectionRecord(packed_buf.data(), size_t(rec.bytes), n,
+                                      las_depth.Data<float>(), las_normal_codes.data());
           }
           return LoadedInput{std::move(masks.allowed), std::move(masks.full_mask), static_count,
                              lens->Prefilter(photo), std::move(las_depth),

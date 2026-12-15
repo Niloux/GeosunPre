@@ -6,6 +6,7 @@
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <math_constants.h>
 
@@ -65,122 +66,205 @@ __device__ void RodriguesRotateF(float wx, float wy, float wz, float x, float y,
   oy = y + a * ky + b * kky;
   oz = z + a * kz + b * kkz;
 }
+constexpr int kProjectCamTile = 32;
+
 // Keeps each pixel's nearest ray distance (and optionally camera-frame surfel normal). A surfel
 // covers the pixels whose rays meet its tangent disk; a point without a footprint covers only its
-// projected pixel.
+// projected pixel. Processes up to kProjectCamTile cameras per block so each surfel is loaded once
+// from global memory and culled against the tile's raw bounding box before per-camera projection.
 template <bool WithNormals>
-__global__ void ProjectNearestSurfels(const Surfel* points, int count, const Projection* cameras,
-                                      const float3* rays, float* nearest,
-                                      unsigned long long* packed, int width, int height) {
+__global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int count,
+                                      const Projection* __restrict__ cameras, int num_cameras,
+                                      const float3* __restrict__ rays, float* __restrict__ nearest,
+                                      unsigned long long* __restrict__ packed, int width,
+                                      int height) {
+  const int cam_base = int(blockIdx.y) * kProjectCamTile;
+  const int tile_n = min(kProjectCamTile, num_cameras - cam_base);
+  __shared__ Projection s_cams[kProjectCamTile];
+  __shared__ long long s_min_raw[3];
+  __shared__ long long s_max_raw[3];
+  if (threadIdx.x < tile_n) {
+    s_cams[threadIdx.x] = cameras[cam_base + threadIdx.x];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    long long mn[3] = {LLONG_MAX, LLONG_MAX, LLONG_MAX};
+    long long mx[3] = {LLONG_MIN, LLONG_MIN, LLONG_MIN};
+    bool valid_box = (tile_n > 0);
+    for (int k = 0; k < tile_n && valid_box; ++k) {
+      const auto& c = s_cams[k];
+      const float frame_scale =
+          sqrtf(c.rotation[0] * c.rotation[0] + c.rotation[3] * c.rotation[3] +
+                c.rotation[6] * c.rotation[6]);
+      const float t_norm =
+          sqrtf(c.translation[0] * c.translation[0] + c.translation[1] * c.translation[1] +
+                c.translation[2] * c.translation[2]);
+      const float max_r = sqrtf(fmaxf(c.max_q2, 0.f)) + t_norm + 2.f;
+      if (!(frame_scale > 1e-6f) || !isfinite(max_r)) {
+        valid_box = false;
+        break;
+      }
+      for (int a = 0; a < 3; ++a) {
+        const float denom = frame_scale * fabsf(c.scales[a]);
+        if (!(denom > 1e-12f)) {
+          valid_box = false;
+          break;
+        }
+        const float reach_f = ceilf(max_r / denom);
+        if (!(reach_f >= 0.f && reach_f < 4294967296.f)) {
+          valid_box = false;
+          break;
+        }
+        const long long reach = (long long)reach_f + 4LL;
+        const long long ref = (long long)c.ref_raw[a];
+        mn[a] = min(mn[a], ref - reach);
+        mx[a] = max(mx[a], ref + reach);
+      }
+    }
+    if (!valid_box) {
+      for (int a = 0; a < 3; ++a) {
+        mn[a] = LLONG_MIN;
+        mx[a] = LLONG_MAX;
+      }
+    }
+    for (int a = 0; a < 3; ++a) {
+      s_min_raw[a] = mn[a];
+      s_max_raw[a] = mx[a];
+    }
+  }
+  __syncthreads();
+
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
-  const auto& c = cameras[blockIdx.y];
   const auto point = points[i];
   const auto raw = point.raw;
-  const float x = float(int64_t(raw.x) - int64_t(c.ref_raw[0])) * c.scales[0],
-              y = float(int64_t(raw.y) - int64_t(c.ref_raw[1])) * c.scales[1],
-              z = float(int64_t(raw.z) - int64_t(c.ref_raw[2])) * c.scales[2];
-  float px = c.rotation[0] * x + c.rotation[1] * y + c.rotation[2] * z + c.translation[0],
-        py = c.rotation[3] * x + c.rotation[4] * y + c.rotation[5] * z + c.translation[1],
-        pz = c.rotation[6] * x + c.rotation[7] * y + c.rotation[8] * z + c.translation[2];
-  if (pz <= 0.f)
+  if ((long long)raw.x < s_min_raw[0] || (long long)raw.x > s_max_raw[0] ||
+      (long long)raw.y < s_min_raw[1] || (long long)raw.y > s_max_raw[1] ||
+      (long long)raw.z < s_min_raw[2] || (long long)raw.z > s_max_raw[2])
     return;
-  const float q2 = px * px + py * py + pz * pz;
-  if (q2 > c.max_q2)
-    return;
-  const float qz_bound = pz + c.qz_slack;
-  if (c.min_qz_slope > 0.f && qz_bound * qz_bound < c.min_qz_slope * c.min_qz_slope * q2)
-    return;
-  float wx = 0.f, wy = 0.f, wz = 0.f;
-  if (c.rolling) {
-    // The pixel's readout line sets its camera; a few fixed-point steps settle the line.
-    const float qx = px, qy = py, qz = pz;
-    for (int k = 0; k < 3; ++k) {
-      float u, v;
-      FisheyePixelF(px, py, pz, c.params, u, v);
-      const float s = c.axis ? (v - .5f * float(height)) / float(height)
-                             : (u - .5f * float(width)) / float(width);
-      const float bx = qx - s * c.motion[3], by = qy - s * c.motion[4], bz = qz - s * c.motion[5];
-      wx = s * c.motion[0];
-      wy = s * c.motion[1];
-      wz = s * c.motion[2];
-      RodriguesRotateF(wx, wy, wz, bx, by, bz, px, py, pz);
-      if (pz <= 0.f)
-        return;
-    }
-  }
-  const float r = hypotf(px, py), theta = atan2f(r, pz), distance = sqrtf(r * r + pz * pz);
-  if (theta > float(MaxTheta) || distance < .05f || distance > float(MaxDepth))
-    return;
-  const float tt = theta * theta;
-  const auto* p = c.params;
-  const float radial = theta * (1.f + tt * (p[4] + tt * (p[5] + tt * (p[6] + tt * p[7])))),
-              scale = r > 1e-12f ? radial / r : 0.f,
-              u = p[0] * px * scale + p[2], v = p[1] * py * scale + p[3];
-  if (!(u >= 0.f && v >= 0.f && u < float(width) && v < float(height)))
-    return;
-  // The normal turns with the pose and, for rolling shutter, the centre's readout rotation.
-  float3 n = make_float3(0.f, 0.f, 0.f);
-  if (point.normal) {
-    const auto world = DecodeNormal(point.normal);
-    const float nx = c.rotation[0] * world.x + c.rotation[1] * world.y + c.rotation[2] * world.z,
-                ny = c.rotation[3] * world.x + c.rotation[4] * world.y + c.rotation[5] * world.z,
-                nz = c.rotation[6] * world.x + c.rotation[7] * world.y + c.rotation[8] * world.z;
-    float rx = nx, ry = ny, rz = nz;
-    if (c.rolling)
-      RodriguesRotateF(wx, wy, wz, nx, ny, nz, rx, ry, rz);
-    const float length = sqrtf(rx * rx + ry * ry + rz * rz),
-                facing = rx * px + ry * py + rz * pz > 0.f ? -1.f / length : 1.f / length;
-    n = make_float3(rx * facing, ry * facing, rz * facing);
-  }
-  const size_t image = size_t(blockIdx.y) * width * height;
-  auto cover = [&](int pixel, float t, unsigned ncode) {
-    if constexpr (WithNormals) {
-      const unsigned long long key =
-          (static_cast<unsigned long long>(__float_as_uint(t)) << 32) |
-          static_cast<unsigned long long>(ncode);
-      unsigned long long* addr = packed + image + pixel;
-      if (key < *addr)
-        atomicMin(addr, key);
-    } else {
-      const unsigned key = __float_as_uint(t);
-      unsigned* addr = reinterpret_cast<unsigned*>(nearest + image + pixel);
-      if (key < *addr)
-        atomicMin(addr, key);
-    }
-  };
-  const int cu = int(u), cv = int(v);
-  const float d = distance, radius = point.radius;
-  if (!point.normal || radius <= 0.f) {
-    cover(cv * width + cu, d, 0u);
-    return;
-  }
-  unsigned cam_normal_code = 0u;
-  if constexpr (WithNormals) {
-    cam_normal_code = EncodeNormal(n.x, n.y, n.z);
-  }
-  // Fisheye magnification stays below 1.6 within MaxTheta, so the box holds the footprint.
-  const int reach = min(MaxSplat, int(1.6f * p[0] * radius / d) + 1);
-  const float3 q = make_float3(px, py, pz);
-  const float plane = n.x * q.x + n.y * q.y + n.z * q.z;
-  bool centre = false;
-  for (int yy = max(0, cv - reach); yy <= min(height - 1, cv + reach); ++yy)
-    for (int xx = max(0, cu - reach); xx <= min(width - 1, cu + reach); ++xx) {
-      const auto ray = rays[yy * width + xx];
-      const float den = n.x * ray.x + n.y * ray.y + n.z * ray.z;
-      if (den > -.05f)
-        continue;
-      const float t = plane / den, ex = t * ray.x - q.x, ey = t * ray.y - q.y,
-                  ez = t * ray.z - q.z, e2 = (ex * ex + ey * ey + ez * ez) / (radius * radius);
-      if (e2 <= 1.f && t >= .05f && t <= float(MaxDepth)) {
-        cover(yy * width + xx, t, den <= -.15f ? cam_normal_code : 0u);
-        centre = centre || (xx == cu && yy == cv);
+
+  bool normal_decoded = false;
+  float3 world_normal = make_float3(0.f, 0.f, 0.f);
+  const size_t img_stride = size_t(width) * size_t(height);
+
+  for (int k = 0; k < tile_n; ++k) {
+    const auto& c = s_cams[k];
+    const float x = float(int64_t(raw.x) - int64_t(c.ref_raw[0])) * c.scales[0],
+                y = float(int64_t(raw.y) - int64_t(c.ref_raw[1])) * c.scales[1],
+                z = float(int64_t(raw.z) - int64_t(c.ref_raw[2])) * c.scales[2];
+    float pz = c.rotation[6] * x + c.rotation[7] * y + c.rotation[8] * z + c.translation[2];
+    if (pz <= 0.f)
+      continue;
+    float px = c.rotation[0] * x + c.rotation[1] * y + c.rotation[2] * z + c.translation[0],
+          py = c.rotation[3] * x + c.rotation[4] * y + c.rotation[5] * z + c.translation[1];
+    const float q2 = px * px + py * py + pz * pz;
+    if (q2 > c.max_q2)
+      continue;
+    const float qz_bound = pz + c.qz_slack;
+    if (c.min_qz_slope > 0.f && qz_bound * qz_bound < c.min_qz_slope * c.min_qz_slope * q2)
+      continue;
+    float wx = 0.f, wy = 0.f, wz = 0.f;
+    if (c.rolling) {
+      // The pixel's readout line sets its camera; a few fixed-point steps settle the line.
+      const float qx = px, qy = py, qz = pz;
+      bool behind = false;
+      for (int iter = 0; iter < 3; ++iter) {
+        float u, v;
+        FisheyePixelF(px, py, pz, c.params, u, v);
+        const float s = c.axis ? (v - .5f * float(height)) / float(height)
+                               : (u - .5f * float(width)) / float(width);
+        const float bx = qx - s * c.motion[3], by = qy - s * c.motion[4], bz = qz - s * c.motion[5];
+        wx = s * c.motion[0];
+        wy = s * c.motion[1];
+        wz = s * c.motion[2];
+        RodriguesRotateF(wx, wy, wz, bx, by, bz, px, py, pz);
+        if (pz <= 0.f) {
+          behind = true;
+          break;
+        }
       }
+      if (behind)
+        continue;
     }
-  // The point's own pixel is covered even when the tangent plane meets its ray obliquely.
-  if (!centre)
-    cover(cv * width + cu, d, 0u);
+    const float r = hypotf(px, py), theta = atan2f(r, pz), distance = sqrtf(r * r + pz * pz);
+    if (theta > float(MaxTheta) || distance < .05f || distance > float(MaxDepth))
+      continue;
+    const float tt = theta * theta;
+    const auto* p = c.params;
+    const float radial = theta * (1.f + tt * (p[4] + tt * (p[5] + tt * (p[6] + tt * p[7])))),
+                scale = r > 1e-12f ? radial / r : 0.f,
+                u = p[0] * px * scale + p[2], v = p[1] * py * scale + p[3];
+    if (!(u >= 0.f && v >= 0.f && u < float(width) && v < float(height)))
+      continue;
+    // The normal turns with the pose and, for rolling shutter, the centre's readout rotation.
+    float3 n = make_float3(0.f, 0.f, 0.f);
+    if (point.normal) {
+      if (!normal_decoded) {
+        world_normal = DecodeNormal(point.normal);
+        normal_decoded = true;
+      }
+      const float nx = c.rotation[0] * world_normal.x + c.rotation[1] * world_normal.y +
+                       c.rotation[2] * world_normal.z,
+                  ny = c.rotation[3] * world_normal.x + c.rotation[4] * world_normal.y +
+                       c.rotation[5] * world_normal.z,
+                  nz = c.rotation[6] * world_normal.x + c.rotation[7] * world_normal.y +
+                       c.rotation[8] * world_normal.z;
+      float rx = nx, ry = ny, rz = nz;
+      if (c.rolling)
+        RodriguesRotateF(wx, wy, wz, nx, ny, nz, rx, ry, rz);
+      const float length = sqrtf(rx * rx + ry * ry + rz * rz),
+                  facing = rx * px + ry * py + rz * pz > 0.f ? -1.f / length : 1.f / length;
+      n = make_float3(rx * facing, ry * facing, rz * facing);
+    }
+    const size_t image = size_t(cam_base + k) * img_stride;
+    auto cover = [&](int pixel, float t, unsigned ncode) {
+      if constexpr (WithNormals) {
+        const unsigned long long key =
+            (static_cast<unsigned long long>(__float_as_uint(t)) << 32) |
+            static_cast<unsigned long long>(ncode);
+        unsigned long long* addr = packed + image + pixel;
+        if (key < *addr)
+          atomicMin(addr, key);
+      } else {
+        const unsigned key = __float_as_uint(t);
+        unsigned* addr = reinterpret_cast<unsigned*>(nearest + image + pixel);
+        if (key < *addr)
+          atomicMin(addr, key);
+      }
+    };
+    const int cu = int(u), cv = int(v);
+    const float d = distance, radius = point.radius;
+    if (!point.normal || radius <= 0.f) {
+      cover(cv * width + cu, d, 0u);
+      continue;
+    }
+    unsigned cam_normal_code = 0u;
+    if constexpr (WithNormals) {
+      cam_normal_code = EncodeNormal(n.x, n.y, n.z);
+    }
+    // Fisheye magnification stays below 1.6 within MaxTheta, so the box holds the footprint.
+    const int reach = min(MaxSplat, int(1.6f * p[0] * radius / d) + 1);
+    const float3 q = make_float3(px, py, pz);
+    const float plane = n.x * q.x + n.y * q.y + n.z * q.z;
+    bool centre = false;
+    for (int yy = max(0, cv - reach); yy <= min(height - 1, cv + reach); ++yy)
+      for (int xx = max(0, cu - reach); xx <= min(width - 1, cu + reach); ++xx) {
+        const auto ray = rays[yy * width + xx];
+        const float den = n.x * ray.x + n.y * ray.y + n.z * ray.z;
+        if (den > -.05f)
+          continue;
+        const float t = plane / den, ex = t * ray.x - q.x, ey = t * ray.y - q.y,
+                    ez = t * ray.z - q.z, e2 = (ex * ex + ey * ey + ez * ez) / (radius * radius);
+        if (e2 <= 1.f && t >= .05f && t <= float(MaxDepth)) {
+          cover(yy * width + xx, t, den <= -.15f ? cam_normal_code : 0u);
+          centre = centre || (xx == cu && yy == cv);
+        }
+      }
+    // The point's own pixel is covered even when the tangent plane meets its ray obliquely.
+    if (!centre)
+      cover(cv * width + cu, d, 0u);
+  }
 }
 // Grid-cell key of a slab-relative position; each index fits 21 bits.
 __device__ unsigned long long CellKey(int x, int y, int z) {
@@ -659,10 +743,11 @@ void ProjectNearest(const Surfel* points, size_t count, size_t images, const Pro
   if (!count || !images)
     return;
   const cudaStream_t stream = ToCudaStream(stream_handle);
-  const dim3 grid(unsigned((count + 255) / 256), unsigned(images));
+  const dim3 grid(unsigned((count + 255) / 256),
+                  unsigned((images + kProjectCamTile - 1) / kProjectCamTile));
   ProjectNearestSurfels<false><<<grid, 256, 0, stream>>>(
-      points, int(count), cameras, reinterpret_cast<const float3*>(rays), nearest, nullptr, width,
-      height);
+      points, int(count), cameras, int(images), reinterpret_cast<const float3*>(rays), nearest,
+      nullptr, width, height);
   CudaCheck(cudaGetLastError());
 }
 
@@ -672,9 +757,10 @@ void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images
   if (!count || !images)
     return;
   const cudaStream_t stream = ToCudaStream(stream_handle);
-  const dim3 grid(unsigned((count + 255) / 256), unsigned(images));
+  const dim3 grid(unsigned((count + 255) / 256),
+                  unsigned((images + kProjectCamTile - 1) / kProjectCamTile));
   ProjectNearestSurfels<true><<<grid, 256, 0, stream>>>(
-      points, int(count), cameras, reinterpret_cast<const float3*>(rays), nullptr,
+      points, int(count), cameras, int(images), reinterpret_cast<const float3*>(rays), nullptr,
       reinterpret_cast<unsigned long long*>(packed), width, height);
   CudaCheck(cudaGetLastError());
 }

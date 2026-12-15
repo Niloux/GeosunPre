@@ -900,6 +900,11 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     m.Filter();
     filter_seconds += Seconds(phase);
   };
+  auto filter_subset = [&](const std::set<uint32_t>& subset) {
+    const auto phase = Clock::now();
+    m.FilterSubset(subset);
+    filter_seconds += Seconds(phase);
+  };
   FeatureCompaction compaction;
   auto last_checkpoint = Clock::now();
   auto save_checkpoint = [&] {
@@ -965,6 +970,24 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     return Optimize(m, scene.cameras, stage, ba_workers, iterations, variable, {}, nav, selected,
                     nullptr, {}, {}, false, {}, rel_rot_priors, function_tolerance);
   };
+  std::vector<uint32_t> reg_neighbors(m.images.size(), 0);
+  auto rebuild_reg_neighbors = [&] {
+    std::fill(reg_neighbors.begin(), reg_neighbors.end(), 0);
+    for (uint32_t i = 0; i < m.images.size(); ++i) {
+      if (!m.images[i].registered)
+        continue;
+      for (const size_t pidx : adjacency[i]) {
+        const uint32_t nb = pairs[pidx].a == i ? pairs[pidx].b : pairs[pidx].a;
+        ++reg_neighbors[nb];
+      }
+    }
+  };
+  auto mark_registered = [&](uint32_t id) {
+    for (const size_t pidx : adjacency[id]) {
+      const uint32_t nb = pairs[pidx].a == id ? pairs[pidx].b : pairs[pidx].a;
+      ++reg_neighbors[nb];
+    }
+  };
   std::set<uint32_t> recent;
   auto unregister = [&](const std::vector<uint32_t>& ids) {
     for (uint32_t id : ids) {
@@ -977,6 +1000,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
                          [&](const auto& o) { return !m.images[o.image].registered; }),
           point.track.end());
     filter();
+    rebuild_reg_neighbors();
   };
   Json seed_report = nullptr;
   if (resumed) {
@@ -1356,13 +1380,14 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   to_navigation();
   if (navigation_frame.value("method", "") == "similarity")
     similarity_realigned = true;
+  rebuild_reg_neighbors();
   for (;;) {
     bool stalled = false;
     while (m.Registered() < m.images.size()) {
     const auto selection_started = Clock::now();
     std::vector<std::pair<size_t, uint32_t>> options;
     for (uint32_t id = 0; id < m.images.size(); ++id)
-      if (!m.images[id].registered)
+      if (!m.images[id].registered && reg_neighbors[id] > 0)
         options.emplace_back(Correspondences(m, pairs, adjacency[id], id), id);
     std::sort(options.rbegin(), options.rend());
     selection_seconds += Seconds(selection_started);
@@ -1377,6 +1402,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       if (!success)
         continue;
       added = true;
+      mark_registered(id);
       recent.insert(id);
       const auto triangulation_started = Clock::now();
       std::set<uint32_t> touched;
@@ -1405,7 +1431,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         for (size_t k = 0; k < std::min<size_t>(8, neighbors.size()); ++k)
           local.insert(neighbors[k].second);
         optimization.push_back(ba("fixed", 30, local, {}, 1e-3));
-        filter();
+        filter_subset(local);
         recent.clear();
         if (!nav.empty() && !similarity_realigned &&
             navigation_frame.value("method", "") == "imu_anchored")
@@ -1484,6 +1510,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         guided_rescue_seconds += Seconds(gr_started);
         if (n_rescued > 0) {
           guided_registered += n_rescued;
+          rebuild_reg_neighbors();
           continue;
         }
       }

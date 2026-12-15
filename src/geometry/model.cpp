@@ -111,6 +111,84 @@ void Reconstruction::Filter(double threshold, double min_angle, int workers) {
   }
   RebuildReferences();
 }
+void Reconstruction::FilterSubset(const std::set<uint32_t>& subset_images, double threshold,
+                                  double min_angle) {
+  if (subset_images.empty())
+    return;
+  std::vector<uint64_t> pids;
+  for (const uint32_t id : subset_images) {
+    if (id >= images.size() || !images[id].registered)
+      continue;
+    for (const uint64_t pid : images[id].points)
+      if (pid != NoPoint && pid < points.size())
+        pids.push_back(pid);
+  }
+  if (pids.empty())
+    return;
+  std::sort(pids.begin(), pids.end());
+  pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
+
+  const double cosine = std::cos(min_angle * Pi / 180);
+  std::vector<uint8_t> pose_ready(images.size(), 0);
+  std::vector<Eigen::Matrix3d> rotations(images.size());
+  std::vector<Eigen::Vector3d> translations(images.size()), centers(images.size());
+  auto ensure_pose = [&](uint32_t img) {
+    if (!pose_ready[img]) {
+      rotations[img] = images[img].pose.Rotation().toRotationMatrix();
+      translations[img] = images[img].pose.Translation();
+      centers[img] = images[img].pose.Center();
+      pose_ready[img] = 1;
+    }
+  };
+
+  std::vector<Observation> track;
+  std::vector<Eigen::Vector3d> directions;
+  track.reserve(32);
+  directions.reserve(32);
+  for (const uint64_t pid : pids) {
+    auto& p = points[pid];
+    if (p.track.empty())
+      continue;
+    track.clear();
+    directions.clear();
+    double error = 0;
+    for (const auto& o : p.track) {
+      ensure_pose(o.image);
+      const auto& image = images[o.image];
+      const auto xyz = rotations[o.image] * p.xyz + translations[o.image];
+      const auto& c = cameras[image.camera];
+      const double e = (c.Project(xyz) - image.pixels[o.feature]).norm();
+      if (xyz.z() > 1e-4 && xyz.allFinite() && std::isfinite(e) && e <= threshold) {
+        track.push_back(o);
+        error += e;
+        directions.push_back((p.xyz - centers[o.image]).normalized());
+      }
+    }
+    bool parallax = false;
+    for (size_t i = 0; i < directions.size() && !parallax; ++i)
+      for (size_t j = i + 1; j < directions.size(); ++j)
+        if (directions[i].dot(directions[j]) <= cosine) {
+          parallax = true;
+          break;
+        }
+    if (track.size() < 2 || !parallax) {
+      for (const auto& o : p.track)
+        if (images[o.image].points[o.feature] == pid)
+          images[o.image].points[o.feature] = NoPoint;
+      p.track.clear();
+    } else {
+      if (track.size() != p.track.size()) {
+        for (const auto& o : p.track)
+          if (images[o.image].points[o.feature] == pid)
+            images[o.image].points[o.feature] = NoPoint;
+        p.track = track;
+        for (const auto& o : p.track)
+          images[o.image].points[o.feature] = pid;
+      }
+      p.error = error / p.track.size();
+    }
+  }
+}
 double Reconstruction::PointError(const ModelPoint& point) const {
   double error = 0;
   for (const auto& o : point.track) {

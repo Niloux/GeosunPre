@@ -276,6 +276,37 @@ void ResizeHorizRow(const SrcT* srow, float* hrow, int dst_w, const AxisWeightTa
   }
 }
 
+template <class SrcT>
+void BoxFilterHorizPass(ImageView src, int rx_l, int rx_r, BorderMode border, double* horiz) {
+  const int w = src.width, h = src.height;
+  auto read_clamped = [&](const SrcT* srow, int x) -> double {
+    const int sx = MapIndex(x, w, border);
+    return sx < 0 ? 0.0 : double(srow[sx]);
+  };
+  const int interior_begin = std::min(w, rx_l + 1);
+  const int interior_end = std::max(interior_begin, w - rx_r);
+  for (int y = 0; y < h; ++y) {
+    const SrcT* srow = src.Row<SrcT>(y);
+    double* hrow = horiz + size_t(y) * size_t(w);
+    double sum = 0.0;
+    for (int dx = -rx_l; dx <= rx_r; ++dx)
+      sum += read_clamped(srow, dx);
+    hrow[0] = sum;
+    for (int x = 1; x < interior_begin; ++x) {
+      sum += read_clamped(srow, x + rx_r) - read_clamped(srow, x - 1 - rx_l);
+      hrow[x] = sum;
+    }
+    for (int x = interior_begin; x < interior_end; ++x) {
+      sum += double(srow[x + rx_r]) - double(srow[x - 1 - rx_l]);
+      hrow[x] = sum;
+    }
+    for (int x = interior_end; x < w; ++x) {
+      sum += read_clamped(srow, x + rx_r) - read_clamped(srow, x - 1 - rx_l);
+      hrow[x] = sum;
+    }
+  }
+}
+
 template <class T>
 Image SeparableBoxFilter(ImageView src, int kw, int kh, bool normalize, BorderMode border,
                          PixelType out_type) {
@@ -286,48 +317,32 @@ Image SeparableBoxFilter(ImageView src, int kw, int kh, bool normalize, BorderMo
   const int ry_t = kh / 2, ry_b = kh - 1 - ry_t;
   const double scale = normalize ? 1.0 / (double(kw) * double(kh)) : 1.0;
 
-  auto read_src = [&](int y, int x) -> double {
-    const int sy = MapIndex(y, h, border);
-    const int sx = MapIndex(x, w, border);
-    if (sy < 0 || sx < 0)
-      return 0.0;
-    switch (src.type) {
-      case PixelType::U8:
-        return double(src.Row<uint8_t>(sy)[sx]);
-      case PixelType::U16:
-        return double(src.Row<uint16_t>(sy)[sx]);
-      case PixelType::F32:
-        return double(src.Row<float>(sy)[sx]);
-      case PixelType::F64:
-        return src.Row<double>(sy)[sx];
-    }
-    return 0.0;
-  };
-
   std::vector<double> horiz(size_t(w) * size_t(h));
-  for (int y = 0; y < h; ++y) {
-    double sum = 0.0;
-    for (int dx = -rx_l; dx <= rx_r; ++dx)
-      sum += read_src(y, dx);
-    horiz[size_t(y) * size_t(w)] = sum;
-    for (int x = 1; x < w; ++x) {
-      sum += read_src(y, x + rx_r) - read_src(y, x - 1 - rx_l);
-      horiz[size_t(y) * size_t(w) + size_t(x)] = sum;
-    }
+  switch (src.type) {
+    case PixelType::U8:
+      BoxFilterHorizPass<uint8_t>(src, rx_l, rx_r, border, horiz.data());
+      break;
+    case PixelType::U16:
+      BoxFilterHorizPass<uint16_t>(src, rx_l, rx_r, border, horiz.data());
+      break;
+    case PixelType::F32:
+      BoxFilterHorizPass<float>(src, rx_l, rx_r, border, horiz.data());
+      break;
+    case PixelType::F64:
+      BoxFilterHorizPass<double>(src, rx_l, rx_r, border, horiz.data());
+      break;
   }
 
   Image out = Image::Create(w, h, 1, out_type, false);
-  auto read_h = [&](int y, int x) -> double {
-    const int sy = MapIndex(y, h, border);
-    if (sy < 0)
-      return 0.0;
-    return horiz[size_t(sy) * size_t(w) + size_t(x)];
-  };
-
   std::vector<double> col_acc(size_t(w), 0.0);
-  for (int dy = -ry_t; dy <= ry_b; ++dy)
+  for (int dy = -ry_t; dy <= ry_b; ++dy) {
+    const int sy = MapIndex(dy, h, border);
+    if (sy < 0)
+      continue;
+    const double* hrow = horiz.data() + size_t(sy) * size_t(w);
     for (int x = 0; x < w; ++x)
-      col_acc[size_t(x)] += read_h(dy, x);
+      col_acc[size_t(x)] += hrow[x];
+  }
 
   auto write_row = [&](int y) {
     T* dst = out.Row<T>(y);
@@ -336,9 +351,33 @@ Image SeparableBoxFilter(ImageView src, int kw, int kh, bool normalize, BorderMo
   };
   write_row(0);
   for (int y = 1; y < h; ++y) {
-    for (int x = 0; x < w; ++x)
-      col_acc[size_t(x)] += read_h(y + ry_b, x) - read_h(y - 1 - ry_t, x);
-    write_row(y);
+    const int sy_add = MapIndex(y + ry_b, h, border);
+    const int sy_sub = MapIndex(y - 1 - ry_t, h, border);
+    const double* r_add = sy_add >= 0 ? (horiz.data() + size_t(sy_add) * size_t(w)) : nullptr;
+    const double* r_sub = sy_sub >= 0 ? (horiz.data() + size_t(sy_sub) * size_t(w)) : nullptr;
+    T* dst = out.Row<T>(y);
+    if (r_add && r_sub) {
+      for (int x = 0; x < w; ++x) {
+        const double v = col_acc[size_t(x)] + (r_add[x] - r_sub[x]);
+        col_acc[size_t(x)] = v;
+        dst[x] = static_cast<T>(v * scale);
+      }
+    } else if (r_add) {
+      for (int x = 0; x < w; ++x) {
+        const double v = col_acc[size_t(x)] + r_add[x];
+        col_acc[size_t(x)] = v;
+        dst[x] = static_cast<T>(v * scale);
+      }
+    } else if (r_sub) {
+      for (int x = 0; x < w; ++x) {
+        const double v = col_acc[size_t(x)] - r_sub[x];
+        col_acc[size_t(x)] = v;
+        dst[x] = static_cast<T>(v * scale);
+      }
+    } else {
+      for (int x = 0; x < w; ++x)
+        dst[x] = static_cast<T>(col_acc[size_t(x)] * scale);
+    }
   }
   return out;
 }
