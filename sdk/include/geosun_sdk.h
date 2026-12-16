@@ -14,7 +14,7 @@
 #define GEOSUN_SDK_API
 #endif
 
-#define GEOSUN_SDK_ABI_VERSION 1u
+#define GEOSUN_SDK_ABI_VERSION 2u
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +33,8 @@ typedef enum GeosunErrorCode {
   GEOSUN_ERR_EXPORT_FAILED = 9,
   GEOSUN_ERR_CANCELLED = 10,
   GEOSUN_ERR_IO = 11,
-  GEOSUN_ERR_INTERNAL = 12
+  GEOSUN_ERR_INTERNAL = 12,
+  GEOSUN_ERR_INSUFFICIENT_MEMORY = 13
 } GeosunErrorCode;
 
 typedef enum GeosunTaskState {
@@ -50,7 +51,8 @@ typedef enum GeosunTaskStage {
   GEOSUN_STAGE_TRAIN_LOADING = 2,
   GEOSUN_STAGE_TRAIN_TRAINING = 3,
   GEOSUN_STAGE_TRAIN_EXPORTING = 4,
-  GEOSUN_STAGE_PUBLISH = 5
+  GEOSUN_STAGE_PUBLISH = 5,
+  GEOSUN_STAGE_MESH = 6
 } GeosunTaskStage;
 
 typedef enum GeosunExportFormat {
@@ -99,6 +101,24 @@ typedef struct GeosunTrainOptions {
   uint32_t cap_max;      /* 0 uses the dataset/default max_cap */
   int32_t export_format; /* GeosunExportFormat */
 } GeosunTrainOptions;
+
+typedef struct GeosunMeshOptions {
+  uint32_t struct_size;
+  float texel_size;      /* Surface texel size; 0 derives it from the mesh voxel size */
+  uint32_t texture_size; /* Texture page side in pixels; 0 uses 4096 */
+  uint32_t lod_levels;   /* Levels of detail per OSGB tile, clamped to 1..8; 0 uses 6 */
+  float texture_sharpen; /* Unsharp mask amount on the baked pages; 0 disables it */
+} GeosunMeshOptions;
+
+typedef struct GeosunOsgbResult {
+  uint32_t struct_size;
+  char osgb_dir[512];
+  uint64_t mesh_vertices;
+  uint64_t mesh_faces;
+  uint32_t tiles;
+  uint32_t level_files;
+  uint32_t views;
+} GeosunOsgbResult;
 
 typedef struct GeosunTaskStatus {
   uint32_t struct_size;
@@ -159,8 +179,23 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_training(GeosunSdkInstance* instance,
                                                  const char* output_dir_utf8,
                                                  const GeosunTrainOptions* train_options);
 
+GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline_with_mesh(GeosunSdkInstance* instance,
+                                                          const GeosunPreprocessInput* input,
+                                                          const char* output_dir_utf8,
+                                                          const GeosunTrainOptions* train_options,
+                                                          const GeosunMeshOptions* mesh_options);
+
 GEOSUN_SDK_API int32_t geosun_sdk_get_status(GeosunSdkInstance* instance,
                                              GeosunTaskStatus* out_status);
+
+GEOSUN_SDK_API int32_t geosun_sdk_start_mesh(GeosunSdkInstance* instance,
+                                             const char* model_path_utf8,
+                                             const char* dataset_dir_utf8,
+                                             const char* output_dir_utf8,
+                                             const GeosunMeshOptions* options);
+
+GEOSUN_SDK_API int32_t geosun_sdk_get_osgb_result(GeosunSdkInstance* instance,
+                                                  GeosunOsgbResult* out_result);
 
 GEOSUN_SDK_API int32_t geosun_sdk_cancel(GeosunSdkInstance* instance);
 

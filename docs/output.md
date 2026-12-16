@@ -115,3 +115,33 @@ images         [{image_id, camera_id, name, rotation_rad[3], velocity_m_s[3], tr
 - **写入 `scene.dat` 的场景与相机元数据**：`flags`（含 `kFlagHasCropbox`、`kFlagHasSolidMaskBand` 等 14 个能力标志位）、`registered_images`、`selected_images`、`init_point_count`、`geom_point_count`（抽稀前 `voxel_points_before_cap`）、可选定向 `roi_cropbox`（`cropbox_min`、`cropbox_max`、`cropbox_yaw_deg`）、卷帘开关与 L/R `readout_s`、每张已注册图像的 `camera_index`、相对路径名、`depth_range [min_distance_m, max_distance_m]` 与帧级光度权重 `blur_weight`。
 - **训练器侧 `scene_policy` 运行时推导**：下游 `GeosunSplat` 按 `registered_images` 与 `test_every` 计算 `N_train`，按 `(N_train / 550)^0.6` 缩放 `iterations` 与细化/重排序/评估步数调度，按 `geom_point_count`、视角数与本机空闲/总显存推导 `max_cap`，并在启用裁剪盒时自动注入定向 `cropbox`；`scene.dat` 未声明监督或掩码时分别关闭深度/法向损失与掩码训练。
 - **交付态脱敏与独立复训**：在 `GEOSUN_DELIVERY_MODE` 下，交付包移除 `manifest.json`、`quality.json`、`initialization.json`、`supervision.json`、`rolling_shutter.json` 等明文 JSON 边车，并将 `masks/`、`depths/`、`normals/` 存入 `.gs/c0..c2`；已导出的交付包可直接脱离 `work/` 多次复用于独立训练。
+
+## OSGB 模型交付（`geosun_sdk_start_mesh`）
+
+OSGB 是 3DGS 训练之后**独立可选**的一步：由 SDK 的 `geosun_sdk_start_mesh(model, dataset, output, options)` 触发，或由 `geosun_sdk_start_pipeline_with_mesh(...)` 在训练发布后接着执行；与 `export_format`（`ply` / `sog`）无关，也不属于 `dataset/` 数据集契约。可在已有预处理 + 训练产物时单独补跑，不重新训练。
+
+- **输入**：`model` 必须是可还原的高斯模型——高斯 splat `.ply`（头部含 `opacity` / `scale_0` / `rot_0`）或 `.sog`；普通点云或网格 PLY 会被同步拒绝（`GEOSUN_ERR_INVALID_ARGUMENT`），否则训练器只会按点云重新初始化一个模型。`.resume` 检查点由训练器自身支持、SDK 原样透传，但不作为交付契约（客户流程不使用续训检查点），未做验证。`dataset` 为训练该模型的数据集目录（须含 `scene.dat`、`images/`、`sparse/0/cameras.bin`），用于取相机位姿与照片烘焙纹理。
+- **交付目录**（`<output>` 只落下 `osgb/` 与 `logs/`；重建过程中的网格 PLY 是训练器中间产物，留在 `.mesh.pending` 并在发布后删除）：
+
+```text
+<output>/
+  osgb/
+    metadata.xml          # 固定模板：SRS / SRSOrigin / Texture.ColorSource=Visible
+    Model.osgb            # 根节点，列出全部顶层瓦片
+    Data/
+      Tile_+000_+000/
+        Tile_+000_+000_L16_00.osgb   # 各层级，最粗在前、最细在后
+        ...
+        Tile_+000_+000_L21_00.osgb
+        Tile_+000_+000.osgb          # 与最粗层级同内容，供 DasViewer 按文件夹导入
+      Tile_+000_+001/ ...
+  logs/
+    sdk.log               # SDK 编排与校验
+    mesh.log              # 训练器全部阶段输出
+```
+
+- **瓦片与层级**：单个瓦片按约 `800,000` 面切分（`kOsgbTileFaces`），每个瓦片内部再按 `lod_levels` 生成多级细节，层级文件按 `L<序号>_<分片>` 命名，末级另存一份以瓦片目录名为名的副本。实测（`work/篮球场-sdk124-verify`，536 视角）为 `128` 瓦片 × `6` 层级 = `768` 层级文件、`897` 个 `.osgb` + `1` 个 `metadata.xml`、约 `1.79 GB`。
+- **纹理**：`texture_size` 为纹理页边长（默认 `4096`，允许 `256..8192`）；`texel_size` 为表面纹素尺寸（`0` 时取 `0.25 ×` 体素尺寸自动推导）；`texture_sharpen` 为纹理页反锐化强度（默认 `0.5`，`< 0` 沿用训练器默认）；`lod_levels` 默认 `6`（`1..8`）。
+- **坐标系**：模型位于数据集自身坐标系（与 `images.bin` 位姿同系），`metadata.xml` 为训练器固定模板，`SRSOrigin` 恒为 `0,0,0`，当前不写入地理参考；需要真实地理坐标时由宿主按 `scene.dat` 的 `roi_cropbox` 与外部地理配准信息自行应用。
+- **结果读取**：`geosun_sdk_get_osgb_result` 返回 `osgb_dir`、`mesh_vertices`、`mesh_faces`、`tiles`、`level_files`、`views`。
+- **错误与取消**：内存不足映射为 `GEOSUN_ERR_INSUFFICIENT_MEMORY`（训练器 `lfs::Error[ResourceExhausted/...]`，jsonl 无 `failed` 事件时回退扫描 `logs/mesh.log` 尾部）；其余失败为 `GEOSUN_ERR_EXPORT_FAILED`，阶段名见 `GeosunTaskStatus::stage_name`。训练器 mesh 子命令不响应取消事件，`geosun_sdk_cancel` 会强杀子进程并清理 `.mesh.pending`，`<output>/osgb` 不会出现半成品。

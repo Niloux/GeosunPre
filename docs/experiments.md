@@ -657,3 +657,33 @@
 - **未验证项与剩余自然瓶颈**：
   1. 当前剩余主要 CPU/GPU 耗时已分布至 TRT 引擎（`~1,240 s`，受 `models/` 只读约束）与 `StaticMasks` `pass3` 半分辨率天空导向滤波 / `pass1`（4,004 图单卡多核合计 `pass3_cpu(sky=3149.5s, read=721.7s, write=85.5s)` 墙钟 `273.3 s`）；单盘 SSD 在并发写 `Export photos and masks` + `ExportLasPly` 时仍占主要 I/O 上限。
   2. `sfm` 阶段（受新 `ba_workers=16` 与 `SchurEliminator` 加速）及从 `prepare` 到 `export` 的连续全量 9 阶段尚未在 Round 2B 终版上重跑超大场景 `公园`，也尚未对 Delivery 二进制 `gs_pre.exe` 运行全流程实测或将 `公园-opt4-out` 交付 `GeosunSplat` 做下游 3DGS 训练对比。
+
+## 21. SDK 独立 mesh 阶段（第一期）：`StartMesh` / OSGB 交付与失败映射（2026-12-15）
+
+- **目标与取舍**：OSGB 是高斯训练之后独立可选的一步，不并入 `export_format`（`ply` / `sog` 同级），也不改 `GeosunTaskResult` / `GeosunTrainOptions` / `GeosunPreprocessInput` 布局（`struct_size` 严格相等校验，追加字段会让旧宿主换新 DLL 直接 `INVALID_ARGUMENT`）。因此只新增枚举值、结构体与函数，`GEOSUN_SDK_ABI_VERSION` 由 `1` 升到 `2`（向后兼容）。第二期的 `start_pipeline_with_mesh` 本轮不做。
+- **接口**（[sdk/include/geosun_sdk.h](../sdk/include/geosun_sdk.h)）：新增 `GEOSUN_STAGE_MESH = 6`、`GEOSUN_ERR_INSUFFICIENT_MEMORY = 13`、`GeosunMeshOptions{texel_size, texture_size, lod_levels, texture_sharpen}`、`GeosunOsgbResult{osgb_dir, mesh_vertices, mesh_faces, tiles, level_files, views}`、`geosun_sdk_start_mesh(inst, model, dataset, output, options)`、`geosun_sdk_get_osgb_result(inst, out)`；C++ 封装对应 `StartMesh` / `GetOsgbResult`，`examples/cpp_host` 增加 `mesh` 子命令。
+- **实现要点**（[sdk/src/geosun_sdk.cpp](../sdk/src/geosun_sdk.cpp)）：`TaskKind::Mesh` 复用 `RunManagedProcess` 起 `gs_train.exe mesh <model> -d <dataset> -o <.mesh.pending/mesh.ply> --osgb <.mesh.pending/osgb> --progress-file`，解析 `stage_start` / `stage_done` / `failed` / `completed` 映射到 `GEOSUN_STAGE_MESH` 的 `stage_index` 与 `stage_name`；`completed` 后校验 PLY 头与 OSGB 目录非空，再 `MoveFileRetry` 把 OSGB 搬到 `<output>/osgb`。**网格 PLY 只作为训练器中间产物留在 `.mesh.pending` 并在发布后删除**，`output/` 只交付 `osgb/` 与 `logs/`。启动前同步校验：模型存在、dataset 合法（`scene.dat` + `images` + `sparse/0/cameras.bin`）、`dataset_dir` 与 `output_dir` 不重叠、`osgb` 路径长度预算、磁盘余量（`max(4 GiB, 4 × 模型大小)`）、mesh 参数范围、`output/osgb` 未被占用。训练器无 `--cancel-event`，取消走强杀进程。
+- **模型格式硬约束**：训练器只在 `.ply` 满足 `opacity` / `scale_0` / `rot_0` 属性时按高斯 splat 还原模型（与 `is_gaussian_splat_ply` 同判据），否则会把该文件当成初始化点云**重新训练一个模型**。SDK 因此同步拒绝非高斯 PLY（普通点云/网格）并提示可接受的 `splats.ply` / `.sog`，避免静默产出错误内容。`.resume` 检查点由训练器支持、SDK 原样透传，但不列入交付契约（客户流程不用续训检查点）。
+- **内存失败映射验证**：
+  1. `texture_ram_preflight`（`GeosunSplat/src/training/splat_mesh.cpp`）与 `extract_splat_mesh` 的 `std::bad_alloc` 兜底都在 `try` 内，会写 `{"type":"failed","stage":X,"error":e.what()}`，`e.what()` 首行为 `lfs::Error[ResourceExhausted/Core] severity=...`，SDK 按 `ResourceExhausted` / `Not enough RAM` / `bad_alloc` 精确映射 `GEOSUN_ERR_INSUFFICIENT_MEMORY`。
+  2. **实测缺口**：模型不存在等早期失败只输出 stderr（`[error] The model file does not exist: ...`）+ 退出码 1，**完全不生成 jsonl**，因此失败分类在 jsonl 无 `failed` 事件时回退读取 `logs/mesh.log` 尾部 64 KiB 再判定。
+- **实跑验证**（`work/篮球场-sdk124-verify/pre` 数据集 + 同一训练产物，保留本地）：
+
+| 模型输入 | 耗时 | 网格 | OSGB 产物 | 说明 |
+| --- | :---: | --- | --- | --- |
+| `splat_30000.ply`（高斯 PLY） | `1,140 s`（16:11:21→16:30:21） | 4,972,000 顶点 / 9,990,260 面 / 536 视角 | `work/篮球场-sdk124-sdkmesh/osgb`：898 文件、1.79 GB、128 瓦片 / 768 层级文件 | 该轮为“仍发布 mesh.ply”的旧行为，用于对照训练器直跑 |
+| `splat_30000.sog` | `1,124 s`（16:31:03→16:49:47） | 4,968,143 顶点 / 9,985,019 面 / 536 视角 | `work/篮球场-sdk124-sdkmesh-sog/osgb`：898 文件、1.79 GB、128 瓦片 / 768 层级文件 | 新一轮产物目录**只有 `osgb/` 与 `logs/`**，无 `mesh.ply` |
+
+  - 两次阶段事件序列一致：`Tetrahedralizing → Sampling views → Coloring → Reducing faces → Coloring → Unwrapping → Reading the photos → Baking texture → completed`，`GetResult().state = SUCCEEDED`、`error_code = 0`；`.sog` 与 `.ply` 输入网格面数差 `0.05%`（SOG 量化误差），瓦片/层级结构完全相同。
+  - 非高斯输入（上一轮产出的网格 `mesh.ply`）调 `StartMesh` 同步返回 `GEOSUN_ERR_INVALID_ARGUMENT`，不再静默重建模型。
+- **构建与单测**：`build.ps1 -Delivery` 零新增 `/W4` 警告；`geosun_sdk_unit_tests` **PASS**（新增空指针、缺模型、非高斯 PLY、越界 `texture_size` 四条同步断言）。`geosunpre_unit_tests` 的 `SupervisionGpu_TiledMultiCameraParity`（`ProjectNearestWithNormals` 位一致）在本轮之前即失败，与本改动无关（未触碰 supervision 代码）。
+- **取消路径实测**（`work/篮球场-sdk124-mesh-cancel`，`cancel-mesh --cancel-after-stage Coloring`）：`gs_train mesh` 跑到 `Coloring` 时 `Cancel()` → `state = CANCELLED`、`error_code = 10`（`GEOSUN_ERR_CANCELLED`）、`failed_stage = MESH`、`failed_stage_name = Coloring`，`osgb_dir` 为空、`tiles = level_files = 0`。目录侧核对：`.mesh.pending` 已删除、`osgb/` 不存在、`logs/geosun_sdk.lock` 已释放，`logs/sdk.log` 记录 `Terminating worker job on cancellation`，无 `gs_train.exe` 残留。结论：强杀子进程后输出目录确实无半成品，原先“取消清理未验证”一项已闭环。
+- **第二期实现**（`geosun_sdk_start_pipeline_with_mesh`）：`TaskKind::PipelineWithMesh` 复用同一条 `ExecuteTask`，预处理、训练、PUBLISH 与第一期完全一致，发布完前景 splat 后接着跑 mesh 阶段，模型取刚发布的 `splats.ply`（缺失时回退 `splats.sog`），数据集取 `<output>/dataset`。内部以 `RunsPreprocess` / `PublishesDatasetSubdir` / `RunsMesh` 三个谓词取代原先散落的 `kind == Pipeline` 判断；`ValidateOutputPathBudget` 对同时要 dataset 与 osgb 的任务做并集校验；`HasAnyExistingFile` 仅在带模型的任务里额外把 `osgb` 计为占用标记（保持 `StartPipeline` 的既有判定不变）；磁盘余量额外加 4 GiB。ABI 保持 `2`（只新增函数，无结构体变化）。
+- **第二期端到端实跑**（`work/篮球场-sdk124-pipeline-mesh`，`--iter 3000`，保留本地）：16:59:15 启动 → 17:22:31 完成（预处理 + 3000 迭代训练 + mesh，共 23 分钟），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 3000`。阶段事件按 `step_1..step_9 → loading → training → exporting → publish → prepare → Tetrahedralizing → … → Baking texture → completed` 顺序推进，即训练发布后自动进入 mesh。产物：`dataset/`、`splats.ply`（5,951,203 高斯）、`splats_with_background.ply`（5,958,131）、`osgb/`（898 文件 / 1.305 GB / 128 瓦片 / 768 层级文件）、`logs/{sdk,preprocess,train,mesh}.log`；网格 3,813,261 顶点 / 7,657,995 面 / 536 视角。目录中无 `.mesh.pending` 残留、无 `mesh.ply`，与 `docs/output.md` 的 OSGB 章节描述一致。
+- **交付包重打与包内验证**（`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64`，ABI 2）：
+  - 修掉 `tools/windows/package-sdk.ps1` 里 `abi_version` 硬编码为 `1` 的问题，改为从 `geosun_sdk.h` 的 `GEOSUN_SDK_ABI_VERSION` 解析；重打后 `sdk.json` 为 `version=1.2.4`、`abi_version=2`，`zip` 与 `zip.sha256` 同步刷新。
+  - `run-pipeline.ps1` 是宿主侧一键脚本，不随包交付：脚本源固定为 `sdk/run-pipeline.ps1`，`package-sdk.ps1` 不再复制它（此前是手工塞进包内，重打即丢失）。
+  - 包内验证不复用本地 build 目录：用包内 `examples/cpp_host` + 包内 `geosun_sdk.lib` 重新编译消费端程序（POST_BUILD 自动带出包内 DLL），再由包内 `runtime` 执行 `pipeline-mesh --iter 3000`，输出到 `work/篮球场-sdk124-pkgcheck`。17:37:38 启动 → 18:16:36 完成（39 分钟），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 3000`；产物 `dataset/`、`splats.ply`（5,950,618 高斯）、`splats_with_background.ply`（5,957,546）、`osgb/`（898 文件 / 1.305 GB / 128 瓦片 / 768 层级文件），网格 3,820,094 顶点 / 7,672,450 面 / 536 视角，无 `.mesh.pending` 与 `mesh.ply` 残留。
+- **未验证项**：
+  1. `.resume` 输入不作为契约：客户流程不使用续训检查点，SDK 只做原样透传，未实跑验证（后续若确需支持再补样本）。
+  2. 内存不足失败只做了静态映射验证（`ResourceExhausted` 正则与 stderr 兜底），未构造真实 OOM 场景复现。
