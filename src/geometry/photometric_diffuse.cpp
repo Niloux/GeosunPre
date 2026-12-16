@@ -97,10 +97,51 @@ bool ProjectPointToDiffuseView(const Reconstruction& model, const ShutterMotion*
 }
 struct DiffuseContext {
   std::array<LoadedDiffuseGrid, 2> grids{};
+  std::array<std::vector<Eigen::Vector3d>, 2> cam_rays;
+  std::array<std::vector<uint8_t>, 2> cam_ray_valid;
   std::vector<LoadedDiffuseView> views;
   std::unordered_map<ViewCellKey, std::vector<uint32_t>, ViewCellHash> view_grid;
   static constexpr double kCellSizeM = 25.0;
 };
+
+Eigen::Vector3d ComputeObsNormalWorld(const DiffuseContext& ctx, const LoadedDiffuseView& v,
+                                      int ui, int vi) {
+  if (ui <= 0 || ui + 1 >= v.width || vi <= 0 || vi + 1 >= v.height)
+    return Eigen::Vector3d::Zero();
+  const auto& rays = ctx.cam_rays[v.camera_id];
+  const auto& valid = ctx.cam_ray_valid[v.camera_id];
+  const size_t n_px = size_t(v.width) * size_t(v.height);
+  if (rays.size() != n_px || valid.size() != n_px)
+    return Eigen::Vector3d::Zero();
+  const size_t idx = size_t(vi) * size_t(v.width) + size_t(ui);
+  const size_t il = idx - 1, ir = idx + 1;
+  const size_t iu = idx - size_t(v.width), id = idx + size_t(v.width);
+  if (!valid[idx] || !valid[il] || !valid[ir] || !valid[iu] || !valid[id])
+    return Eigen::Vector3d::Zero();
+  const float d0 = v.depth[idx];
+  const float dl = v.depth[il], dr = v.depth[ir], du = v.depth[iu], dd = v.depth[id];
+  if (d0 <= 0.25f || dl <= 0.25f || dr <= 0.25f || du <= 0.25f || dd <= 0.25f)
+    return Eigen::Vector3d::Zero();
+  const float jump_tol = 0.08f * d0 + 0.04f;
+  if (std::max({std::abs(dl - d0), std::abs(dr - d0), std::abs(du - d0), std::abs(dd - d0)}) >
+      jump_tol)
+    return Eigen::Vector3d::Zero();
+  const Eigen::Vector3d pc = rays[idx] * double(d0);
+  const Eigen::Vector3d pl = rays[il] * double(dl);
+  const Eigen::Vector3d pr = rays[ir] * double(dr);
+  const Eigen::Vector3d pu = rays[iu] * double(du);
+  const Eigen::Vector3d pd = rays[id] * double(dd);
+  Eigen::Vector3d n_cam = (pr - pl).cross(pd - pu);
+  const double n_len = n_cam.norm();
+  if (n_len <= 1e-8)
+    return Eigen::Vector3d::Zero();
+  n_cam /= n_len;
+  if (n_cam.dot(-pc) < 0.0)
+    n_cam = -n_cam;
+  if (n_cam.dot(-pc.normalized()) < 0.20)
+    return Eigen::Vector3d::Zero();
+  return (v.rot.transpose() * n_cam).normalized();
+}
 
 DiffuseContext BuildDiffuseContext(const Reconstruction& model, const fs::path& diffuse_views_path) {
   DiffuseContext ctx;
@@ -154,6 +195,46 @@ DiffuseContext BuildDiffuseContext(const Reconstruction& model, const fs::path& 
                           int64_t(std::floor(c.z() / DiffuseContext::kCellSizeM))};
     ctx.view_grid[key].push_back(k);
   }
+
+  // Precompute camera-grid unit rays once per lens (~2 MB total); world normals are
+  // evaluated on demand only for vertices with opposing-hemisphere observations.
+  for (int c = 0; c < 2; ++c) {
+    const auto& grid = ctx.grids[c];
+    if (grid.width <= 0 || grid.height <= 0 || grid.scale_x <= 0.0 || grid.scale_y <= 0.0)
+      continue;
+    const size_t n_px = size_t(grid.width) * size_t(grid.height);
+    ctx.cam_rays[c].assign(n_px, Eigen::Vector3d::Zero());
+    ctx.cam_ray_valid[c].assign(n_px, 0);
+    const Camera& cam = model.cameras[c];
+    if (cam.params[0] <= 0.0 || cam.params[1] <= 0.0)
+      continue;
+    double max_r = 0.0;
+    try {
+      max_r = cam.Radius(FieldOfViewDegrees);
+    } catch (...) {
+      continue;
+    }
+    const double max_r2 = max_r * max_r;
+    for (int y = 0; y < grid.height; ++y) {
+      const double py = (double(y) + 0.5) / grid.scale_y;
+      const double ny = (py - cam.params[3]) / cam.params[1];
+      for (int x = 0; x < grid.width; ++x) {
+        const double px = (double(x) + 0.5) / grid.scale_x;
+        const double nx = (px - cam.params[2]) / cam.params[0];
+        if (nx * nx + ny * ny > max_r2)
+          continue;
+        try {
+          const Eigen::Vector3d r = cam.Ray({px, py});
+          if (r.allFinite() && r.z() > 0.05) {
+            const size_t idx = size_t(y) * size_t(grid.width) + size_t(x);
+            ctx.cam_rays[c][idx] = r;
+            ctx.cam_ray_valid[c][idx] = 1;
+          }
+        } catch (...) {
+        }
+      }
+    }
+  }
   return ctx;
 }
 
@@ -176,6 +257,9 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
     float r = 0.0f, g = 0.0f, b = 0.0f;
     float w = 0.0f;
     uint32_t k = 0;
+    int ui = 0, vi = 0;
+    Eigen::Vector3d dir = Eigen::Vector3d::Zero();
+    double signed_err = 0.0;
   };
   struct WorkerScratch {
     std::vector<CandView> cands;
@@ -183,6 +267,9 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
     std::vector<Eigen::Vector3d> selected_dirs;
     std::vector<uint8_t> used;
     std::vector<ColorObs> obs;
+    std::vector<ColorObs> side_a;
+    std::vector<ColorObs> side_b;
+    std::vector<Eigen::Vector3d> winning_normals;
   };
 
   const auto& srgb_lut = SrgbLut();
@@ -270,7 +357,22 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
       const int vi = int(std::lround(v_coord));
       const size_t nidx = size_t(vi) * size_t(v.width) + size_t(ui);
       const float d_j = v.depth[nidx];
-      if (d_j <= 0.25f || std::abs(d_proj - double(d_j)) > std::max(0.12, 0.06 * d_proj))
+      if (d_j <= 0.25f)
+        continue;
+      const double signed_err = d_proj - double(d_j);
+      float step_d = 0.0f;
+      if (ui > 0 && ui + 1 < v.width && vi > 0 && vi + 1 < v.height) {
+        const float dl = v.depth[nidx - 1], dr = v.depth[nidx + 1];
+        const float du = v.depth[nidx - size_t(v.width)], dd = v.depth[nidx + size_t(v.width)];
+        if (dl > 0.25f && dr > 0.25f && du > 0.25f && dd > 0.25f) {
+          const float local_step = std::max(0.5f * std::abs(dr - dl), 0.5f * std::abs(dd - du));
+          if (local_step <= 0.12f * d_j + 0.05f)
+            step_d = std::min(local_step, 0.04f);
+        }
+      }
+      const double occ_tol = std::max(0.05, 0.03 * d_proj) + 0.5 * double(step_d);
+      const double fg_tol = std::max(0.10, 0.05 * d_proj) + 0.5 * double(step_d);
+      if (signed_err > occ_tol || -signed_err > fg_tol)
         continue;
       const uint8_t w_u8 = v.weight[nidx];
       if (w_u8 < 64)
@@ -307,11 +409,85 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
       const float lum = 0.2126f * r_lin + 0.7152f * g_lin + 0.0722f * b_lin;
       const float w_obs =
           (float(w_u8) / 255.0f) * float(cos_theta) / float(std::max(1.0, d_proj * d_proj));
-      if (w_obs > 0.0f)
-        obs.push_back({lum, r_lin, g_lin, b_lin, w_obs, k});
+      if (w_obs > 0.0f) {
+        const Eigen::Vector3d dir = (v.center - X).normalized();
+        obs.push_back({lum, r_lin, g_lin, b_lin, w_obs, k, ui, vi, dir, signed_err});
+      }
     }
 
-    if (obs.size() < 3)
+    if (obs.size() < 2)
+      return;
+
+    bool has_opposing = false;
+    for (size_t a = 0; a < obs.size() && !has_opposing; ++a) {
+      for (size_t b = a + 1; b < obs.size(); ++b) {
+        if (obs[a].dir.dot(obs[b].dir) < -0.25) {
+          has_opposing = true;
+          break;
+        }
+      }
+    }
+
+    bool split_applied = false;
+    if (has_opposing) {
+      auto obs_score = [](const ColorObs& o) {
+        return double(o.w) * std::exp(-std::max(0.0, o.signed_err) / 0.02 -
+                                      std::max(0.0, -o.signed_err) / 0.08);
+      };
+      size_t best_anchor = 0;
+      double best_anchor_score = -1.0;
+      for (size_t i = 0; i < obs.size(); ++i) {
+        const double s = obs_score(obs[i]);
+        if (s > best_anchor_score) {
+          best_anchor_score = s;
+          best_anchor = i;
+        }
+      }
+      const Eigen::Vector3d dir_anchor = obs[best_anchor].dir;
+      auto& side_a = scratch.side_a;
+      auto& side_b = scratch.side_b;
+      side_a.clear();
+      side_b.clear();
+      double score_a = 0.0, score_b = 0.0;
+      for (const auto& o : obs) {
+        const double dp = o.dir.dot(dir_anchor);
+        const double sc = obs_score(o);
+        if (dp >= 0.15) {
+          side_a.push_back(o);
+          score_a += sc;
+        } else if (dp <= -0.15) {
+          side_b.push_back(o);
+          score_b += sc;
+        }
+      }
+      auto& winning = (score_a >= score_b) ? side_a : side_b;
+      auto& winning_normals = scratch.winning_normals;
+      winning_normals.resize(winning.size());
+      Eigen::Vector3d n_sum = Eigen::Vector3d::Zero();
+      for (size_t i = 0; i < winning.size(); ++i) {
+        const auto& o = winning[i];
+        const Eigen::Vector3d nw = ComputeObsNormalWorld(ctx, ctx.views[o.k], o.ui, o.vi);
+        winning_normals[i] = nw;
+        if (nw.squaredNorm() > 0.25)
+          n_sum += double(o.w) * nw;
+      }
+      if (n_sum.squaredNorm() > 1e-8) {
+        const Eigen::Vector3d n_dom = n_sum.normalized();
+        size_t keep = 0;
+        for (size_t i = 0; i < winning.size(); ++i) {
+          if (winning_normals[i].squaredNorm() > 0.25 && winning_normals[i].dot(n_dom) < 0.25)
+            continue;
+          if (keep != i)
+            winning[keep] = winning[i];
+          ++keep;
+        }
+        winning.resize(keep);
+      }
+      obs.swap(winning);
+      split_applied = true;
+    }
+
+    if (obs.size() < (split_applied ? 2u : 3u))
       return;
 
     std::sort(obs.begin(), obs.end(), [](const ColorObs& a, const ColorObs& b) {
