@@ -69,6 +69,7 @@ class MonocularEstimator {
 };
 struct MogeSsiResult {
   Image depth_u16;     // PixelType::U16, 1ch: 0 invalid; [min_d, max_d] -> [0.02, 1.0]*65535
+  Image normal_oct16;  // PixelType::U16, 1ch: 0 invalid; octahedral unit normal in OpenCV frame
   Image normal_rgb;    // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
   Image moge_invalid;  // PixelType::U8, 1ch on supervision grid: 255 where w_sum == 0
   Image metric_depth;  // PixelType::F32, 1ch on supervision grid: LAS-aligned metric depth (m)
@@ -81,7 +82,7 @@ struct MogeSsiResult {
 // ratios where LAS support is sparse), applies an edge-preserving 3D bilateral grid log-residual
 // refinement anchored to LAS, blends ray distance and camera-facing unit normals onto the
 // supervision grid (rotating fused normals back to each readout-line camera frame when omega is
-// nonzero), masks by allowed, and encodes SSI 16-bit depth + 8-bit OpenCV camera normal maps.
+// nonzero), masks by allowed, and encodes SSI 16-bit depth + Oct16 (and optional RGB8) normals.
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
                                 ImageView allowed,
@@ -89,5 +90,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 int axis,
                                 const Image* las_depth = nullptr,
                                 const std::vector<uint32_t>* las_normal_codes = nullptr,
-                                bool need_moge_invalid = true);
+                                bool need_moge_invalid = true,
+                                bool need_normal_rgb = true);
 }  // namespace geosun

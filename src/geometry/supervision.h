@@ -17,6 +17,8 @@ struct SupervisionOptions {
   // Ignore static pixels whose aligned MoGe-2 depth exits the ROI cropbox (and on indoor scenes
   // also no-LAS upper-hemisphere MoGe-2 invalid sky regions through doorways/windows).
   bool ignore_out_of_box = false;
+  // Write visual PNGs (masks/*.png, depths/*.png, normals/*.png) alongside supervision.pack.
+  bool debug_png = false;
   int max_size = 1024, boundary = 4;
   int cache_mb = 4096;
   fs::path mask_dir;

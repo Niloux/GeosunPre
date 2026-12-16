@@ -1151,10 +1151,31 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   Image allowed = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
   for (size_t i = 0; i < grid_n; ++i)
     allowed.bytes[i] = (dilated_ignore.bytes[i] == 0 && dilated_sky.bytes[i] == 0) ? 255 : 0;
-  Image full_mask;
-  if (options.fuse_moge_sky || options.ignore_out_of_box)
-    full_mask = options.crop ? Crop(raw, Rect{wx, wy, cw, ch}) : std::move(raw);
+  Image full_mask = options.crop ? Crop(raw, Rect{wx, wy, cw, ch}) : std::move(raw);
   return {std::move(static_mask), std::move(allowed), std::move(full_mask)};
+}
+std::pair<uint64_t, uint64_t> CountsOct16(ImageView depth, ImageView normal_oct16) {
+  uint64_t depths = 0, normals = 0;
+  for (int y = 0; y < depth.height; ++y) {
+    const auto* d = depth.Row<uint16_t>(y);
+    const auto* n = normal_oct16.Row<uint16_t>(y);
+    for (int x = 0; x < depth.width; ++x) {
+      const bool has_depth = d[x] != 0;
+      const bool has_normal = n[x] != 0;
+      if (has_depth && d[x] < MinValidSsiDepth)
+        throw std::runtime_error("SSI depth pixel outside [0.02, 1.0] * 65535 range");
+      if (has_normal) {
+        if (!has_depth)
+          throw std::runtime_error("Normal has no corresponding valid SSI depth");
+        float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+        if (!DecodeOct16Normal(n[x], nx, ny, nz))
+          throw std::runtime_error("Nonunit encoded octahedral normal");
+      }
+      depths += has_depth;
+      normals += has_normal;
+    }
+  }
+  return {depths, normals};
 }
 std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
   static const auto squares = [] {
@@ -1397,7 +1418,7 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
                                  const Eigen::Vector3d* omega, int axis,
                                  const Image& moge_invalid, const Image* las_depth,
                                  const Image* metric_depth, const RoiCropBox* roi_box,
-                                 const Image* oob_grid, Image full_mask,
+                                 const Image* oob_grid, Image& full_mask,
                                  const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
@@ -1599,13 +1620,15 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  WriteImage(dst_mask_path, full_mask, 1);
+  if (!dst_mask_path.empty())
+    WriteImage(dst_mask_path, full_mask, 1);
   return {promoted, oob_ignored, solid_keep, transition_keep, uint64_t(full_n)};
 }
 
 struct WrittenSupervision {
   uint32_t id;
   Json row;
+  std::vector<uint8_t> packed_chunk;
   uint64_t sky_promoted_pixels = 0;
   uint64_t oob_ignored_pixels = 0;
   uint64_t solid_keep_pixels = 0;
@@ -2461,6 +2484,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     return lazy_roi_box;
   };
 
+  std::vector<uint32_t> bundle_image_ids(model.images.size(), 0);
+  uint32_t next_bundle_image_id = 1;
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered)
+      bundle_image_ids[i] = next_bundle_image_id++;
+  SupervisionPackWriter pack_writer(output / "supervision.pack",
+                                    static_cast<uint32_t>(model.Registered()));
+
   std::vector<Json> rows(model.images.size());
   auto geometry = std::make_unique<Models>(options.geometry_models);
   auto estimator = std::make_unique<MonocularEstimator>(*geometry);
@@ -2475,6 +2506,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   SupervisionWritePool write_pool(write_workers, max_pending_writes);
   double estimate_seconds = 0, write_wait_seconds = 0, load_wait_seconds = 0;
   auto consume_written = [&](WrittenSupervision&& written) {
+    uint64_t pack_offset = 0;
+    uint32_t pack_bytes = 0;
+    pack_writer.WriteChunkBytes(written.packed_chunk.data(), written.packed_chunk.size(),
+                                pack_offset, pack_bytes);
+    std::vector<uint8_t>().swap(written.packed_chunk);
+    written.row["pack_offset"] = pack_offset;
+    written.row["pack_bytes"] = pack_bytes;
     depth_pixels += written.row.at("depth_pixels").get<uint64_t>();
     normal_pixels += written.row.at("normal_pixels").get<uint64_t>();
     sky_promoted_pixels += written.sky_promoted_pixels;
@@ -2659,16 +2697,20 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
 
       const MonocularLens* plan = &*lens;
       const auto& name = scene.images[id].name;
-      const auto dp = output / kBundleDepthDir / fs::u8path(name + ".png"),
-                 np = output / kBundleNormalDir / fs::u8path(name + ".png");
+      const bool debug_png = options.debug_png;
+      const auto dp = output / "depths" / fs::u8path(name + ".png"),
+                 np = output / "normals" / fs::u8path(name + ".png");
       const bool fuse_sky = options.fuse_moge_sky;
       const bool write_mask = fuse_sky || options.ignore_out_of_box;
-      const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
+      const auto dst_mask = output / "masks" / fs::u8path(name + ".png");
       const Pose pose = model.images[id].pose;
-      fs::create_directories(dp.parent_path());
-      fs::create_directories(np.parent_path());
-      if (write_mask)
-        fs::create_directories(dst_mask.parent_path());
+      const uint32_t bundle_image_id = bundle_image_ids[id];
+      if (debug_png) {
+        fs::create_directories(dp.parent_path());
+        fs::create_directories(np.parent_path());
+        if (write_mask)
+          fs::create_directories(dst_mask.parent_path());
+      }
       const auto waiting = Clock::now();
       write_pool.Enqueue(
           [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),
@@ -2680,7 +2722,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis,
-                                         las_ptr, las_norm_ptr, write_mask);
+                                         las_ptr, las_norm_ptr, write_mask, debug_png);
             Image oob_grid;
             const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;
@@ -2702,28 +2744,38 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
                 return;
               uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-              uint8_t* np_u8 = ssi.normal_rgb.Data<uint8_t>();
+              uint16_t* np_oct = ssi.normal_oct16.Data<uint16_t>();
+              uint8_t* np_u8 = ssi.normal_rgb.Empty() ? nullptr : ssi.normal_rgb.Data<uint8_t>();
               const size_t grid_n = mask_grid.Pixels();
               for (size_t k = 0; k < grid_n; ++k) {
                 if (mask_grid.bytes[k]) {
                   dp_u16[k] = 0;
-                  np_u8[3 * k] = 0;
-                  np_u8[3 * k + 1] = 0;
-                  np_u8[3 * k + 2] = 0;
+                  np_oct[k] = 0;
+                  if (np_u8) {
+                    np_u8[3 * k] = 0;
+                    np_u8[3 * k + 1] = 0;
+                    np_u8[3 * k + 2] = 0;
+                  }
                 }
               }
             };
             zero_supervision_where(oob_grid);
             zero_supervision_where(indoor_sky_grid);
-            const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
-            WriteImage(dp, ssi.depth_u16, 1);
-            WriteImage(np, ssi.normal_rgb, 1);
+            const auto valid = CountsOct16(ssi.depth_u16, ssi.normal_oct16);
+            uint64_t depth_file_size = 0;
+            uint64_t normal_file_size = 0;
+            if (debug_png) {
+              WriteImage(dp, ssi.depth_u16, 1);
+              WriteImage(np, ssi.normal_rgb, 1);
+              depth_file_size = fs::file_size(dp);
+              normal_file_size = fs::file_size(np);
+            }
             Json row = {{"image_index", id},
                         {"name", name},
                         {"width", w},
                         {"height", h},
-                        {"depth_size", fs::file_size(dp)},
-                        {"normal_size", fs::file_size(np)},
+                        {"depth_size", depth_file_size},
+                        {"normal_size", normal_file_size},
                         {"static_pixels", static_pixels},
                         {"depth_pixels", valid.first},
                         {"normal_pixels", valid.second},
@@ -2734,7 +2786,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
               const auto counts =
                   FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr,
-                                  &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
+                                  &ssi.metric_depth, roi_ptr, oob_ptr, full_mask,
+                                  debug_png ? dst_mask : fs::path{});
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
               solid_keep = counts.solid_keep;
@@ -2756,11 +2809,39 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               }
               oob_ignored = ApplyIndoorOutOfBoxGridToMask(combined, full_mask);
               sky_total = uint64_t(full_mask.Pixels());
-              WriteImage(dst_mask, full_mask, 1);
+              if (debug_png)
+                WriteImage(dst_mask, full_mask, 1);
               row["out_of_box_ignored_pixels"] = oob_ignored;
             }
-            return WrittenSupervision{id, std::move(row), sky_promoted, oob_ignored, solid_keep,
-                                      transition_keep, sky_total};
+            if (full_mask.Empty() || full_mask.width != model.cameras[cid].width ||
+                full_mask.height != model.cameras[cid].height) {
+              throw std::runtime_error("Full mask dimensions differ from camera for " + name);
+            }
+            SupervisionChunkData chunk;
+            chunk.image_id = bundle_image_id;
+            chunk.mask_w = static_cast<uint16_t>(full_mask.width);
+            chunk.mask_h = static_cast<uint16_t>(full_mask.height);
+            chunk.sup_w = static_cast<uint16_t>(w);
+            chunk.sup_h = static_cast<uint16_t>(h);
+            chunk.channels = static_cast<uint8_t>(kPackChannelMask | kPackChannelDepth |
+                                                  kPackChannelNormal);
+            chunk.mask_packed =
+                PackMaskBands2Bit(full_mask.Data<uint8_t>(), full_mask.Pixels(), fuse_sky);
+            const size_t sup_pixels = size_t(w) * size_t(h);
+            chunk.depth_u16.assign(ssi.depth_u16.Data<uint16_t>(),
+                                   ssi.depth_u16.Data<uint16_t>() + sup_pixels);
+            chunk.normal_oct16.assign(ssi.normal_oct16.Data<uint16_t>(),
+                                      ssi.normal_oct16.Data<uint16_t>() + sup_pixels);
+            std::vector<uint8_t> packed_chunk =
+                EncodeSupervisionChunk(chunk, kPackCodecByteShuffleZlib1);
+            return WrittenSupervision{id,
+                                      std::move(row),
+                                      std::move(packed_chunk),
+                                      sky_promoted,
+                                      oob_ignored,
+                                      solid_keep,
+                                      transition_keep,
+                                      sky_total};
           },
           consume_written);
       write_wait_seconds += Seconds(waiting);
@@ -2768,6 +2849,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   }
   const auto waiting_end = Clock::now();
   write_pool.DrainAll(consume_written);
+  pack_writer.Finalize();
   write_wait_seconds += Seconds(waiting_end);
   const auto& final_roi = get_roi();
   const bool apply_oob = may_apply_oob && final_roi && final_roi->valid;
@@ -2815,6 +2897,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"lenses", lenses},
                   {"depth_pixels", depth_pixels},
                   {"normal_pixels", normal_pixels},
+                  {"pack_file", "supervision.pack"},
+                  {"pack_size_bytes", fs::file_size(output / "supervision.pack")},
                   {"images", images},
                   {"inference", geometry_profile},
                   {"timing",
@@ -2877,8 +2961,8 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
     const auto camera = MapCamera(model.cameras[image.at("camera").get<size_t>()],
                                   summary.at("request").at("max_size"));
     const auto rel = fs::u8path(image.at("name").get<std::string>() + ".png");
-    const auto dp = output / kBundleDepthDir / rel,
-               np = output / kBundleNormalDir / rel;
+    const auto dp = output / "depths" / rel,
+               np = output / "normals" / rel;
     if (fs::file_size(dp) != row.at("depth_size").get<uint64_t>() ||
         fs::file_size(np) != row.at("normal_size").get<uint64_t>())
       throw std::runtime_error("Supervision file size differs");

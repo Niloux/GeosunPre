@@ -1,6 +1,7 @@
 #include "geometry/monocular.h"
 #include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
+#include "io/scene_bundle.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1156,7 +1157,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 int axis,
                                 const Image* las_depth,
                                 const std::vector<uint32_t>* las_normal_codes,
-                                bool need_moge_invalid) {
+                                bool need_moge_invalid,
+                                bool need_normal_rgb) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
       allowed.channels != 1 || allowed.width != w || allowed.height != h)
@@ -1398,7 +1400,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
 
   MogeSsiResult out;
   out.depth_u16 = Image::Create(w, h, 1, PixelType::U16, true);
-  out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
+  out.normal_oct16 = Image::Create(w, h, 1, PixelType::U16, true);
+  if (need_normal_rgb)
+    out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
   out.moge_invalid = std::move(moge_invalid);
   out.metric_depth = Image::Create(w, h, 1, PixelType::F32, true);
   for (int y = 0; y < h; ++y) {
@@ -1433,10 +1437,13 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
             uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
         if (has_normal[i]) {
           const auto& n = blended_normals[i];
-          uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
-          rgb[0] = encode_norm(n[2]);
-          rgb[1] = encode_norm(n[1]);
-          rgb[2] = encode_norm(n[0]);
+          out.normal_oct16.At<uint16_t>(y, x) = EncodeOct16Normal(n[0], n[1], n[2]);
+          if (need_normal_rgb) {
+            uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
+            rgb[0] = encode_norm(n[2]);
+            rgb[1] = encode_norm(n[1]);
+            rgb[2] = encode_norm(n[0]);
+          }
         }
       }
   }

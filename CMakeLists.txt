@@ -131,6 +131,8 @@ if(WIN32)
   target_include_directories(geosun_sdk
     PUBLIC "${CMAKE_SOURCE_DIR}/sdk/include"
     PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_include_directories(geosun_sdk SYSTEM PRIVATE
+    "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
   target_link_libraries(geosun_sdk PRIVATE nlohmann_json::nlohmann_json)
   target_compile_definitions(geosun_sdk PRIVATE GEOSUN_SDK_EXPORTS NOMINMAX WIN32_LEAN_AND_MEAN
     GEOSUN_SDK_VERSION="${PROJECT_VERSION}")
@@ -163,6 +165,8 @@ add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${
 
 if(WIN32)
   add_executable(geosun_sdk_tests sdk/tests/sdk_tests.cpp)
+  target_include_directories(geosun_sdk_tests SYSTEM PRIVATE
+    "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
   target_link_libraries(geosun_sdk_tests PRIVATE geosun_sdk)
   target_compile_definitions(geosun_sdk_tests PRIVATE GEOSUN_SDK_VERSION="${PROJECT_VERSION}")
   if(GEOSUN_DELIVERY_MODE)

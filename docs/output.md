@@ -5,12 +5,13 @@
 ```text
 OUTPUT/
   images/{L,R}/**.JPG
-  masks/{L,R}/**.JPG.png       # 交付态（GEOSUN_DELIVERY_MODE）改存于 .gs/c0
-  depths/{L,R}/**.JPG.png       # 默认生成，--no-las-supervision 省略（交付态位于 .gs/c1）
-  normals/{L,R}/**.JPG.png      # 默认生成，--no-las-supervision 省略（交付态位于 .gs/c2）
+  supervision.pack              # GSPK v1 紧凑监督包（2-bit 掩码 + 字节洗牌 zlib 级别 1 的 uint16 射线距离与 Oct16 法向）
+  masks/{L,R}/**.JPG.png        # 仅 --debug 额外写出可视化掩码 PNG；生产/交付态不写出
+  depths/{L,R}/**.JPG.png       # 仅 --debug 且未关闭监督时额外写出可视化深度 PNG；生产/交付态不写出
+  normals/{L,R}/**.JPG.png      # 仅 --debug 且未关闭监督时额外写出可视化法向 PNG；生产/交付态不写出
   sparse/0/{cameras,images,points3D,rigs,frames}.bin
   sparse/0/points3D.ply
-  scene.dat                     # GSB1 v2 二进制场景包（ROI 裁剪框、点云统计、卷帘、深度范围与模糊权重）
+  scene.dat                     # GSB1 v3 二进制场景包（相机表、图像表与 pack_offset/pack_bytes、ROI 裁剪框、点云统计、卷帘、深度范围与模糊权重）
   manifest.json                 # 以下明文 JSON 边车在交付态（GEOSUN_DELIVERY_MODE）省略
   quality.json
   initialization.json
@@ -108,10 +109,12 @@ images         [{image_id, camera_id, name, rotation_rad[3], velocity_m_s[3], tr
      - **评测输出**：每次有效评测统计实际激活卷帘渲染的相机数 `rolling_shutter_cameras`（要求 GUT 启用、相机附带卷帘参数、非 `undistort` 针孔网格、非 `EQUIRECTANGULAR` 且读出轴渲染尺寸 `> 1`，并在 `"undistort": true` 且 `"eval_space": "distorted"` 原生 GUT 评测路径保持透传），同时写入运行日志（`Eval: rolling shutter active for <K> / <N> cameras` 与汇总 `EvalMetrics::to_string()` 中的 `rolling_shutter_cameras: K/N`）及 `metrics_report.txt` 中的 `Rolling shutter cameras: K / N`（`metrics.csv` 与 `per_image_metrics.json` 保持既有结构不变）。
      - **核验准则**：按 `GeosunSplat` 默认口径（`"gut": true`、`"undistort": false`、`"eval_space": "distorted"`）评测含 `rolling_shutter.json` 的交付包时，须核验 `K == N > 0`；未附带 `rolling_shutter.json`、关闭 `--gut` 或在去畸变空间评测时则应为 `K == 0`。
 
-## 二进制场景包（`scene.dat` v2）与下游自适应策略
+## 二进制场景包（`scene.dat` v3）与 `supervision.pack`（GSPK v1）
 
-导出编排（[bundle_export.cpp](../src/export/bundle_export.cpp)）在写出 `sparse/0` 与监督产物后，同步写入带 FNV-1a-64 校验的二进制 `scene.dat`（魔数 `GSB1`、v2，定义见 [scene_bundle.h](../src/io/scene_bundle.h)）；`GeosunPre` 不再生成 `<output>/trainer.json`，也不再保留 `trainer-config` 旁路命令，训练超参数与自适应上限统一由 `GeosunSplat` 在加载数据集时通过运行时 `scene_policy` 以 `GeosunSplat` 内置调优默认值（`mrnf_defaults()`，GUI / headless / 交付构建同源）为基线，结合 `scene.dat` 与当前 GPU 总显存动态推导：
+导出编排（[bundle_export.cpp](../src/export/bundle_export.cpp)）在写出 `sparse/0` 与监督产物后，同步写入带 FNV-1a-64 校验的二进制 `scene.dat`（魔数 `GSB1`、v3，定义见 [scene_bundle.h](../src/io/scene_bundle.h)）与紧致打包文件 `supervision.pack`（魔数 `GSPK`、v1）；`GeosunPre` 不再生成 `<output>/trainer.json`，也不再保留 `trainer-config` 旁路命令，训练超参数与自适应上限统一由 `GeosunSplat` 在加载数据集时通过运行时 `scene_policy` 以 `GeosunSplat` 内置调优默认值（`mrnf_defaults()`，GUI / headless / 交付构建同源）为基线，结合 `scene.dat` 与当前 GPU 总显存动态推导：
 
-- **写入 `scene.dat` 的场景与相机元数据**：`flags`（含 `kFlagHasCropbox`、`kFlagHasSolidMaskBand` 等 14 个能力标志位）、`registered_images`、`selected_images`、`init_point_count`、`geom_point_count`（抽稀前 `voxel_points_before_cap`）、可选定向 `roi_cropbox`（`cropbox_min`、`cropbox_max`、`cropbox_yaw_deg`）、卷帘开关与 L/R `readout_s`、每张已注册图像的 `camera_index`、相对路径名、`depth_range [min_distance_m, max_distance_m]` 与帧级光度权重 `blur_weight`。
+- **写入 `scene.dat` v3 的场景与相机元数据**：`flags`（含 `kFlagHasCropbox`、`kFlagHasSolidMaskBand`、`kFlagHasSupervisionPack`、`kFlagNormalsOct16`、`kFlagMasksBand2Bit` 等 17 个能力标志位）、`registered_images`、`selected_images`、`init_point_count`、`geom_point_count`（抽稀前 `voxel_points_before_cap`）、可选定向 `roi_cropbox`、`cameras[]`（`camera_id`、`model_id`、`image_width/height`、`sup_width/height`、`readout_s` 与 8 项内参）、`images[]`（相对路径名、`camera_id`、`image_id`、`blur_weight`、`depth_min_m/max_m`、卷帘运动与 `supervision.pack` 的 `pack_offset`/`pack_bytes`）。
+- **`supervision.pack`（`GSPK` v1）分块布局**：16 字节文件头 + 每帧 `28 + compressed_bytes` 字节 `GSCK` 分块 + 16 字节 `GSPE` 文件尾（含全文件 FNV-1a-64 校验）。未压缩负载按存在通道拼接：（1）2-bit 打包 `MaskBand` 掩码（`0=Ignore(<128)`、`1=Sky(128..160)`、`2=Transition(161..224)`、`3=Solid(>224)`；无 `kFlagHasSolidMaskBand` 时 `>=128 -> 3`）；（2）`uint16` 线性米制射线深度（`0` 无效、`[1311..65535]`）；（3）`uint16` OpenCV 相机系八面体单位法向（`0x0000` 无效，`qx, qy ∈ [1..255]`）；深度与法向在 `codec=1` 下先按低/高字节平面洗牌再经 `zlib compress2(..., Z_BEST_SPEED)` 压缩。关闭监督（`--no-las-supervision`）时仅打包掩码通道（`sup_width = sup_height = 0`）。
+- **生产/交付零散图与 `--debug` 可视化输出**：默认生产导出及 `GEOSUN_DELIVERY_MODE` 下仅写出 `supervision.pack`，不再写出海量 `masks/*.png`、`depths/*.png`、`normals/*.png`（亦不再使用 `.gs/c0..c2` 旁路目录），大幅削减交付文件数量与写盘耗时；`--debug` 开启时保留 `masks/*.png`、`depths/*.png`、`normals/*.png` 供可视化排查。`geosunpre check` 强制回读校验 `scene.dat` v3 及 `supervision.pack` 全量分块（校验和、尺寸、`depth >= 1311` 与八面体单位法向解码）。
 - **训练器侧 `scene_policy` 运行时推导**：下游 `GeosunSplat` 按 `registered_images` 与 `test_every` 计算 `N_train`，按 `(N_train / 550)^0.6` 缩放 `iterations` 与细化/重排序/评估步数调度，按 `geom_point_count`、视角数与本机空闲/总显存推导 `max_cap`，并在启用裁剪盒时自动注入定向 `cropbox`；`scene.dat` 未声明监督或掩码时分别关闭深度/法向损失与掩码训练。
-- **交付态脱敏与独立复训**：在 `GEOSUN_DELIVERY_MODE` 下，交付包移除 `manifest.json`、`quality.json`、`initialization.json`、`supervision.json`、`rolling_shutter.json` 等明文 JSON 边车，并将 `masks/`、`depths/`、`normals/` 存入 `.gs/c0..c2`；已导出的交付包可直接脱离 `work/` 多次复用于独立训练。
+- **交付态脱敏与独立复训**：在 `GEOSUN_DELIVERY_MODE` 下，交付包移除 `manifest.json`、`quality.json`、`initialization.json`、`supervision.json`、`rolling_shutter.json` 等明文 JSON 边车，直接通过 `scene.dat` v3 与 `supervision.pack` 脱离 `work/` 多次复用于独立训练。

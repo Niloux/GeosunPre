@@ -53,7 +53,7 @@ const Command Commands[] = {
      RunCommand},
     {"export",
      "--work WORK --output OUT [--gpu INDEX] [--no-ply] [--ply-voxel METRES] "
-     "[--no-las-supervision]",
+     "[--no-las-supervision] [--debug]",
      Export},
     {"check", "--output DIR [--project FILE.pro]",
      [](const Arguments& args) {

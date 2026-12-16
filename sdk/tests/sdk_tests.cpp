@@ -26,6 +26,39 @@ void WriteStubFile(const fs::path& path, const std::string& content = "stub") {
   out.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
+void WriteStubRawMaskPack(const fs::path& path, uint32_t image_id, uint16_t mask_w,
+                          uint16_t mask_h, uint64_t& out_offset, uint32_t& out_bytes) {
+  const uint32_t payload_bytes =
+      static_cast<uint32_t>((static_cast<size_t>(mask_w) * static_cast<size_t>(mask_h) + 3u) / 4u);
+  std::vector<uint8_t> buf;
+  geosun::detail::AppendPodLe(buf, geosun::kPackMagic);
+  geosun::detail::AppendPodLe(buf, geosun::kPackVersion);
+  geosun::detail::AppendPodLe(buf, uint32_t{1});
+  geosun::detail::AppendPodLe(buf, uint32_t{0});
+
+  out_offset = static_cast<uint64_t>(buf.size());
+  geosun::SupervisionPackChunkHeader ch{};
+  ch.image_id = image_id;
+  ch.mask_w = mask_w;
+  ch.mask_h = mask_h;
+  ch.channels = geosun::kPackChannelMask;
+  ch.codec = geosun::kPackCodecRaw;
+  ch.uncompressed_bytes = payload_bytes;
+  ch.compressed_bytes = payload_bytes;
+  geosun::detail::SerializePackChunkHeader(ch, buf);
+  buf.resize(buf.size() + payload_bytes, 0xffu);
+  out_bytes = static_cast<uint32_t>(buf.size() - out_offset);
+
+  geosun::detail::AppendPodLe(buf, uint32_t{1});
+  geosun::detail::AppendPodLe(buf, geosun::kPackTrailerMagic);
+  const uint64_t hash = geosun::detail::SceneBundleFnv1a64(buf.data(), buf.size());
+  geosun::detail::AppendPodLe(buf, hash);
+
+  fs::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
 int RunSdkTests() {
   Require(geosun_sdk_abi_version() == GEOSUN_SDK_ABI_VERSION, "ABI version mismatch");
   Require(std::string(geosun_sdk_version()) == GEOSUN_SDK_VERSION, "SDK version mismatch");
@@ -117,15 +150,44 @@ int RunSdkTests() {
   WriteStubFile(valid_ds / "sparse/0/cameras.bin", "123");
   {
     geosun::SceneBundle bundle;
+    bundle.flags = geosun::SceneBundle::kFlagHasMasks | geosun::SceneBundle::kFlagHasSupervisionPack |
+                   geosun::SceneBundle::kFlagMasksBand2Bit;
     bundle.geom_point_count = 100000;
     bundle.registered_images = 1;
     bundle.selected_images = 1;
+    geosun::SceneBundle::CameraRecord cam;
+    cam.camera_id = 1;
+    cam.model_id = geosun::SceneBundle::kModelOpenCvFisheye;
+    cam.image_width = 16;
+    cam.image_height = 16;
+    bundle.cameras.push_back(cam);
     geosun::SceneBundle::ImageRecord rec;
     rec.name = "L/0001.JPG";
     rec.camera_id = 1;
     rec.image_id = 1;
+    WriteStubRawMaskPack(valid_ds / "supervision.pack", 1u, 16u, 16u, rec.pack_offset,
+                         rec.pack_bytes);
     bundle.images.push_back(rec);
     geosun::WriteSceneBundle(valid_ds / "scene.dat", bundle);
+  }
+
+  // Dataset with kFlagHasSupervisionPack but missing/corrupt supervision.pack must fail.
+  {
+    const fs::path missing_pack_ds = tmp / "missing_pack_ds";
+    WriteStubFile(missing_pack_ds / "sparse/0/cameras.bin", "123");
+    geosun::SceneBundle bundle = geosun::ReadSceneBundle(valid_ds / "scene.dat");
+    geosun::WriteSceneBundle(missing_pack_ds / "scene.dat", bundle);
+    Require(client.StartTraining(missing_pack_ds, tmp / "out_missing_pack") ==
+                GEOSUN_ERR_INVALID_DATASET,
+            "StartTraining should reject dataset missing supervision.pack");
+
+    const fs::path corrupt_pack_ds = tmp / "corrupt_pack_ds";
+    WriteStubFile(corrupt_pack_ds / "sparse/0/cameras.bin", "123");
+    WriteStubFile(corrupt_pack_ds / "supervision.pack", "corrupt_pack");
+    geosun::WriteSceneBundle(corrupt_pack_ds / "scene.dat", bundle);
+    Require(client.StartTraining(corrupt_pack_ds, tmp / "out_corrupt_pack") ==
+                GEOSUN_ERR_INVALID_DATASET,
+            "StartTraining should reject dataset with corrupt supervision.pack");
   }
 
   // Overlapping output_dir / dataset_dir rejected (including trailing-slash paths).

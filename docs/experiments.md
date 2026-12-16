@@ -737,4 +737,29 @@
   - 单元测试：`geosunsplat_tests` **99/99 全部通过（100%，13.68 s）**，修改文件零新增 `/W4` 警告；`scripts/build-windows-release.cmd` 构建 [GeosunSplat.exe](../../GeosunSplat/build-windows-release/GeosunSplat.exe) 并通过 `--version` / `--headless --help` 冒烟校验。
   - 本地保留成果：[work/室内/output-c1-ss008-20k](../work/室内/output-c1-ss008-20k)（`splat_20000.ply`，`1,497,117` 点）。
 
+---
+
+## 24. `GeosunPre` v3 + `GeosunSplat 2.0` 自研主线重构、GUI 修复与 `小场景` 初轮验收（2026-12-16）
+
+- **架构与契约里程碑**：
+  1. **`GeosunPre` `scene.dat` (`GSB1` v3) + 单文件索引包 `supervision.pack` (`GSPK` v1)**：退除 `.gs/c0..c2` 与松散监督 PNG（保留 `--debug` 兼容），`src/io/scene_bundle.h` 与 `GeosunSplat` 保持 SHA-256 比特一致；`GeosunPre` 构建 `0` `/W4` 新增警告、`CTest` **2/2 (`45/45` 单测)** 通过；[work/小场景-v3-pack](../work/小场景-v3-pack)（`296/296` 注册、`geosunpre check` `"passed": true`）交付体积由 `1,198` 文件 / `2.13 GB` 压降至 **`310` 文件 / `1.44 GB`**（`supervision.pack` `498.7 MB`）。
+  2. **`GeosunSplat 2.0` 全面纯净重构（脱耦 LFS / GPL / `nvImageCodec`）**：建立 `geosun::splat` 纯净主线（仅保留 3DGUT 鱼眼/针孔 + `SO(3)` 卷帘 + `MRNF` + `SkyboxSH` + 4 阶段物理外观链 + Graphite Win32/D3D11 查看器），`windows-release`、`windows-headless`、`windows-delivery`（`gs_train.exe`）与 `build-tests` 全 4 预设 **`0` `/W4` 警告**，`CTest` **27/27 PASS（`2.89s`）**。
+  3. **Wave 2.9 工作室级 GUI 与视角控制修复**：修复 [gui_entry.cpp](../../GeosunSplat/src/gui/gui_entry.cpp) 与 [viewport_stage.cpp](../../GeosunSplat/src/gui/viewport_stage.cpp) 未每帧调用 `nav.update(dt)` 导致的滚轮缩放/归位动画/坐标轴点击冻结问题；重构双列 `ImGuiTable` 对齐的 Graphite [params_panel.cpp](../../GeosunSplat/src/gui/params_panel.cpp)（解决中文标签裁切并恢复配置导入导出/搜索/预设/仅改筛选）；调整默认 `60°` 透视、`[p08, p92]` 去离群自动框选、打开 `.ply`/`.sog` 自动切至“视口与场景”并补齐朝上方向、漫游速度与相机跳转控制；[GeosunSplat.exe](../../GeosunSplat/build-windows-release/GeosunSplat.exe) 已完成重编。
+  4. **Wave 2.8 训练质量与稳定性加固**：在 `raster_forward/backward` 输出 `frame_screen_share` 与 `splat_touched` 掩码并将正则严格门控于当帧可见点；修复 `MrnfController::morton_reorder` 全部 6 个窗内累加器置换、分裂/淘汰集合重叠及切向分裂不透明度减半；`JointAdamOptimizer` `QuantGroup` 升级至 `int16/uint16`；`init_opacity` 调整为 `0.35`、`dc_reg = 0.0f`，并对 SB 波瓣作破对称初始化。
+
+- **`小场景` 端到端实测对比（`work/小场景-v3-pack` -> [work/小场景-splat2-out](../work/小场景-splat2-out)，`test_every=8` 留出 `37` val，`max_cap=2,511,600`，`19,093` 步，`RTX 5070 Ti 16275 MB`）**：
+
+| 版本与输出目录 | 总耗时 / 均速 (`ms/it`) | 稳态干净视角核耗时 / 尖峰 | 峰值显存 | 终态点数 / `mean_opac` | 5k / 10k / 15k / 终态 漫反射 Eval PSNR (SSIM) |
+| --- | :---: | :---: | :---: | :---: | --- |
+| 历史基线 (`work/小场景-lfs-b5-shared`, `20k` 步) | `578.67 s` / `28.75 ms/it` | — | `6,638.8 MiB` | `2,496,000` / — | 终态 **`21.5189 dB`** (`0.7534`) |
+| **本轮初版 (`work/小场景-splat2-out`, `19,093` 步)** | `1334.70 s` / `69.9 ms/it` | `12.78–28.87 ms/it` / **`67.61–146.47 ms/it`** | **`4,811–4,867 MiB`（`-26.7%`）** | `2,443,062` / **`0.452`** | `18.1884 (0.6754)` -> `17.9908 (0.6881)` -> `17.4282 (0.6835)` -> **`17.0280 dB (0.6729)`** |
+
+  - 产物已保留于 [work/小场景-splat2-out](../work/小场景-splat2-out)：`splats.ply`（`166,128,633 B`）、`splats.sog`（`20,012,999 B`）、`splats_with_background.ply`（`166,267,897 B`）、`splats_with_background.sog`（`19,091,333 B`）、`train.log`、`train_progress.jsonl`，全程 **`0` CUDA 运行错误**，`mean_rgb = (0.539, 0.495, 0.471)`。
+
+- **下一阶段待优化清单（跨会话演进依据，已定位根因）**：
+  1. **数据预取与主线程同步气泡（消除 GPU 空等、拉满利用率）**：[frame_prefetcher.cu](../../GeosunSplat/src/io/frame_prefetcher.cu) 中 `upload_to_ring` 与 [nvjpeg_decoder.cu](../../GeosunSplat/src/io/nvjpeg_decoder.cu) 的 `decode_memory`（含 `3500×3500` CPU Huffman 解码与内部 `cudaStreamSynchronize`）仍在训练主线程同步执行，且默认流存在隐式等待；下轮应将 JPEG 解码、`PinnedBuffer` 拷贝与 H2D 上传彻底下沉到多槽异步 GPU 预取线程/已解码缓存，并在 `Trainer` 使用独立 `cudaStreamNonBlocking` 流实现解码与核函数完全重叠。
+  2. **鱼眼边缘/近距 UT 协方差爆炸尖峰与显存分配抖动（消除 `68–146 ms/it` 帧耗尖峰）**：[raster_forward.cu](../../GeosunSplat/src/engine/raster/raster_forward.cu) 的 `project_count_kernel` 在点跨越 `max_theta` 或贴近相机时回退至 `alpha = 0.05f`（协方差放大 `1/0.05² = 400×`），产生覆盖全图上万个 Tile 的伪椭圆，导致单线程循环空等与 `raster_bwd` 飙升至 `103.51 ms`；下轮需在 `project_count_kernel` 加入 3D 球锥角半径对 2D 包围框的几何裁剪上限，同时把 [mrnf_controller.cu](../../GeosunSplat/src/engine/density/mrnf_controller.cu) 的每 163 步临时 `GpuBuffer` 改为持久缓冲，并将损失标量回读改为异步固定内存写入。
+  3. **物理外观链 Pre-Adam 眩光稀疏子梯度与远景锚定（消除 `Diffuse Eval` 随训练下降的 `~4.5 dB` 退化）**：日志显示训练中带外观的 `photo` loss 已收敛至 `0.0427–0.0904`，`SSIM` 于 `10k` 步升至 `0.6881`，但剥离外观的 `Diffuse Eval PSNR` 却从 `18.19 -> 17.03 dB` 持续下滑——根因是 [physical_appearance_chain.cu](../../GeosunSplat/src/engine/appearance/physical_appearance_chain.cu) 的 `adam_prox_glare_kernel` 在 Adam 归一化后才减 `w_l1 = 0.38 < 1.0`（弱负残差被 Adam 放大成 `-1.0` 仍能突破阈值累积全图正眩光偏置），且 `light_grid_reg_kernel` 远景 `0 EV` 约束被除以 `256` 过弱，使外观网格替代 `SH0` 吸收了全局/区域亮度；下轮需改为**梯度的 Pre-Adam 真实残差 L1 子梯度门控**并强化远景 `0 EV` 柔和锚定，对齐历史 `>= 21.5 dB` 漫反射评测指标。
+
+
 

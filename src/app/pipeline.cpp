@@ -185,7 +185,7 @@ std::vector<std::string> WithDeliveryOptions(std::vector<std::string> options) {
        {"--no-ply", "--ply-voxel", "--ply-max-points", "--no-las-supervision",
         "--supervision-max-size", "--supervision-boundary", "--supervision-mask-dir",
         "--supervision-cache-mb", "--supervision-models", "--no-crop-valid-domain",
-        "--no-static-masks"})
+        "--no-static-masks", "--debug"})
     options.push_back(option);
   return options;
 }
@@ -197,9 +197,11 @@ Delivery ParseDelivery(const Arguments& args) {
       throw std::invalid_argument("--ply-max-points must be >= 1");
     ply_max_points = static_cast<uint64_t>(raw);
   }
+  SupervisionOptions sup = ParseSupervisionOptions(args);
+  sup.debug_png = args.Get("--debug") == "true";
   return {args.Get("--no-ply") != "true",
           args.Number("--ply-voxel", .05),
-          ParseSupervisionOptions(args),
+          std::move(sup),
           args.Get("--no-crop-valid-domain") != "true",
           ply_max_points};
 }
@@ -461,7 +463,7 @@ void Run(const Arguments& args) {
 #else
   args.Validate(WithDeliveryOptions({"--work", "--models", "--config", "--stage", "--output",
                                      "--project", "--camera-calib", "--images", "--camera-pos",
-                                     "--pos", "--pos-enh", "--las", "--debug", "--progress-file",
+                                     "--pos", "--pos-enh", "--las", "--progress-file",
                                      "--gpu"}));
   SelectCudaDeviceFromArgs(args, 80);
   const fs::path progress_file =

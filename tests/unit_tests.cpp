@@ -1684,9 +1684,83 @@ void TestSceneBundleRoundtripAndBounds() {
   std::string err;
   Require(TryReadSceneBundle(min_path, loaded, err),
           "TryReadSceneBundle should accept minimal 124-byte bundle: " + err);
-  Require(SceneBundle::kVersion == 2u && loaded.geom_point_count == 1234567ULL &&
-              (loaded.flags & SceneBundle::kFlagHasSupervision) != 0u && loaded.images.empty(),
-          "Minimal v2 SceneBundle roundtrip mismatch");
+  Require(SceneBundle::kVersion == 3u && loaded.geom_point_count == 1234567ULL &&
+              (loaded.flags & SceneBundle::kFlagHasSupervision) != 0u && loaded.cameras.empty() &&
+              loaded.images.empty(),
+          "Minimal v3 SceneBundle roundtrip mismatch");
+
+  // Full v3 roundtrip with CameraRecord (fisheye & pinhole) and ImageRecord pack indices.
+  {
+    SceneBundle full;
+    full.flags = SceneBundle::kFlagHasCropbox | SceneBundle::kFlagHasCropboxRotation |
+                 SceneBundle::kFlagHasSupervision | SceneBundle::kFlagHasSupervisionPack |
+                 SceneBundle::kFlagNormalsOct16 | SceneBundle::kFlagMasksBand2Bit |
+                 SceneBundle::kFlagHasRollingShutter | SceneBundle::kFlagRsReadoutRows;
+    full.registered_images = 2;
+    full.selected_images = 2;
+    full.init_point_count = 50000;
+    full.geom_point_count = 120000;
+    full.cropbox = {-10.0, -20.0, -5.0, 15.0, 25.0, 12.0};
+    full.cropbox_rotation = {0.0, 0.0, 17.5};
+
+    SceneBundle::CameraRecord cam1;
+    cam1.camera_id = 1;
+    cam1.model_id = SceneBundle::kModelOpenCvFisheye;
+    cam1.image_width = 3000;
+    cam1.image_height = 4000;
+    cam1.sup_width = 768;
+    cam1.sup_height = 1024;
+    cam1.readout_s = 0.025;
+    cam1.params = {968.0, 968.0, 1524.0, 2024.0, -0.03, 0.002, -0.001, 0.0002};
+
+    SceneBundle::CameraRecord cam2;
+    cam2.camera_id = 2;
+    cam2.model_id = SceneBundle::kModelPinhole;
+    cam2.image_width = 1920;
+    cam2.image_height = 1080;
+    cam2.sup_width = 1024;
+    cam2.sup_height = 576;
+    cam2.readout_s = -0.021;
+    cam2.params = {1200.0, 1200.0, 960.0, 540.0, 0.0, 0.0, 0.0, 0.0};
+    full.cameras = {cam1, cam2};
+
+    SceneBundle::ImageRecord img1;
+    img1.name = "L\\0001.JPG";
+    img1.camera_id = 1;
+    img1.image_id = 1;
+    img1.blur_weight = 0.85f;
+    img1.depth_min_m = 0.75f;
+    img1.depth_max_m = 42.5f;
+    img1.rs_rotation = {0.01, -0.02, 0.003};
+    img1.rs_velocity = {1.1, 0.2, -0.1};
+    img1.rs_translation = {0.0275, 0.005, -0.0025};
+    img1.pack_offset = 16ULL;
+    img1.pack_bytes = 654321u;
+
+    SceneBundle::ImageRecord img2 = img1;
+    img2.name = "R/0001.JPG";
+    img2.camera_id = 2;
+    img2.image_id = 2;
+    img2.pack_offset = 654337ULL;
+    img2.pack_bytes = 512000u;
+    full.images = {img1, img2};
+
+    const fs::path full_path = tmp / "full_v3.dat";
+    WriteSceneBundle(full_path, full);
+    SceneBundle back;
+    Require(TryReadSceneBundle(full_path, back, err), "Full v3 roundtrip failed: " + err);
+    Require(back.flags == full.flags && back.cameras.size() == 2 && back.images.size() == 2,
+            "Full v3 counts/flags mismatch");
+    Require(back.cameras[0].model_id == SceneBundle::kModelOpenCvFisheye &&
+                back.cameras[0].sup_width == 768 && back.cameras[0].sup_height == 1024 &&
+                back.cameras[1].model_id == SceneBundle::kModelPinhole &&
+                back.cameras[1].params == cam2.params,
+            "Full v3 CameraRecord mismatch");
+    Require(back.images[0].name == "L/0001.JPG" && back.images[0].pack_offset == 16ULL &&
+                back.images[0].pack_bytes == 654321u && back.images[1].pack_offset == 654337ULL &&
+                back.images[1].pack_bytes == 512000u,
+            "Full v3 ImageRecord mismatch");
+  }
 
   // Corrupt checksum byte and ensure rejection.
   {
@@ -1700,6 +1774,23 @@ void TestSceneBundleRoundtripAndBounds() {
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     out.close();
     Require(!TryReadSceneBundle(bad_crc_path, loaded, err), "Corrupt checksum must fail");
+  }
+
+  // Legacy v2 version must be rejected cleanly.
+  {
+    std::vector<uint8_t> bytes(124);
+    std::ifstream in(min_path, std::ios::binary);
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    in.close();
+    const uint32_t v2 = 2u;
+    std::memcpy(bytes.data() + 4, &v2, 4);
+    const uint64_t hash = detail::SceneBundleFnv1a64(bytes.data(), 116);
+    std::memcpy(bytes.data() + 116, &hash, 8);
+    const fs::path v2_path = tmp / "v2.dat";
+    std::ofstream out(v2_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    Require(!TryReadSceneBundle(v2_path, loaded, err), "Legacy v2 scene.dat must be rejected");
   }
 
   // Crafted valid-checksum bundle with oversized image_count must fail cleanly without OOM.
@@ -1723,6 +1814,206 @@ void TestSceneBundleRoundtripAndBounds() {
 
   std::error_code ec;
   fs::remove_all(tmp, ec);
+}
+
+void TestSupervisionPackRoundtripAndVerify() {
+  TempDirGuard tmp("sup_pack");
+
+  // 1) MaskBand 2-bit packing (both 4-band and 2-band, non-multiple-of-4 pixel count).
+  {
+    const std::vector<uint8_t> mask = {0, 127, 128, 160, 161, 224, 225, 255, 128, 200, 0, 255, 192};
+    const auto p4 = PackMaskBands2Bit(mask.data(), mask.size(), true);
+    Require(p4.size() == (mask.size() + 3) / 4, "2-bit packed mask byte size mismatch");
+    const std::array<uint8_t, 13> expected4 = {0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 0, 3, 2};
+    for (size_t i = 0; i < mask.size(); ++i) {
+      Require(UnpackMaskBand2Bit(p4.data(), i) == expected4[i], "4-band MaskBand unpack mismatch");
+    }
+    const auto p2 = PackMaskBands2Bit(mask.data(), mask.size(), false);
+    const std::array<uint8_t, 13> expected2 = {0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 0, 3, 3};
+    for (size_t i = 0; i < mask.size(); ++i) {
+      Require(UnpackMaskBand2Bit(p2.data(), i) == expected2[i], "2-band MaskBand unpack mismatch");
+    }
+  }
+
+  // 2) Oct16 normal encoding/decoding across all octants + invalid zero.
+  {
+    Require(EncodeOct16Normal(0.0f, 0.0f, 0.0f) == 0u, "Zero normal must encode to 0x0000");
+    float nx = 1.0f, ny = 1.0f, nz = 1.0f;
+    Require(!DecodeOct16Normal(0u, nx, ny, nz) && nx == 0.0f && ny == 0.0f && nz == 0.0f,
+            "0x0000 must decode as invalid");
+    Require(!DecodeOct16Normal(0x0001u, nx, ny, nz) && !DecodeOct16Normal(0x0100u, nx, ny, nz),
+            "Oct16 codes with qx==0 or qy==0 must be rejected");
+
+    const std::vector<Eigen::Vector3f> dirs = {
+        {0.0f, 0.0f, -1.0f},  {0.0f, 0.0f, 1.0f},   {1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},  {0.0f, 1.0f, 0.0f},   {0.0f, -1.0f, 0.0f},
+        {0.3f, -0.4f, -0.8f}, {-0.6f, 0.5f, -0.6f}, {0.5f, 0.5f, 0.7f},
+        {-0.4f, -0.7f, 0.5f},
+    };
+    for (const auto& d_raw : dirs) {
+      const Eigen::Vector3f d = d_raw.normalized();
+      const uint16_t code = EncodeOct16Normal(d.x(), d.y(), d.z());
+      Require(code != 0u && (code & 0xffu) >= 1u && (code >> 8) >= 1u,
+              "Encoded non-zero normal must use [1..255]x[1..255]");
+      Require(DecodeOct16Normal(code, nx, ny, nz), "DecodeOct16Normal failed");
+      const Eigen::Vector3f dec(nx, ny, nz);
+      RequireNearScalar(dec.norm(), 1.0, 1e-5, "Decoded Oct16 normal must be unit length");
+      const double ang = std::acos(std::clamp(double(d.dot(dec)), -1.0, 1.0));
+      Require(ang < 0.015, "Oct16 normal quantization angular error exceeded 0.015 rad");
+    }
+  }
+
+  // 3) Full pack + SceneBundle v3 write, verify, read chunk (both codec=0 and codec=1).
+  const uint16_t mask_w = 17, mask_h = 13;
+  const uint16_t sup_w = 9, sup_h = 7;
+  const size_t mask_n = size_t(mask_w) * size_t(mask_h);
+  const size_t sup_n = size_t(sup_w) * size_t(sup_h);
+
+  std::vector<uint8_t> mask_u8(mask_n);
+  for (size_t i = 0; i < mask_n; ++i) {
+    const size_t m = i % 4;
+    mask_u8[i] = m == 0 ? uint8_t(0) : m == 1 ? uint8_t(128) : m == 2 ? uint8_t(192) : uint8_t(255);
+  }
+  std::vector<uint16_t> depth_u16(sup_n, 0);
+  std::vector<uint16_t> normal_oct16(sup_n, 0);
+  for (size_t i = 0; i < sup_n; ++i) {
+    if (i % 5 != 0) {
+      depth_u16[i] = static_cast<uint16_t>(1311 + (i * 977) % (65535 - 1311));
+      const Eigen::Vector3f n =
+          Eigen::Vector3f(float(int(i % 7) - 3), float(int(i / 7) - 3), -2.5f).normalized();
+      normal_oct16[i] = EncodeOct16Normal(n.x(), n.y(), n.z());
+    }
+  }
+
+  const fs::path pack_path = tmp.path / "supervision.pack";
+  const fs::path bundle_path = tmp.path / "scene.dat";
+  SceneBundle bundle;
+  bundle.flags = SceneBundle::kFlagHasMasks | SceneBundle::kFlagHasDepths |
+                 SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSupervision |
+                 SceneBundle::kFlagHasSolidMaskBand | SceneBundle::kFlagHasSupervisionPack |
+                 SceneBundle::kFlagNormalsOct16 | SceneBundle::kFlagMasksBand2Bit;
+  bundle.registered_images = 2;
+  bundle.selected_images = 2;
+  SceneBundle::CameraRecord cam;
+  cam.camera_id = 1;
+  cam.model_id = SceneBundle::kModelOpenCvFisheye;
+  cam.image_width = mask_w;
+  cam.image_height = mask_h;
+  cam.sup_width = sup_w;
+  cam.sup_height = sup_h;
+  cam.params = {500.0, 500.0, 8.5, 6.5, 0.0, 0.0, 0.0, 0.0};
+  bundle.cameras = {cam};
+
+  {
+    SupervisionPackWriter writer(pack_path, 2);
+    for (uint32_t img_idx = 0; img_idx < 2; ++img_idx) {
+      SupervisionChunkData c;
+      c.image_id = img_idx + 1;
+      c.mask_w = mask_w;
+      c.mask_h = mask_h;
+      c.sup_w = sup_w;
+      c.sup_h = sup_h;
+      c.channels = kPackChannelMask | kPackChannelDepth | kPackChannelNormal;
+      c.mask_packed = PackMaskBands2Bit(mask_u8.data(), mask_n, true);
+      c.depth_u16 = depth_u16;
+      c.normal_oct16 = normal_oct16;
+      const uint8_t codec = img_idx == 0 ? kPackCodecByteShuffleZlib1 : kPackCodecRaw;
+      const auto bytes = EncodeSupervisionChunk(c, codec);
+      uint64_t off = 0;
+      uint32_t sz = 0;
+      writer.WriteChunkBytes(bytes.data(), bytes.size(), off, sz);
+
+      SceneBundle::ImageRecord rec;
+      rec.name = img_idx == 0 ? "L/0001.JPG" : "L/0002.JPG";
+      rec.camera_id = 1;
+      rec.image_id = img_idx + 1;
+      rec.depth_min_m = 1.0f;
+      rec.depth_max_m = 20.0f;
+      rec.pack_offset = off;
+      rec.pack_bytes = sz;
+      bundle.images.push_back(rec);
+    }
+    writer.Finalize();
+  }
+  WriteSceneBundle(bundle_path, bundle);
+
+  SupervisionPackStats stats;
+  std::string err;
+  Require(TryVerifySupervisionPack(pack_path, bundle, &stats, err),
+          "TryVerifySupervisionPack failed: " + err);
+  const uint64_t expected_valid = static_cast<uint64_t>(
+      std::count_if(depth_u16.begin(), depth_u16.end(), [](uint16_t v) { return v != 0; }));
+  Require(stats.total_depth_pixels == expected_valid * 2 &&
+              stats.total_normal_pixels == expected_valid * 2,
+          "Verified pack pixel counts mismatch");
+
+  {
+    std::ifstream in(pack_path, std::ios::binary);
+    SupervisionChunkData back;
+    Require(TryReadSupervisionChunk(in, bundle.images[0].pack_offset, bundle.images[0].pack_bytes,
+                                    back, err),
+            "TryReadSupervisionChunk zlib failed: " + err);
+    Require(back.depth_u16 == depth_u16 && back.normal_oct16 == normal_oct16,
+            "Zlib byte-shuffled chunk roundtrip mismatch");
+  }
+
+  // 4) Negative cases: corrupt trailer checksum, depth < 1311, normal without depth.
+  {
+    const fs::path bad_sum = tmp.path / "bad_sum.pack";
+    fs::copy_file(pack_path, bad_sum);
+    std::fstream f(bad_sum, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(-1, std::ios::end);
+    char b = 0;
+    f.seekg(-1, std::ios::end);
+    f.read(&b, 1);
+    b ^= 0x55;
+    f.seekp(-1, std::ios::end);
+    f.write(&b, 1);
+    f.close();
+    Require(!TryVerifySupervisionPack(bad_sum, bundle, nullptr, err),
+            "Corrupt supervision.pack checksum must fail");
+  }
+
+  {
+    const fs::path bad_depth_pack = tmp.path / "bad_depth.pack";
+    SceneBundle bad_bundle = bundle;
+    bad_bundle.images.resize(1);
+    bad_bundle.registered_images = 1;
+    bad_bundle.selected_images = 1;
+    SupervisionChunkData c;
+    c.image_id = 1;
+    c.mask_w = mask_w;
+    c.mask_h = mask_h;
+    c.sup_w = sup_w;
+    c.sup_h = sup_h;
+    c.channels = kPackChannelMask | kPackChannelDepth | kPackChannelNormal;
+    c.mask_packed = PackMaskBands2Bit(mask_u8.data(), mask_n, true);
+    c.depth_u16 = depth_u16;
+    c.normal_oct16 = normal_oct16;
+    c.depth_u16[1] = 500u;  // < 1311
+    {
+      SupervisionPackWriter w(bad_depth_pack, 1);
+      const auto bytes = EncodeSupervisionChunk(c, kPackCodecByteShuffleZlib1);
+      w.WriteChunkBytes(bytes.data(), bytes.size(), bad_bundle.images[0].pack_offset,
+                        bad_bundle.images[0].pack_bytes);
+      w.Finalize();
+    }
+    Require(!TryVerifySupervisionPack(bad_depth_pack, bad_bundle, nullptr, err),
+            "Depth < 1311 in supervision.pack must fail verification");
+
+    // Normal present where depth == 0 must fail.
+    c.depth_u16[1] = 0u;
+    const fs::path bad_norm_pack = tmp.path / "bad_norm.pack";
+    {
+      SupervisionPackWriter w(bad_norm_pack, 1);
+      const auto bytes = EncodeSupervisionChunk(c, kPackCodecByteShuffleZlib1);
+      w.WriteChunkBytes(bytes.data(), bytes.size(), bad_bundle.images[0].pack_offset,
+                        bad_bundle.images[0].pack_bytes);
+      w.Finalize();
+    }
+    Require(!TryVerifySupervisionPack(bad_norm_pack, bad_bundle, nullptr, err),
+            "Non-zero normal with zero depth must fail verification");
+  }
 }
 
 void WriteSyntheticLas12Format2(const fs::path& path, const Eigen::Vector3d& origin,
@@ -2991,11 +3282,11 @@ void TestSupervisionGpuTiledMultiCameraParity() {
   DeviceBuffer d_packed(n_cams * img_px * sizeof(uint64_t));
   std::vector<float> init_nearest(n_cams * img_px, std::numeric_limits<float>::infinity());
   std::vector<uint64_t> init_packed(n_cams * img_px, ~0ull);
-  CopyH2D(d_pts.data, surfels.data(), d_pts.bytes);
-  CopyH2D(d_cams.data, cams.data(), d_cams.bytes);
-  CopyH2D(d_rays.data, host_rays.data(), d_rays.bytes);
-  CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
-  CopyH2D(d_packed.data, init_packed.data(), d_packed.bytes);
+  CopyH2DAsync(d_pts.data, surfels.data(), d_pts.bytes, stream.Handle());
+  CopyH2DAsync(d_cams.data, cams.data(), d_cams.bytes, stream.Handle());
+  CopyH2DAsync(d_rays.data, host_rays.data(), d_rays.bytes, stream.Handle());
+  CopyH2DAsync(d_nearest.data, init_nearest.data(), d_nearest.bytes, stream.Handle());
+  CopyH2DAsync(d_packed.data, init_packed.data(), d_packed.bytes, stream.Handle());
 
   ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
                  static_cast<const Projection*>(d_cams.data),
@@ -3019,8 +3310,8 @@ void TestSupervisionGpuTiledMultiCameraParity() {
   std::vector<float> one_d(img_px);
   std::vector<uint64_t> one_p(img_px);
   for (const size_t c : {size_t(0), size_t(15), size_t(31), size_t(32), size_t(36)}) {
-    CopyH2D(d_one_d.data, init_nearest.data(), d_one_d.bytes);
-    CopyH2D(d_one_p.data, init_packed.data(), d_one_p.bytes);
+    CopyH2DAsync(d_one_d.data, init_nearest.data(), d_one_d.bytes, stream.Handle());
+    CopyH2DAsync(d_one_p.data, init_packed.data(), d_one_p.bytes, stream.Handle());
     ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
                    static_cast<const Projection*>(d_cams.data) + c,
                    static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_one_d.data), w, h,
@@ -3045,8 +3336,8 @@ void TestSupervisionGpuTiledMultiCameraParity() {
   {
     std::vector<Projection> huge_cams = cams;
     huge_cams[0].max_q2 = 1e30f;
-    CopyH2D(d_cams.data, huge_cams.data(), d_cams.bytes);
-    CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
+    CopyH2DAsync(d_cams.data, huge_cams.data(), d_cams.bytes, stream.Handle());
+    CopyH2DAsync(d_nearest.data, init_nearest.data(), d_nearest.bytes, stream.Handle());
     ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
                    static_cast<const Projection*>(d_cams.data),
                    static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w,
@@ -3624,6 +3915,7 @@ int main() {
        geosun::TestRecolorPlyDiffuseThinWallSingleSideHemisphere},
       {"CameraCalib_InputsAndValidation", geosun::TestCameraCalibInputsAndValidation},
       {"SceneBundle_RoundtripAndBounds", geosun::TestSceneBundleRoundtripAndBounds},
+      {"SupervisionPack_RoundtripAndVerify", geosun::TestSupervisionPackRoundtripAndVerify},
       {"LasReachCache_BitExactPlyParity", geosun::TestLasReachCacheBitExactPlyParity},
       {"LasRecheck_MatchesBruteForce", geosun::TestLasRecheckMatchesBruteForce},
       {"ColmapIO_BinaryRoundtrip", geosun::TestColmapIOBinaryRoundtrip},

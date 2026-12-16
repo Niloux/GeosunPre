@@ -1,4 +1,5 @@
 #include "export/bundle_export.h"
+#include "core/image_ops.h"
 #include "io/cache.h"
 #include "io/colmap.h"
 #include "io/crop.h"
@@ -239,6 +240,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                              {"importance_subsampling", true}};
   if (options.enabled)
     request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
+  if (options.debug_png)
+    request["debug_png"] = true;
   timed("request");
   if (fs::exists(output)) {
 #ifdef GEOSUN_DELIVERY_MODE
@@ -367,9 +370,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     });
   else
     roi_promise.set_value(std::nullopt);
+  const bool debug_png = options.debug_png;
   for (const auto* e : registered) {
     fs::create_directories((pending / "images" / fs::u8path(e->name)).parent_path());
-    fs::create_directories((pending / kBundleMaskDir / fs::u8path(e->name + ".png")).parent_path());
+    if (debug_png)
+      fs::create_directories((pending / "masks" / fs::u8path(e->name + ".png")).parent_path());
   }
   std::array<VignettingLut, 2> vig_luts;
   std::array<VignettingMap, 2> vig_maps;
@@ -388,7 +393,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];
     const auto destination = pending / "images" / fs::u8path(e.name);
-    const auto mask = pending / kBundleMaskDir / fs::u8path(e.name + ".png");
+    const auto mask = pending / "masks" / fs::u8path(e.name + ".png");
     const auto source_mask = masks / (std::to_string(e.id) + ".png");
     const auto cal_it = calibrated_photos.find(e.id);
     if (cal_it != calibrated_photos.end()) {
@@ -402,7 +407,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
       ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera],
                            &vig_maps[e.camera]);
-      if (!supervision_writes_masks) {
+      if (debug_png && !supervision_writes_masks) {
         if (win)
           CropMask(source_mask, mask, *win);
         else
@@ -412,7 +417,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         throw std::runtime_error("Source image changed while normalizing: " + e.name);
     } else if (windows) {
       CropJpeg(e.source, destination, (*windows)[e.camera]);
-      if (!supervision_writes_masks)
+      if (debug_png && !supervision_writes_masks)
         CropMask(source_mask, mask, (*windows)[e.camera]);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while cropping: " + e.name);
@@ -420,13 +425,13 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       fs::copy_file(e.source, destination);
       if (fs::file_size(destination) != e.source_file.at("size_bytes").get<uint64_t>())
         throw std::runtime_error("Source image changed while copying: " + e.name);
-      if (!supervision_writes_masks)
+      if (debug_png && !supervision_writes_masks)
         fs::copy_file(source_mask, mask);
     }
     rows[i] = {{"image_index", e.id},
                {"name", e.name},
                {"camera", e.camera},
-               {"mask_size", supervision_writes_masks ? uint64_t(0) : fs::file_size(mask)},
+               {"mask_size", (debug_png && !supervision_writes_masks) ? fs::file_size(mask) : uint64_t(0)},
                {"image_size", fs::file_size(destination)}};
     if (photometric_calibrated) {
       double bw = 1.0;
@@ -450,6 +455,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   timed("photos and masks");
   Json supervision = nullptr;
   std::optional<SupervisionLasProjections> precomputed_las;
+  std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> pack_index;
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
     surfel_cache.reset();
@@ -458,16 +464,57 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         [roi_future]() { return roi_future.get(); }, &*precomputed_las);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
+    for (const auto& row : supervision.at("images")) {
+      pack_index.emplace(row.at("image_index").get<uint32_t>(),
+                         std::make_pair(row.at("pack_offset").get<uint64_t>(),
+                                        row.at("pack_bytes").get<uint32_t>()));
+    }
 #ifndef GEOSUN_DELIVERY_MODE
     WriteJson(pending / "supervision.json", supervision);
 #endif
+  } else {
+    SupervisionPackWriter pack_writer(pending / "supervision.pack",
+                                      static_cast<uint32_t>(registered.size()));
+    constexpr size_t kMaskPackBatch = 32;
+    for (size_t batch_start = 0; batch_start < registered.size(); batch_start += kMaskPackBatch) {
+      const size_t batch_count = std::min(kMaskPackBatch, registered.size() - batch_start);
+      std::vector<std::vector<uint8_t>> encoded(batch_count);
+      ParallelFor(batch_count, workers, 1, [&](size_t j) {
+        const size_t idx = batch_start + j;
+        const auto& e = *registered[idx];
+        Image raw = ReadImage(masks / (std::to_string(e.id) + ".png"), ImageReadMode::Gray);
+        if (windows) {
+          const auto& w = (*windows)[e.camera];
+          raw = Crop(raw, Rect{w.x, w.y, w.width, w.height});
+        }
+        const auto& cam = model.cameras[e.camera];
+        if (raw.Empty() || raw.type != PixelType::U8 || raw.channels != 1 ||
+            raw.width != cam.width || raw.height != cam.height)
+          throw std::runtime_error("Mask dimensions differ from camera for " + e.name);
+        SupervisionChunkData chunk;
+        chunk.image_id = static_cast<uint32_t>(idx + 1);
+        chunk.mask_w = static_cast<uint16_t>(cam.width);
+        chunk.mask_h = static_cast<uint16_t>(cam.height);
+        chunk.channels = kPackChannelMask;
+        chunk.mask_packed = PackMaskBands2Bit(raw.Data<uint8_t>(), raw.Pixels(), false);
+        encoded[j] = EncodeSupervisionChunk(chunk, kPackCodecByteShuffleZlib1);
+      });
+      for (size_t j = 0; j < batch_count; ++j) {
+        const size_t idx = batch_start + j;
+        uint64_t off = 0;
+        uint32_t bytes = 0;
+        pack_writer.WriteChunkBytes(encoded[j].data(), encoded[j].size(), off, bytes);
+        pack_index.emplace(registered[idx]->id, std::make_pair(off, bytes));
+      }
+    }
+    pack_writer.Finalize();
   }
   surfel_cache.reset();
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   precomputed_las.reset();
-  if (supervision_writes_masks) {
+  if (debug_png && supervision_writes_masks) {
     for (size_t i = 0; i < registered.size(); ++i) {
-      const auto mask = pending / kBundleMaskDir / fs::u8path(registered[i]->name + ".png");
+      const auto mask = pending / "masks" / fs::u8path(registered[i]->name + ".png");
       photos[i]["mask_size"] = fs::file_size(mask);
     }
   }
@@ -484,7 +531,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     throw std::runtime_error("Bundle geometry failed acceptance");
 
   SceneBundle bundle;
-  bundle.flags = SceneBundle::kFlagHasMasks;
+  bundle.flags = SceneBundle::kFlagHasMasks | SceneBundle::kFlagHasSupervisionPack |
+                 SceneBundle::kFlagMasksBand2Bit;
   if (!initialization.is_null()) {
     ApplyRoiCropBoxToBundle(initialization, bundle);
     bundle.init_point_count = initialization.at("points").get<uint64_t>();
@@ -497,7 +545,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     bundle.flags |= SceneBundle::kFlagHasSupervision | SceneBundle::kFlagHasDepths |
                     SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSsiDepth |
                     SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
-                    SceneBundle::kFlagHasMetricDepthRanges;
+                    SceneBundle::kFlagHasMetricDepthRanges | SceneBundle::kFlagNormalsOct16;
     if (options.fuse_moge_sky)
       bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
     for (const auto& row : supervision.at("images")) {
@@ -514,7 +562,21 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     bundle.flags |= SceneBundle::kFlagHasRollingShutter;
     if (motion.axis)
       bundle.flags |= SceneBundle::kFlagRsReadoutRows;
-    bundle.rs_cameras = {{1, motion.readout[0]}, {2, motion.readout[1]}};
+  }
+  bundle.cameras.resize(2);
+  for (int c = 0; c < 2; ++c) {
+    auto& cam = bundle.cameras[size_t(c)];
+    cam.camera_id = c + 1;
+    cam.model_id = SceneBundle::kModelOpenCvFisheye;
+    cam.image_width = static_cast<uint32_t>(model.cameras[c].width);
+    cam.image_height = static_cast<uint32_t>(model.cameras[c].height);
+    if (options.enabled) {
+      const Camera sup_cam = MapCamera(model.cameras[c], options.max_size);
+      cam.sup_width = static_cast<uint32_t>(sup_cam.width);
+      cam.sup_height = static_cast<uint32_t>(sup_cam.height);
+    }
+    cam.readout_s = rolling ? motion.readout[c] : 0.0;
+    cam.params = model.cameras[c].params;
   }
   bundle.images.resize(registered.size());
   for (size_t i = 0; i < registered.size(); ++i) {
@@ -538,6 +600,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       rec.rs_velocity = {v.x(), v.y(), v.z()};
       rec.rs_translation = {moved.x(), moved.y(), moved.z()};
     }
+    const auto pit = pack_index.find(e.id);
+    if (pit == pack_index.end())
+      throw std::runtime_error("Missing supervision.pack index for " + e.name);
+    rec.pack_offset = pit->second.first;
+    rec.pack_bytes = pit->second.second;
   }
   WriteSceneBundle(pending / "scene.dat", bundle);
 
@@ -558,6 +625,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                    {"registration", registration},
                    {"images", photos},
                    {"model_files", sizes},
+                   {"supervision_pack",
+                    {{"file", "supervision.pack"},
+                     {"size_bytes", fs::file_size(pending / "supervision.pack")}}},
                    {"initialization", initialization}};
   if (options.enabled) {
     manifest["supervision"] = supervision;
@@ -609,14 +679,21 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   const bool has_supervision = (bundle.flags & SceneBundle::kFlagHasSupervision) != 0;
   const bool photometric_calibrated = (bundle.flags & SceneBundle::kFlagHasBlurWeights) != 0;
 
+  if ((bundle.flags & SceneBundle::kFlagHasSupervisionPack) == 0u ||
+      (bundle.flags & SceneBundle::kFlagMasksBand2Bit) == 0u)
+    throw std::runtime_error("scene.dat v3 missing required supervision pack flags");
+  if (has_supervision && (bundle.flags & SceneBundle::kFlagNormalsOct16) == 0u)
+    throw std::runtime_error("scene.dat v3 missing kFlagNormalsOct16");
+  if (bundle.cameras.size() != 2)
+    throw std::runtime_error("Invalid scene.dat camera table size");
+
   Scene scene;
   ShutterMotion motion;
   if (rolling) {
-    if (bundle.rs_cameras.size() != 2 || bundle.rs_cameras[0].camera_id != 1 ||
-        bundle.rs_cameras[1].camera_id != 2)
+    if (bundle.cameras[0].camera_id != 1 || bundle.cameras[1].camera_id != 2)
       throw std::runtime_error("Invalid motion camera table");
     motion.axis = (bundle.flags & SceneBundle::kFlagRsReadoutRows) != 0;
-    motion.readout = {bundle.rs_cameras[0].readout_s, bundle.rs_cameras[1].readout_s};
+    motion.readout = {bundle.cameras[0].readout_s, bundle.cameras[1].readout_s};
     motion.rotation.reserve(bundle.images.size());
     motion.velocity.reserve(bundle.images.size());
     for (const auto& rec : bundle.images) {
@@ -630,9 +707,32 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
       bundle.registered_images != model.Registered())
     throw std::runtime_error("Bundle registration summary differs");
 
-  const char* mask_dir = fs::is_directory(output / ".gs/c0") ? ".gs/c0" : "masks";
-  const char* depth_dir = fs::is_directory(output / ".gs/c1") ? ".gs/c1" : "depths";
-  const char* normal_dir = fs::is_directory(output / ".gs/c2") ? ".gs/c2" : "normals";
+  for (int c = 0; c < 2; ++c) {
+    const auto& bcam = bundle.cameras[size_t(c)];
+    const auto& mcam = model.cameras[c];
+    if (bcam.camera_id != c + 1 || bcam.model_id != SceneBundle::kModelOpenCvFisheye ||
+        bcam.image_width != static_cast<uint32_t>(mcam.width) ||
+        bcam.image_height != static_cast<uint32_t>(mcam.height) || bcam.params != mcam.params)
+      throw std::runtime_error("scene.dat CameraRecord differs from COLMAP cameras.bin");
+    if (has_supervision) {
+      if (bcam.sup_width == 0u || bcam.sup_height == 0u)
+        throw std::runtime_error("scene.dat CameraRecord missing supervision dimensions");
+      if (has_manifest && manifest.contains("supervision")) {
+        const auto sup_cam =
+            MapCamera(mcam, manifest.at("supervision").at("request").at("max_size"));
+        if (bcam.sup_width != static_cast<uint32_t>(sup_cam.width) ||
+            bcam.sup_height != static_cast<uint32_t>(sup_cam.height))
+          throw std::runtime_error("scene.dat CameraRecord supervision dimensions differ");
+      }
+    } else if (bcam.sup_width != 0u || bcam.sup_height != 0u) {
+      throw std::runtime_error("Unexpected supervision dimensions in mask-only scene.dat");
+    }
+  }
+
+  SupervisionPackStats pack_stats;
+  std::string pack_err;
+  if (!TryVerifySupervisionPack(output / "supervision.pack", bundle, &pack_stats, pack_err))
+    throw std::runtime_error(pack_err);
 
   if (has_manifest) {
     if (manifest.at("images").size() != scene.images.size())
@@ -643,42 +743,54 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
         fs::file_size(output / "rolling_shutter.json") !=
             manifest.at("rolling_shutter").at("size_bytes").get<uint64_t>())
       throw std::runtime_error("Rolling-shutter file size differs");
+    if (manifest.contains("supervision_pack") &&
+        fs::file_size(output / "supervision.pack") !=
+            manifest.at("supervision_pack").at("size_bytes").get<uint64_t>())
+      throw std::runtime_error("supervision.pack size differs from manifest");
   }
+
+  bool has_debug_masks = fs::is_directory(output / "masks");
+  if (has_manifest && !manifest.at("images").empty() &&
+      manifest.at("images")[0].value("mask_size", uint64_t(0)) > 0)
+    has_debug_masks = true;
 
   const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   ParallelFor(scene.images.size(), check_workers, 4, [&](size_t idx) {
     const auto& e = scene.images[idx];
     const auto& rec = bundle.images[idx];
-    if (rec.name != e.name || rec.camera_id != int32_t(e.camera + 1))
+    if (rec.name != e.name || rec.camera_id != int32_t(e.camera + 1) ||
+        rec.image_id != static_cast<uint32_t>(idx + 1))
       throw std::runtime_error("Bundle image identity differs");
     const auto image = output / "images" / fs::u8path(e.name);
-    const auto mask = output / mask_dir / fs::u8path(e.name + ".png");
     if (has_manifest) {
       const auto& saved = manifest.at("images")[idx];
       if (saved.at("name") != e.name || saved.at("camera") != e.camera)
         throw std::runtime_error("Manifest image identity differs");
-      if (fs::file_size(image) != saved.at("image_size").get<uint64_t>() ||
-          fs::file_size(mask) != saved.at("mask_size").get<uint64_t>())
-        throw std::runtime_error("Image/mask size differs");
+      if (fs::file_size(image) != saved.at("image_size").get<uint64_t>())
+        throw std::runtime_error("Image size differs");
     }
-    const auto ih = ImageHeader(image), mh = ImageHeader(mask);
+    const auto ih = ImageHeader(image);
     const auto& camera = model.cameras[e.camera];
     if (ih.at("width") != camera.width || ih.at("height") != camera.height ||
-        ih.at("orientation") != 1 || mh.at("width") != camera.width ||
-        mh.at("height") != camera.height || mh.at("mode") != "L")
-      throw std::runtime_error("Image/mask geometry differs");
+        ih.at("orientation") != 1)
+      throw std::runtime_error("Image geometry differs");
+    if (has_debug_masks) {
+      const auto mask = output / "masks" / fs::u8path(e.name + ".png");
+      if (has_manifest) {
+        const auto& saved = manifest.at("images")[idx];
+        if (fs::file_size(mask) != saved.at("mask_size").get<uint64_t>())
+          throw std::runtime_error("Debug mask size differs");
+      }
+      const auto mh = ImageHeader(mask);
+      if (mh.at("width") != camera.width || mh.at("height") != camera.height ||
+          mh.at("mode") != "L")
+        throw std::runtime_error("Debug mask geometry differs");
+    }
     if (photometric_calibrated) {
       if (!std::isfinite(rec.blur_weight) || rec.blur_weight <= 0.0f || rec.blur_weight > 1.0f)
         throw std::runtime_error("Photometric blur_weight out of range for " + e.name);
       if (ReadJpegExifEv(image).has_value())
         throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);
-    }
-    if (has_supervision && !(has_manifest && fs::is_regular_file(output / "supervision.json"))) {
-      const auto dp = output / depth_dir / fs::u8path(e.name + ".png");
-      const auto np = output / normal_dir / fs::u8path(e.name + ".png");
-      if (!fs::is_regular_file(dp) || fs::file_size(dp) == 0 ||
-          !fs::is_regular_file(np) || fs::file_size(np) == 0)
-        throw std::runtime_error("Missing or empty supervision map for " + e.name);
     }
   });
 
@@ -686,16 +798,36 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
     VerifyInitializationPly(sparse / "points3D.ply", bundle.init_point_count);
 
   if (has_supervision && has_manifest && fs::is_regular_file(output / "supervision.json")) {
-    if (ReadJson(output / "supervision.json") != manifest.at("supervision") ||
-        manifest.at("supervision").at("request") != manifest.at("request").at("supervision"))
+    const auto& msup = manifest.at("supervision");
+    if (ReadJson(output / "supervision.json") != msup ||
+        msup.at("request") != manifest.at("request").at("supervision"))
       throw std::runtime_error("Supervision manifest differs");
-    CheckSupervision(output, model, manifest.at("images"), manifest.at("supervision"));
+    if (pack_stats.total_depth_pixels != msup.at("depth_pixels").get<uint64_t>() ||
+        pack_stats.total_normal_pixels != msup.at("normal_pixels").get<uint64_t>())
+      throw std::runtime_error("supervision.pack totals differ from manifest");
+    for (size_t i = 0; i < bundle.images.size(); ++i) {
+      const auto& row = msup.at("images")[i];
+      if (pack_stats.image_depth_pixels[i] != row.at("depth_pixels").get<uint64_t>() ||
+          pack_stats.image_normal_pixels[i] != row.at("normal_pixels").get<uint64_t>())
+        throw std::runtime_error("supervision.pack per-image counts differ from manifest");
+    }
+    const bool has_debug_sup = fs::is_directory(output / "depths") ||
+                               fs::is_directory(output / "normals") ||
+                               (!msup.at("images").empty() &&
+                                msup.at("images")[0].value("depth_size", uint64_t(0)) > 0);
+    if (has_debug_sup)
+      CheckSupervision(output, model, manifest.at("images"), msup);
   }
 
   Json checked = {{"passed", true},
                   {"images", model.Registered()},
                   {"registered_images", bundle.registered_images},
-                  {"selected_images", bundle.selected_images}};
+                  {"selected_images", bundle.selected_images},
+                  {"supervision_pack",
+                   {{"chunks", bundle.images.size()},
+                    {"size_bytes", fs::file_size(output / "supervision.pack")},
+                    {"depth_pixels", pack_stats.total_depth_pixels},
+                    {"normal_pixels", pack_stats.total_normal_pixels}}}};
   if (has_manifest && fs::is_regular_file(output / "quality.json")) {
     const auto saved = ReadJson(output / "quality.json");
     const auto registration = manifest.at("registration");

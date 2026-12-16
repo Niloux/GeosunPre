@@ -520,13 +520,19 @@ bool ValidateGeosunPreDataset(const fs::path& dataset_dir, std::string& out_erro
   if (!geosun::TryReadSceneBundle(dataset_dir / "scene.dat", bundle, out_error)) {
     return false;
   }
-  if (bundle.images.empty() || bundle.registered_images == 0) {
+  if (bundle.images.empty() || bundle.registered_images == 0 || bundle.cameras.empty()) {
     out_error = "Invalid dataset metadata";
     return false;
   }
   if (!fs::is_regular_file(dataset_dir / "sparse/0/cameras.bin", ec)) {
     out_error = "Dataset missing sparse/0/cameras.bin";
     return false;
+  }
+  if ((bundle.flags & geosun::SceneBundle::kFlagHasSupervisionPack) != 0u) {
+    if (!geosun::TryValidateSupervisionPackIndex(dataset_dir / "supervision.pack", bundle,
+                                                 out_error)) {
+      return false;
+    }
   }
   return true;
 }
@@ -1804,7 +1810,8 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline(GeosunSdkInstance* instance,
 
     std::string existing;
     if (HasAnyExistingFile(output_dir,
-                           {"dataset/scene.dat", "scene.dat", "dataset/manifest.json", "manifest.json",
+                           {"dataset/scene.dat", "scene.dat", "dataset/supervision.pack",
+                            "supervision.pack", "dataset/manifest.json", "manifest.json",
                             "splats.ply", "splats.sog", "splats_with_background.ply",
                             "splats_with_background.sog"},
                            existing)) {
@@ -1886,8 +1893,8 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_preprocess(GeosunSdkInstance* instance,
 
     std::string existing;
     if (HasAnyExistingFile(output_dir,
-                           {"scene.dat", "manifest.json", "sparse/0/cameras.bin", "splats.ply",
-                            "splats.sog"},
+                           {"scene.dat", "supervision.pack", "manifest.json",
+                            "sparse/0/cameras.bin", "splats.ply", "splats.sog"},
                            existing)) {
       RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
       return GEOSUN_ERR_OUTPUT_EXISTS;
@@ -1977,8 +1984,9 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_training(GeosunSdkInstance* instance,
 
     std::string existing;
     if (HasAnyExistingFile(output_dir,
-                           {"scene.dat", "manifest.json", "splats.ply", "splats.sog",
-                            "splats_with_background.ply", "splats_with_background.sog"},
+                           {"scene.dat", "supervision.pack", "manifest.json", "splats.ply",
+                            "splats.sog", "splats_with_background.ply",
+                            "splats_with_background.sog"},
                            existing)) {
       RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
       return GEOSUN_ERR_OUTPUT_EXISTS;
