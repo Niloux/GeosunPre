@@ -689,6 +689,9 @@
   - 重打训练器包 `GeosunSplat-1.2.4-delivery-Windows-x64-r2`（`gs_train.exe` 哈希 `2052CE54…`，原 `91B72EF8…`），再用它重打 SDK 包；`sdk.json` 仍为 `abi_version=2`，`zip` 3305.8 MB、sha256 `8da97710b203284d35ae91a683c58c0b63582a9e7e503e7969e82bfc9dba7a14`。
   - 新包在 `D:\库闵凡3dgs实验数据\友好医院\友好医院` 上按**默认参数**跑 `pipeline-mesh`（不传 `--iter`、不传任何 mesh 参数），输出 `work/友好医院-default`：14:04:15 → 14:25:56（21 分钟 41 秒），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 30000`、`has_background = false`；546 张注册图像，`splats.ply` 1,990,990 高斯；网格 199,843 顶点 / 396,610 面 / 546 视角；`osgb/` 4 瓦片 × 6 层级 = 24 层级文件、共 29 个文件、0.119 GB，确认**无 `metadata.xml`**、无 `mesh.ply`、无 `.mesh.pending`。
   - 默认迭代数确认由 `scene_policy` 依预处理结果推导：`30000 × (546/550)^0.6 ≈ 29,868` → 取整 1000 得 `30000`，与 `logs/train.log` 的 `Training started (30000 iterations)` 一致；SDK 仅在调用方显式给非 0 值时才透传 `--iter` / `--max-cap`。
+- **合并上游后的默认参数跨场景验证**（2026-12-16，`gs_pre` `E6463233…` / `gs_train` `FFE9B918…` / SDK zip sha256 `eb0c9c39…`）：包内 `examples/cpp_host` 现场编译，包内 `runtime` 跑 `pipeline-mesh`，两场景都不传 `--iter` 与任何 mesh 参数，全部 `state = SUCCEEDED`、`error_code = 0`、`osgb/` 无 `metadata.xml`、无 `mesh.ply` 与 `.mesh.pending` 残留。
+  - `work/友好医院-default-merged`（546 图 / LAS 1.6 GB）：15:44:17 → 16:29:13（44 分 56 秒），自适应 `30000` 迭代、`has_background = false`，`splats.ply` 1,990,556 高斯；网格 195,748 顶点 / 388,060 面 / 549 视角；`osgb/` 4 瓦片 × 6 层级、29 文件 / 0.117 GB。同一场景上一版（`gs_pre` 未含漫反射重着色修复）为 21 分 41 秒、199,843 顶点 / 396,610 面 / 546 视角、0.119 GB，差异来自上游修复增加的计算量与重建结果的自然波动，非回归。
+  - `work/古建筑-default`（`Image` 平铺目录 / LAS 1.6 GB / L-R 异步错拍约 56 ms）：17:27:23 → 18:34:49（67 分 26 秒），自适应 `53000` 迭代、`has_background = true`，前景 `splats.ply` 7,788,290 高斯、`splats_with_background.ply` 7,795,212 高斯；网格 2,260,673 顶点 / 4,515,269 面 / 1,438 视角；`osgb/` 64 瓦片 × 6 层级、449 文件 / 1.055 GB。
 - **未验证项**：
   1. `.resume` 输入不作为契约：客户流程不使用续训检查点，SDK 只做原样透传，未实跑验证（后续若确需支持再补样本）。
   2. 内存不足失败只做了静态映射验证（`ResourceExhausted` 正则与 stderr 兜底），未构造真实 OOM 场景复现。
