@@ -126,7 +126,6 @@ OSGB 是 3DGS 训练之后**独立可选**的一步：由 SDK 的 `geosun_sdk_st
 ```text
 <output>/
   osgb/
-    metadata.xml          # 固定模板：SRS / SRSOrigin / Texture.ColorSource=Visible
     Model.osgb            # 根节点，列出全部顶层瓦片
     Data/
       Tile_+000_+000/
@@ -140,8 +139,8 @@ OSGB 是 3DGS 训练之后**独立可选**的一步：由 SDK 的 `geosun_sdk_st
     mesh.log              # 训练器全部阶段输出
 ```
 
-- **瓦片与层级**：单个瓦片按约 `800,000` 面切分（`kOsgbTileFaces`），每个瓦片内部再按 `lod_levels` 生成多级细节，层级文件按 `L<序号>_<分片>` 命名，末级另存一份以瓦片目录名为名的副本。实测（`work/篮球场-sdk124-verify`，536 视角）为 `128` 瓦片 × `6` 层级 = `768` 层级文件、`897` 个 `.osgb` + `1` 个 `metadata.xml`、约 `1.79 GB`。
+- **瓦片与层级**：单个瓦片按约 `800,000` 面切分（`kOsgbTileFaces`），每个瓦片内部再按 `lod_levels` 生成多级细节，层级文件按 `L<序号>_<分片>` 命名，末级另存一份以瓦片目录名为名的副本。实测（`work/篮球场-sdk124-verify`，536 视角）为 `128` 瓦片 × `6` 层级 = `768` 层级文件、`897` 个 `.osgb`、约 `1.79 GB`。
 - **纹理**：`texture_size` 为纹理页边长（默认 `4096`，允许 `256..8192`）；`texel_size` 为表面纹素尺寸（`0` 时取 `0.25 ×` 体素尺寸自动推导）；`texture_sharpen` 为纹理页反锐化强度（默认 `0.5`，`< 0` 沿用训练器默认）；`lod_levels` 默认 `6`（`1..8`）。
-- **坐标系**：模型位于数据集自身坐标系（与 `images.bin` 位姿同系），`metadata.xml` 为训练器固定模板，`SRSOrigin` 恒为 `0,0,0`，当前不写入地理参考；需要真实地理坐标时由宿主按 `scene.dat` 的 `roi_cropbox` 与外部地理配准信息自行应用。
+- **坐标系**：模型位于数据集自身坐标系（与 `images.bin` 位姿同系），训练器不再写 `metadata.xml`，产物因此不带任何地理参考；需要真实地理坐标时由宿主按 `scene.dat` 的 `roi_cropbox` 与外部地理配准信息自行生成 SRS 侧车并在查看器中应用。
 - **结果读取**：`geosun_sdk_get_osgb_result` 返回 `osgb_dir`、`mesh_vertices`、`mesh_faces`、`tiles`、`level_files`、`views`。
 - **错误与取消**：内存不足映射为 `GEOSUN_ERR_INSUFFICIENT_MEMORY`（训练器 `lfs::Error[ResourceExhausted/...]`，jsonl 无 `failed` 事件时回退扫描 `logs/mesh.log` 尾部）；其余失败为 `GEOSUN_ERR_EXPORT_FAILED`，阶段名见 `GeosunTaskStatus::stage_name`。训练器 mesh 子命令不响应取消事件，`geosun_sdk_cancel` 会强杀子进程并清理 `.mesh.pending`，`<output>/osgb` 不会出现半成品。

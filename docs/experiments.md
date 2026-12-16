@@ -684,6 +684,11 @@
   - 修掉 `tools/windows/package-sdk.ps1` 里 `abi_version` 硬编码为 `1` 的问题，改为从 `geosun_sdk.h` 的 `GEOSUN_SDK_ABI_VERSION` 解析；重打后 `sdk.json` 为 `version=1.2.4`、`abi_version=2`，`zip` 与 `zip.sha256` 同步刷新。
   - `run-pipeline.ps1` 是宿主侧一键脚本，不随包交付：脚本源固定为 `sdk/run-pipeline.ps1`，`package-sdk.ps1` 不再复制它（此前是手工塞进包内，重打即丢失）。
   - 包内验证不复用本地 build 目录：用包内 `examples/cpp_host` + 包内 `geosun_sdk.lib` 重新编译消费端程序（POST_BUILD 自动带出包内 DLL），再由包内 `runtime` 执行 `pipeline-mesh --iter 3000`，输出到 `work/篮球场-sdk124-pkgcheck`。17:37:38 启动 → 18:16:36 完成（39 分钟），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 3000`；产物 `dataset/`、`splats.ply`（5,950,618 高斯）、`splats_with_background.ply`（5,957,546）、`osgb/`（898 文件 / 1.305 GB / 128 瓦片 / 768 层级文件），网格 3,820,094 顶点 / 7,672,450 面 / 536 视角，无 `.mesh.pending` 与 `mesh.ply` 残留。
+- **`metadata.xml` 下线后的重打包与默认参数实跑**（2026-12-16）：
+  - 训练器侧 `write_splat_mesh_osgb` 不再写 `metadata.xml`（只留 `Model.osgb` + `Data/`），SRS 侧车改由调用方生成。SDK 代码无需改动：它不引用该文件，发布只做整目录搬运，`tiles` / `level_files` 来自 `completed` 事件。
+  - 重打训练器包 `GeosunSplat-1.2.4-delivery-Windows-x64-r2`（`gs_train.exe` 哈希 `2052CE54…`，原 `91B72EF8…`），再用它重打 SDK 包；`sdk.json` 仍为 `abi_version=2`，`zip` 3305.8 MB、sha256 `8da97710b203284d35ae91a683c58c0b63582a9e7e503e7969e82bfc9dba7a14`。
+  - 新包在 `D:\库闵凡3dgs实验数据\友好医院\友好医院` 上按**默认参数**跑 `pipeline-mesh`（不传 `--iter`、不传任何 mesh 参数），输出 `work/友好医院-default`：14:04:15 → 14:25:56（21 分钟 41 秒），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 30000`、`has_background = false`；546 张注册图像，`splats.ply` 1,990,990 高斯；网格 199,843 顶点 / 396,610 面 / 546 视角；`osgb/` 4 瓦片 × 6 层级 = 24 层级文件、共 29 个文件、0.119 GB，确认**无 `metadata.xml`**、无 `mesh.ply`、无 `.mesh.pending`。
+  - 默认迭代数确认由 `scene_policy` 依预处理结果推导：`30000 × (546/550)^0.6 ≈ 29,868` → 取整 1000 得 `30000`，与 `logs/train.log` 的 `Training started (30000 iterations)` 一致；SDK 仅在调用方显式给非 0 值时才透传 `--iter` / `--max-cap`。
 - **未验证项**：
   1. `.resume` 输入不作为契约：客户流程不使用续训检查点，SDK 只做原样透传，未实跑验证（后续若确需支持再补样本）。
   2. 内存不足失败只做了静态映射验证（`ResourceExhausted` 正则与 stderr 兜底），未构造真实 OOM 场景复现。
