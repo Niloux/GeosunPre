@@ -708,3 +708,67 @@
 - **验证记录**：
   - `厦门室内` 全流程对比（[work/厦门室内-fix-v3-out](../work/厦门室内-fix-v3-out)，该次运行中时序变形未激活，等价于仅开启三项自身 bug 修复的预处理输出）：总耗时 **`811.55 s`**（基线 `863.78 s`，`masks 80.54 s`、`export 198.36 s`），`878/878` 全注册，`geosunpre check` **`passed: true`**，`cleanup.used = True`（重投影 `0.9935 / 2.1980 px`），`points3D.ply` `1,455,705` 点、`Diffuse PLY` 重着色率 **`76.31%`**，`rig_occluder` 占比 **`[1.17%, 2.04%]`**。
   - **未验证项**：彻底撤回 `LasTimeWarp` 源码后已重建与全量单测并回读 `check`（详见下文命令行核验），但未再次从零重跑 `厦门室内`、`小场景`、`展厅`、`树林`、`公园`，也未以 [work/厦门室内-fix-v3-out](file:///D:/Dev/GeosunPre/work/厦门室内-fix-v3-out) 重新运行 40k 步 `GeosunSplat` 实训或编译 `GEOSUN_DELIVERY_MODE=1`。
+
+---
+
+## 23. `GeosunSplat` 深度/法向监督正则精简重构与强反光室内验证（`室内`，2026-12-16）
+
+- **问题根因（高权重斜向条纹彩斑 vs 低权重地下/墙后漂浮）**：
+  - 对 [work/室内](../work/室内) 下历史基线（`w=0.05` 16k `.resume` 与 `w=0.01` 20k `.resume`）及 Meridian 3D 亚克力字主墙（拟合平面中心 `[5.938, -5.924, 0.885]`、外法向 `[-0.4104, -0.9119, 0.0]`）与大厅反光瓷砖地板剖析发现：
+    1. 默认 `depth_distortion_weight = 0.05`（实际核内 `6x=0.30`）在低仰角斜视凸字边缘时触发强非线性斜向“百叶窗”切分（Meridian 墙上 `ang > 35° & s > 2 cm` 大斜片达 **`2.009 m²`**），叠加 `adam_sb_joint.cu` / `gut_regularization.cu` 中高 `beta` 色度惩罚豁免（`exp(-0.75 * beta)`），使斜射面 SB 波瓣分裂成青/品红彩条；此外 `free_space`/`behind_surface` 曾隐式耦合于 `depth_distortion_weight > 0` 且存在 `d_med_capped` 退让与宽松确认带（`0.20 m / 0.15`），导致 `w=0.01` 地下及墙后失控生长。
+    2. 在 `v1` 实测（`output-geom-refactor-20k`）中，Meridian 墙斜片与墙后均被压至近零，但大厅地板下（`z < -1.50 m`）反光点却反增至 `5,438` 个（`337.4 m²`）。逐射线追踪与 `.resume` 内部张量解剖确认 `behind_surface` 存在四处漏洞致 `99.7%` 地下反光点 `behind_distrust == 0.000`：
+       - **缺失深度（`target_depth == 0`）在实心 `255` 像素上仍输出 `-1.0`** 并计入 `bk_front_sum`；
+       - **Channel A 玻璃哨兵（`-2.0`）未要求高透射率 `T >= 0.50`**，强反光瓷砖 3%–11% 视角下 `d_med > med_glass_limit` 误触 `-2.0` 反灌 `bk_front_sum`（`front_ema = 0.40..1.39` vs `back_ema = 0.003..0.025`）；
+       - **`kBehindEvidenceMinT = 0.15` 过高**，透射率 `T ∈ [0.02, 0.15)` 的轻微地下泄漏长期零记录；
+       - **冷启动前表面封口死锁**：`behind_distrust == 0` 时完全关闭 `s_behind_buf` 前表面不透明度封口增量，地板维持半透（`v1` `solid255_alpha_lt09_frac = 0.004057`），`00071-R` 等视角 `d_med` 被下拉至 `5.80 m`（而先验为 `2.45 m`）。
+
+- **架构改动清单（纯 `GeosunSplat` 下游收敛，零破坏 `GeosunPre` 契约）**：
+  1. **解耦与收紧占据边界 + 修复强反光地板四处漏洞**（[trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp)、[depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu)、[Ops.h](../../GeosunSplat/src/training/rasterization/gsplat/Ops.h)、[RasterizeToPixelsFromWorld3DGSBwd.cu](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwd.cu)）：
+     - `free_space`（`0.08 * ramp_fs`）与 `behind_surface`（`0.80 * ramp_fs`）解耦于 `depth_distortion_weight`；移除 `d_med_capped` 自退让；`kBehindAbsMarginM / RelMargin` 收紧至 `0.06 m / 0.035`，`kBehindPriorAbsMarginM / RelMargin` 收紧至 `0.08 m / 0.05`，`kBehindFrontConfirmAbsTolM / RelTol` 收紧至 `0.05 m / 0.03`（灰带 `(d_prior + front_tol, bk_lim]` 弃权）；
+     - 实心 `mask == 255` 且无有效深度像素改输出 `0.0`（弃权）；`kBehindEvidenceMinT` 降至 `0.02f`；Channel A `-2.0` 记 `bk_front` 增设 `T >= kBehindFrontConfirmMinT (0.50f)` 门控；Pixel/Subtile 双后向核在任一 `depth > bk_lim` 穿透时使用 `seal_scale = fmaxf(bk_kill_scale, kBehindFrontSealMinScale=0.50f)` 无条件推高实心前表面不透明度。
+  2. **全角度 `GrazingSurfelPrior` 厚度引导与冗余项裁剪**（[grazing_surfel_kernels.hpp](../../GeosunSplat/src/training/kernels/grazing_surfel_kernels.hpp)、[grazing_surfel_kernels.cu](../../GeosunSplat/src/training/kernels/grazing_surfel_kernels.cu)、[parameters.hpp](../../GeosunSplat/src/core/include/core/parameters.hpp)、[parameters.cpp](../../GeosunSplat/src/core/parameters.cpp) 等）：
+     - 新增 `front_thick_scale = 0.35f` 仅驱动全角度法向厚度 σₙ（`4 mm` 底线）与四元数对齐，协方差/透明/贴面仍严格限定掠射角；
+     - 默认 `depth_distortion_weight = 0.01f`、`normal_consistency_weight = 0.0f`；彻底删除 `normal_prior_depth_loss` 与未使用的 `depth_coherence_reg`；移除 SB `expf(-0.75f * pos_beta)` 色度衰减豁免（[adam_sb_joint.cu](../../GeosunSplat/src/training/optimizer/cuda/src/adam_sb_joint.cu)、[gut_regularization.cu](../../GeosunSplat/src/training/kernels/gut_regularization.cu)）。
+
+- **20,000 步实景对照表（`室内`，276 相机，`2544x2552` @ `resize_factor=2`）**：
+
+| 指标 | 基线 `w=0.05` (`16,142` 步 `.resume`) | 基线 `w=0.01` (`20,000` 步 `.resume`) | 重构 `v1` (`20,000` 步 `.ply`) | **重构 `v2` (`20,000` 步 `.ply`)** |
+| --- | --- | --- | --- | --- |
+| 漫反射 `--eval-only` PSNR / 对齐 PSNR | `23.8776` / `23.9902`（含 SB `24.1366`） | `24.3525` / `24.4679`（含 SB `24.6700`） | `23.9609` / `24.0663` | **`24.0705`** / **`24.1812`** |
+| 漫反射 SSIM / 对齐 SSIM | `0.8969` / `0.8981` | `0.9013` / `0.9027` | `0.8982` / `0.8993` | **`0.8982`** / **`0.8995`** |
+| 法向角误差 `normal_angle_deg` / `depth_absrel` | `10.7984°` / `0.0059` | `12.1923°` / `0.0080` | `10.0139°` / `0.0075` | **`10.2743°`** / **`0.0061`** |
+| 实心表面漏洞 `solid255_alpha_lt09_frac` | `0.000810` | `0.000152` | `0.004057` | **`0.000717`** |
+| 大厅地下漂浮（`hall z < -1.50` 点数 / 面积 / `s>0.5` 巨型） | `2,063` / `43.9 m²` / `7` | `6,122` / `291.0 m²` / `137` | `5,438` / `337.4 m²` / `209` | **`177`** / **`16.0 m²`** / **`12`** |
+| 全域地下 `z < -1.30`（点数 / 面积） | `4,089` / `78.8 m²` | `9,073` / `460.0 m²` | `7,080` / `544.9 m²` | **`286`** / **`22.2 m²`** |
+| Meridian 主墙近背 `[-0.15,-0.06)` / 深背 `[-0.80,-0.15)` | `54` (`0.770 m²`) / `1` (`0.023 m²`) | `105` (`1.058 m²`) / `192` (`7.256 m²`) | `15` (`0.063 m²`) / `2` (`0.115 m²`) | **`2` (`0.017 m²`)** / **`0` (`0.000 m²`)** |
+| Meridian 主墙斜向碎片（`ang>35° & s>2cm`）/ 法向中位角 | `1,775` (`2.009 m²`) / `23.8°` | `2,372` (`2.758 m²`) / `26.6°` | `709` (`0.243 m²`) / `22.4°` | **`795` (`0.274 m²`)** / **`21.7°`** |
+| 斜视角渲染青/品红彩斑像素占比 | `1.20%`（含 SB）/ `0.96%`（漫反射） | `1.03%`（含 SB） | — | **`0.05%`**（条纹与彩晕消除） |
+| 地板强反光射线 `d_med`（`00071-R` / `00038-L`） | `2.44 m` / `4.97 m`（先验 `2.45 / 4.91`） | — | `5.80 m` / `8.97 m`（击穿） | **`2.45 m` / `4.87 m`（锁定先验）** |
+
+- **验证与留存产物**：
+  - 单测：`geosunsplat_tests` **97/97 全部通过（100%，12.93s）**，MSVC `/W4` + CUDA 零新增警告；`scripts/build-windows-release.cmd` 构建 [GeosunSplat.exe](../../GeosunSplat/build-windows-release/GeosunSplat.exe) 通过 CLI 冒烟校验。
+  - 本地保留成果：[work/室内/output-geom-refactor-20k](../work/室内/output-geom-refactor-20k)（v1 基线对照）与 [work/室内/output-geom-refactor-v2-20k](../work/室内/output-geom-refactor-v2-20k)（v2 终版 `splat_20000.ply`，1,497,525 点），原始 `work/室内/output/` 保持只读未动。
+
+---
+
+## 24. Novel View 墙顶暗条纹弹窗根因定位与双向治理（方案 C-1 + 方案 A，`室内`，2026-12-16）
+
+- **问题现象与排除**：
+  - 在 `GeosunSplat` GUI（`Pinhole, FOV 90°`）加载 `v2-20k` `splat_20000.ply` 后，平视海报墙上沿锐利干净，但抬高视角并向下俯仰旋转后，白墙上沿渗出约 `15–25 cm` 的斜向深棕灰模糊条纹（帧耗时同步从 `1.6 ms` 升至 `5.5 ms`）。
+  - 平面拟合排查确认**并非法线问题**：白墙顶带（$z \in [1.50, 1.76]\text{ m}$）法向中位偏差角 `20.1°`、$>45^\circ$ 占比 `20.9%`（均优于墙体中部 `24.0° / 29.8%`），厚度中位数 `0.69 mm`；肇事深色高斯自身亦极薄且贴墙（`6°–21°`）。
+- **真因定位（渲染侧 `z_cam` 排序翻转 × 几何侧内凹暗面长条拖尾）**：
+  1. **渲染侧诱因**：[ProjectionUT3DGSFused.cu](../../GeosunSplat/src/training/rasterization/gsplat/ProjectionUT3DGSFused.cu) 在 Pinhole 下以视平面 Z `mean_c.z` 排序（Fisheye 原先也通过 `z^4 + (1/512)s^2` 向 `z_cam` 靠拢）。白墙板在 $z = 1.757\text{ m}$ 处比上方哑光黑墙凸出 `8–12 cm`；当镜头向下俯仰 $\theta \approx 35^\circ$ 时，$\Delta z_{\text{cam}} = +0.09\cos\theta - 0.20\sin\theta = -0.040 < 0$，导致物理在白墙后 `10 cm` 的黑墙高斯在 `z_cam` 排序中翻至白墙前方。
+  2. **几何侧帮凶**：上方内凹低纹理黑墙生长出 `32–47` 个大尺度微斜竖长条高斯（$s_{\max} = 8\sim 22.4\text{ cm}$，中位 `12.2 cm`），其 $2\sigma$ 下半尾翼向下垂入白墙背后 `20–35 cm`（可达 $z \approx 1.40\text{ m}$）；因其上半截为真实可见表面，`behind_surface` 不会误杀，而默认 `max_screen_share = 0.30f` 在 `1.6 m` 处允许高达 `~26 cm` 的高斯存在（仅极少数点位触发）。
+- **双向改动（`GeosunSplat`）**：
+  1. **方案 C-1（产物级，兼容任意第三方 `z_cam` 查看器）**：将 [parameters.hpp](../../GeosunSplat/src/core/include/core/parameters.hpp) 与 [parameters.cpp](../../GeosunSplat/src/core/parameters.cpp) 默认 `max_screen_share` 从 `0.30f` 收紧至 **`0.08f`**（$1.6\text{ m}$ 处自动约束到 $s_{\max} \lesssim 7.7\text{–}8.7\text{ cm}$），并新增单测 `CliAndParamsTest.MaxScreenShareDefaultIs008`。
+  2. **方案 A（渲染侧根治视角旋转翻转）**：在 [ProjectionUT3DGSFused.cu](../../GeosunSplat/src/training/rasterization/gsplat/ProjectionUT3DGSFused.cu) 中保留 Pinhole 近/远裁剪 `cull_depth = mean_c.z`，但将 Pinhole 与 Fisheye 的 `sort_depth` 统一改为严格旋转不变的相机中心欧氏距离 `glm::length(mean_c)`（移除 Fisheye `z^4 + (1/512)s^2` 近似），新增 CUDA 单测 `Phase1PerfTest.RadialSortDepthIsRotationInvariantForPinholeAndFisheye`。
+- **实景对照（`室内` 20,000 步，`v2-20k` `0.30` vs [output-c1-ss008-20k](../work/室内/output-c1-ss008-20k) `0.08`）**：
+  - 墙顶内凹暗条最大 `s_max`：`22.39 cm -> 8.69 cm`（`>8 cm` 数量 `32 -> 11`）；在强制按 `z_cam` 俯仰 `35°` 渲染测试中，变暗像素（`>0.08` / `>0.15`）从 `85 / 20` 降至 **`19 / 1`**（最大亮度跌落 `0.332 -> 0.182`），海报区长斜条纹完全消除（统一为 `r_center` 排序后进一步归零，`max_drop = 0.031`）。
+  - 全局巨型高斯（`s_max > 0.5m` / `> 1.0m`）：`125 / 26 -> 47 / 0`（`s_max` 最大 `204.6 cm -> 72.1 cm`）；吊顶（`z > 1.75m`）`p95` 从 `10.71 cm` 降至 `8.15 cm`。
+  - 大厅地下漂浮（`z < -1.50m`）：`172 (14.26 m², 10 giants) -> 7 (1.19 m², 0 giants)`（**-96%**）；全局 `z < -1.30m`：`284 (21.11 m²) -> 61 (4.66 m²)`（**-78%**）；Meridian 主墙近/深背清零（`0 / 0`）。
+  - 漫反射 `--eval-only`：`PSNR 24.0087`（对齐 `24.1193`，vs `24.0705 / 24.1812`）、`SSIM 0.8974`（对齐 `0.8988`）、`normal_angle_deg = 10.4405°`、`depth_absrel = 0.0059`、`solid255_alpha_lt09_frac = 0.000922`（顶部 `<0.5` 为 `0.000000`，低纹理区无空洞）。
+- **验证与留存产物**：
+  - 单元测试：`geosunsplat_tests` **99/99 全部通过（100%，13.68 s）**，修改文件零新增 `/W4` 警告；`scripts/build-windows-release.cmd` 构建 [GeosunSplat.exe](../../GeosunSplat/build-windows-release/GeosunSplat.exe) 并通过 `--version` / `--headless --help` 冒烟校验。
+  - 本地保留成果：[work/室内/output-c1-ss008-20k](../work/室内/output-c1-ss008-20k)（`splat_20000.ply`，`1,497,117` 点）。
+
+
