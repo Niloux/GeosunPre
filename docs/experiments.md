@@ -761,5 +761,35 @@
   2. **鱼眼边缘/近距 UT 协方差爆炸尖峰与显存分配抖动（消除 `68–146 ms/it` 帧耗尖峰）**：[raster_forward.cu](../../GeosunSplat/src/engine/raster/raster_forward.cu) 的 `project_count_kernel` 在点跨越 `max_theta` 或贴近相机时回退至 `alpha = 0.05f`（协方差放大 `1/0.05² = 400×`），产生覆盖全图上万个 Tile 的伪椭圆，导致单线程循环空等与 `raster_bwd` 飙升至 `103.51 ms`；下轮需在 `project_count_kernel` 加入 3D 球锥角半径对 2D 包围框的几何裁剪上限，同时把 [mrnf_controller.cu](../../GeosunSplat/src/engine/density/mrnf_controller.cu) 的每 163 步临时 `GpuBuffer` 改为持久缓冲，并将损失标量回读改为异步固定内存写入。
   3. **物理外观链 Pre-Adam 眩光稀疏子梯度与远景锚定（消除 `Diffuse Eval` 随训练下降的 `~4.5 dB` 退化）**：日志显示训练中带外观的 `photo` loss 已收敛至 `0.0427–0.0904`，`SSIM` 于 `10k` 步升至 `0.6881`，但剥离外观的 `Diffuse Eval PSNR` 却从 `18.19 -> 17.03 dB` 持续下滑——根因是 [physical_appearance_chain.cu](../../GeosunSplat/src/engine/appearance/physical_appearance_chain.cu) 的 `adam_prox_glare_kernel` 在 Adam 归一化后才减 `w_l1 = 0.38 < 1.0`（弱负残差被 Adam 放大成 `-1.0` 仍能突破阈值累积全图正眩光偏置），且 `light_grid_reg_kernel` 远景 `0 EV` 约束被除以 `256` 过弱，使外观网格替代 `SH0` 吸收了全局/区域亮度；下轮需改为**梯度的 Pre-Adam 真实残差 L1 子梯度门控**并强化远景 `0 EV` 柔和锚定，对齐历史 `>= 21.5 dB` 漫反射评测指标。
 
+---
+
+## 25. `GeosunSplat 2.0` 训练 Bugs 修复、速度翻倍（`2.07×`）与 GUI 流畅度优化（2026-12-17）
+
+- **训练质量与稳定性关键修复**（`GeosunSplat`）：
+  1. **训练/验证划分与外观插值修复**：[trainer.cpp](../../GeosunSplat/src/engine/trainer.cpp) 将按 `uid % test_every` 划分（导致交替排列的 `L/R` 相机中仅单目入选验证集）改为按 `(image_path, uid)` 排序后均匀按 `rank % test_every` 采样，并同步在 `evaluate()` 中按 `(image_path, uid)` 与 `camera_id` 插值 `exposure_ev` 与 `color_offset`。
+  2. **物理外观链与监督深度对齐**：[physical_appearance_chain.cu](../../GeosunSplat/src/engine/appearance/physical_appearance_chain.cu) 与 [trainer.cpp](../../GeosunSplat/src/engine/trainer.cpp) 接入 GT `depth_u16`、`mean ± 2*std` 两阶段 GPU 自动深度范围估计、零均值/中景光网格强制正则及 `base_bilat` 自适应学习率对齐（同时关闭与体素/光栅正则冲突的 3×3 `color_variance_weight`）。
+  3. **SSIM 亮度/结构梯度解耦与天空靶向**：[photometric_losses.cu](../../GeosunSplat/src/engine/losses/photometric_losses.cu) 在 `ssim_forward_pass_kernel` / `ssim_backward_gather_kernel` 中将亮度项与对比度-结构项分离（分别回传至校色后与校色前缓冲），并对 `MaskBand::Sky` 天空 L1 目标做帧曝光反演；[grazing_surfel_prior.cu](../../GeosunSplat/src/engine/losses/grazing_surfel_prior.cu) 对齐分段线性 `opacity_reg` 与 `log_scales` `scale_reg`。
+- **训练吞吐与帧内延迟尖峰消除**：
+  - [frame_prefetcher.cu](../../GeosunSplat/src/io/frame_prefetcher.cu) 增加已解码 `supervision.pack` 内存缓存并复用异步槽位；[raster_forward.cu](../../GeosunSplat/src/engine/raster/raster_forward.cu) 与 [raster_backward.cu](../../GeosunSplat/src/engine/raster/raster_backward.cu) 在 `project_count_kernel` 加入 3D 球锥角半径包围框上限抑制鱼眼 `alpha=0.05` 协方差爆炸，并将反向光栅重组为 1 warp/8×8 sub-tile 按 `tile_order` 降序调度、仅压缩存在监督的活跃像素；[mrnf_controller.cu](../../GeosunSplat/src/engine/density/mrnf_controller.cu) 消除临时分配与不必要同步。
+- **`小场景`（`work/小场景-v3-pack`, 296 图 / `37` val / `19,093` 步, RTX 5070 Ti）实测对照**：
+
+| 版本与输出目录 | 总耗时 / 相对加速 | `[Perf]` 峰值稳态采样 (`ms/it`) | 5k -> 10k -> 15k -> 终态 Diffuse Eval PSNR | 终态 `Full(PPISP)` PSNR / SSIM / bias | 终态 `PhotoAligned` / 活跃点数 |
+| --- | :---: | :---: | --- | :---: | :---: |
+| `master` 历史参考 (`work/小场景-lfs-b5-shared`, 20k) | `578.67 s` (`28.75 ms/it`) | — | 终态 `21.5189 dB` (`SSIM 0.7534`) | `23.8700 dB` / `0.7833` / — | `25.1655 dB` / `2,496,000` |
+| 优化前基线 (`work/小场景-splat2-out`, 19,093) | `1334.70 s` (`1.00×`) | 尖峰 `67.61–146.47 ms/it` | `18.1884 -> 17.9908 -> 17.4282 -> 17.0280 dB` | `SSIM 0.6729` (Diffuse `mean_psnr`) | — / `2,443,062` |
+| 阶段迭代 `opt` -> `opt4` -> `opt5` | `327.54 s` -> `291.19 s` -> `292.66 s` | — | Diffuse `19.4567 -> 20.6318 -> 19.9552 dB` | — | — / `2.50–2.51M` |
+| **终版实测 (`work/小场景-splat2-opt6`, 19,093)** | **`279.41 s` (`2.07×` vs `master`, `4.78×` vs 基线)** | 采样 `8.36–20.72 ms/it` (max `20.72`) | **`20.8410 -> 21.0935 -> 21.1302 -> 21.1631 dB`** (`SSIM 0.7413`, `L1 0.0584`, `bias -0.0322`) | **`22.6596 dB` / `0.7673` / `-0.0115`** | **`21.6875 dB` / `2,510,703`** |
+
+  - `opt6` 产物留存于 [work/小场景-splat2-opt6](../work/小场景-splat2-opt6)：`splats.ply`（`170,728,221 B`）、`splats.sog`（`30,863,139 B`）、`splats_with_background.ply`（`170,867,485 B`）、`splats_with_background.sog`（`30,059,465 B`）；外观诊断 `exp_ev(std=0.3202, max=1.2862)`、`bilat(mean=+0.0000, max_abs=1.0021)`。
+- **GUI 交互与并发渲染优化**：
+  - [d3d11_host.cpp](../../GeosunSplat/src/gui/d3d11_host.cpp)、[viewport_stage.cpp](../../GeosunSplat/src/gui/viewport_stage.cpp) 与 [image_compare.cpp](../../GeosunSplat/src/gui/image_compare.cpp) 将 `CudaD3D11Texture` 改为“只增不减”底层纹理分配配合视口子矩形与 `uvMaxX/uvMaxY` 采样，消除拖拽缩放纹理重建卡顿。
+  - [viewer_admission.hpp](../../GeosunSplat/src/base/viewer_admission.hpp) 与 [cuda_renderer.cpp](../../GeosunSplat/src/gui/cuda_renderer.cpp) 将渲染工作入队与训练读写锁分离（避免持锁等待 `cudaStreamSynchronize`），同时按视图请求周期做准入预测；[gui_entry.cpp](../../GeosunSplat/src/gui/gui_entry.cpp) 与 [sidebar_panel.cpp](../../GeosunSplat/src/gui/sidebar_panel.cpp) 补充训练中关闭二次确认、标题栏进度、`IsAnyItemActive()` 快捷键保护与输出目录状态 1 Hz 缓存。
+  - 合成并发拖拽微基准（`gui_drag_bench.exe`, 50k 高斯 / 60 次 `1280x720 <-> 768x432` 切换并发 120 步 `step_frame`）：`alloc_after_warmup=1`、`final_allocs=1`，单帧延迟 **`P50=0.84 ms`、`P95=2.27 ms`、`Max=2.98 ms`**。
+- **验证与留存产物**：
+  - 构建与单测：`windows-release`、`windows-headless`、`windows-delivery` 与 `build-tests` 全 4 预设 MSVC `/W4` + CUDA 零警告，`ctest` **`49/49`（100%，`10.36 s`）**。
+  - 室内闭合黑边冒烟（将既有 [work/厦门室内](../work/厦门室内) 导出至只读新增 [work/厦门室内-v3-pack](../work/厦门室内-v3-pack) 后试训 `1,000` 步至 [work/厦门室内-splat2-smoke](../work/厦门室内-splat2-smoke)，`skybox=closed` / `has_background=false`，`878` 图 / `110` val）：耗时 **`12.99 s`**（`[Perf]` `11.56–15.89 ms/it`），终态 `1,521,149` 点、`Diffuse(PPISP) 21.4876 dB` (`SSIM 0.8001`)、`Full(PPISP) 21.6632 dB`、`PhotoAligned 22.3042 dB`，零报错。
+  - **未验证项**：桌面交互式 GUI 手动拖拽体验实测（微基准已覆盖渲染并发路径，桌面窗口交互未直接人工键鼠操作）、`work/厦门室内-v3-pack` 完整 20k 步训练，以及当前 `Full(PPISP)` 较 `master` 尚余约 `1.21 dB`（`Diffuse` 约 `0.36 dB`）画质差距的进一步窄化。
+
+
 
 
