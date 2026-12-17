@@ -737,4 +737,22 @@
   - 单元测试：`geosunsplat_tests` **99/99 全部通过（100%，13.68 s）**，修改文件零新增 `/W4` 警告；`scripts/build-windows-release.cmd` 构建 [GeosunSplat.exe](../../GeosunSplat/build-windows-release/GeosunSplat.exe) 并通过 `--version` / `--headless --help` 冒烟校验。
   - 本地保留成果：[work/室内/output-c1-ss008-20k](../work/室内/output-c1-ss008-20k)（`splat_20000.ply`，`1,497,117` 点）。
 
+---
+
+## 24. SDK 1.2.4 Delivery 打包堆损坏 (`0xC0000374`) 定位修复与 `室内` 全流程验证（2026-12-16）
+
+- **问题现象**：使用 `-Delivery` 模式重新打包 `Geosun-3DGS-SDK-1.2.4-Windows-x64` 并运行 `D:\Data\室内` 端到端测试时，预处理 9 步全部成功，但在 `gs_train.exe` `Loading scene` 阶段触发堆损坏退出（exit code `3221226356` / `0xC0000374`）。
+- **对照排查与根因定位**：
+  - 复测历史产物与构建矩阵（同一 `pre_data` 输入）：
+    - 12 月 9 日旧 Delivery 包（`GeosunSplat-Trainer-delivery-20261209-113648`）与 `build-delivery`（`00974b659`）：**正常通过**（`EXIT=0`）。
+    - `1.2.3` SDK 包（`Geosun-3DGS-SDK-1.2.3-Windows-x64`）与 12 月 15 日 `1.2.4` Trainer 包（`GeosunSplat-Trainer-delivery-20261215-103252`）：**复现相同崩溃**（`-1073740940` / `0xC0000374`）。
+    - 非 Delivery 构建（`GSPLAT_DELIVERY_MODE=OFF`，无论 `BUILD_CUDA_PTX_ONLY=OFF` 或 `ON`）：**均正常通过**（`EXIT=0`）。
+  - 在 `00974b659` 到 `1.2.3`（`576a3d201`）之间的提交演进后，[GeosunSplat/CMakeLists.txt](../../GeosunSplat/CMakeLists.txt#L118-L120) 原有的全局 `add_compile_definitions(GSPLAT_DELIVERY_MODE=1)` 在 `BUILD_CUDA_PTX_ONLY=ON` 下向 `nvcc` 传递该宏时会触发 `Trainer::initialize` / `MRNF::set_training_dataset` 附近的堆损坏。经核查，全仓 `.cu`/`.cuh` 均未直接使用 `GSPLAT_DELIVERY_MODE`、`logger.hpp` 或 `LOG_INFO`/`LOG_DEBUG`。
+- **修复与验证**：
+  - 将 [GeosunSplat/CMakeLists.txt](../../GeosunSplat/CMakeLists.txt#L118-L120) 改为 `add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:GSPLAT_DELIVERY_MODE=1>)`，仅对 C++ 编译单元启用交付模式宏。
+  - 修复后 `gs_train.exe` 在普通运行与 Windows 调试堆（`DebugActiveProcess`）下均通过 `pre_data` 校验（`EXIT=0`）。
+  - 重新打包 [Geosun-3DGS-SDK-1.2.4-Windows-x64](../packages/Geosun-3DGS-SDK-1.2.4-Windows-x64)（`.zip` `3,475,964,302` 字节，SHA256 `138cb5c8e0633f3f26c49dc6b686894b3ddc14d0aa607c1076221755d84eae60`），通过 `check-models`、`gs_train.exe --version` 与 `geosun_sdk_example.exe smoke`（`Geosun SDK v1.2.4 ABI=1`）。
+  - 使用包内 `examples/cpp_host` 对 `D:\Data\室内` 运行完整 `pipeline`（`--format both`，总耗时 `7m52s`，退出码 `0`，输出保留于 `work/indoor-1.2.4-sdk-test/final_output`）：`completed_iterations = 20000`，导出 `splats.ply`（`101,629,545 B`，`1,494,546` gaussians）与 `splats.sog`（`18,556,055 B`，`1,494,546` gaussians）。
+
+
 
