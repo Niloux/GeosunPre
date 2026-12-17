@@ -2736,6 +2736,216 @@ void TestSupervisionOutdoorBelowHorizonNoLasValleyGuard() {
           "Invalid MoGe no-LAS valley below horizon must stay in Transition band");
 }
 
+void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
+  // 128x128 synthetic supervision grid (f = 320 px, matching 1024-grid fisheye):
+  //   Region A [8..56, 8..56]: close solid vertical wall at d = 2.0 m with 2-px sparse LAS
+  //     scanline gaps (every 2nd pixel has a LAS hit = 25% density) + smooth metric_depth.
+  //     Must be classified Solid (255) across its interior (no Swiss-cheese holes!).
+  //   Region B [12..52, 68..116]: black glass window [22..42, 78..106) embedded in a 2.0 m wall:
+  //     smooth metric_depth at 2.0 m, through-glass LAS returns (d=6.5 m) + stray dust at 2.0 m.
+  //     Entire glass pane [22..42, 78..106) and wall-to-glass border x=77 must stay Transition (0)!
+  //   Region C [72..116, 8..56]: tree foliage canopy with alternating leaf/background depths
+  //     (3.0 m vs 8.0 m) + scattered LAS returns. Must stay Transition (0)!
+  //   Region D [72..116, 72..116]: far smooth building facade at 15.0 m with NO LAS returns.
+  //     Must stay Transition (0)!
+  constexpr int W = 128, H = 128;
+  Image las = Image::Create(W, H, 1, PixelType::F32, true);
+  Image md = Image::Create(W, H, 1, PixelType::F32, true);
+  Image inv = Image::Create(W, H, 1, PixelType::U8, true);
+
+  // Region A: Close solid wall (d = 2.0 m, smooth slope, LAS hit on even (x, y) -> 25% density,
+  // every single pixel has 0-valued raw LAS neighbors so old 3x3 las_cont produces 0% Solid!).
+  for (int y = 8; y < 56; ++y) {
+    for (int x = 8; x < 56; ++x) {
+      const float d = 2.0f + 0.005f * float(x - 32);
+      md.At<float>(y, x) = d;
+      if ((x % 2 == 0) && (y % 2 == 0))
+        las.At<float>(y, x) = d + 0.01f;
+    }
+  }
+
+  // Region B: Glass window (d = 2.0 m smooth MoGe, surrounded by solid wall frame,
+  // interior [22..42, 78..106) has through-glass LAS hits at 6.5 m + occasional stray dust at 2.0 m).
+  for (int y = 12; y < 52; ++y) {
+    for (int x = 68; x < 116; ++x) {
+      md.At<float>(y, x) = 2.0f;
+      const bool in_glass = (y >= 22 && y < 42 && x >= 78 && x < 106);
+      if (!in_glass) {
+        las.At<float>(y, x) = 2.0f;
+      } else if ((x + y) % 3 == 0) {
+        las.At<float>(y, x) = 6.5f;  // Laser penetrates glass to room behind!
+      } else if ((x == 92 && y == 32) || (x == 79 && y == 23)) {
+        las.At<float>(y, x) = 2.0f;  // Stray dust return on glass center and corner
+      }
+    }
+  }
+
+  // Region C: Tree foliage canopy (irregular leaf vs background depth jumps 3.0 m vs 8.0 m).
+  for (int y = 72; y < 116; ++y) {
+    for (int x = 8; x < 56; ++x) {
+      const bool leaf = (((x / 2) + (y / 2)) % 2 == 0);
+      md.At<float>(y, x) = leaf ? 3.0f : 8.0f;
+      if (leaf)
+        las.At<float>(y, x) = 3.0f;
+    }
+  }
+
+  // Region D: Far smooth facade with zero LAS returns.
+  for (int y = 72; y < 116; ++y) {
+    for (int x = 72; x < 116; ++x) {
+      md.At<float>(y, x) = 15.0f;
+    }
+  }
+
+  const Image solid = BuildLasSolidGrid(&las, &md, inv, 320.0);
+  Require(solid.width == W && solid.height == H, "Solid grid dimensions must match input");
+
+  // 1) Close solid wall interior [16..48, 16..48] must be >= 95% Solid (old logic gives 0%!).
+  int wall_tot = 0, wall_solid = 0;
+  for (int y = 16; y < 48; ++y) {
+    for (int x = 16; x < 48; ++x) {
+      ++wall_tot;
+      if (solid.At<uint8_t>(y, x) != 0)
+        ++wall_solid;
+    }
+  }
+  Require(wall_solid * 20 >= wall_tot * 19,
+          "Close solid wall with sparse LAS gaps must be bridged to >= 95% Solid");
+
+  // 2) Entire glass window [22..42, 78..106) and wall-to-glass border x=77 must stay 0% Solid.
+  int glass_solid = 0;
+  for (int y = 22; y < 42; ++y) {
+    for (int x = 77; x < 106; ++x) {
+      if (solid.At<uint8_t>(y, x) != 0)
+        ++glass_solid;
+    }
+  }
+  Require(glass_solid == 0,
+          "Glass window pane and wall-to-glass border must never be promoted to Solid");
+
+  // 3) Foliage canopy [74..114, 10..54] must stay 0% Solid.
+  int foliage_solid = 0;
+  for (int y = 74; y < 114; ++y) {
+    for (int x = 10; x < 54; ++x) {
+      if (solid.At<uint8_t>(y, x) != 0)
+        ++foliage_solid;
+    }
+  }
+  Require(foliage_solid == 0, "Depth-discontinuous foliage canopy must stay Transition");
+
+  // 4) Far no-LAS smooth building [74..114, 74..114] must stay 0% Solid.
+  int nolas_solid = 0;
+  for (int y = 74; y < 114; ++y) {
+    for (int x = 74; x < 114; ++x) {
+      if (solid.At<uint8_t>(y, x) != 0)
+        ++nolas_solid;
+    }
+  }
+  Require(nolas_solid == 0, "No-LAS far facade must stay Transition");
+
+  // 5) Thin 1-px line at d = 8.0 m (r = 2) and 2-px strip at d = 4.0 m (r = 4) over smooth
+  //    metric_depth must stay 0% Solid under strictly-disjoint open quadrants.
+  {
+    Image line_las = Image::Create(64, 64, 1, PixelType::F32, true);
+    Image line_md = Image::Create(64, 64, 1, PixelType::F32, true);
+    Image line_inv = Image::Create(64, 64, 1, PixelType::U8, true);
+    for (int y = 0; y < 64; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        const bool left_half = (x < 32);
+        line_md.At<float>(y, x) = left_half ? 8.0f : 4.0f;
+        if (x == 16)
+          line_las.At<float>(y, x) = 8.0f;  // 1-px vertical wire at r = 2
+        if (x == 48 || x == 49)
+          line_las.At<float>(y, x) = 4.0f;  // 2-px vertical pole/strip at r = 4
+      }
+    }
+    const Image line_solid = BuildLasSolidGrid(&line_las, &line_md, line_inv, 320.0);
+    Require(CountNonZero(line_solid) == 0,
+            "1-px wire (r=2) and 2-px vertical strip (r=4) must stay 0% Solid");
+  }
+
+  // 6) moge_invalid=255 suppresses metric-depth bridging while preserving dense LAS las_eroded.
+  {
+    Image dense_las = Image::Create(32, 32, 1, PixelType::F32, true);
+    Image dense_md = Image::Create(32, 32, 1, PixelType::F32, true);
+    Image all_inv = Image::Create(32, 32, 1, PixelType::U8, true);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        dense_md.At<float>(y, x) = 2.0f;
+        all_inv.At<uint8_t>(y, x) = 255;
+        if (x >= 4 && x < 28 && y >= 4 && y < 28)
+          dense_las.At<float>(y, x) = 2.0f;
+      }
+    }
+    const Image sparse_blocked = BuildLasSolidGrid(&las, &md, Image::Create(W, H, 1, PixelType::U8, true), 320.0);
+    Require(CountNonZero(sparse_blocked) > 0, "Empty-zero moge_invalid allows sparse wall bridging");
+    Image all_inv_full = Image::Create(W, H, 1, PixelType::U8, true);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x)
+        all_inv_full.At<uint8_t>(y, x) = 255;
+    const Image blocked_wall = BuildLasSolidGrid(&las, &md, all_inv_full, 320.0);
+    int blocked_a = 0;
+    for (int y = 16; y < 48; ++y)
+      for (int x = 16; x < 48; ++x)
+        if (blocked_wall.At<uint8_t>(y, x) != 0)
+          ++blocked_a;
+    Require(blocked_a == 0, "moge_invalid=255 must block metric-depth bridging on sparse wall");
+    const Image dense_kept = BuildLasSolidGrid(&dense_las, &dense_md, all_inv, 320.0);
+    Require(dense_kept.At<uint8_t>(16, 16) == 255,
+            "moge_invalid=255 must preserve dense continuous LAS core");
+  }
+
+  // 7) Edge cases: nullptr metric_depth, non-positive/infinite focal_px, +inf las_depth, and
+  //    fail-fast throws on invalid pixel types or mismatched dimensions.
+  {
+    const Image no_md = BuildLasSolidGrid(&las, nullptr, inv, 320.0);
+    Require(no_md.width == W && no_md.height == H, "nullptr metric_depth must return las_eroded");
+    int no_md_a = 0;
+    for (int y = 16; y < 48; ++y)
+      for (int x = 16; x < 48; ++x)
+        if (no_md.At<uint8_t>(y, x) != 0)
+          ++no_md_a;
+    Require(no_md_a == 0, "Without metric_depth sparse wall must not bridge");
+
+    const Image fallback_f0 = BuildLasSolidGrid(&las, &md, inv, 0.0);
+    const Image fallback_inf =
+        BuildLasSolidGrid(&las, &md, inv, std::numeric_limits<double>::infinity());
+    Require(fallback_f0.At<uint8_t>(32, 32) == 255 && fallback_inf.At<uint8_t>(32, 32) == 255,
+            "Zero or infinite focal_px must fall back safely without overflow");
+
+    Image inf_las = Image::Create(32, 32, 1, PixelType::F32, true);
+    Image zero_inv = Image::Create(32, 32, 1, PixelType::U8, true);
+    for (int y = 0; y < 32; ++y)
+      for (int x = 0; x < 32; ++x)
+        inf_las.At<float>(y, x) = std::numeric_limits<float>::infinity();
+    const Image inf_solid = BuildLasSolidGrid(&inf_las, nullptr, zero_inv, 320.0);
+    Require(CountNonZero(inf_solid) == 0, "+inf las_depth must never be treated as continuous");
+
+    auto expect_throw = [](const auto& fn, const char* msg) {
+      bool threw = false;
+      try {
+        (void)fn();
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      Require(threw, msg);
+    };
+    Image bad_type = Image::Create(W, H, 1, PixelType::U8, true);
+    Image bad_size = Image::Create(W / 2, H / 2, 1, PixelType::F32, true);
+    Image bad_inv = Image::Create(W / 2, H / 2, 1, PixelType::U8, true);
+    expect_throw([&] { return BuildLasSolidGrid(&bad_type, &md, inv, 320.0); },
+                 "Wrong las_depth pixel type must throw");
+    expect_throw([&] { return BuildLasSolidGrid(&las, &bad_type, inv, 320.0); },
+                 "Wrong metric_depth pixel type must throw");
+    expect_throw([&] { return BuildLasSolidGrid(&las, &md, las, 320.0); },
+                 "Wrong moge_invalid pixel type must throw");
+    expect_throw([&] { return BuildLasSolidGrid(&las, &bad_size, inv, 320.0); },
+                 "Mismatched metric_depth dimensions must throw");
+    expect_throw([&] { return BuildLasSolidGrid(&las, &md, bad_inv, 320.0); },
+                 "Mismatched moge_invalid dimensions must throw");
+  }
+}
+
 void TestLasPlyParallelAndInMemoryRecolorParity() {
   TempDirGuard tmp("las_ply_recolor_parity");
   const Eigen::Vector3d origin(10.0, -5.0, 0.0);
@@ -4128,6 +4338,8 @@ int main() {
        geosun::TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore},
       {"Supervision_OutdoorBelowHorizonNoLasValleyGuard",
        geosun::TestSupervisionOutdoorBelowHorizonNoLasValleyGuard},
+      {"Supervision_LasSolidBridgesCloseWallsGuardsGlassAndFoliage",
+       geosun::TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage},
       {"LasPly_ParallelAndInMemoryRecolorParity",
        geosun::TestLasPlyParallelAndInMemoryRecolorParity},
       {"SupervisionGpu_Fp32ProjectNearestParity",

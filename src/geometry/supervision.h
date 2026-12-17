@@ -71,6 +71,11 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
                                   float raw_las_depth, bool moge_invalid, float metric_depth,
                                   const RoiCropBox* roi_box);
+// Builds the supervision-grid LAS-confirmed solid mask (255 = solid surface, 0 = transition/unconfirmed),
+// bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces while rejecting
+// glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
+Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
+                        const Image& moge_invalid, double focal_px);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);

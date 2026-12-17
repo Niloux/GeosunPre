@@ -823,6 +823,28 @@
     - 审查收口含单次 `inv_oma` 优化后（[work/厦门室内-splat2-wave02-postrev](../work/厦门室内-splat2-wave02-postrev)）：**`15.14 s`**、`peak_vram = 4,806 MiB`、`iter 250/500 raster_bwd = 6.19 / 7.36 ms`（**反向核再降 `-12.1% ~ -13.3%`**）、`Diffuse(PPISP) 21.4845 dB` (`SSIM 0.8036`)、`Full(PPISP) 21.6481 dB`、`PhotoAligned 22.3244 dB`、`op<0.01 = 0.0%`、`smax_max = 0.6334 m`（`MRNF CropROI` 清理 `4,407` 盒外点）。
 - **未验证项**：`GeosunPre` 的 S-3 深度重量化尚未重跑 `export` 实景校验；Wave 3（`GeosunPre` 预导出 `points3D.ply` 法线）尚未启动。
 
+---
+
+## 27. 新视角法线错乱与俯视掠射空洞根因修复（`GeosunSplat` Batch 1 + `GeosunPre` Batch 2，2026-12-17）
+
+- **问题根因定位**（`work/小场景-v3-pack/output` 3D 几何取证）：
+  1. 排除位姿/内参/卷帘快门问题（COLMAP 重投影 `0.642 / 0.743 px`、65 视角 LAS 地面正射锐利无重影、`GeosunPre` 监督法向误差 `0.11°–2.7°`）；
+  2. **`GeosunSplat 2.0` 三处核心退化（Batch 1）**：① `GrazingSurfelPrior` 改为 per-splat 且所有权重稀释 `200×–300×`、`tau_n` 放大 `10×`、丢弃投影厚度 $\sigma_n$ 展平力矩，且用高斯自身歪斜法线算视角导致自锁 `is_grazing=false`；② MRNF `growth_exchange` 纯按像素色差敏感度 `sens_ema` 淘汰，在低纹理灰砖掠射走廊（$dc \approx 0$ 且 $T_{\text{fin}} \approx 0$）吞噬主表面高斯（`RedBox-Left` 密度跌至 `0.89× LAS`、`5 cm` 空网格 `18.0%`）；③ `GeometryLossRunner` 按整图 `W*H` 归一化而非有效前景像素数（鱼眼黑边稀释约 `0.6×`）。
+  3. **`GeosunPre` 近景立面掩码缺陷（Batch 2）**：[src/geometry/supervision.cpp](../src/geometry/supervision.cpp) `FuseMogeSkyMask` 仅用原始稀疏 `las_depth` `3×3` 全满连续 + `Erode(5×5)` 判定地平线以上实心区，导致近景垂直白墙因单像素 LAS 投影空隙被放大成 `7×7` 洞、`42.4%` 像素误降级为 `192 (Transition)`。
+- **改动概要与单测**：
+  - **Batch 1 (`GeosunSplat`)**：[grazing_surfel_prior.{hpp,cu}](../../GeosunSplat/src/engine/losses/grazing_surfel_prior.cu) 重建 `0.25 m` FP64 平面 LAS 体素哈希表 + 真法线 `update_observability` + `2×2×2` 动态查询 + 完整 4 项物理正则（$\sigma_n$ 展平力矩、切向覆盖下限 $b_\perp \ge r_{\text{cov}}$ 及隐式求导防大长宽比 FP32 抵消、透明度下限、`20 mm` 贴面约束，且非裁剪盒场景下屏蔽可靠 LAS 墙面免受 `sky_nullspace_reg` 误压透明）；[mrnf_controller.{hpp,cu}](../../GeosunSplat/src/engine/density/mrnf_controller.cu) 增加前景 `area_ema_`（优先 `transition_total_weight_accum`）并将置换键改为同量纲 `peak_blend * sqrt(min(mean_area, 2.0)) + sqrt(mean_sens)`（`k_views ∈ [1,4]`、`need >= 1.0`）；[geometry_losses.{hpp,cu}](../../GeosunSplat/src/engine/losses/geometry_losses.cu) 接入 `photo_loss_.valid_count_dev()` 有效前景归一化。`windows-release`/`windows-headless`/`windows-delivery`/`build-tests` 全零警告，CTest **`109/109`（100%，含 7 项新增 TDD/Review 回归单测）**。
+  - **Batch 2 (`GeosunPre`)**：[src/geometry/supervision.{h,cpp}](../src/geometry/supervision.cpp) 抽出 `BuildLasSolidGrid`（`MogeSkyFusionVersion = 3`），在保留既有 `las_eroded` 基础上，叠加对齐 `metric_depth`（`3×3` 平滑 + `3×3` 腐蚀）且在物理半径 `4.5 cm`（`[2, 8]` 监督格）不含中心行列的严格不相交四象限均被深度一致 LAS 命中包围（每象限 `>= min_q`、`r<=3` 时 `1`、`r>=4` 时 `max(2, r^2/16)`，且总填充率 `>= 20%`）的近景实心面桥接，同时严格隔离玻璃窗、细线、树冠与无 LAS 远景；同步更新 [docs/supervision.md](supervision.md)、[docs/output.md](output.md)、[docs/cache.md](cache.md) 与 `Supervision_LasSolidBridgesCloseWallsGuardsGlassAndFoliage` 单测。Ninja Release `/W4` 0 新增警告，`CTest` **`2/2`（100%）**；复用 `work/小场景` 导出至 [work/小场景-v3-pack-wallfix](../work/小场景-v3-pack-wallfix)（`53.9 s`，`Solid` `79.24% -> 93.78%`）与审查收口版 [work/小场景-v3-pack-wallfix-rev](../work/小场景-v3-pack-wallfix-rev)（`53.6 s`，`geosunpre check` `passed: true`，`ver=3`，`Solid = 93.33%` / `Transition = 6.67%`，收紧玻璃/细线边界 `0.45%` 同时保留白墙桥接；下游 `GeosunSplat` 1,000 步冒烟 [work/小场景-v3-pack-wallfix-rev-smoke](../work/小场景-v3-pack-wallfix-rev-smoke) `15.87 s` 零警告通过）。
+- **实景全流程对照（`小场景`，19,093 步，RTX 5070 Ti，统一在原始 `v3-pack` 37 留出视角掩码下评测）**：
+
+| 版本与输出目录 | 用时 / `sb_amp` | `RedBox-Left` 俯视 `a<0.95` / `a<0.50` / 法线 med | `FG_Floor` / `Mid_Floor` 俯视 `a<0.95` | `WhiteWall(5cm)` 法线 `med/p90` | Eval `Full` / `Diffuse` PSNR / `LPIPS` | Eval `Alpha` / `Depth MAE` / `AbsRel` / `FloaterGap` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 修复前基线 (`work/小场景-v3-pack/output`) | `445 s` / `0.0898` | `26.45%` / `0.31%` / `35.1°` | `2.93%` / `7.02%` | `26.3° / 59.7°` | `22.714` / `21.226 dB` / `0.3951` | `0.9943` / `0.1281 m` / `0.0430` / `0.0358 m` |
+| Batch 1 (`work/小场景-v3-pack-geomfix2`) | **`402.6 s`** / **`0.0750`** | `0.85%` / **`0.00%`** / `13.0°` | `1.29%` / `5.86%` | `20.5° / 40.4°` | **`22.715`** / `21.133 dB` / **`0.3869`** | `0.9938` / `0.1242 m` / **`0.0411`** / `0.0314 m` |
+| **Batch 1+2 (`work/小场景-v3-pack-wallfix-splat`)** | `413.8 s` / `0.0751` | **`0.66%`** / **`0.00%`** / **`12.8°`** | **`1.03%`** / **`3.80%`** | **`19.7° / 40.0°`** | `22.659` / `21.079 dB` / `0.3872` | **`0.9944`** / **`0.1240 m`** / **`0.0411`** / **`0.0311 m`** |
+
+- **室内回归（`work/厦门室内-v3-pack` 1,000 步 -> [work/厦门室内-v3-pack-geomfix2-smoke](../work/厦门室内-v3-pack-geomfix2-smoke)）**：`Diffuse PSNR` `21.4845 -> 21.5617 dB`（`+0.077 dB`），`Full PSNR` `21.6481 -> 21.7369 dB`（`+0.089 dB`），`PhotoAligned` `22.3244 -> 22.3751 dB`，无穿墙/反射退化。
+- **未验证项**：尚未跑 `厦门室内-v3-pack` 完整步数训练，亦未在其他大场景（如 `展厅`/`电力`）复跑 Batch 2 导出与下游训练。
+
 
 
 
