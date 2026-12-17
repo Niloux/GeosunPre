@@ -2744,6 +2744,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               indoor_sky_grid = BuildIndoorSkyIgnoreGrid(
                   *plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr, full_mask);
             }
+            bool zeroed_any_depth = false;
             const auto zero_supervision_where = [&](const Image& mask_grid) {
               if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
                 return;
@@ -2753,6 +2754,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               const size_t grid_n = mask_grid.Pixels();
               for (size_t k = 0; k < grid_n; ++k) {
                 if (mask_grid.bytes[k]) {
+                  if (dp_u16[k] != 0)
+                    zeroed_any_depth = true;
                   dp_u16[k] = 0;
                   np_oct[k] = 0;
                   if (np_u8) {
@@ -2765,6 +2768,47 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             };
             zero_supervision_where(oob_grid);
             zero_supervision_where(indoor_sky_grid);
+            if (zeroed_any_depth && !ssi.metric_depth.Empty()) {
+              uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
+              const float* md = ssi.metric_depth.Data<float>();
+              const size_t grid_n = ssi.depth_u16.Pixels();
+              std::vector<double> kept_depths;
+              kept_depths.reserve(grid_n);
+              for (size_t k = 0; k < grid_n; ++k) {
+                if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.0f)
+                  kept_depths.push_back(double(md[k]));
+              }
+              if (!kept_depths.empty()) {
+                auto q_at = [&](double q) -> double {
+                  const size_t idx = std::min(
+                      kept_depths.size() - 1,
+                      size_t(std::floor(q * double(kept_depths.size() - 1))));
+                  std::nth_element(kept_depths.begin(), kept_depths.begin() + ptrdiff_t(idx),
+                                   kept_depths.end());
+                  return kept_depths[idx];
+                };
+                const double min_d = std::max(0.05, q_at(0.001));
+                const double max_d = std::max(min_d + 1e-3, q_at(0.999));
+                const double denom = std::max(max_d - min_d, 1e-6);
+                ssi.min_distance = min_d;
+                ssi.max_distance = max_d;
+                ssi.report["min_distance_m"] = min_d;
+                ssi.report["max_distance_m"] = max_d;
+                for (size_t k = 0; k < grid_n; ++k) {
+                  if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.0f) {
+                    const double clamped = std::clamp(double(md[k]), min_d, max_d);
+                    const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
+                    dp_u16[k] = uint16_t(
+                        std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
+                  }
+                }
+              } else {
+                ssi.min_distance = 0.0;
+                ssi.max_distance = 0.0;
+                ssi.report["min_distance_m"] = 0.0;
+                ssi.report["max_distance_m"] = 0.0;
+              }
+            }
             const auto valid = CountsOct16(ssi.depth_u16, ssi.normal_oct16);
             uint64_t depth_file_size = 0;
             uint64_t normal_file_size = 0;

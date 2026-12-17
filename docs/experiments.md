@@ -790,6 +790,40 @@
   - 室内闭合黑边冒烟（将既有 [work/厦门室内](../work/厦门室内) 导出至只读新增 [work/厦门室内-v3-pack](../work/厦门室内-v3-pack) 后试训 `1,000` 步至 [work/厦门室内-splat2-smoke](../work/厦门室内-splat2-smoke)，`skybox=closed` / `has_background=false`，`878` 图 / `110` val）：耗时 **`12.99 s`**（`[Perf]` `11.56–15.89 ms/it`），终态 `1,521,149` 点、`Diffuse(PPISP) 21.4876 dB` (`SSIM 0.8001`)、`Full(PPISP) 21.6632 dB`、`PhotoAligned 22.3042 dB`，零报错。
   - **未验证项**：桌面交互式 GUI 手动拖拽体验实测（微基准已覆盖渲染并发路径，桌面窗口交互未直接人工键鼠操作）、`work/厦门室内-v3-pack` 完整 20k 步训练，以及当前 `Full(PPISP)` 较 `master` 尚余约 `1.21 dB`（`Diffuse` 约 `0.36 dB`）画质差距的进一步窄化。
 
+---
+
+## 26. 双主线深度审查与 Wave 0–2 综合优化回归（`GeosunSplat` + `GeosunPre`，2026-12-17）
+
+- **审查范围与实施概要**：围绕“算子性能与数值稳定（前向→反向）”与“几何收敛与拓扑演化（损失/正则→梯度→致密化）”双主线完成端到端源码审查，并分三批落地 Wave 0–2 改动 + 双路独立 Code Review 收口修复：
+  1. **Wave 0（P0 正确性与硬契约）**：修复 `geometry_losses.cu` / `raster_backward.cu` 防火墙商法则配对（保留耦合 `v_dc`/`v_dm2`，仅截断外部 value-only `v_dvo`/`v_med`/`v_nc`）、`prior_surface_depth` Transition 负号约定与 `free_space` 死区门控；`frame_prefetcher.cu` 2× 掩码降采样升级为 4-bit 分层规则；修复 `raster_forward_splitk_reduce_kernel` 跨 chunk `stop_chunk` 边界重放与 `T_peak_prefix` $O(C)$ 早停；修复 `--eval-only` 加载 `.ply`/`.sog` 误开 SB/未训 Skybox（`厦门室内-splat2-smoke/splats.ply` 评测由 `20.4452 -> 20.9828 dB`, **`+0.5376 dB`**）与 `sog_io.cu` `antialias=false`；预计算 `cam.max_theta`。
+  2. **Wave 1（数值稳定、几何先验与续训一致性）**：相机空间 UT `project_cam0_point_rs`、鱼眼边缘 `alpha=0.05` 软夹紧、近距各向异性特征值独立夹紧（保短轴厚度防 `+inf`）、`ellipse_band_x_span` `_rn` 确定性；`mrnf_controller.cu` 严格单轴 Rank-1 分裂（$k_{\max}\ge 0.50$、$|dl|\le s_{\text{child}}$、单峰中心密度 $\ge e^{-0.5}$）与 `compute_active_aabb_kernel` `isfinite` 守卫；`grazing_surfel_prior.cu` 移除 `kMaxNbr=128` 截断改 27 邻格 FP64 移位 PCA + `free_mask`/原始 LAS 参考云初始化，SB 颜色衰减高 $\beta$ 豁免下限收紧至 `0.25`；`geometry_losses.cu` 边缘感知双线性深度采样、`physical_appearance_chain.cu` 动态 `z_ref_coord` 硬规范切片与 `Ignore/Sky` 过滤；`headless_runner.cpp` 续训恢复 `ckpt->config`（保留 CLI 覆盖与数据集模态门控）与 `cropbox`；`GeosunPre/src/geometry/supervision.cpp` 在 OOB/室内天空掩码清零后按保留像素重算 `min/max_distance_m` 与 `depth_u16`（全清零置 `0.0`）。
+  3. **Wave 2 + Code Review 收口（算子占用率、热点融合、瞬态显存回收与 `inv_oma` 合并）**：
+     - 前向 `SharedFwdSplat` 瘦身（`64/76/88 B`）+ `Carveout=100` + 全局快门 `o_g` 预计算 + `bg_rgb` 零拷贝 + `tile_sort_temp` 复用，`sm_120` 占用率由 `33.3%` 升至 **`62.5%`**（推理 `41.7% -> 75.0%`）；
+     - 反向 `BackwardSmem<HasNormal, HasExtraDepth>` 特化（`rs_o_w[8][3]` + `__half` `pix_A_after`/`pix_T_final`、`8448 -> 7328/6048/5280 B`）、`MipFilter` 编译期特化、全局快门 `G_M += g_ml * gs_do` 循环外提，以及内循环 4 处 `__fdiv_rn(..., one_m_alpha)` 合并为单次 `inv_oma = __fdiv_rn(1.0f, one_m_alpha)` 乘法，`sm_120` 占用率 `<1,1,0>` `20.8% -> 25.0%`（`<1,0,0>` `29.2%`、`<0,0,0>` `33.3%`，全架构光栅核 `STACK=0`）；
+     - `SkyboxSH::accumulate_grad` 零梯度 warp 早退、SB 衰减融合进 `JointAdamOptimizer` 寄存器、消除反向双 `atomicAdd` 改由 `post_step_density_update_kernel` 单次折叠 `frame_blend_weight`；
+     - 回收 `JointAdamOptimizer`（`-100 B/splat`）、`GrazingSurfelPrior`（`-29 B/splat`，短接局部回退避免 OOM 边界重复分配）与 `MrnfController`（`-101 B/splat` `release_transient_scratch`）合计 **`~230 B/splat`** 常驻瞬态显存；`PhaseArena` 按 `chunk_bytes`（32 MiB）分段映射 VMM 并改为 `do_morton`（或 `morton=0` 时每 1000 步）`trim_excess(512 MB)`；`scene_policy.cpp` 校准为单调预留与 `600 B/splat` / `2560 MiB`。
+
+- **构建、单测与实景回归对照（RTX 5070 Ti 16275 MB）**：
+  - **单测与构建**：`GeosunSplat` `geosunsplat_tests` **`73/73`（100%）**、`windows-release` 0 警告且 `--version`/`--headless --help` 冒烟通过；`GeosunPre` Ninja Release `/W4` 0 新增警告、`CTest` **`2/2`（100%）**。
+  - **`小场景`（`work/小场景-v3-pack`, 296 图 / `37` val / `19,093` 步）实景对照**（产物保留于 [work/小场景-splat2-wave02](../work/小场景-splat2-wave02)；注：`opt6` 运行于 `Anchored-MRNF v2` 敏感度统计合入前的 `8b838e299`，`wave02` 含 Anchored-MRNF v2 前景活跃像素保活）：
+
+| 版本与输出目录 | 总耗时 / `[Perf]` 拆解（`iter=5000` / `iter=15000`） | 终态 Diffuse(PPISP) PSNR / SSIM / L1 | 终态 `Full(PPISP)` PSNR / SSIM | 终态 `PhotoAligned` | 终态 `active` / `op<0.01` / `op_mean` / `smax_max` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `master` 历史参考 (`小场景-lfs-b5-shared`, 20k) | `578.67 s` (`28.75 ms/it`, 显存 `6,639 MiB`) | `21.5189 dB` / `0.7534` / — | `23.8700 dB` / `0.7833` | `25.1655 dB` | `2,496,000` / — / — / — |
+| `opt6` 基线 (`work/小场景-splat2-opt6`, 19,093) | `279.41 s` (`fwd 2.28/3.46`, `bwd 2.97/3.29`, `opt 0.77/0.70`) | `21.1631 dB` / `0.7413` / `0.0584` | `22.6596 dB` / `0.7673` | `21.6875 dB` | `2,510,703` / `2.3%` / `0.551` / `2.0648 m` |
+| 审查前 (`work/小场景-splat2-wave02`, 19,093) | `348.86 s` (`fwd 1.59/2.46`, `bwd 4.66/4.60`, `opt 0.64/0.46`) | `21.5537 dB` / `0.7631` / `0.0558` | `23.0019 dB` / `0.7873` | `22.0913 dB` | `2,507,601` / `0.0%` / `0.715` / `1.1268 m` |
+| **终版收口 (`work/小场景-splat2-wave02-postrev`, 19,093)** | **`338.42 s`**（**峰值显存 `5,230 MiB`**，`-21.2%` vs `master`；`fwd 1.57/2.64`，`bwd 4.44/4.37`，`opt 0.63/0.49`） | **`21.5352 dB` (`+0.37 dB`) / `0.7629` (`+0.022`) / `0.0558`** | **`22.9891 dB` (`+0.33 dB`) / `0.7870` (`+0.020`)** | **`22.0714 dB` (`+0.38 dB`)** | `2,507,651` / **`0.0%`** / **`0.715`** / **`1.0846 m` (`-47.5%`)** |
+
+  - **独立 `--eval-only` 导出校验**（[work/小场景-splat2-wave02-postrev](../work/小场景-splat2-wave02-postrev)，37 留出视角，对比训练终态 `Raw PSNR = 19.0130 dB / SSIM = 0.7385`）：
+    - `splats_with_background.ply`：**`19.0171 dB / SSIM 0.7385`**（与训练终态 `Raw` 严密对齐，差 `0.004 dB`）；
+    - `splats_with_background.sog`：**`19.0099 dB / SSIM 0.7379`**（与 `.ply` 偏差仅 `0.007 dB`）；
+    - 前景 `splats.ply`：`17.7034 dB / SSIM 0.7267` vs `splats.sog`：`17.7101 dB / SSIM 0.7262`。
+  - **`厦门室内` 闭合室内 1,000 步冒烟与审查后 `inv_oma` 复测**（`work/厦门室内-v3-pack`, 878 图 / `110` val / `max_cap=3M`, `skybox=closed`）：
+    - 审查前（[work/厦门室内-splat2-wave02-smoke](../work/厦门室内-splat2-wave02-smoke)）：`15.73 s`、`peak_vram = 4,803 MiB`、`iter 250/500 raster_bwd = 7.14 / 8.37 ms`、`Diffuse(PPISP) 21.4825 dB` (`SSIM 0.8036`)、`PhotoAligned 22.3248 dB`；
+    - 审查收口含单次 `inv_oma` 优化后（[work/厦门室内-splat2-wave02-postrev](../work/厦门室内-splat2-wave02-postrev)）：**`15.14 s`**、`peak_vram = 4,806 MiB`、`iter 250/500 raster_bwd = 6.19 / 7.36 ms`（**反向核再降 `-12.1% ~ -13.3%`**）、`Diffuse(PPISP) 21.4845 dB` (`SSIM 0.8036`)、`Full(PPISP) 21.6481 dB`、`PhotoAligned 22.3244 dB`、`op<0.01 = 0.0%`、`smax_max = 0.6334 m`（`MRNF CropROI` 清理 `4,407` 盒外点）。
+- **未验证项**：`GeosunPre` 的 S-3 深度重量化尚未重跑 `export` 实景校验；Wave 3（`GeosunPre` 预导出 `points3D.ply` 法线）尚未启动。
+
+
 
 
 
