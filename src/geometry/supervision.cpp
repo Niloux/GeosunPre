@@ -1634,6 +1634,7 @@ struct WrittenSupervision {
   uint64_t solid_keep_pixels = 0;
   uint64_t transition_keep_pixels = 0;
   uint64_t sky_total_pixels = 0;
+  uint64_t four_band_mask_pixels = 0;
 };
 
 class SupervisionWritePool {
@@ -2500,6 +2501,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
   uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
+  uint64_t four_band_mask_pixels = 0;
   size_t done = 0;
   const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 4, 4, 16);
   const size_t max_pending_writes = std::max<size_t>(16, size_t(write_workers) * 2);
@@ -2520,6 +2522,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     solid_keep_pixels += written.solid_keep_pixels;
     transition_keep_pixels += written.transition_keep_pixels;
     sky_total_pixels += written.sky_total_pixels;
+    four_band_mask_pixels += written.four_band_mask_pixels;
     if (written.sky_promoted_pixels > 0)
       ++sky_promoted_images;
     if (written.oob_ignored_pixels > 0)
@@ -2701,6 +2704,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto dp = output / "depths" / fs::u8path(name + ".png"),
                  np = output / "normals" / fs::u8path(name + ".png");
       const bool fuse_sky = options.fuse_moge_sky;
+      const bool preserve_4band = fuse_sky || !options.static_masks;
       const bool write_mask = fuse_sky || options.ignore_out_of_box;
       const auto dst_mask = output / "masks" / fs::u8path(name + ".png");
       const Pose pose = model.images[id].pose;
@@ -2825,8 +2829,18 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             chunk.sup_h = static_cast<uint16_t>(h);
             chunk.channels = static_cast<uint8_t>(kPackChannelMask | kPackChannelDepth |
                                                   kPackChannelNormal);
+            uint64_t row_four_band_mask_pixels = 0;
+            if (preserve_4band) {
+              const uint8_t* mptr = full_mask.Data<uint8_t>();
+              const size_t mn = full_mask.Pixels();
+              for (size_t k = 0; k < mn; ++k) {
+                const MaskBand band = MaskByteToBand(mptr[k], true);
+                if (band == kMaskSky || band == kMaskTransition)
+                  ++row_four_band_mask_pixels;
+              }
+            }
             chunk.mask_packed =
-                PackMaskBands2Bit(full_mask.Data<uint8_t>(), full_mask.Pixels(), fuse_sky);
+                PackMaskBands2Bit(full_mask.Data<uint8_t>(), full_mask.Pixels(), preserve_4band);
             const size_t sup_pixels = size_t(w) * size_t(h);
             chunk.depth_u16.assign(ssi.depth_u16.Data<uint16_t>(),
                                    ssi.depth_u16.Data<uint16_t>() + sup_pixels);
@@ -2841,7 +2855,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                       oob_ignored,
                                       solid_keep,
                                       transition_keep,
-                                      sky_total};
+                                      sky_total,
+                                      row_four_band_mask_pixels};
           },
           consume_written);
       write_wait_seconds += Seconds(waiting);
@@ -2897,6 +2912,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"lenses", lenses},
                   {"depth_pixels", depth_pixels},
                   {"normal_pixels", normal_pixels},
+                  {"four_band_mask_pixels", four_band_mask_pixels},
                   {"pack_file", "supervision.pack"},
                   {"pack_size_bytes", fs::file_size(output / "supervision.pack")},
                   {"images", images},

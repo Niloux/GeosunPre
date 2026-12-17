@@ -1,9 +1,11 @@
 #include "alignment/alignment.h"
+#include "export/bundle_export.h"
 #include "frontend/frontend.h"
 #include "core/image.h"
 #include "core/image_ops.h"
 #include "core/runtime.h"
 #include "gpu/device.h"
+#include "gpu/inference.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
 #include "geometry/monocular.h"
@@ -2016,6 +2018,129 @@ void TestSupervisionPackRoundtripAndVerify() {
   }
 }
 
+void TestExportBundleMaskOnlyPreservesOutdoorSky() {
+  TempDirGuard tmp("export_mask_sky");
+  auto run_case = [&](const std::string& tag, bool with_sky) {
+    const fs::path case_dir = tmp.path / tag;
+    const fs::path work = case_dir / "work";
+    const fs::path src_dir = case_dir / "src";
+    const fs::path out_dir = case_dir / "out";
+    fs::create_directories(work / "cache/masks");
+    fs::create_directories(src_dir / "L");
+    fs::create_directories(src_dir / "R");
+
+    Camera cam0;
+    cam0.label = "L";
+    cam0.width = 64;
+    cam0.height = 64;
+    cam0.params = {40.0, 40.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    Camera cam1 = cam0;
+    cam1.label = "R";
+
+    Scene scene;
+    scene.cameras = {cam0, cam1};
+    Image img = Image::Create(64, 64, 3, PixelType::U8, true);
+    for (size_t i = 0; i < img.bytes.size(); ++i)
+      img.bytes[i] = static_cast<uint8_t>((i * 17u + 31u) & 0xffu);
+
+    const std::array<std::string, 2> names = {"L/0001.JPG", "R/0001.JPG"};
+    for (uint32_t id = 0; id < 2; ++id) {
+      const fs::path src_img = src_dir / fs::u8path(names[id]);
+      WriteImage(src_img, img, 95);
+      Exposure e;
+      e.id = id;
+      e.camera = int(id);
+      e.name = names[id];
+      e.source = src_img;
+      e.source_file = FileMetadata(src_img);
+      scene.images.push_back(std::move(e));
+
+      Image mask = Image::Create(64, 64, 1, PixelType::U8, true);
+      for (int y = 0; y < 64; ++y) {
+        uint8_t* row = mask.Row<uint8_t>(y);
+        for (int x = 0; x < 64; ++x) {
+          if (y < 8)
+            row[x] = 0;
+          else if (with_sky && y < 24)
+            row[x] = 128;
+          else
+            row[x] = 255;
+        }
+      }
+      WriteImage(work / "cache/masks" / (std::to_string(id) + ".png"), mask, 1);
+    }
+
+    Reconstruction model;
+    model.cameras = scene.cameras;
+    model.images.resize(2);
+    model.images[0].camera = 0;
+    model.images[0].registered = true;
+    model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+    model.images[1].camera = 1;
+    model.images[1].registered = true;
+    model.images[1].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0.2, 0.0, 0.0));
+
+    // Populate a 10x10 grid of observed 3D points covering all coverage cells with 0 px error.
+    for (int gy = 0; gy < 10; ++gy) {
+      for (int gx = 0; gx < 10; ++gx) {
+        const double px = 8.0 + 5.2 * gx;
+        const double py = 8.0 + 5.2 * gy;
+        const Eigen::Vector3d ray = cam0.Ray({px, py});
+        const Eigen::Vector3d xyz = ray * 5.0;
+        const uint32_t pid = static_cast<uint32_t>(model.points.size());
+        ModelPoint tp;
+        tp.xyz = xyz;
+        for (uint32_t id = 0; id < 2; ++id) {
+          const Eigen::Vector3d cxyz = model.images[id].pose.Apply(xyz);
+          const Eigen::Vector2d uv = model.cameras[id].Project(cxyz);
+          const uint32_t fidx = static_cast<uint32_t>(model.images[id].pixels.size());
+          model.images[id].pixels.push_back(uv);
+          model.images[id].points.push_back(pid);
+          tp.track.push_back({id, fidx});
+        }
+        model.points.push_back(std::move(tp));
+      }
+    }
+
+    WriteJson(work / "scene.json", {{"synthetic", true}});
+    WriteModel(work / "cache/aligned.bin", model);
+    Json quality = ModelQuality(model, scene, 2.0, 5.0);
+    quality["limits"] = {{"median_px", 2.0}, {"p90_px", 5.0}};
+    Require(quality.at("passed").get<bool>(), "Synthetic model must pass ModelQuality");
+    const Json report = {{"selected_model", "aligned"}, {"quality", quality}};
+
+    SupervisionOptions sup;
+    sup.enabled = false;
+    sup.static_masks = false;
+    const Json checked = ExportBundle(scene, model, work, out_dir, false, 0.02, report, sup, false);
+    Require(checked.at("passed").get<bool>(), "ExportBundle CheckBundle must pass");
+
+    const SceneBundle bundle = ReadSceneBundle(out_dir / "scene.dat");
+    const bool has_solid = (bundle.flags & SceneBundle::kFlagHasSolidMaskBand) != 0u;
+    Require(has_solid == with_sky,
+            with_sky ? "Outdoor mask-only bundle must set kFlagHasSolidMaskBand"
+                     : "Indoor binary mask-only bundle must not set kFlagHasSolidMaskBand");
+
+    std::ifstream in(out_dir / "supervision.pack", std::ios::binary);
+    SupervisionChunkData chunk;
+    std::string err;
+    Require(TryReadSupervisionChunk(in, bundle.images[0].pack_offset, bundle.images[0].pack_bytes,
+                                    chunk, err),
+            "Failed to read mask-only chunk: " + err);
+    Require(UnpackMaskBand2Bit(chunk.mask_packed.data(), 2 * 64 + 10) == kMaskIgnore,
+            "Ignore row must decode to kMaskIgnore");
+    Require(UnpackMaskBand2Bit(chunk.mask_packed.data(), 16 * 64 + 10) ==
+                (with_sky ? kMaskSky : kMaskSolid),
+            with_sky ? "SAM3 sky (128) must remain kMaskSky under --no-las-supervision"
+                     : "Indoor foreground (255) must decode to kMaskSolid");
+    Require(UnpackMaskBand2Bit(chunk.mask_packed.data(), 40 * 64 + 10) == kMaskSolid,
+            "Foreground row must decode to kMaskSolid");
+  };
+
+  run_case("outdoor", true);
+  run_case("indoor", false);
+}
+
 void WriteSyntheticLas12Format2(const fs::path& path, const Eigen::Vector3d& origin,
                                  const Eigen::Vector3d& scale,
                                  const std::vector<LasPoint>& records) {
@@ -3755,6 +3880,23 @@ void TestLasExportLasPlyHashReduceParity() {
   const auto b_reach = read_file_bytes(ply_reach);
   Require(b_seq == b_par && b_seq == b_reach,
           "Hash-reduced multi-worker / reach_cache PLY output is not byte-identical");
+
+  // Verify ExportLasPly honors custom cap_resolver below 100k without silent clamping.
+  const fs::path ply_low_cap = tmp / "low_cap.ply";
+  const Json rep_low_cap = ExportLasPly(
+      las_path, header, ply_low_cap, 0.25, &model,
+      [](uint64_t) -> uint64_t { return 250ULL; }, {}, nullptr, 2);
+  Require(rep_low_cap.at("points").get<uint64_t>() == 250ULL,
+          "ExportLasPly must honor custom cap_resolver below 100000");
+
+  // Verify ExportLasPly honors custom cap_resolver above MaxPlyPoints without clamping cap_limit.
+  const fs::path ply_hi_cap = tmp / "hi_cap.ply";
+  const Json rep_hi_cap = ExportLasPly(
+      las_path, header, ply_hi_cap, 0.25, &model,
+      [](uint64_t) -> uint64_t { return 5000000ULL; }, {}, nullptr, 2);
+  Require(rep_hi_cap.at("max_points").get<uint64_t>() == 5000000ULL,
+          "ExportLasPly must honor custom cap_resolver above MaxPlyPoints");
+
   fs::remove_all(tmp, ec);
 }
 
@@ -3883,6 +4025,62 @@ void TestFrontendRimSemanticAndTemporalFill() {
           "Unilateral neighbor must not fill empty rim_curr");
 }
 
+void TestKeypointDetectorBorderAndRuntimeParsing() {
+  // 1) KeypointDetector GPU RadixSort ordering (value desc, index asc) & border -INF subpixel.
+  constexpr int W = 8, H = 8;
+  std::vector<float> grid(size_t(W * H), -10.0f);
+  grid[0 * W + 0] = -2.0f;   // Border corner peak with negative logit (must NOT be pulled < 0.5)
+  grid[0 * W + 1] = -3.0f;   // In-bounds right neighbor
+  grid[1 * W + 0] = -3.0f;   // In-bounds bottom neighbor
+  grid[2 * W + 2] = 3.0f;    // Positive peak (#0, disjoint from 3x3 of (0,0) and ties)
+  grid[2 * W + 5] = -1.5f;   // Negative tie peak (#1, index 21)
+  grid[5 * W + 5] = -1.5f;   // Negative tie peak (#2, index 45)
+
+  const Tensor logits = Tensor::Float({1, 1, H, W}, grid.data(), grid.size());
+  const auto pts = DetectKeypoints(logits, W, H, 4);
+  Require(pts.size() == 4, "Expected 4 detected keypoints");
+  auto to_px = [&](const std::array<float, 3>& p) -> std::pair<double, double> {
+    return {(double(p[0]) + 1.0) * 0.5 * W, (double(p[1]) + 1.0) * 0.5 * H};
+  };
+  const auto [x0, y0] = to_px(pts[0]);
+  const auto [x1, y1] = to_px(pts[1]);
+  const auto [x2, y2] = to_px(pts[2]);
+  const auto [x3, y3] = to_px(pts[3]);
+  Require(std::abs(x0 - 2.5) < 0.1 && std::abs(y0 - 2.5) < 0.1,
+          "Top keypoint should be (2, 2)");
+  Require(std::abs(x1 - 5.5) < 0.1 && std::abs(y1 - 2.5) < 0.1,
+          "Tie-break must put smaller index (5, 2) before (5, 5)");
+  Require(std::abs(x2 - 5.5) < 0.1 && std::abs(y2 - 5.5) < 0.1,
+          "Third keypoint should be (5, 5)");
+  Require(x3 >= 0.5 && x3 < 1.0 && y3 >= 0.5 && y3 < 1.0,
+          "Border corner peak with negative logit must stay in-bounds [0.5, 1.0)");
+
+  // 2) ReadJson supports UTF-8 BOM.
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_bom_runtime";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  const fs::path bom_json = tmp / "bom.json";
+  {
+    std::ofstream out(bom_json, std::ios::binary);
+    const char payload[] = "\xEF\xBB\xBF{\"k\": 42}";
+    out.write(payload, sizeof(payload) - 1);
+  }
+  const Json parsed = ReadJson(bom_json);
+  Require(parsed.at("k").get<int>() == 42, "ReadJson must strip UTF-8 BOM");
+  fs::remove_all(tmp, ec);
+
+  // 3) Arguments::Integer rejects > INT_MAX with std::invalid_argument.
+  Arguments args({"geosunpre", "run", "--ply-max-points", "99999999999"});
+  bool threw_invalid = false;
+  try {
+    (void)args.Integer("--ply-max-points", 100);
+  } catch (const std::invalid_argument&) {
+    threw_invalid = true;
+  }
+  Require(threw_invalid, "Arguments::Integer overflow must throw std::invalid_argument");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -3916,6 +4114,7 @@ int main() {
       {"CameraCalib_InputsAndValidation", geosun::TestCameraCalibInputsAndValidation},
       {"SceneBundle_RoundtripAndBounds", geosun::TestSceneBundleRoundtripAndBounds},
       {"SupervisionPack_RoundtripAndVerify", geosun::TestSupervisionPackRoundtripAndVerify},
+      {"ExportBundle_MaskOnlyPreservesOutdoorSky", geosun::TestExportBundleMaskOnlyPreservesOutdoorSky},
       {"LasReachCache_BitExactPlyParity", geosun::TestLasReachCacheBitExactPlyParity},
       {"LasRecheck_MatchesBruteForce", geosun::TestLasRecheckMatchesBruteForce},
       {"ColmapIO_BinaryRoundtrip", geosun::TestColmapIOBinaryRoundtrip},
@@ -3949,6 +4148,8 @@ int main() {
       {"Las_ExportLasPlyHashReduceParity", geosun::TestLasExportLasPlyHashReduceParity},
       {"StaticMasks_FusedDownsampleParity", geosun::TestStaticMasksFusedDownsampleParity},
       {"Frontend_RimSemanticAndTemporalFill", geosun::TestFrontendRimSemanticAndTemporalFill},
+      {"KeypointDetector_BorderAndRuntimeParsing",
+       geosun::TestKeypointDetectorBorderAndRuntimeParsing},
   };
   for (const auto& c : cases) {
     try {

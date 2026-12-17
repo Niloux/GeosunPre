@@ -9,6 +9,7 @@
 #include "geometry/photometric.h"
 #include "geometry/static_masks.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <future>
 #include <memory>
@@ -456,6 +457,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   Json supervision = nullptr;
   std::optional<SupervisionLasProjections> precomputed_las;
   std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> pack_index;
+  std::atomic<uint64_t> mask_only_four_band_pixels{0};
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
     surfel_cache.reset();
@@ -496,7 +498,17 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         chunk.mask_w = static_cast<uint16_t>(cam.width);
         chunk.mask_h = static_cast<uint16_t>(cam.height);
         chunk.channels = kPackChannelMask;
-        chunk.mask_packed = PackMaskBands2Bit(raw.Data<uint8_t>(), raw.Pixels(), false);
+        const uint8_t* mptr = raw.Data<uint8_t>();
+        const size_t mn = raw.Pixels();
+        uint64_t local_four_band = 0;
+        for (size_t k = 0; k < mn; ++k) {
+          const MaskBand band = MaskByteToBand(mptr[k], true);
+          if (band == kMaskSky || band == kMaskTransition)
+            ++local_four_band;
+        }
+        if (local_four_band > 0)
+          mask_only_four_band_pixels.fetch_add(local_four_band, std::memory_order_relaxed);
+        chunk.mask_packed = PackMaskBands2Bit(mptr, mn, true);
         encoded[j] = EncodeSupervisionChunk(chunk, kPackCodecByteShuffleZlib1);
       });
       for (size_t j = 0; j < batch_count; ++j) {
@@ -546,7 +558,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                     SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSsiDepth |
                     SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
                     SceneBundle::kFlagHasMetricDepthRanges | SceneBundle::kFlagNormalsOct16;
-    if (options.fuse_moge_sky)
+    if (options.fuse_moge_sky ||
+        (!options.static_masks && supervision.value("four_band_mask_pixels", uint64_t(0)) > 0))
       bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
     for (const auto& row : supervision.at("images")) {
       const uint32_t idx = row.at("image_index").get<uint32_t>();
@@ -555,6 +568,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                     static_cast<float>(mono.at("min_distance_m").get<double>()),
                                     static_cast<float>(mono.at("max_distance_m").get<double>())));
     }
+  } else if (mask_only_four_band_pixels.load(std::memory_order_relaxed) > 0) {
+    bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
   }
   if (photometric_calibrated)
     bundle.flags |= SceneBundle::kFlagHasBlurWeights;

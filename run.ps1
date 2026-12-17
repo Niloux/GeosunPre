@@ -48,7 +48,13 @@ function Expand-SceneInput([string[]]$arguments) {
         $las = Join-Path $scene "$stem.las"
     }
     $expanded = [System.Collections.Generic.List[string]]::new()
-    $expanded.Add($rest[0])
+    $startIdx = 0
+    if ($rest.Count -eq 0 -or $rest[0].StartsWith('-')) {
+        $expanded.Add('run')
+    } else {
+        $expanded.Add($rest[0])
+        $startIdx = 1
+    }
     $expanded.AddRange([string[]]@('--project', $project))
     foreach ($lens in $lenses) { $expanded.AddRange([string[]]@('--images', $lens)) }
     $expanded.AddRange([string[]]@(
@@ -59,7 +65,7 @@ function Expand-SceneInput([string[]]$arguments) {
     if (-not $rest.Contains('--output') -and -not $rest.Contains('--work')) {
         $expanded.AddRange([string[]]@('--output', (Join-Path $PSScriptRoot ('output\' + (Split-Path -Leaf $scene)))))
     }
-    for ($i = 1; $i -lt $rest.Count; ++$i) { $expanded.Add($rest[$i]) }
+    for ($i = $startIdx; $i -lt $rest.Count; ++$i) { $expanded.Add($rest[$i]) }
     Write-Host ('Expanded --input: ' + ($expanded -join ' '))
     return , $expanded.ToArray()
 }

@@ -1329,6 +1329,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   if (model) {
     const auto merge_started = std::chrono::steady_clock::now();
     std::atomic<uint64_t> coarse_l0_seen{0};
+    const uint64_t fine_mid_limit =
+        (model && cap_resolver) ? std::max<uint64_t>(1ULL, cap_resolver(1ULL << 40)) : MaxPlyPoints;
     auto make_scored = [&](const Aggregate& v, uint8_t lvl, bool is_corridor,
                            double cell_size) -> ScoredVertex {
       ScoredVertex sv{};
@@ -1421,7 +1423,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             ++br.corridor_hist[bin];
           }
         } else {
-          if (coarse_l0_seen.load(std::memory_order_relaxed) < MaxPlyPoints) {
+          if (coarse_l0_seen.load(std::memory_order_relaxed) < fine_mid_limit) {
             for (const auto& child : parent_children) {
               const auto sv = make_scored(child, 0, false, 0.5 * voxel);
               emit_sv(size_t(StreamKind::FineMid), sv);
@@ -1524,7 +1526,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   uint64_t effective_max_points = MaxPlyPoints;
   if (model && cap_resolver) {
     const uint64_t resolved_cap = cap_resolver(ref_voxel_vertices);
-    effective_max_points = std::clamp<uint64_t>(resolved_cap, 100000ULL, MaxPlyPoints);
+    effective_max_points = std::max<uint64_t>(1ULL, resolved_cap);
   }
   const uint64_t las_cap = effective_max_points;
   const bool use_fine_all = model && (ref_voxel_vertices < las_cap);

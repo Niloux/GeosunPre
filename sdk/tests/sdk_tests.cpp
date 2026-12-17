@@ -206,19 +206,25 @@ int RunSdkTests() {
             "StartTraining should reject output_dir inside trailing-slash dataset_dir");
   }
 
-  // iterations / cap_max > INT32_MAX must fail synchronously without throwing across C ABI.
+  // Out-of-range iterations / cap_max (aligned with gs_train CLI bounds) must fail synchronously.
   {
     geosun::sdk::TrainOptions bad_iters;
-    bad_iters.iterations = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
+    bad_iters.iterations = 500001u;
     Require(client.StartTraining(valid_ds, tmp / "out_bad_iter", bad_iters) ==
                 GEOSUN_ERR_INVALID_ARGUMENT,
-            "StartTraining should reject iterations > INT32_MAX");
+            "StartTraining should reject iterations > 500000");
 
-    geosun::sdk::TrainOptions bad_cap;
-    bad_cap.cap_max = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1u;
-    Require(client.StartTraining(valid_ds, tmp / "out_bad_cap", bad_cap) ==
+    geosun::sdk::TrainOptions bad_cap_low;
+    bad_cap_low.cap_max = 999u;
+    Require(client.StartTraining(valid_ds, tmp / "out_bad_cap_low", bad_cap_low) ==
                 GEOSUN_ERR_INVALID_ARGUMENT,
-            "StartTraining should reject cap_max > INT32_MAX");
+            "StartTraining should reject cap_max in (0, 1000)");
+
+    geosun::sdk::TrainOptions bad_cap_hi;
+    bad_cap_hi.cap_max = 20000001u;
+    Require(client.StartTraining(valid_ds, tmp / "out_bad_cap_hi", bad_cap_hi) ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartTraining should reject cap_max > 20000000");
   }
 
   // Invalid path characters must fail cleanly with error code (no C++ exception crossing extern "C").

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -255,19 +256,31 @@ int Arguments::Integer(const std::string& name, int fallback) const {
   const auto value = Get(name);
   if (value.empty())
     return fallback;
-  size_t used;
-  const int number = std::stoi(value, &used);
-  if (used != value.size() || number < 1)
-    throw std::invalid_argument("Expected positive integer: " + name);
-  return number;
+  size_t used = 0;
+  long long number = 0;
+  try {
+    number = std::stoll(value, &used);
+  } catch (const std::exception&) {
+    throw std::invalid_argument("Expected positive integer in [1, " +
+                                std::to_string(std::numeric_limits<int>::max()) + "]: " + name);
+  }
+  if (used != value.size() || number < 1 || number > std::numeric_limits<int>::max())
+    throw std::invalid_argument("Expected positive integer in [1, " +
+                                std::to_string(std::numeric_limits<int>::max()) + "]: " + name);
+  return static_cast<int>(number);
 }
 
 double Arguments::Number(const std::string& name, double fallback) const {
   const auto value = Get(name);
   if (value.empty())
     return fallback;
-  size_t used;
-  const double number = std::stod(value, &used);
+  size_t used = 0;
+  double number = 0.0;
+  try {
+    number = std::stod(value, &used);
+  } catch (const std::exception&) {
+    throw std::invalid_argument("Expected positive finite number: " + name);
+  }
   if (used != value.size() || !std::isfinite(number) || number <= 0)
     throw std::invalid_argument("Expected positive finite number: " + name);
   return number;
@@ -280,10 +293,16 @@ void Arguments::Validate(const std::vector<std::string>& options) const {
 }
 
 Json ReadJson(const fs::path& path) {
-  std::ifstream stream(path);
+  std::ifstream stream(path, std::ios::binary);
   if (!stream)
     throw std::runtime_error("Cannot read " + path.u8string());
-  return Json::parse(stream);
+  std::string content((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  if (content.size() >= 3 && static_cast<unsigned char>(content[0]) == 0xEF &&
+      static_cast<unsigned char>(content[1]) == 0xBB &&
+      static_cast<unsigned char>(content[2]) == 0xBF) {
+    content.erase(0, 3);
+  }
+  return Json::parse(content);
 }
 
 void WriteJson(const fs::path& path, const Json& value) {

@@ -950,7 +950,7 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
     throw std::runtime_error("Insufficient visual points in LAS overlap");
   Log("LAS alignment: " + std::to_string(source.size()) + " visual points, " +
       std::to_string(target.size()) + " samples");
-  const auto regions = Partition(partition);
+  auto regions = Partition(partition);
   Json optimization;
   std::unique_ptr<Surface> surface;
   auto transform = RefineSimilarity(source, target, initial, regions, voxels, distances, workers,
@@ -986,6 +986,29 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
     base_quality = ModelQuality(model, scene, limits.median_px, limits.p90_px);
     if (!base_quality.at("passed").get<bool>())
       throw std::runtime_error("Aligned visual model failed acceptance after LAS surface check");
+    Points kept_aligned;
+    std::vector<uint64_t> kept_ids;
+    std::vector<Tile> kept_tiles;
+    kept_aligned.reserve(identities.size());
+    kept_ids.reserve(identities.size());
+    kept_tiles.reserve(identities.size());
+    for (size_t i = 0; i < identities.size(); ++i) {
+      if (model.points[identities[i]].track.empty())
+        continue;
+      kept_aligned.push_back(aligned[i]);
+      kept_ids.push_back(identities[i]);
+      kept_tiles.push_back(regions.tiles[i]);
+    }
+    if (!kept_ids.empty()) {
+      aligned = std::move(kept_aligned);
+      identities = std::move(kept_ids);
+      regions.tiles = std::move(kept_tiles);
+      acceptance = EvaluateAlignmentAcceptance(Residuals(aligned, *surface, limits.p90_m),
+                                               regions.tiles, limits);
+      if (!acceptance.at("passed").get<bool>())
+        throw std::runtime_error("LAS alignment rejected after LAS surface check: " +
+                                 acceptance.at("failures").dump());
+    }
   }
   auto reliable = CoherentSurfaces(target, fine, workers);
   const auto residuals = Residuals(aligned, *reliable, limits.p90_m);

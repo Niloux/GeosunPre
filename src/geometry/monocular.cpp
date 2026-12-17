@@ -1264,6 +1264,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         count = lens.counts[i];
       }
 
+      const bool pixel_allowed = allowed_ptr[i] != 0;
       float w_sum = 0.f;
       Eigen::Vector3f n_sum = Eigen::Vector3f::Zero();
       for (int k = 0; k < count; ++k) {
@@ -1272,7 +1273,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         Eigen::Vector3f n;
         if (!SampleFace(faces[sample.face], sample, distance, n) || !(sample.weight > 0.f))
           continue;
-        face_samples[sample.face].push_back({uint32_t(i), distance, sample.weight});
+        if (pixel_allowed)
+          face_samples[sample.face].push_back({uint32_t(i), distance, sample.weight});
         w_sum += sample.weight;
         n_sum += sample.weight * n;
       }

@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -692,18 +694,36 @@ Scene ReadScene(const SceneInputs& inputs) {
     if (!positions.emplace(name, Position{week, sec, {x, y, z}}).second)
       throw std::runtime_error("Duplicate camera position: " + name);
   }
+  auto to_lower_ascii = [](std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    return s;
+  };
+  std::map<std::string, std::string> lower_to_canonical;
+  for (const auto& [canonical, entry] : positions) {
+    (void)entry;
+    if (!lower_to_canonical.emplace(to_lower_ascii(canonical), canonical).second)
+      throw std::runtime_error("Duplicate case-insensitive camera position: " + canonical);
+  }
   // Pose-bound JPEGs by file name; the lens comes from the name, not from the folder. A photo
   // directory holding pose-bound JPEGs at its top level is read flat, which keeps derived
   // copies in its subfolders (enhanced/, Imageout/) out; otherwise its whole tree is read.
   auto pose_bound = [&](const fs::directory_entry& row, std::string& name) {
     if (!row.is_regular_file())
       return false;
-    auto ext = row.path().extension().u8string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return char(std::tolower(c)); });
-    name = row.path().filename().u8string();
-    if ((ext != ".jpg" && ext != ".jpeg") || !positions.count(name))
+    const auto ext = to_lower_ascii(row.path().extension().u8string());
+    if (ext != ".jpg" && ext != ".jpeg")
       return false;
+    const std::string raw_name = row.path().filename().u8string();
+    auto it = positions.find(raw_name);
+    if (it != positions.end()) {
+      name = it->first;
+    } else {
+      const auto ci_it = lower_to_canonical.find(to_lower_ascii(raw_name));
+      if (ci_it == lower_to_canonical.end())
+        return false;
+      name = ci_it->second;
+    }
     int frame;
     std::string label;
     TimeName(name, frame, label);
@@ -784,79 +804,111 @@ struct Navigation {
   Eigen::Vector3d enh_origin;
   Similarity conversion;
 };
-Navigation ReadNavigation(const Scene& scene) {
+std::shared_ptr<const Navigation> ReadNavigation(const Scene& scene) {
   using Row = NavigationRow;
-  auto read = [](const fs::path& file) {
-    std::ifstream stream(file);
-    if (!stream)
-      throw std::runtime_error("Cannot read navigation: " + file.u8string());
-    std::vector<Row> rows;
-    std::string line;
-    while (std::getline(stream, line)) {
-      if (line.find_first_not_of(" \t\r") == std::string::npos)
-        continue;
-      std::istringstream fields(line);
-      Row r;
-      double x, y, z;
-      if (!(fields >> r.week >> r.time >> x >> y >> z))
-        throw std::runtime_error("Invalid navigation row");
-      r.point = {x, y, z};
-      if (!r.point.allFinite() || !std::isfinite(r.time))
-        throw std::runtime_error("Nonfinite navigation row");
-      double vx, vy, vz, pitch_deg, roll_deg, yaw_deg;
-      if (fields >> vx >> vy >> vz >> pitch_deg >> roll_deg >> yaw_deg) {
-        if (!std::isfinite(pitch_deg) || !std::isfinite(roll_deg) || !std::isfinite(yaw_deg))
-          throw std::runtime_error("Nonfinite navigation attitude");
-        const double rx = pitch_deg * Pi / 180.0;
-        const double ry = roll_deg * Pi / 180.0;
-        const double rz = yaw_deg * Pi / 180.0;
-        const Eigen::Matrix3d rot =
-            (Eigen::AngleAxisd(rz, Eigen::Vector3d::UnitZ()) *
-             Eigen::AngleAxisd(rx, Eigen::Vector3d::UnitX()) *
-             Eigen::AngleAxisd(ry, Eigen::Vector3d::UnitY()))
-                .toRotationMatrix();
-        r.body_to_enh = Eigen::Quaterniond(rot).normalized();
-        r.has_attitude = true;
-      }
-      rows.push_back(r);
-    }
-    return rows;
+  struct CacheKey {
+    fs::path nav_path;
+    Json nav_meta;
+    fs::path enh_path;
+    Json enh_meta;
   };
-  const auto a = read(scene.navigation), b = read(scene.enh);
-  if (a.size() != b.size() || a.size() < 3)
-    throw std::runtime_error("Navigation row identities differ");
-  Eigen::Vector3d center = Eigen::Vector3d::Zero();
-  for (const auto& row : a)
-    center += row.point;
-  center /= double(a.size());
-  std::vector<Eigen::Vector3d> source, target;
-  double low = INFINITY, high = -INFINITY;
-  Eigen::Matrix3d spread = Eigen::Matrix3d::Zero();
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].week != b[i].week || a[i].week != a[0].week ||
-        (i && (a[i].time <= a[i - 1].time || b[i].time <= b[i - 1].time)))
-      throw std::runtime_error("Invalid navigation identity/time sequence");
-    low = std::min(low, a[i].time - b[i].time);
-    high = std::max(high, a[i].time - b[i].time);
-    source.push_back(a[i].point - center);
-    target.push_back(b[i].point - b[0].point);
-    spread += source.back() * source.back().transpose();
+  static std::mutex cache_mutex;
+  static CacheKey cached_key;
+  static std::shared_ptr<const Navigation> cached_nav;
+
+  const Json nav_meta = FileMetadata(scene.navigation);
+  const Json enh_meta = FileMetadata(scene.enh);
+  std::shared_ptr<const Navigation> nav;
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    if (cached_nav && cached_key.nav_path == scene.navigation &&
+        cached_key.enh_path == scene.enh && cached_key.nav_meta == nav_meta &&
+        cached_key.enh_meta == enh_meta) {
+      nav = cached_nav;
+    }
   }
-  if (high - low > .02)
-    throw std::runtime_error("Navigation timestamps have inconsistent row offsets");
-  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(spread);
-  if (eig.eigenvalues()[1] < eig.eigenvalues()[2] * 1e-8)
-    throw std::runtime_error("Collinear navigation cannot establish the LAS frame");
-  const auto conversion = FitSimilarity(source, target);
-  if (std::abs(conversion.scale - 1) > .001)
-    throw std::runtime_error("Navigation coordinate conversion scale differs from unity");
-  for (size_t i = 0; i < source.size(); ++i)
-    if ((conversion.Apply(source[i]) - target[i]).norm() > .02)
-      throw std::runtime_error("Navigation frame conversion error exceeds 2 cm");
+  if (!nav) {
+    auto read = [](const fs::path& file) {
+      std::ifstream stream(file);
+      if (!stream)
+        throw std::runtime_error("Cannot read navigation: " + file.u8string());
+      std::vector<Row> rows;
+      std::string line;
+      while (std::getline(stream, line)) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos)
+          continue;
+        std::istringstream fields(line);
+        Row r;
+        double x, y, z;
+        if (!(fields >> r.week >> r.time >> x >> y >> z))
+          throw std::runtime_error("Invalid navigation row");
+        r.point = {x, y, z};
+        if (!r.point.allFinite() || !std::isfinite(r.time))
+          throw std::runtime_error("Nonfinite navigation row");
+        double vx, vy, vz, pitch_deg, roll_deg, yaw_deg;
+        if (fields >> vx >> vy >> vz >> pitch_deg >> roll_deg >> yaw_deg) {
+          if (!std::isfinite(pitch_deg) || !std::isfinite(roll_deg) || !std::isfinite(yaw_deg))
+            throw std::runtime_error("Nonfinite navigation attitude");
+          const double rx = pitch_deg * Pi / 180.0;
+          const double ry = roll_deg * Pi / 180.0;
+          const double rz = yaw_deg * Pi / 180.0;
+          const Eigen::Matrix3d rot =
+              (Eigen::AngleAxisd(rz, Eigen::Vector3d::UnitZ()) *
+               Eigen::AngleAxisd(rx, Eigen::Vector3d::UnitX()) *
+               Eigen::AngleAxisd(ry, Eigen::Vector3d::UnitY()))
+                  .toRotationMatrix();
+          r.body_to_enh = Eigen::Quaterniond(rot).normalized();
+          r.has_attitude = true;
+        }
+        rows.push_back(r);
+      }
+      return rows;
+    };
+    auto a = read(scene.navigation), b = read(scene.enh);
+    if (a.size() != b.size() || a.size() < 3)
+      throw std::runtime_error("Navigation row identities differ");
+    Eigen::Vector3d center = Eigen::Vector3d::Zero();
+    for (const auto& row : a)
+      center += row.point;
+    center /= double(a.size());
+    std::vector<Eigen::Vector3d> source, target;
+    double low = INFINITY, high = -INFINITY;
+    Eigen::Matrix3d spread = Eigen::Matrix3d::Zero();
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].week != b[i].week || a[i].week != a[0].week ||
+          (i && (a[i].time <= a[i - 1].time || b[i].time <= b[i - 1].time)))
+        throw std::runtime_error("Invalid navigation identity/time sequence");
+      low = std::min(low, a[i].time - b[i].time);
+      high = std::max(high, a[i].time - b[i].time);
+      source.push_back(a[i].point - center);
+      target.push_back(b[i].point - b[0].point);
+      spread += source.back() * source.back().transpose();
+    }
+    if (high - low > .02)
+      throw std::runtime_error("Navigation timestamps have inconsistent row offsets");
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(spread);
+    if (eig.eigenvalues()[1] < eig.eigenvalues()[2] * 1e-8)
+      throw std::runtime_error("Collinear navigation cannot establish the LAS frame");
+    const auto conversion = FitSimilarity(source, target);
+    if (std::abs(conversion.scale - 1) > .001)
+      throw std::runtime_error("Navigation coordinate conversion scale differs from unity");
+    for (size_t i = 0; i < source.size(); ++i)
+      if ((conversion.Apply(source[i]) - target[i]).norm() > .02)
+        throw std::runtime_error("Navigation frame conversion error exceeds 2 cm");
+    const Eigen::Vector3d enh_origin = b[0].point;
+    auto fresh = std::make_shared<Navigation>(
+        Navigation{std::move(a), std::move(target), center, enh_origin, conversion});
+    {
+      std::lock_guard<std::mutex> lock(cache_mutex);
+      cached_key = {scene.navigation, nav_meta, scene.enh, enh_meta};
+      cached_nav = fresh;
+    }
+    nav = std::move(fresh);
+  }
   for (const auto& image : scene.images)
-    if (image.week != a[0].week)
+    if (image.week != nav->rows[0].week)
       throw std::runtime_error("Camera and navigation GPS week differ");
-  return {std::move(a), std::move(target), center, b[0].point, conversion};
+  return nav;
 }
 template <class Accessor>
 Eigen::Vector3d InterpolateNavigation(const std::vector<NavigationRow>& rows, Accessor point_at,
@@ -891,7 +943,7 @@ std::vector<Eigen::Vector3d> NavigationPositions(const Scene& scene) {
   const auto navigation = ReadNavigation(scene);
   std::vector<Eigen::Vector3d> positions;
   for (const auto& image : scene.images)
-    positions.push_back(navigation.conversion.Apply(image.navigation_raw - navigation.center));
+    positions.push_back(navigation->conversion.Apply(image.navigation_raw - navigation->center));
   return positions;
 }
 LasHeader ReadSceneLas(const Scene& scene) {
@@ -908,8 +960,8 @@ LasHeader ReadSceneLas(const Scene& scene) {
     ecef_inside += contains(image.navigation_raw);
   const auto navigation = ReadNavigation(scene);
   if (2 * ecef_inside > scene.images.size()) {
-    Similarity frame = navigation.conversion;
-    frame.translation -= frame.scale * (frame.rotation * navigation.center);
+    Similarity frame = navigation->conversion;
+    frame.translation -= frame.scale * (frame.rotation * navigation->center);
     ConvertLasFrame(header, frame, "ecef_to_navigation_enh");
     header.metadata["frame_exposures_inside"] = ecef_inside;
     return header;
@@ -918,13 +970,14 @@ LasHeader ReadSceneLas(const Scene& scene) {
   // is shifted by -ENH[0] into the same local navigation ENH frame.
   size_t local_inside = 0, enh_inside = 0;
   for (const auto& image : scene.images) {
-    const Eigen::Vector3d local = navigation.conversion.Apply(image.navigation_raw - navigation.center);
+    const Eigen::Vector3d local =
+        navigation->conversion.Apply(image.navigation_raw - navigation->center);
     local_inside += contains(local);
-    enh_inside += contains(local + navigation.enh_origin);
+    enh_inside += contains(local + navigation->enh_origin);
   }
   if (2 * enh_inside > scene.images.size() && enh_inside > local_inside) {
     Similarity frame;
-    frame.translation = -navigation.enh_origin;
+    frame.translation = -navigation->enh_origin;
     ConvertLasFrame(header, frame, "enh_to_navigation_enh");
     header.metadata["frame_exposures_inside"] = enh_inside;
     return header;
@@ -934,7 +987,7 @@ LasHeader ReadSceneLas(const Scene& scene) {
 std::vector<Eigen::Vector3d> NavigationVelocities(const Scene& scene) {
   constexpr double half_window = .05;
   const auto navigation = ReadNavigation(scene);
-  const auto& rows = navigation.rows;
+  const auto& rows = navigation->rows;
   auto at = [&](double time) {
     return InterpolateNavigation(rows, [&](size_t idx) { return rows[idx].point; }, time);
   };
@@ -944,8 +997,8 @@ std::vector<Eigen::Vector3d> NavigationVelocities(const Scene& scene) {
                  high = std::min(rows.back().time, image.pose_seconds + half_window);
     if (high - low < half_window)
       throw std::runtime_error("Navigation trajectory does not bracket exposure: " + image.name);
-    velocities.push_back(navigation.conversion.scale *
-                         (navigation.conversion.rotation * (at(high) - at(low))) / (high - low));
+    velocities.push_back(navigation->conversion.scale *
+                         (navigation->conversion.rotation * (at(high) - at(low))) / (high - low));
   }
   return velocities;
 }
@@ -953,9 +1006,9 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
                                           std::array<double, 2> half_window_s,
                                           std::optional<double> omega_time_offset_s) {
   const auto navigation = ReadNavigation(scene);
-  const auto& rows = navigation.rows;
+  const auto& rows = navigation->rows;
   auto at = [&](double time) {
-    return InterpolateNavigation(rows, [&](size_t idx) { return navigation.enh[idx]; }, time);
+    return InterpolateNavigation(rows, [&](size_t idx) { return navigation->enh[idx]; }, time);
   };
   ExposureKinematics result;
   result.velocity.reserve(scene.images.size());
@@ -980,7 +1033,7 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
     const Eigen::Vector3d body_at_pos = at(t_pos);
     result.velocity.push_back((at(high) - at(low)) / (high - low));
     const Eigen::Vector3d lens =
-        navigation.conversion.Apply(image.navigation_raw - navigation.center);
+        navigation->conversion.Apply(image.navigation_raw - navigation->center);
     result.lever_arm.push_back(lens - body_at_pos);
     result.body_position.push_back(at(t_eff));
     if (result.has_attitude) {
@@ -1005,7 +1058,7 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
 double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Json& report) {
   constexpr double MaxSearchOffset = 0.08, BoundaryMargin = 0.002, HalfWindow = 0.02;
   const auto navigation = ReadNavigation(scene);
-  const auto& rows = navigation.rows;
+  const auto& rows = navigation->rows;
   const bool has_attitude =
       std::all_of(rows.begin(), rows.end(), [](const NavigationRow& r) { return r.has_attitude; });
   if (!has_attitude) {
@@ -1149,7 +1202,7 @@ double EstimateImuOmegaTimeOffset(const Scene& scene, const Reconstruction& mode
                                   std::array<double, 2> half_window_s, Json& report) {
   constexpr double SearchRadius = 0.020, BoundaryMargin = 0.002;
   const auto navigation = ReadNavigation(scene);
-  const auto& rows = navigation.rows;
+  const auto& rows = navigation->rows;
   const bool has_attitude =
       std::all_of(rows.begin(), rows.end(), [](const NavigationRow& r) { return r.has_attitude; });
   if (!has_attitude || motion.rotation.size() != model.images.size()) {

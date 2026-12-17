@@ -1,6 +1,6 @@
 # GeosunPre
 
-原生 C++17/CUDA 双鱼眼与 LAS 输入预处理程序，交付包是下游 `GeosunSplat` 3DGS 训练的数据目录。单进程完成语义掩码、LoMa 特征与匹配、自有 SfM、共享鱼眼内参优化、LAS 配准、卷帘快门校正、稀疏点清理、3 通道光度校准匀光、帧级运动模糊权重、漫反射重着色 LAS PLY、LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督导出，以及自动 ROI 裁剪框与二进制场景包（`scene.dat` v2）生成。运行不需要 Python、LibTorch、COLMAP、WSL 或联网。
+原生 C++17/CUDA 双鱼眼与 LAS 输入预处理程序，交付包是下游 `GeosunSplat` 3DGS 训练的数据目录。单进程完成语义掩码、LoMa 特征与匹配、自有 SfM、共享鱼眼内参优化、LAS 配准、卷帘快门校正、稀疏点清理、3 通道光度校准匀光、帧级运动模糊权重、漫反射重着色 LAS PLY、LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督导出，以及自动 ROI 裁剪框、二进制场景包（`scene.dat` v3）与紧凑监督包（`supervision.pack` v1）生成。运行不需要 Python、LibTorch、COLMAP、WSL 或联网。
 
 ## 开始使用
 
@@ -41,7 +41,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 **调试模式**（`--debug`）：工作目录（默认 `work/<输出目录名>`）及 `cache/` 全部保留，可 `run --work WORK` 续跑或 `--stage` 单独执行阶段，也可用于独立 `export`。模式在首次运行时记入 `state.json`；生产工作目录续跑时加 `--debug` 可改为保留，调试工作目录不会被删除。
 
-交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（魔数 `GSB1`、v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置调优默认值为基线、经 `scene_policy` 结合显存实时推导），以及 LAS 尺度与平面法向协同对齐的 MoGe-2 SSI 深度和法向监督图：默认最长边 1024 px，输出跨透视子图对齐尺度并融合的 16 位 SSI 射线深度与 OpenCV 相机系 8 位密集法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `GeosunSplat` 默认统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合经 `5×5` 腐蚀的 MoGe-2 地平线上方无效天空区，再将原 `255` 细分为实心前景 `255`（`Solid Keep`）与过渡前景 `192`（`Transition Keep`）；`masks/` 的 `0` 仅来自人物/影子、固定自遮挡、有效域外与盒外超远景忽略区，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
+交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时同步将读出运动参数写入 `scene.dat`）、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在默认 250 万点以内封顶，可通过 `--ply-max-points` 自定义）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（魔数 `GSB1`、v3，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置 `TrainConfig` 默认值为基线、经 `scene_policy` 结合空闲/总显存实时推导），以及紧凑监督包 `supervision.pack`（`GSPK` v1，打包原图分辨率 2-bit 4 段语义掩码、默认最长边 1024 px 的 16 位 SSI 射线深度与 OpenCV 相机系 16 位八面体密集法向；`--debug` 时额外写出 `masks/`、`depths/`、`normals/` 可视化 PNG）。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长，`--ply-max-points` 自定义初始化点数上限；`--no-las-supervision` 省略深度/法向监督（仍保留 2-bit 掩码与室外天空语义）。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`；保留开放天空的室外场景保留 `128` 并融合经 `5×5` 腐蚀的 MoGe-2 地平线上方无效天空区，再将原 `255` 细分为实心前景 `255`（`Solid`）与过渡前景 `192`（`Transition`）；`0`（`Ignore`）仅来自人物/影子、固定自遮挡、有效域外与盒外超远景忽略区，`--no-static-masks` 保留 SAM3 掩码（室外同样保留天空 `128`）。完整结构见[输出约定](docs/output.md)。
 
 监督尺寸、额外几何掩码、显存预算及 `GeosunSplat` 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
 
@@ -89,10 +89,10 @@ models/
 预处理和训练作为整体 SDK 交付时，训练超参数基线固化为 `GeosunSplat` 默认值（实际迭代步数、`max_cap`、`cropbox` 与掩码/监督开关由运行时 `scene_policy` 读取交付中的 `scene.dat` 与本机显存自适应推导），不再随包携带 `trainer.json`。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它记录当前 GeosunPre 提交；再组装 Windows x64 C++ SDK 发布包：
 
 ```powershell
-.\package.ps1 -SdkVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
+.\package.ps1 -SdkVersion 2.0.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
 ```
 
-`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `1.1.0` 这类版本号，候选版用 `1.1.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-1.1.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
+`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `2.0.0` 这类版本号，候选版用 `2.0.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-2.0.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
 
 `package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/` 与 `sdk/README.md`。脚本核对文件哈希与提交（交付模式 `-Delivery` 额外审计脱敏目录并校验黑盒产物），验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
 
