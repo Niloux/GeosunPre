@@ -619,15 +619,22 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
 
   std::vector<float> sfm_depth;
   std::vector<float> sfm_weight;
+  std::vector<uint8_t> sfm_direct;
   if (sfm_anchors && !sfm_anchors->empty()) {
     sfm_depth.assign(pixels, 0.f);
     sfm_weight.assign(pixels, 0.f);
+    sfm_direct.assign(pixels, 0);
     for (const auto& a : *sfm_anchors) {
       if (a.pixel < pixels && a.depth_m > 0.05f && std::isfinite(a.depth_m) && a.weight > 0.f &&
           allowed_ptr[a.pixel]) {
-        if (sfm_depth[a.pixel] <= 0.f || a.depth_m < sfm_depth[a.pixel]) {
+        const bool better =
+            (sfm_depth[a.pixel] <= 0.f) ||
+            (a.is_direct && !sfm_direct[a.pixel] && a.depth_m <= sfm_depth[a.pixel] * 1.06f + 0.02f) ||
+            (a.depth_m < sfm_depth[a.pixel] && (a.is_direct || !sfm_direct[a.pixel]));
+        if (better) {
           sfm_depth[a.pixel] = a.depth_m;
           sfm_weight[a.pixel] = a.weight;
+          sfm_direct[a.pixel] = a.is_direct;
         }
       }
     }
@@ -659,7 +666,8 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
             ++high_conf_pairs;
           pairs.push_back({double(item.distance), double(d_las), las_c});
         }
-        if (!sfm_depth.empty() && sfm_depth[item.pixel] > 0.f) {
+        if (!sfm_depth.empty() && sfm_depth[item.pixel] > 0.f &&
+            (las_c <= 0.1 || sfm_direct[item.pixel])) {
           const double w_sfm = (las_c <= 0.1) ? (4.0 * double(sfm_weight[item.pixel]))
                                               : double(sfm_weight[item.pixel]);
           ++high_conf_pairs;
@@ -1204,6 +1212,7 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     size_t pixel = 0;
     double log_d = 0.0;
     double weight = 1.0;
+    uint8_t is_direct = 1;
   };
   std::vector<SfmBilateralSample> sfm_samples;
   if (have_sfm) {
@@ -1211,7 +1220,8 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     for (const auto& a : *sfm_anchors) {
       if (a.pixel < pixels && base_ok[a.pixel] && a.depth_m > 0.05f && std::isfinite(a.depth_m) &&
           a.weight > 0.f) {
-        sfm_samples.push_back({size_t(a.pixel), std::log(double(a.depth_m)), double(a.weight)});
+        sfm_samples.push_back(
+            {size_t(a.pixel), std::log(double(a.depth_m)), double(a.weight), a.is_direct});
       }
     }
   }
@@ -1296,13 +1306,25 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
 
     size_t sfm_inliers = 0;
     for (const auto& s : sfm_samples) {
+      const double local_las_conf =
+          (las_clean_ptr && las_clean_ptr[s.pixel] > 0.f && las_conf_ptr)
+              ? double(las_conf_ptr[s.pixel])
+              : 0.0;
+      // Guard against occluded covisible background SfM points overriding healthy foreground LAS.
+      if (!s.is_direct && local_las_conf >= 0.25 && las_has_val[s.pixel] &&
+          (s.log_d - log_las[s.pixel]) > 0.05)
+        continue;
       const double lm = log_merged[s.pixel];
       const double r = s.log_d - lm;
       if (std::abs(r) > SfmBilateralMaxLogResidual)
         continue;
       ++sfm_inliers;
       const double u = r / pass.cauchy_scale;
-      splat_residual(s.pixel, lm, r, (SfmBilateralCellBoost * s.weight) / (1.0 + u * u));
+      // Only apply strong SfM cell boost where LAS is absent or drift-suppressed; healthy 5 mm LAS
+      // retains full authority when zero drift is detected.
+      const double sfm_boost =
+          1.0 + (SfmBilateralCellBoost - 1.0) * (1.0 - std::clamp(local_las_conf, 0.0, 1.0));
+      splat_residual(s.pixel, lm, r, (sfm_boost * s.weight) / (1.0 + u * u));
     }
 
     if (inlier_pixels.size() >= MinimumBilateralLasSamples ||
@@ -1477,10 +1499,10 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
     }
   }
 
-  // 1) Seed r_env only from locally 3x3-coherent on-surface LAS pixels (suppresses stray points
+  // 1) Seed r_seed only from locally 3x3-coherent on-surface LAS pixels (suppresses stray points
   // and thin foreground wires from seeding a negative basin).
   constexpr float kInf = 1e6f;
-  std::vector<float> r_env(pixels, kInf);
+  std::vector<float> r_seed(pixels, kInf);
   std::array<float, 9> r_buf{};
   for (int y = 0; y < h; ++y) {
     const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
@@ -1515,82 +1537,80 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
       std::sort(r_buf.begin(), r_buf.begin() + n_buf);
       const float r_med = r_buf[size_t(n_buf / 2)];
       if (r_med >= -0.10f && r_med <= 0.35f)
-        r_env[i] = std::max(r_med, -0.03f);
+        r_seed[i] = std::max(r_med, -0.03f);
     }
   }
 
-  // 2) Two rounds of 4-direction Lipschitz DP across MoGe-continuous edges.
-  constexpr float kTauD = 0.04f;
-  constexpr float kTauN = 0.90f;
-  const float alpha_step = 0.70f / float(std::max(1, std::max(w, h)));
-  auto edge_continuous = [&](size_t a, size_t b) -> bool {
-    if (!m_ok[a] || !m_ok[b])
-      return false;
-    if (std::abs(log_m[a] - log_m[b]) >= kTauD)
-      return false;
-    if (has_normal[a] && has_normal[b] && blended_normals[a].dot(blended_normals[b]) <= kTauN)
-      return false;
-    return true;
+  // 2) Four-axis opposite-ray bracketed geodesic envelopes along MoGe-continuous edges
+  // (L<->R, U<->D, TL<->BR, TR<->BL). Requiring BOTH opposite rays of an axis to reach a closer
+  // intact foreground rim mathematically prevents monotonic MoGe far-distance compression or
+  // one-sided foreground edges from poisoning solid far walls, while catching enclosed voids
+  // (including parallel back-wall hits) at any orientation.
+  constexpr float kDepthStepBeta = 0.35f;
+  const float alpha_step = 0.25f / float(std::max(1, std::max(w, h)));
+  const int max_steps = std::max(48, std::max(w, h) / 8);
+
+  std::vector<float> r_env(pixels, kInf);
+  std::vector<float> ray_pos(pixels, kInf);
+  std::vector<float> ray_neg(pixels, kInf);
+  std::vector<int> step_cnt(pixels, 0);
+
+  auto scan_ray = [&](int dy, int dx, std::vector<float>& out) {
+    out = r_seed;
+    for (size_t i = 0; i < pixels; ++i)
+      step_cnt[i] = (r_seed[i] < 1e5f) ? 0 : max_steps;
+    const bool diag = (dy != 0 && dx != 0);
+    const float tau_d = diag ? 0.055f : 0.04f;
+    const float tau_n = diag ? 0.88f : 0.90f;
+    const float a_dir = diag ? (1.41421356f * alpha_step) : alpha_step;
+    const int y_start = (dy > 0) ? 1 : (dy < 0 ? h - 2 : 0);
+    const int y_end = (dy > 0) ? h : (dy < 0 ? -1 : h);
+    const int y_inc = (dy < 0) ? -1 : 1;
+    const int x_start = (dx > 0) ? 1 : (dx < 0 ? w - 2 : 0);
+    const int x_end = (dx > 0) ? w : (dx < 0 ? -1 : w);
+    const int x_inc = (dx < 0) ? -1 : 1;
+    for (int y = y_start; y != y_end; y += y_inc) {
+      const size_t row = size_t(y) * size_t(w);
+      const size_t prow = size_t(y - dy) * size_t(w);
+      for (int x = x_start; x != x_end; x += x_inc) {
+        const size_t p = prow + size_t(x - dx);
+        if (!(out[p] < 1e5f) || step_cnt[p] >= max_steps)
+          continue;
+        const size_t q = row + size_t(x);
+        if (!m_ok[p] || !m_ok[q])
+          continue;
+        const float dlog = std::abs(log_m[q] - log_m[p]);
+        if (!(dlog < tau_d))
+          continue;
+        if (has_normal[p] && has_normal[q] && !(blended_normals[p].dot(blended_normals[q]) > tau_n))
+          continue;
+        const float cand = out[p] + a_dir + kDepthStepBeta * dlog;
+        if (cand < out[q]) {
+          out[q] = cand;
+          step_cnt[q] = step_cnt[p] + 1;
+        }
+      }
+    }
   };
-  for (int round = 0; round < 2; ++round) {
-    // Top -> Bottom
-    for (int y = 1; y < h; ++y) {
-      const size_t row = size_t(y) * size_t(w);
-      const size_t prev = size_t(y - 1) * size_t(w);
-      for (int x = 0; x < w; ++x) {
-        const size_t p = prev + size_t(x), q = row + size_t(x);
-        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
-          const float cand = r_env[p] + alpha_step;
-          if (cand < r_env[q])
-            r_env[q] = cand;
-        }
-      }
-    }
-    // Bottom -> Top
-    for (int y = h - 2; y >= 0; --y) {
-      const size_t row = size_t(y) * size_t(w);
-      const size_t next = size_t(y + 1) * size_t(w);
-      for (int x = 0; x < w; ++x) {
-        const size_t p = next + size_t(x), q = row + size_t(x);
-        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
-          const float cand = r_env[p] + alpha_step;
-          if (cand < r_env[q])
-            r_env[q] = cand;
-        }
-      }
-    }
-    // Left -> Right
-    for (int y = 0; y < h; ++y) {
-      const size_t row = size_t(y) * size_t(w);
-      for (int x = 1; x < w; ++x) {
-        const size_t p = row + size_t(x - 1), q = row + size_t(x);
-        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
-          const float cand = r_env[p] + alpha_step;
-          if (cand < r_env[q])
-            r_env[q] = cand;
-        }
-      }
-    }
-    // Right -> Left
-    for (int y = 0; y < h; ++y) {
-      const size_t row = size_t(y) * size_t(w);
-      for (int x = w - 2; x >= 0; --x) {
-        const size_t p = row + size_t(x + 1), q = row + size_t(x);
-        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
-          const float cand = r_env[p] + alpha_step;
-          if (cand < r_env[q])
-            r_env[q] = cand;
-        }
-      }
+
+  constexpr std::array<std::pair<int, int>, 4> kAxes{{{0, 1}, {1, 0}, {1, 1}, {1, -1}}};
+  for (const auto& [dy, dx] : kAxes) {
+    scan_ray(dy, dx, ray_pos);
+    scan_ray(-dy, -dx, ray_neg);
+    for (size_t i = 0; i < pixels; ++i) {
+      const float bracket = std::max(ray_pos[i], ray_neg[i]);
+      if (bracket < r_env[i])
+        r_env[i] = bracket;
     }
   }
 
-  // 3) Zero out confidence for penetrating background hits strictly deeper than both MoGe and r_env.
+  // 3) Zero out confidence for penetrating background hits strictly deeper than both MoGe and the
+  // bracketed foreground rim envelope.
   size_t rejected = 0;
   for (size_t i = 0; i < pixels; ++i) {
     if (!l_ok[i] || !(r_env[i] < 1e5f))
       continue;
-    const float thr = std::max(0.07f, 0.04f / std::max(float(merged[i]), 0.5f));
+    const float thr = std::max(0.09f, 0.06f / std::max(float(merged[i]), 0.5f));
     if (r_val[i] > thr && (r_val[i] - r_env[i]) > thr) {
       las_conf[i] = 0.f;
       ++rejected;
@@ -1655,7 +1675,10 @@ DriftSuppressionResult SuppressDriftedLas(int w, int h, const uint8_t* allowed_p
       continue;
     ++out.valid_sfm_anchors;
 
-    if (!have_las)
+    // Only directly observed (physically unoccluded) SfM points may flag LAS drift; covisible
+    // points can still project behind foreground pillars/corners and are used only after drift
+    // suppression or in LAS voids.
+    if (!have_las || !a.is_direct)
       continue;
     const int y = int(a.pixel / size_t(w));
     const int x = int(a.pixel % size_t(w));
@@ -1783,17 +1806,17 @@ DriftSuppressionResult SuppressDriftedLas(int w, int h, const uint8_t* allowed_p
             s_ct += ww * g_cnt[base + size_t(oz)];
           }
         }
-      if (!(s_ct > 0.40))
+      if (!(s_ct > 0.75))
         continue;
       const double mu_s = s_sig / s_ct;
       const double mu_a = s_ab / s_ct;
       const double coh = std::abs(mu_s) / (mu_a + 1e-4);
       const double d_m = merged[i];
       const double d_err = std::abs(std::exp(mu_s) - 1.0) * d_m;
-      const double t_lo = std::max(0.03, 0.02 * d_m);
-      const double t_hi = std::max(0.06, 0.04 * d_m);
-      const float sup = SmoothRamp(float(s_ct), 0.40f, 1.20f) *
-                        SmoothRamp(float(coh), 0.65f, 0.82f) *
+      const double t_lo = std::max(0.04, 0.025 * d_m);
+      const double t_hi = std::max(0.08, 0.05 * d_m);
+      const float sup = SmoothRamp(float(s_ct), 0.75f, 2.0f) *
+                        SmoothRamp(float(coh), 0.72f, 0.88f) *
                         SmoothRamp(float(d_err), float(t_lo), float(t_hi));
       if (sup > 0.f) {
         las_conf[i] *= (1.0f - sup);

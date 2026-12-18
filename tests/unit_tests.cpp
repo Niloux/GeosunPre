@@ -1559,6 +1559,35 @@ void TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression() {
                 std::abs(double(res.metric_depth.At<float>(76, 48)) - 3.0) < 0.03,
             "Background around thin wire must remain aligned to 3.0 m");
   }
+
+  // 5) Smooth +28% MoGe far-room compression along a continuous floor/wall (|Delta log d_moge| < 0.04
+  // per pixel so the MoGe graph stays connected from 2.0 m to 6.5 m) must NEVER falsely reject solid
+  // far-wall LAS pixels even with sparse LiDAR gaps.
+  {
+    FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        const float t = std::clamp((float(x) - 10.f) / 40.f, 0.f, 1.f);
+        face.distance.At<float>(y, x) = 2.0f * std::exp(1.15f * t);  // 2.0 m -> 6.3 m, step 0.029 < 0.04
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const float t = std::clamp((float(x) - 15.f) / 60.f, 0.f, 1.f);
+        const float d_m = 2.0f * std::exp(1.15f * t);
+        // Far end has +30% MoGe underestimate (d_las = 1.30 * d_m), with sparse gaps.
+        const float d_l = d_m * (1.0f + 0.30f * t);
+        las_depth.At<float>(y, x) = ((x % 2 == 0) || (y % 2 == 0)) ? d_l : 0.f;
+      }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    Require(res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>() == 0,
+            "Continuous far-wall MoGe compression must have zero false LAS penetration rejections");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 86)) - 2.0 * std::exp(1.15) * 1.30) < 0.45,
+            "Compressed far wall must remain anchored to true LAS depth");
+  }
 }
 
 void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
@@ -1697,6 +1726,71 @@ void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
     Require(res.report.at("las_alignment").at("las_drift_suppressed_pixels").get<size_t>() == 0,
             "Sub-2cm zero-drift jitter must produce zero LAS drift suppression");
   }
+
+  // 4) Occluded covisible background SfM points (is_direct = 0) projecting behind a healthy 2.0 m
+  // foreground pillar (+25% deeper, within 0.35 log gate) must NEVER trigger drift suppression or
+  // pull the healthy foreground pillar away from 2.0 m LAS.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 2.00f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.f;
+        np[1] = 0.f;
+        np[2] = -1.f;
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = 2.00f;
+
+    std::vector<SfmDepthAnchor> sfm;
+    for (int y = 24; y <= 72; y += 8)
+      for (int x = 24; x <= 72; x += 8)
+        sfm.push_back({uint32_t(y * 96 + x), 2.50f, 1.0f, 0});  // covisible occluded background!
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, true, &sfm);
+    Require(res.report.at("las_alignment").at("las_drift_suppressed_pixels").get<size_t>() == 0,
+            "Occluded covisible background SfM points must never suppress healthy foreground LAS");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 48)) - 2.00) < 0.02,
+            "Healthy foreground pillar must not be pulled toward occluded covisible SfM points");
+  }
+
+  // 5) Single stray direct SfM outlier (+15 cm) on a healthy wall must NOT suppress an entire cell.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 2.00f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.f;
+        np[1] = 0.f;
+        np[2] = -1.f;
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = 2.00f;
+
+    std::vector<SfmDepthAnchor> sfm;
+    sfm.push_back({uint32_t(48 * 96 + 48), 2.15f, 1.0f, 1});
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, true, &sfm);
+    Require(res.report.at("las_alignment").at("las_drift_suppressed_pixels").get<size_t>() == 0,
+            "Single stray SfM outlier must not trigger LAS drift suppression");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 48)) - 2.00) < 0.02,
+            "Single stray SfM outlier must not pull healthy 2.00 m LAS wall");
+  }
 }
 
 void TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall() {
@@ -1710,10 +1804,12 @@ void TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall() {
     model.cameras[size_t(c)] = cam;
   }
 
-  // 4 front cameras at z = 0 looking +Z, and 4 back cameras at z = 2.65 m looking -Z (distance
-  // 2.65 m <= 3.0 m, simulating opposite sides of a 15 cm thin partition wall).
+  // 4 front cameras at z = 0.70 m looking +Z, and 4 back cameras at z = 2.15 m + 0.00? Put front
+  // at z = 0.80 m (1.20 m from front wall z = 2.00 m) and back at z = 2.25 m (0.10 m behind back
+  // wall? No, make front wall z = 1.50 m, back wall z = 1.65 m, front cams at z = 0.50 m, back
+  // cams at z = 1.95 m -> cam distance 1.45 m <= 1.50 m while still >= 0.30 m from each wall!).
   model.images.resize(8);
-  const double xs[4] = {-0.6, -0.2, 0.2, 0.6};
+  const double xs[4] = {-0.45, -0.15, 0.15, 0.45};
   const Eigen::Quaterniond q_front(Eigen::Matrix3d::Identity());
   Eigen::Matrix3d R_back;
   R_back << -1, 0, 0, 0, 1, 0, 0, 0, -1;
@@ -1721,11 +1817,11 @@ void TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall() {
   for (int k = 0; k < 4; ++k) {
     model.images[size_t(k)].camera = 0;
     model.images[size_t(k)].registered = true;
-    model.images[size_t(k)].pose.Set(q_front, -(q_front * Eigen::Vector3d(xs[k], 0.0, 0.0)));
+    model.images[size_t(k)].pose.Set(q_front, -(q_front * Eigen::Vector3d(xs[k], 0.0, 0.50)));
 
     model.images[size_t(4 + k)].camera = 0;
     model.images[size_t(4 + k)].registered = true;
-    model.images[size_t(4 + k)].pose.Set(q_back, -(q_back * Eigen::Vector3d(xs[k], 0.0, 2.65)));
+    model.images[size_t(4 + k)].pose.Set(q_back, -(q_back * Eigen::Vector3d(xs[k], 0.0, 1.95)));
   }
 
   auto add_point = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& cams, double err) {
@@ -1746,66 +1842,72 @@ void TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall() {
     model.points.push_back(std::move(pt));
   };
 
-  // Front-wall points at z = 2.0 m observed by cameras 1, 2, 3 (NOT directly by camera 0, so
-  // camera 0 must receive them via same-hemisphere covisibility!). Also add 12 shared front-side
-  // points observed by all 4 front cameras so cameras 0..3 are strongly covisible (>= 10 tracks).
-  for (int k = 0; k < 12; ++k) {
-    const double px = -0.8 + 0.14 * double(k);
+  // 20 shared front-side points at z = 2.00 m observed by all 4 front cameras (distance <= 0.90 m,
+  // >= 20 shared tracks) + 15 front-wall points observed ONLY by cameras 1, 2, 3 (covisible for cam 0).
+  for (int k = 0; k < 20; ++k) {
+    const double px = -0.8 + 0.085 * double(k);
     const double py = (k % 2 == 0) ? -0.55 : 0.55;
     add_point({px, py, 2.00}, {0, 1, 2, 3}, 0.5);
   }
   for (int k = 0; k < 15; ++k) {
-    const double px = -0.7 + 0.10 * double(k);
+    const double px = -0.6 + 0.09 * double(k);
     const double py = -0.25 + 0.03 * double(k % 5);
     add_point({px, py, 2.00}, {1, 2, 3}, 0.5);
   }
 
-  // Back-wall points at z = 2.15 m observed ONLY by back cameras 4..7 (opposite hemisphere!).
-  // Also add 12 shared doorway points visible to BOTH front camera 0 and back cameras 4..7 (e.g.
-  // along x = +3.5 m, z = 1.32 m, well within front/back 160 deg fisheye FOV) so front and back
-  // cameras ARE covisible (>= 10 shared tracks, dist 2.65 m <= 3.0 m), forcing the same-hemisphere
-  // gate (dot >= 0.50) itself to block every back-wall point!
-  for (int k = 0; k < 12; ++k) {
-    const double py = -0.5 + 0.09 * double(k);
-    add_point({2.4, py, 1.32}, {0, 1, 2, 3, 4, 5, 6, 7}, 0.5);
+  // Back-wall points at z = 1.65 m? Put partition at front z=1.50 / back z=1.65? Wait: front points
+  // are at z=2.00 (1.50 m from z=0.50); put back-wall points at z=1.65 (0.30 m in front of back
+  // cam at z=1.95 -> distance 1.15 m from cam 0, OPPOSITE hemisphere!).
+  // Also add 22 shared doorway points at x = +2.4, z = 1.225 visible to ALL 8 cameras (dist 1.45 m
+  // <= 1.50 m and >= 20 shared tracks) so front & back cameras ARE covisible and only the
+  // same-hemisphere gate (dot >= 0.50) blocks back-wall points!
+  for (int k = 0; k < 22; ++k) {
+    const double py = -0.7 + 0.065 * double(k);
+    add_point({2.2, py, 1.225}, {0, 1, 2, 3, 4, 5, 6, 7}, 0.5);
   }
   for (int k = 0; k < 20; ++k) {
     const double px = -0.5 + 0.05 * double(k);
-    add_point({px, 0.30, 2.15}, {4, 5, 6, 7}, 0.5);
+    add_point({px, 0.25, 1.65}, {4, 5, 6, 7}, 0.5);
   }
 
   // High-reprojection outlier at (-0.9, -0.8, 2.0) and tiny-parallax outlier at (+0.9, -0.8, 120.0).
   add_point({-0.9, -0.8, 2.00}, {0, 1, 2, 3}, 5.0);
   add_point({0.9, -0.8, 120.0}, {0, 1, 2, 3}, 0.5);
 
-  // Foreground occluder at (-0.6, 0.0, 1.0) directly in front of camera 0 centre ray, with a back
-  // wall point directly behind it at (-0.6, 0.0, 2.0) + 1 px offset.
-  add_point({-0.6, 0.0, 1.00}, {0, 1, 2, 3}, 0.5);
-  add_point({-0.59, 0.0, 2.00}, {0, 1, 2, 3}, 0.5);
+  // Foreground occluder at (-0.45, 0.0, 1.20) directly in front of camera 0 centre ray (d=0.70 m),
+  // with an occluded point behind it at (-0.44, 0.0, 2.00) (d=1.50 m) within the 5x5 window.
+  add_point({-0.45, 0.0, 1.20}, {0, 1, 2, 3}, 0.5);
+  add_point({-0.44, 0.0, 2.00}, {0, 1, 2, 3}, 0.5);
 
   const auto anchors = BuildVisualSfmDepthAnchors(model, model, 256, nullptr);
   Require(anchors.size() == model.images.size(), "Expected one anchor list per model image");
   const auto& a0 = anchors[0];
-  Require(a0.size() >= 20, "Camera 0 should receive direct + covisible front-wall SfM anchors");
+  size_t direct_cnt = 0, covis_cnt = 0;
+  for (const auto& a : a0) {
+    if (a.is_direct)
+      ++direct_cnt;
+    else
+      ++covis_cnt;
+  }
+  Require(direct_cnt >= 20 && covis_cnt >= 10,
+          "Camera 0 should receive both direct and same-hemisphere covisible front-wall SfM anchors");
 
   bool saw_occluder = false;
   for (const auto& a : a0) {
     const int x = int(a.pixel % 256u);
     const int y = int(a.pixel / 256u);
-    // Back-wall points project around y = 128 + 120 * (0.30 / 2.15) ~= 145; none may leak through!
-    Require(!(y >= 140 && y <= 150 && a.depth_m > 2.08f),
+    // Back-wall points at z=1.65 (d=1.15 m from cam 0, y ~= 128 + 120*(0.25/1.15) ~= 154) must never leak!
+    Require(!(y >= 146 && y <= 162 && a.depth_m > 1.05f && a.depth_m < 1.35f),
             "Opposite-hemisphere back-wall SfM points must never bleed through thin partition wall");
-    // High-error outlier (-0.9, -0.8, 2.0) projects near (110, 80); far tiny-parallax outlier > 25m.
     Require(a.depth_m <= 25.0f, "Far low-parallax outlier must be rejected");
-    Require(!(std::abs(x - 110) <= 2 && std::abs(y - 80) <= 2),
+    Require(!(std::abs(x - 100) <= 3 && std::abs(y - 76) <= 3),
             "High-reprojection outlier must be rejected");
-    // Near occluder at camera 0 centre (128, 128) must be kept while occluded 2.0 m point in 5x5 is stripped.
     if (std::abs(x - 128) <= 2 && std::abs(y - 128) <= 2) {
-      Require(a.depth_m < 1.15f, "5x5 occlusion filter must strip 2.0 m point behind 1.0 m occluder");
+      Require(a.depth_m < 0.85f, "5x5 occlusion filter must strip 1.50 m point behind 0.70 m occluder");
       saw_occluder = true;
     }
   }
-  Require(saw_occluder, "Expected foreground 1.0 m occluder anchor near camera 0 centre");
+  Require(saw_occluder, "Expected foreground 0.70 m occluder anchor near camera 0 centre");
 }
 
 void TestRecolorPlyDiffuseRejectsSkyCorner() {

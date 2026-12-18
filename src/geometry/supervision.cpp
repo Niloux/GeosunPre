@@ -2617,8 +2617,8 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
   constexpr double kMaxParallaxCos = 0.9993908270190958;  // cos(2.0 deg)
   constexpr double kMaxSigmaM = 0.035;
   constexpr double kMinViewConsistency = 0.35;
-  constexpr double kMaxNeighborDistM = 3.0;
-  constexpr uint32_t kMinSharedTracks = 10;
+  constexpr double kMaxNeighborDistM = 1.5;
+  constexpr uint32_t kMinSharedTracks = 20;
   constexpr double kMinDistM = 0.25;
   constexpr double kMaxDistM = 25.0;
   constexpr double kMinHemisphereCos = 0.50;
@@ -2769,7 +2769,10 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
     if (cam.width <= 0 || cam.height <= 0 || gcam.width <= 0 || gcam.height <= 0)
       return;
 
-    std::vector<uint32_t> cand = img_direct_pts[im_id];
+    std::vector<uint32_t> direct_sorted = img_direct_pts[im_id];
+    std::sort(direct_sorted.begin(), direct_sorted.end());
+    direct_sorted.erase(std::unique(direct_sorted.begin(), direct_sorted.end()), direct_sorted.end());
+    std::vector<uint32_t> cand = direct_sorted;
     for (const uint32_t nbr : neighbors[im_id]) {
       const auto& nb_pts = img_direct_pts[nbr];
       cand.insert(cand.end(), nb_pts.begin(), nb_pts.end());
@@ -2791,10 +2794,13 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
     // Sparse z-buffer on supervision grid (only touched pixels recorded for fast 5x5 occlusion check).
     std::vector<float> zbuf(size_t(gw) * size_t(gh), 0.f);
     std::vector<float> wbuf(size_t(gw) * size_t(gh), 0.f);
+    std::vector<uint8_t> direct_buf(size_t(gw) * size_t(gh), 0);
     std::vector<uint32_t> touched;
     touched.reserve(std::min<size_t>(cand.size(), 4096));
 
     for (const uint32_t p_idx : cand) {
+      const bool is_direct =
+          std::binary_search(direct_sorted.begin(), direct_sorted.end(), p_idx);
       const auto& vp = valid_pts[p_idx];
       const Eigen::Vector3d dv = C - vp.xyz;
       const double d_ref = dv.norm();
@@ -2857,10 +2863,17 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
       if (zbuf[pix] == 0.f) {
         zbuf[pix] = d_ray;
         wbuf[pix] = vp.weight;
+        direct_buf[pix] = is_direct ? 1 : 0;
         touched.push_back(pix);
-      } else if (d_ray < zbuf[pix]) {
+      } else if (is_direct && !direct_buf[pix] && d_ray <= zbuf[pix] * 1.06f + 0.02f) {
         zbuf[pix] = d_ray;
         wbuf[pix] = vp.weight;
+        direct_buf[pix] = 1;
+      } else if (d_ray < zbuf[pix] &&
+                 (is_direct || !direct_buf[pix] || d_ray < zbuf[pix] - 0.02f)) {
+        zbuf[pix] = d_ray;
+        wbuf[pix] = vp.weight;
+        direct_buf[pix] = is_direct ? 1 : 0;
       }
     }
 
@@ -2885,7 +2898,7 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
         }
       }
       if (d <= mmin * 1.06f + 0.02f)
-        out_list.push_back({pix, d, wbuf[pix]});
+        out_list.push_back({pix, d, wbuf[pix], direct_buf[pix]});
     }
   });
   return result;

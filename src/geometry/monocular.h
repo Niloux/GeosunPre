@@ -79,9 +79,10 @@ struct MogeSsiResult {
   Json report;
 };
 struct SfmDepthAnchor {
-  uint32_t pixel = 0;   // Linear index y * w + x on the supervision grid
-  float depth_m = 0.f;  // Metric ray distance from camera centre (with readout motion applied)
-  float weight = 1.f;   // Visual triangulation quality weight in (0, 1]
+  uint32_t pixel = 0;     // Linear index y * w + x on the supervision grid
+  float depth_m = 0.f;    // Metric ray distance from camera centre (with readout motion applied)
+  float weight = 1.f;     // Visual triangulation quality weight in (0, 1]
+  uint8_t is_direct = 1;  // 1 if directly observed by this image (unoccluded), 0 if covisible
 };
 // Aligns MoGe-2 faces jointly via overlap-coupled affine Cauchy IRLS to cleaned LAS and optional
 // visual SfM metric ray distances, applies an edge-preserving 3D bilateral grid log-residual
