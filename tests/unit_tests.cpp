@@ -21,6 +21,7 @@
 #include "io/scene.h"
 #include "io/scene_bundle.h"
 #include "sfm/optimization.h"
+#include "sfm/sfm_internal.h"
 #ifdef ERROR
 #undef ERROR
 #endif
@@ -4559,6 +4560,348 @@ void TestShutterMergeSplitTracksRespectsConflictAndReprojGate() {
           "Near-miss pair failing VerifyGatePx (4.5 px) must not merge");
 }
 
+void TestStaticMasksRigOccluderUnitSobelScale() {
+  using namespace static_masks_internal;
+  constexpr int S = 160;
+  constexpr int cx = 80, cy = 80, rad = 70;
+  Image domain = Image::Create(S, S, 1, PixelType::U8, true);
+  for (int y = 0; y < S; ++y)
+    for (int x = 0; x < S; ++x)
+      if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= rad * rad)
+        domain.At<uint8_t>(y, x) = 255;
+
+  auto run_fixture = [&](size_t frames_per_cam) {
+    Scene scene;
+    Reconstruction model;
+    model.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+    const size_t n_images = frames_per_cam * 2;
+    model.images.resize(n_images);
+    std::function<fs::path(uint32_t)> dummy = [](uint32_t) { return fs::path{}; };
+    Context ctx{scene, model, nullptr, dummy, dummy};
+    ctx.centers.resize(n_images);
+    ctx.photo_data.resize(n_images);
+    for (int c = 0; c < 2; ++c) {
+      ctx.photo_grids[c].width = S;
+      ctx.photo_grids[c].height = S;
+      ctx.photo_grids[c].domain = domain;
+    }
+
+    std::vector<uint32_t> written;
+    written.reserve(n_images);
+    for (size_t f = 0; f < frames_per_cam; ++f) {
+      // Camera 0: persistent smooth ceiling luminance ramp (0.014/px unit slope, raw Sobel 0.112)
+      // in top rim cap (y in [10, 22], ~2.5% of domain < RigMaxCompShare) plus zero-mean dynamic
+      // texture below.
+      const uint32_t id0 = uint32_t(f);
+      model.images[id0].camera = 0;
+      model.images[id0].registered = true;
+      ctx.centers[id0] = Eigen::Vector3d(double(f) * 1.0, 0.0, 0.0);
+      const float phase = float(2.0 * Pi * double(f) / double(frames_per_cam));
+      Image lum0 = Image::Create(S, S, 1, PixelType::F32, false);
+      for (int y = 0; y < S; ++y) {
+        float* row = lum0.Row<float>(y);
+        for (int x = 0; x < S; ++x) {
+          if (y <= 22) {
+            row[x] = 0.20f + 0.014f * float(std::max(0, y - 10));
+          } else {
+            row[x] = 0.368f + 0.20f * std::sin(0.23f * float(x) + phase) *
+                                  std::cos(0.19f * float(y));
+          }
+        }
+      }
+      ctx.photo_data[id0].lum_srgb = std::move(lum0);
+      ctx.photo_data[id0].static_mask = domain;
+      written.push_back(id0);
+
+      // Camera 1: dynamic background + real fixed dark rim occluder (left rim) + isolated interior
+      // dark square (far from rim, must stay unmasked).
+      const uint32_t id1 = uint32_t(frames_per_cam + f);
+      model.images[id1].camera = 1;
+      model.images[id1].registered = true;
+      ctx.centers[id1] = Eigen::Vector3d(double(f) * 1.0, 5.0, 0.0);
+      Image lum1 = Image::Create(S, S, 1, PixelType::F32, false);
+      for (int y = 0; y < S; ++y) {
+        float* row = lum1.Row<float>(y);
+        for (int x = 0; x < S; ++x) {
+          float v = 0.60f + 0.25f * std::sin(0.21f * float(x) + 1.29f * float(f)) *
+                                std::cos(0.17f * float(y) - 1.07f * float(f));
+          if (x >= 10 && x <= 28 && y >= 74 && y <= 86)
+            v = 0.05f;
+          if (x >= 76 && x <= 84 && y >= 76 && y <= 84)
+            v = 0.05f;
+          row[x] = v;
+        }
+      }
+      ctx.photo_data[id1].lum_srgb = std::move(lum1);
+      ctx.photo_data[id1].static_mask = domain;
+      written.push_back(id1);
+    }
+
+    DetectFixedRigOccluders(ctx, written);
+    return std::tuple<std::array<Image, 2>, std::array<double, 2>, std::array<size_t, 2>, Image>{
+        std::move(ctx.rig_masks), ctx.rig_mask_share, ctx.rig_selected_frames,
+        std::move(ctx.photo_data[frames_per_cam].static_mask)};
+  };
+
+  // 1) Normal 16-frame sequence: smooth ceiling ramp on cam 0 must produce 0 mask; sharp rim
+  //    occluder on cam 1 must be detected while isolated interior patch stays unmasked.
+  {
+    const auto [rig_masks, rig_shares, selected, cam1_static] = run_fixture(16);
+    Require(selected[0] == 16 && selected[1] == 16,
+            "DetectFixedRigOccluders must select all 16 separated frames per camera");
+    Require(rig_masks[0].Empty() && rig_shares[0] == 0.0,
+            "Smooth 0.014/px ceiling luminance ramp must not trigger fixed rig occluder mask");
+    Require(!rig_masks[1].Empty(),
+            "Sharp fixed rim occluder must be detected on unit Sobel gradient scale");
+    Require(rig_masks[1].At<uint8_t>(80, 20) == 255,
+            "Rim occluder interior pixel must be masked");
+    Require(rig_masks[1].At<uint8_t>(80, 80) == 0,
+            "Isolated interior dark square detached from rim must not be masked");
+    Require(rig_masks[1].At<uint8_t>(80, 120) == 0,
+            "Dynamic background center pixel must not be masked");
+    Require(rig_shares[1] > 0.005 && rig_shares[1] < 0.08,
+            "Rim occluder mask share out of expected range");
+    Require(cam1_static.At<uint8_t>(80, 20) == 0 && cam1_static.At<uint8_t>(80, 120) == 255,
+            "DetectFixedRigOccluders must clear static_mask on rig pixels only");
+  }
+
+  // 2) Fewer than RigMinFrames (11 < 12): skip detection cleanly.
+  {
+    const auto [rig_masks, rig_shares, selected, _] = run_fixture(11);
+    (void)_;
+    Require(selected[0] == 0 && selected[1] == 0 && rig_masks[0].Empty() && rig_masks[1].Empty() &&
+                rig_shares[0] == 0.0 && rig_shares[1] == 0.0,
+            "DetectFixedRigOccluders must skip cameras with fewer than RigMinFrames");
+  }
+
+  // 3) StaticMaskRules exports unit-scale rig_min_grad_norm and rig_coh_eps.
+  const Json rules = StaticMaskRules();
+  Require(rules.contains("rig_coh_eps"), "StaticMaskRules must export rig_coh_eps");
+}
+
+void TestSfmStallDiagnosticsNavigationGate() {
+  const Camera cam0 = MakeFisheyeCamera(0);
+  Scene scene;
+  scene.images.resize(6);
+  for (uint32_t i = 0; i < 6; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].name = "L/img_" + std::to_string(i) + ".JPG";
+  }
+
+  Reconstruction model;
+  model.cameras = {cam0, cam0};
+  model.images.resize(6);
+  for (uint32_t i = 0; i < 6; ++i)
+    model.images[i].camera = 0;
+
+  // Two registered reference cameras.
+  model.images[0].registered = true;
+  model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+  model.images[1].registered = true;
+  model.images[1].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-1.0, 0.0, 0.0));
+
+  // Generate 48 well-spread 3D landmarks spanning >= 16 coverage cells.
+  std::vector<Eigen::Vector3d> world_pts;
+  world_pts.reserve(48);
+  for (int gy = 0; gy < 6; ++gy) {
+    for (int gx = 0; gx < 8; ++gx) {
+      const double wx = -2.4 + 0.8 * double(gx);
+      const double wy = -2.0 + 0.8 * double(gy);
+      const double wz = 3.8 + 0.45 * double((gx + 2 * gy) % 5);
+      world_pts.emplace_back(wx, wy, wz);
+    }
+  }
+  for (size_t k = 0; k < world_pts.size(); ++k) {
+    ModelPoint mp;
+    mp.xyz = world_pts[k];
+    for (uint32_t reg_id : {0u, 1u}) {
+      const Eigen::Vector2d px = cam0.Project(model.images[reg_id].pose.Apply(mp.xyz));
+      const uint32_t fid = uint32_t(model.images[reg_id].pixels.size());
+      model.images[reg_id].pixels.push_back(px);
+      model.images[reg_id].points.push_back(k);
+      mp.track.push_back({reg_id, fid});
+    }
+    model.points.push_back(std::move(mp));
+  }
+
+  // Unregistered candidate poses:
+  // Image 2: clean geometry, navigation prior drifted +0.60 m (> NavigationGate = 0.25 m).
+  const Eigen::Quaterniond q2(Eigen::AngleAxisd(0.08, Eigen::Vector3d::UnitY()));
+  const Eigen::Vector3d c2_true(0.5, 0.2, 0.1);
+  Pose p2_true;
+  p2_true.Set(q2, -(q2 * c2_true));
+  // Image 3: clean geometry, only 10 correspondences (< 24, not a frontier candidate).
+  Pose p3_true;
+  p3_true.Set(Eigen::Quaterniond::Identity(), -Eigen::Vector3d(0.5, -0.2, 0.0));
+  // Image 5: clean geometry, navigation prior only +0.10 m away (<= NavigationGate).
+  const Eigen::Vector3d c5_true(0.6, -0.1, 0.05);
+  Pose p5_true;
+  p5_true.Set(Eigen::Quaterniond::Identity(), -c5_true);
+
+  std::vector<Pair> pairs;
+  std::vector<std::vector<size_t>> adjacency(6);
+  auto add_pair = [&](uint32_t target, const std::vector<Match>& matches) {
+    const size_t pidx = pairs.size();
+    Pair pr;
+    pr.a = 0;
+    pr.b = target;
+    pr.inliers = matches;
+    pairs.push_back(std::move(pr));
+    adjacency[0].push_back(pidx);
+    adjacency[target].push_back(pidx);
+  };
+
+  // Image 2: all 48 clean correspondences.
+  {
+    std::vector<Match> matches;
+    for (uint32_t k = 0; k < world_pts.size(); ++k) {
+      model.images[2].pixels.push_back(cam0.Project(p2_true.Apply(world_pts[k])));
+      model.images[2].points.push_back(NoPoint);
+      matches.push_back({k, k, 0.95f});
+    }
+    add_pair(2, matches);
+  }
+  // Image 3: only 10 correspondences (< 24).
+  {
+    std::vector<Match> matches;
+    for (uint32_t k = 0; k < 10; ++k) {
+      model.images[3].pixels.push_back(cam0.Project(p3_true.Apply(world_pts[k])));
+      model.images[3].points.push_back(NoPoint);
+      matches.push_back({k, k, 0.95f});
+    }
+    add_pair(3, matches);
+  }
+  // Image 4: 40 corrupted outlier correspondences (valid in-domain pixels, scrambled landmarks ->
+  // frontier candidate with no valid visual pose).
+  {
+    std::vector<Match> matches;
+    for (uint32_t k = 0; k < 40; ++k) {
+      const Eigen::Vector2d px = cam0.Project(p3_true.Apply(world_pts[(k * 17 + 11) % 48]));
+      model.images[4].pixels.push_back(px);
+      model.images[4].points.push_back(NoPoint);
+      matches.push_back({k, k, 0.80f});
+    }
+    add_pair(4, matches);
+  }
+  // Image 5: all 48 clean correspondences, within NavigationGate.
+  {
+    std::vector<Match> matches;
+    for (uint32_t k = 0; k < world_pts.size(); ++k) {
+      model.images[5].pixels.push_back(cam0.Project(p5_true.Apply(world_pts[k])));
+      model.images[5].points.push_back(NoPoint);
+      matches.push_back({k, k, 0.95f});
+    }
+    add_pair(5, matches);
+  }
+
+  std::vector<Eigen::Vector3d> positions = {
+      Eigen::Vector3d(0.0, 0.0, 0.0),
+      Eigen::Vector3d(1.0, 0.0, 0.0),
+      c2_true + Eigen::Vector3d(0.60, 0.0, 0.0),
+      Eigen::Vector3d(0.5, -0.2, 0.0) + Eigen::Vector3d(0.80, 0.0, 0.0),
+      Eigen::Vector3d(0.5, 0.0, 0.0) + Eigen::Vector3d(0.75, 0.0, 0.0),
+      c5_true + Eigen::Vector3d(0.10, 0.0, 0.0),
+  };
+
+  // 1) NavigationGate must still strictly reject Image 2 (0.60 m > 0.25 m), while unconstrained
+  //    EstimateImagePose recovers the exact visual pose without mutating model.
+  ImuPriorContext imu_off;
+  std::vector<Eigen::Vector3d> xyz2;
+  std::vector<Eigen::Vector2d> xy2;
+  std::vector<uint32_t> feat2;
+  std::vector<uint64_t> ids2;
+  Require(Correspondences(model, pairs, adjacency[2], 2, &xyz2, &xy2, &feat2, &ids2) == 48,
+          "Image 2 must have 48 correspondences");
+  const PoseEstimate est_gated =
+      EstimateImagePose(scene, model, pairs, adjacency[2], 2, xyz2, feat2, &positions[2], imu_off,
+                        true);
+  Require(!est_gated.ok, "NavigationGate (0.25 m) must still reject 0.60 m drifted pose");
+  const PoseEstimate est_free =
+      EstimateImagePose(scene, model, pairs, adjacency[2], 2, xyz2, feat2, nullptr, imu_off, true);
+  Require(est_free.ok && est_free.inliers >= MinimumImageObservations &&
+              est_free.occupied_cells >= MinimumImageCells,
+          "Unconstrained EstimateImagePose must recover valid visual pose for Image 2");
+  RequireNearScalar((est_free.pose.Center() - positions[2]).norm(), 0.60, 1e-3,
+                    "Unconstrained visual pose center error vs navigation");
+
+  // 2) DiagnoseStallNavigationGate in navigation frame flags only Image 2.
+  const Json diag = DiagnoseStallNavigationGate(scene, model, pairs, adjacency, positions, imu_off,
+                                                true, {2, 3, 4, 5});
+  Require(diag.at("stalled").get<bool>(), "stall_diagnostics must set stalled=true");
+  Require(diag.at("unregistered_images").get<size_t>() == 4, "unregistered_images mismatch");
+  Require(diag.at("frontier_candidates").get<size_t>() == 3,
+          "frontier_candidates must count images with >= 24 correspondences (2, 4, 5)");
+  Require(diag.at("navigation_gate_active").get<bool>(), "navigation_gate_active must be true");
+  RequireNearScalar(diag.at("navigation_gate_m").get<double>(), NavigationGate, 1e-12,
+                    "navigation_gate_m mismatch");
+  Require(diag.at("navigation_gate_rejected_images").get<size_t>() == 1,
+          "Only Image 2 should be classified as NavigationGate-rejected");
+  Require(!diag.at("navigation_gate_error_m").is_null(),
+          "navigation_gate_error_m must be populated when rejections exist");
+  RequireNearScalar(diag.at("navigation_gate_error_m").at("median").get<double>(), 0.60, 1e-3,
+                    "navigation_gate_error_m.median mismatch");
+  Require(diag.at("rejected_samples").size() == 1, "rejected_samples size mismatch");
+  const auto& s0 = diag.at("rejected_samples").at(0);
+  Require(s0.at("image_index").get<uint32_t>() == 2 && s0.at("name").get<std::string>() == "L/img_2.JPG" &&
+              s0.at("candidate_observations").get<size_t>() == 48 &&
+              s0.at("inliers").get<size_t>() >= MinimumImageObservations &&
+              s0.at("occupied_cells").get<size_t>() >= MinimumImageCells,
+          "rejected_samples[0] fields mismatch");
+  RequireNearScalar(s0.at("nav_err_m").get<double>(), 0.60, 1e-3, "rejected_samples[0].nav_err_m");
+  Require(!model.images[2].registered, "DiagnoseStallNavigationGate must not mutate model");
+
+  // 3) Stalled BEFORE entering navigation frame must not attribute anything to NavigationGate.
+  const Json pre_nav = DiagnoseStallNavigationGate(scene, model, pairs, adjacency, positions,
+                                                   imu_off, false, {2, 3, 4, 5});
+  Require(!pre_nav.at("navigation_gate_active").get<bool>() &&
+              pre_nav.at("navigation_gate_rejected_images").get<size_t>() == 0 &&
+              pre_nav.at("navigation_gate_error_m").is_null() &&
+              pre_nav.at("rejected_samples").empty(),
+          "Pre-navigation stall must not attribute rejections to NavigationGate");
+
+  // 4) SolvePnPKnownRotation reports exact inlier and coverage cell counts via out-pointers,
+  //    and visual poses conflicting with verified IMU rotation (> 8 deg) are NOT blamed on
+  //    NavigationGate.
+  Pose known_pose;
+  size_t known_inliers = 0, known_cells = 0;
+  Require(!SolvePnPKnownRotation(cam0, model.images[2], xyz2, feat2, q2.toRotationMatrix(),
+                                 &positions[2], 2, known_pose, &known_inliers, &known_cells),
+          "SolvePnPKnownRotation must still reject 0.60 m drifted pose under NavigationGate");
+  Require(known_inliers == 0 && known_cells == 0,
+          "SolvePnPKnownRotation must not modify out_inliers/out_cells on failure");
+  Require(SolvePnPKnownRotation(cam0, model.images[2], xyz2, feat2, q2.toRotationMatrix(), nullptr,
+                                2, known_pose, &known_inliers, &known_cells),
+          "Unconstrained SolvePnPKnownRotation must succeed on Image 2");
+  Require(known_inliers == 48 && known_cells >= MinimumImageCells,
+          "SolvePnPKnownRotation must report exact inlier and coverage cell counts");
+  RequireNearScalar((known_pose.Center() - positions[2]).norm(), 0.60, 1e-3,
+                    "SolvePnPKnownRotation center error vs navigation");
+
+  ImuPriorContext imu_conflict;
+  imu_conflict.available = true;
+  imu_conflict.verified = {true, false};
+  imu_conflict.source = {"navigation", "none"};
+  imu_conflict.body_rotation.assign(6, Eigen::Quaterniond::Identity());
+  imu_conflict.body_rotation[2] =
+      (Eigen::Quaterniond(Eigen::AngleAxisd(15.0 * Pi / 180.0, Eigen::Vector3d::UnitZ())) * q2)
+          .conjugate()
+          .normalized();
+  const Json imu_diag = DiagnoseStallNavigationGate(scene, model, pairs, adjacency, positions,
+                                                    imu_conflict, true, {2});
+  Require(imu_diag.at("navigation_gate_rejected_images").get<size_t>() == 0,
+          "IMU rotation conflict (> 8 deg) must not be misattributed to NavigationGate");
+
+  // 5) Non-finite navigation coordinates are safely ignored without crashing or producing NaN.
+  std::vector<Eigen::Vector3d> bad_pos = positions;
+  bad_pos[2] = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
+  const Json nan_diag =
+      DiagnoseStallNavigationGate(scene, model, pairs, adjacency, bad_pos, imu_off, true, {2});
+  Require(nan_diag.at("navigation_gate_rejected_images").get<size_t>() == 0 &&
+              nan_diag.at("navigation_gate_error_m").is_null(),
+          "Non-finite navigation position must not trigger NavigationGate rejection");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -4634,6 +4977,10 @@ int main() {
        geosun::TestRigLinkWorldOriginTranslationInvariance},
       {"Shutter_MergeSplitTracksRespectsConflictAndReprojGate",
        geosun::TestShutterMergeSplitTracksRespectsConflictAndReprojGate},
+      {"StaticMasks_RigOccluderUnitSobelScale",
+       geosun::TestStaticMasksRigOccluderUnitSobelScale},
+      {"Sfm_StallDiagnosticsNavigationGate",
+       geosun::TestSfmStallDiagnosticsNavigationGate},
   };
   for (const auto& c : cases) {
     try {

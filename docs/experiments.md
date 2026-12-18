@@ -878,6 +878,32 @@
   - `GeosunSplat 2.0` 有意移除了旧版 LFS 的逐图 `9×9` 2D 三次样条像素级形变场（162 DoF/图，`train_config.def:3`）。经本轮 `GeosunPre` 物理建模与优化修复后，`小场景` 镜头系统畸变残差仅 `0.09–0.14 px`、单图均值漂移 `0.022 px`，已无系统标定误差可供 2D 橡皮筋形变场修补；且对周期性砖缝 `3.5–4.0 cm`（12–15 px）错位，局部线性化 2D 形变场易落入局部极小并破坏 3D 极线与 LAS 深度/法向监督一致性。结论：**不建议重新引入 2D `9×9` 像素级形变场**；若后续面向非刚性 SLAM/LAS 局部块偏移（如大跨度无闭环室内）或无 IMU 手持场景确有微调需求，应优先在下游引入**强正则、小界限、零均值约束的 6-DoF `SE(3)` 位姿微调**而非 2D 网格形变。
 - **未验证项**：尚未对 `展厅`、`电力`、`树林` 重跑 `shutter` 回归，亦未重跑 `小场景` 从 `prepare` 起始的全量零缓存重建与 `gs_pre.exe` 交付包冒烟校验。
 
+---
+
+## 29. 全 10 场景 2.0 实景预处理基线审查、`DetectFixedRigOccluders` 8× Sobel 单位尺度修复与 SfM 停滞导航门限诊断（2026-12-18）
+
+- **全 10 场景基线审查摘要（`v2` `940640c`，RTX 5070 Ti，输出留存于 `output/<场景>`，总计 `35.62 GB`）**：
+  - `室内`、`小场景`、`篮球场`、`厦门室外`、`展厅`、`树林`、`电力`、`涵洞`、`厦门室内`、`古建筑原始数据` 全部 10 场景完成端到端 9 阶段预处理并通过 `geosunpre check`（`passed: true`）；`9/10` 场景 100% 全注册（`6,567 / 6,785` 帧，`rig_rescue 15/15`），`10/10` 通过卷帘快门校正与 `polish`（累计合并 `60,541` 重复点，L/R 读出差 `0.0001–0.0179 ms`），`supervision.pack` 抽检 `281,370,063` 法向像素 `0` 翻转、`0` 无效深度（`< 1311`）。
+  - 审查识别出两类问题并做根因取证与零补丁取舍：
+    1. **真正算法尺度漏洞 — `DetectFixedRigOccluders` 未除 3×3 Sobel 核权重和 `8.0`**（[src/geometry/static_masks_detectors.cpp](../src/geometry/static_masks_detectors.cpp)）：`Sobel3x3F32` 输出未归一化 3×3 卷积（斜率 1 → 幅值 8，光度深度/轨迹梯度门限沿用原口径故保持全局不变），而 `DetectFixedRigOccluders` 直接将未除 `8` 的幅值与按单位像素尺度设定的 `RigMinGradNorm = 0.028` / `RigCohEps = 0.03` 比较，导致有效梯度下限缩至 `0.0035`/px（不足 1 个灰度级），把 `室内` 顶部暗天花板平滑亮度渐变误判为固定自遮挡（`L 2.86% / R 7.96%`，`72.9M px`）并在 `厦门室内` / `电力 R` 边缘产生微弱误掩。
+    2. **上游 SLAM/LAS 故障（明确拒绝打场景补丁）— `涵洞` `614/832` 部分注册与 4.23% 洞口天空**：顶视切片证实源 `涵洞.las` 在 `00332..00335` 隧道段存在 `0.7–1.0 m` 双层错位鬼影墙、`POS_ENH` 速度突跳；严格维持 `NavigationGate = 0.25 m` 与 `SkySceneMinImageShare = 0.05` 不放宽，仅补充停滞期只读可观测性诊断，使同类上游 POS/SLAM 跳变一目了然。
+
+- **实施改动与单测**：
+  1. [src/geometry/static_masks_internal.h](../src/geometry/static_masks_internal.h)、[src/geometry/static_masks_detectors.cpp](../src/geometry/static_masks_detectors.cpp)、[src/geometry/static_masks.cpp](../src/geometry/static_masks.cpp)：在 `DetectFixedRigOccluders` 内将 `1/8` 折叠入 `inv_n = 1.0f / (8.0f * float(selected.size()))`，校准单位梯度尺度阈值 `RigMinGradNorm = 0.025f`、`RigCohEps = 0.012f`（`RigMinGradCoh = 0.62f` 不变），并在 `StaticMaskRules()` 显式导出 `rig_coh_eps` 以触发缓存与请求身份刷新；不修改全局 `Sobel3x3F32`。
+  2. [src/sfm/sfm_internal.h](../src/sfm/sfm_internal.h)、[src/sfm/reconstruction.cpp](../src/sfm/reconstruction.cpp)：抽出只读 `EstimateImagePose`（`Register` 复用以保证注册决策与 IMU 计数逐比特一致）与 `DiagnoseStallNavigationGate`（为 `SolvePnPKnownRotation` 增加可选 `out_inliers`/`out_cells` 输出），仅在 SfM 停滞时对 `>= 24` 对应边界未注册帧执行无导航门限只读视觉复核，在 `cache/sfm.json` 写入 `stall_diagnostics`（含 `frontier_candidates`、`navigation_gate_rejected_images`、`navigation_gate_error_m.{min,median,p90,max}` 及 `rejected_samples`）并在存在门限拦截时输出摘要日志；正常全注册零额外开销。
+  3. 同步更新 [docs/output.md](output.md)、[docs/cache.md](cache.md)、[docs/reconstruction.md](reconstruction.md)，并于 [tests/unit_tests.cpp](../tests/unit_tests.cpp) 新增 `StaticMasks_RigOccluderUnitSobelScale` 与 `Sfm_StallDiagnosticsNavigationGate`；Ninja Release `/W4` 零新增警告，`CTest` **`2/2`（`geosunpre_unit_tests 52/52` + `geosun_sdk_unit_tests`）** 全通过。
+
+- **3 场景全流程实景验证对照（产物保留于 `work/`，原 `output/` 只读未改动，全部通过 `geosunpre check`）**：
+
+| 场景与对比目录 | 注册数 | `rig_occluder.mask_share` (`L / R`) | `rig` 屏蔽像素 | `Pack Solid%` / `PLY` 重着色率 | `SfM stall_diagnostics` | 核验结论 |
+| --- | :---: | :---: | :---: | :---: | --- | --- |
+| **`室内`** 基线 (`output/室内`) -> 修复 (`work/室内-rigsobel`) | `276/276` -> `276/276` | `[2.86%, 7.96%]` -> **`[0.00%, 0.00%]`** | `72.91M` -> **`0`** | `69.85% -> 73.91%` / `83.02% -> 84.30%` | `stalled=false`, `nav_rej=0` | 拼图目检确认顶部吊顶、风口与灯带 100% 恢复实心及深度/法向监督，0 告警 |
+| **`电力`** 基线 (`output/电力`) -> 修复 (`work/电力-rigsobel`) | `740/740` -> `740/740` | `[4.86%, 0.74%]` -> **`[4.50%, 0.00%]`** | `72.43M` -> **`64.89M`** | `36.22% -> 36.33%` / `89.82% -> 89.84%` | `stalled=true (2, rig_rescue 2/2)`, `nav_rej=0` | 拼图目检确认 L 镜头 UGREEN USB 插头/线缆精准掩蔽，R 镜头 0.74% 误掩清零，SfM 2 漏帧无导航误报 |
+| **`涵洞`** 基线 (`output/涵洞`) -> 修复 (`work/涵洞-navdiag`) | **`614/832` -> `614/832`** | `[0.00%, 0.00%]` -> `[0.00%, 0.00%]` | `0` -> `0` | 相同（`468.94M` 有效深度像素） | **`47/75` 边界帧被 `NavigationGate` 拦截**，`nav_err` `min=0.403 / med=1.927 / max=1.958 m` | 注册边界零放宽，精准定位 `00334 (0.403 m) -> 00336 (0.719 m) -> 回程 00364..00386 (1.92–1.96 m)` 上游 SLAM 跳变 |
+
+- **未验证项**：其余 7 场景（含 `厦门室内`、`小场景`）仅完成 20 镜头离线仿真校验（`sim_rig_20cam.py`），未重跑全流程；尚未对 `work/室内-rigsobel` 交付下游 `GeosunSplat` 训练对比，亦未编译运行 `GEOSUN_DELIVERY_MODE=1` 交付态二进制。
+
+
 
 
 

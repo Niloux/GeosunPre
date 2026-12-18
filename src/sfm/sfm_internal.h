@@ -93,10 +93,35 @@ size_t Correspondences(const Reconstruction& model, const std::vector<Pair>& pai
                        std::vector<uint32_t>* features = nullptr,
                        std::vector<uint64_t>* identities = nullptr);
 
+struct PoseEstimate {
+  enum class ImuAction { None, Rescued, Overruled, Rejected };
+  bool ok = false;
+  Pose pose;
+  size_t inliers = 0;
+  size_t occupied_cells = 0;
+  ImuAction imu_action = ImuAction::None;
+};
+
 bool SolvePnPKnownRotation(const Camera& cam, const ModelImage& image,
                            const std::vector<Eigen::Vector3d>& xyz,
                            const std::vector<uint32_t>& features, const Eigen::Matrix3d& R_pred,
-                           const Eigen::Vector3d* navigation, uint32_t id, Pose& out_pose);
+                           const Eigen::Vector3d* navigation, uint32_t id, Pose& out_pose,
+                           size_t* out_inliers = nullptr, size_t* out_cells = nullptr);
+
+PoseEstimate EstimateImagePose(const Scene& scene, const Reconstruction& model,
+                               const std::vector<Pair>& pairs,
+                               const std::vector<size_t>& neighbors, uint32_t id,
+                               const std::vector<Eigen::Vector3d>& xyz,
+                               const std::vector<uint32_t>& features,
+                               const Eigen::Vector3d* navigation, const ImuPriorContext& imu,
+                               bool in_nav_frame);
+
+Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model,
+                                 const std::vector<Pair>& pairs,
+                                 const std::vector<std::vector<size_t>>& adjacency,
+                                 const std::vector<Eigen::Vector3d>& positions,
+                                 const ImuPriorContext& imu, bool in_nav_frame,
+                                 const std::vector<uint32_t>& missing);
 
 size_t GuidedRegisterStalled(const std::filesystem::path& work, const Scene& scene,
                              Reconstruction& m, const std::vector<Pair>& pairs,

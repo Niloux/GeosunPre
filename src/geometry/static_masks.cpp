@@ -690,6 +690,7 @@ Json StaticMaskRules() {
           {"rig_max_frames", RigMaxFrames},
           {"rig_min_grad_coherence", RigMinGradCoh},
           {"rig_min_grad_norm", RigMinGradNorm},
+          {"rig_coh_eps", RigCohEps},
           {"rig_min_comp_area", RigMinCompArea},
           {"rig_dilate_radius", RigDilateRadius},
           {"rig_max_comp_share", RigMaxCompShare},
