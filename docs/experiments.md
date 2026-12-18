@@ -940,6 +940,33 @@
   2. **`厦门室内`（含 §29 恢复 `43.4M` 误掩边缘像素及重跑 SfM `2.05 mm` 相机位姿差）**：观测到 `ORIGIN` 特征的视角（如 `id=27..33`、`uid=861/864`、`uid=3/8/10`）监督深度已全部对齐视觉 SfM 平面，无漂移西侧参考墙零退化；但 `3DGS` 尚未完全塌缩为单层，根因有二：① 近距离贴墙白墙视角（`id=830..838`, `d = 0.88–1.4 m`）画面内几乎无直视 SfM 特征，逐帧直视仲裁无法感知该白墙与相邻帧已检出的漂移面为同一表面；② 未修改的 `points3D.ply` 仍在漂移 LAS 面初始化了 `5,282` 个点，且 `GeosunSplat` `GrazingSurfelPrior` 对其施加 `20 mm` 贴面约束。若后续需彻底消除严重非刚性 LAS 漂移双层墙，需进一步引入跨视角 3D 空间漂移表面传递与初始化 PLY/面元先验协同过滤。
 - **未验证项**：① 审查收口提交 `8c7601b`（含 `normal_oct16` 弃权同步清零、边缘种子 `step_cnt` 重置、分量汇集锚点与 worker 缓冲池复用）仅通过 `CTest 2/2` 与 `-Delivery` 审计验证，未重跑 `展厅-supfix2` / `厦门室内-supfix` 的二次 `export` 与下游二次试训（两实景 `unanchored_abstained = 0`，核心行为与 `93d07c6` 一致）；② 尚未在室外大场景（如 `电力`、`小场景`）实跑 `las_sfm_coupled_bilateral_v3` 回归。
 
+---
+
+## 31. `展厅` 无 LAS 低纹理曲面残余法向凹坑根因定位与 `GeosunSplat` 几何感知 MRNF 协同修复（2026-12-18）
+
+- **复检取证与负向原型结论（排除上游盲目法向积分补丁）**：
+  1. 在 §30 `work/展厅-supfix2` 中，精确卷帘反投影复核近距前台正视视角（`cam 491/487/37`，`d = 1.33–1.66 m`）显示上游 `SupDepth` 空洞区中位误差已压至 `+1.08 ~ +2.03 cm`、`SupNormal` 中位角误差仅 `4.0°`（背景穿洞已 100% 拦截）。
+  2. **上游离线原型的负向实证**：在 `cam 491` 上测试了无上边界夹逼的法向引导深度积分（screened-Poisson，`lam_las=1.0, lam_prior=1e-4`），结果前台顶部凹陷反而由 `+1.50 cm` 恶化至 **`+7.74 cm`**（`p90` `+3.42 -> +11.50 cm`）——根因是白弧面上方黑色凹槽切断上沿连通性形成悬臂，MoGe-2 上沿 `6.8°` 系统俯仰偏置经 `0.25 m` 无锚定积分被线性放大。因此**明确放弃在上游添加无夹逼法向积分补丁**，不改动 `GeosunPre` 几何产物。
+  3. **下游 `GeosunSplat` 三处架构缺口取证**（直接解剖 `work/展厅-supfix2/output/checkpoint.gsckpt` 前台弧面 `1,429` 个高斯）：① `pixel_error_map` 仅含光度 L1/SSIM/Laplacian 与 Alpha 缺口，纯白无纹理曲面一旦不透明即 `err ≈ 0.003`，MRNF 对 `35°–88°` 错向与 `+4 cm` 凹陷大面片完全盲区；② `normal_loss_weight = 0.005`（`norm = 0.0002` vs `photo = 0.052`）在无 `GrazingSurfelPrior` 的 LAS 空洞内力矩过弱，难以对抗光度/深度协方差梯度；③ 无 LAS 面元区域缺乏胖球扁平先验（`erank_reg` 仅罚细针不罚三维胖球），`normal_loss` 对 `log_scales[k_min]` 无梯度，空洞内残存 `12` 个 `2.4–3.3 cm` 胖球（总弧面 `54` 个）导致短轴 `k_min` 跳变与块状青色法线凹坑。
+
+- **实施改动（`GeosunSplat` `v2`，零新增警告，CTest `124/124` 100% PASS）**：
+  1. **几何感知死区 MRNF 误差图**（[geometry_losses.{hpp,cu}](../../GeosunSplat/src/engine/losses/geometry_losses.cu)、[trainer.cpp](../../GeosunSplat/src/engine/trainer.cpp)）：`GeometryLossOutput` 新增可选 `pixel_error_map`（零额外显存/光栅原子开销），在 `Solid && !boundary_deadzone && a >= 0.50 && iter >= normal_start_iter` 区域将超出死区的法向余弦残差（`> 20°` 即 `0.0603`、`w = 0.06`）与对数深度残差（`> max(3.0 cm, 2.0%)`、截断 `0.15`、`w = 0.25 * sqrt(metric_decay)`）按 `roi_w` 累加至 `pixel_error_map`；完好平面/曲面死区内严格为 `0`，不抢占细节或植被预算。
+  2. **分层法向对齐权重校准**（[train_config.def](../../GeosunSplat/src/model/train_config.def)、[geometry_losses.{hpp,cu}](../../GeosunSplat/src/engine/losses/geometry_losses.cu)）：默认 `normal_loss_weight` 由 `0.005` 调至 `0.015`（`3×`），并对 `MaskBand::Transition` 施加 `transition_normal_scale = 0.25` 衰减（保持 `0.00375` 低权重保护树叶/细线）。
+  3. **无 LAS 实心胖球延迟单向 `s_min` 扁平化**（[grazing_surfel_prior.{hpp,cu}](../../GeosunSplat/src/engine/losses/grazing_surfel_prior.cu)、[mrnf_controller.hpp](../../GeosunSplat/src/engine/density/mrnf_controller.hpp)、[trainer.cpp](../../GeosunSplat/src/engine/trainer.cpp)）：仅在 `GrazingSurfelPrior` 未覆盖且开启法向监督时，延迟至 `normal_start_iter + 500` 启动并经 `1500` 步线性爬坡（避免法向未对齐前沿随机轴压薄产生针孔），对不透明实心胖球（`s_min > max(8 mm, 0.45 * s_mid)`、`op ∈ [0.25, 0.55]`、以 `trans_frac_ema` 与 `frame_transition_weight / frame_fg_weight` 严格豁免 `Transition` 与纯 `Sky`）仅向 `v_log_scales[k_min]` 施加正收缩梯度（`solid_blob_flat_weight = 0.6`），不动切向尺度 `s_mid/s_max`。
+  4. **单测与多预设构建**：新增 `GeometryLossFeedsDeadzonedSolidDefectsIntoPixelErrorMap` 与 `UncoveredSolidBlobFlatteningShrinksOnlySMinAndExemptsTransitionAndCovered`（含有限差分梯度检验、延迟启停与 `Transition`/`Sky`/已覆盖面元豁免校验）；`build-tests`、`windows-release`、`windows-headless`、`windows-delivery` 全预设零警告通过。
+
+- **`展厅` 实景两轮迭代对比（同输入 `work/展厅-supfix2`，正视机位 `(1.71, 14.02, -0.83)` 逐像素反投影对比解析曲面，产物全部留存本地）**：
+
+| 版本与输出目录 | 步数 / 耗时 | 缺失核心区 `VOID_PIX` `dx` (`med / p90`) | `VOID_PIX` 法向误差 (`med / p90 / >15°`) | 整弧面 `HULL_PIX` `dx p90` / `>15°` | 全场 `s_min p90` / `s_max p90` / `op_mean` | 备注与取舍 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| 原基线 ([output/展厅/output](../output/展厅/output)) | `28,806` | `+0.85 / +2.45 cm` | `5.0° / 13.5° / 7.7%` | `+2.01 cm` / `3.4%` | — | 顶部明显红/黄凹坑与法线块状青斑 |
+| §30 上游基线 ([work/展厅-supfix2/output](../work/展厅-supfix2/output)) | `31,227` (`1356s` 含eval) | `+0.88 / +2.16 cm` | `5.8° / 17.0° / 14.2%` | `+1.83 cm` / `5.7%` | `0.241 cm` / `3.08 cm` / `0.761` | 缺下游几何 MRNF，顶部仍残留青色凹斑 |
+| V1 初版 ([work/展厅-supfix2/output-geommrnf](../work/展厅-supfix2/output-geommrnf)) | `31,227` (`1447s` 含eval) | **`+0.38 / +1.14 cm`** | **`4.1°`** / `11.7°` / **`3.7%`** | `+1.84 cm` / **`2.7%`** | `0.199 cm` / `3.18 cm` / `0.753` | 空洞凹坑消除（588视角 `Full 25.935`, `Hole<0.95 2.11%`）；但 `iter=588` 提前压薄 `4 mm` 导致全场 `s_min p90` 收缩与针孔 `+0.32%` |
+| **V2 终版 ([work/展厅-supfix2/output-geommrnf-v2](../work/展厅-supfix2/output-geommrnf-v2))** | `28,806` (`568s` 无eval) | **`+0.45 / +1.43 cm` (`-49% / -34%`)** | `5.4°` / **`10.9°`** / **`4.7%` (`-67%`)** | **`+1.72 cm`** / `4.2%` | **`0.243 cm`** / `3.13 cm` / `0.755` | 延迟至 `normal_start+500` + `8 mm` 下限，消除凹坑与法线青斑且全场 `s_min p90` 完整恢复至基线水平 |
+
+- **未验证项**：① 应用户要求 V2 未跑中途/全量 `--enable-eval`，故 V2 暂无 588 视角 `PSNR/SSIM/Hole<0.95` 数值（V1 实测 `Full PSNR 25.9346 dB` 较 §30 仅差 `0.034 dB`、仍高于原基线 `+0.069 dB`，且 V2 已通过延迟启动与 `8 mm` 下限修复 V1 全场 `s_min` 过扁原因）；② 尚未在室外植被/细线场景（`小场景` / `电力` / `树林`）复跑 V2 回归训练；③ `厦门室内` 漂移双层墙问题暂缓，待 `展厅` 视觉验收后按既定规划推进。
+
+
 
 
 
