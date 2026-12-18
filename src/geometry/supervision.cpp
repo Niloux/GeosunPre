@@ -7,6 +7,7 @@
 #include "io/las.h"
 #include "io/scene_bundle.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -2712,18 +2713,19 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
   if (valid_pts.empty())
     return result;
 
-  // Build nearby covisibility adjacency among registered delivery images (<= 3.0 m, >= 10 shared
+  // Build nearby covisibility adjacency among registered delivery images (<= 1.5 m, >= 20 shared
   // valid tracks).
   std::vector<std::unordered_map<uint32_t, uint32_t>> shared_counts(num_images);
   constexpr double kMaxNbrDistSq = kMaxNeighborDistM * kMaxNeighborDistM;
   for (const auto& imgs : pt_track_imgs) {
-    const size_t k_lim = std::min<size_t>(imgs.size(), 32);
+    const size_t n_imgs = imgs.size();
+    const size_t k_lim = std::min<size_t>(n_imgs, 32);
     for (size_t a = 0; a < k_lim; ++a) {
-      const uint32_t ia = imgs[a];
+      const uint32_t ia = imgs[(n_imgs <= 32) ? a : ((a * n_imgs) / k_lim)];
       if (!delivery_model.images[ia].registered)
         continue;
       for (size_t b = a + 1; b < k_lim; ++b) {
-        const uint32_t ib = imgs[b];
+        const uint32_t ib = imgs[(n_imgs <= 32) ? b : ((b * n_imgs) / k_lim)];
         if (!delivery_model.images[ib].registered)
           continue;
         if ((delivery_centers[ia] - delivery_centers[ib]).squaredNorm() > kMaxNbrDistSq)
@@ -2745,14 +2747,20 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
   pt_track_imgs.clear();
 
   // Precompute per-lens supervision grid cameras and valid FOV radii.
-  std::array<Camera, 2> grid_cams;
-  std::array<double, 2> cam_radii{};
-  for (size_t cid = 0; cid < delivery_model.cameras.size(); ++cid) {
+  const size_t num_cams = delivery_model.cameras.size();
+  std::vector<Camera> grid_cams(num_cams);
+  std::vector<double> cam_radii(num_cams, 0.0);
+  size_t max_grid_pixels = 0;
+  for (size_t cid = 0; cid < num_cams; ++cid) {
     if (delivery_model.cameras[cid].width > 0 && delivery_model.cameras[cid].height > 0) {
       grid_cams[cid] = MapCamera(delivery_model.cameras[cid], max_size);
       cam_radii[cid] = delivery_model.cameras[cid].Radius(FieldOfViewDegrees);
+      max_grid_pixels = std::max(
+          max_grid_pixels, size_t(grid_cams[cid].width) * size_t(grid_cams[cid].height));
     }
   }
+  if (max_grid_pixels == 0)
+    return result;
 
   std::vector<uint32_t> registered_ids;
   registered_ids.reserve(num_images);
@@ -2760,145 +2768,167 @@ std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
     if (delivery_model.images[i].registered)
       registered_ids.push_back(i);
   }
+  if (registered_ids.empty())
+    return result;
+
+  const double min_cos_fov = std::cos(0.5 * FieldOfViewDegrees * Pi / 180.0);
   const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
-  ParallelFor(registered_ids.size(), workers, 4, [&](size_t idx) {
-    const uint32_t im_id = registered_ids[idx];
-    const auto& im = delivery_model.images[im_id];
-    const Camera& cam = delivery_model.cameras[im.camera];
-    const Camera& gcam = grid_cams[im.camera];
-    if (cam.width <= 0 || cam.height <= 0 || gcam.width <= 0 || gcam.height <= 0)
-      return;
-
-    std::vector<uint32_t> direct_sorted = img_direct_pts[im_id];
-    std::sort(direct_sorted.begin(), direct_sorted.end());
-    direct_sorted.erase(std::unique(direct_sorted.begin(), direct_sorted.end()), direct_sorted.end());
-    std::vector<uint32_t> cand = direct_sorted;
-    for (const uint32_t nbr : neighbors[im_id]) {
-      const auto& nb_pts = img_direct_pts[nbr];
-      cand.insert(cand.end(), nb_pts.begin(), nb_pts.end());
-    }
-    if (cand.empty())
-      return;
-    std::sort(cand.begin(), cand.end());
-    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
-
-    const int gw = gcam.width, gh = gcam.height;
-    const double sx = double(gw) / double(cam.width);
-    const double sy = double(gh) / double(cam.height);
-    const double fx = cam.params[0], fy = cam.params[1];
-    const double cx = cam.params[2], cy = cam.params[3];
-    const double max_r2 = cam_radii[im.camera] * cam_radii[im.camera];
-    const Eigen::Vector3d C = delivery_centers[im_id];
-    const bool rolling = motion != nullptr;
-
-    // Sparse z-buffer on supervision grid (only touched pixels recorded for fast 5x5 occlusion check).
-    std::vector<float> zbuf(size_t(gw) * size_t(gh), 0.f);
-    std::vector<float> wbuf(size_t(gw) * size_t(gh), 0.f);
-    std::vector<uint8_t> direct_buf(size_t(gw) * size_t(gh), 0);
+  const size_t num_workers = std::min<size_t>(size_t(workers), registered_ids.size());
+  std::atomic<size_t> next_idx{0};
+  ParallelFor(num_workers, int(num_workers), 1, [&](size_t) {
+    // Reuse one sparse z-buffer and candidate list per worker across all images.
+    std::vector<float> zbuf(max_grid_pixels, 0.f);
+    std::vector<float> wbuf(max_grid_pixels, 0.f);
+    std::vector<uint8_t> direct_buf(max_grid_pixels, 0);
     std::vector<uint32_t> touched;
-    touched.reserve(std::min<size_t>(cand.size(), 4096));
+    std::vector<uint32_t> direct_sorted;
+    std::vector<uint32_t> cand;
+    touched.reserve(4096);
 
-    for (const uint32_t p_idx : cand) {
-      const bool is_direct =
-          std::binary_search(direct_sorted.begin(), direct_sorted.end(), p_idx);
-      const auto& vp = valid_pts[p_idx];
-      const Eigen::Vector3d dv = C - vp.xyz;
-      const double d_ref = dv.norm();
-      if (d_ref < kMinDistM || d_ref > kMaxDistM)
+    while (true) {
+      const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= registered_ids.size())
+        break;
+      const uint32_t im_id = registered_ids[idx];
+      const auto& im = delivery_model.images[im_id];
+      if (im.camera >= num_cams)
         continue;
-      if ((dv / d_ref).dot(vp.mean_view_dir) < kMinHemisphereCos)
+      const Camera& cam = delivery_model.cameras[im.camera];
+      const Camera& gcam = grid_cams[im.camera];
+      if (cam.width <= 0 || cam.height <= 0 || gcam.width <= 0 || gcam.height <= 0)
         continue;
 
-      const Eigen::Vector3d v_ref = im.pose.Apply(vp.xyz);
-      Eigen::Vector3d vc = v_ref;
-      Eigen::Vector2d uv = Eigen::Vector2d::Zero();
-      if (rolling) {
-        double s = 0.0;
-        bool ok = true;
-        for (int it = 0; it < 3; ++it) {
-          vc = motion->Apply(im_id, im.camera, s, v_ref);
-          if (!(vc.z() > 0.02) || !vc.allFinite()) {
-            ok = false;
-            break;
-          }
-          uv = cam.Project(vc);
-          if (!uv.allFinite()) {
-            ok = false;
-            break;
-          }
-          s = std::clamp(motion->Fraction(cam, uv), -0.5, 0.5);
-        }
-        if (ok) {
-          vc = motion->Apply(im_id, im.camera, s, v_ref);
-          if (!(vc.z() > 0.02) || !vc.allFinite()) {
-            ok = false;
-          } else {
-            uv = cam.Project(vc);
-            if (!uv.allFinite())
+      direct_sorted = img_direct_pts[im_id];
+      std::sort(direct_sorted.begin(), direct_sorted.end());
+      direct_sorted.erase(std::unique(direct_sorted.begin(), direct_sorted.end()),
+                          direct_sorted.end());
+      cand = direct_sorted;
+      for (const uint32_t nbr : neighbors[im_id]) {
+        const auto& nb_pts = img_direct_pts[nbr];
+        cand.insert(cand.end(), nb_pts.begin(), nb_pts.end());
+      }
+      if (cand.empty())
+        continue;
+      std::sort(cand.begin(), cand.end());
+      cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+
+      const int gw = gcam.width, gh = gcam.height;
+      const double sx = double(gw) / double(cam.width);
+      const double sy = double(gh) / double(cam.height);
+      const double fx = cam.params[0], fy = cam.params[1];
+      const double cx = cam.params[2], cy = cam.params[3];
+      const double max_r2 = cam_radii[im.camera] * cam_radii[im.camera];
+      const Eigen::Vector3d C = delivery_centers[im_id];
+      const bool rolling = motion != nullptr;
+
+      for (const uint32_t p_idx : cand) {
+        const bool is_direct =
+            std::binary_search(direct_sorted.begin(), direct_sorted.end(), p_idx);
+        const auto& vp = valid_pts[p_idx];
+        const Eigen::Vector3d dv = C - vp.xyz;
+        const double d_ref = dv.norm();
+        if (d_ref < kMinDistM || d_ref > kMaxDistM)
+          continue;
+        if ((dv / d_ref).dot(vp.mean_view_dir) < kMinHemisphereCos)
+          continue;
+
+        const Eigen::Vector3d v_ref = im.pose.Apply(vp.xyz);
+        Eigen::Vector3d vc = v_ref;
+        Eigen::Vector2d uv = Eigen::Vector2d::Zero();
+        if (rolling) {
+          double s = 0.0;
+          bool ok = true;
+          for (int it = 0; it < 3; ++it) {
+            vc = motion->Apply(im_id, im.camera, s, v_ref);
+            if (!(vc.z() > 0.02) || !vc.allFinite() || vc.z() < min_cos_fov * vc.norm()) {
               ok = false;
+              break;
+            }
+            uv = cam.Project(vc);
+            if (!uv.allFinite()) {
+              ok = false;
+              break;
+            }
+            s = std::clamp(motion->Fraction(cam, uv), -0.5, 0.5);
+          }
+          if (ok) {
+            vc = motion->Apply(im_id, im.camera, s, v_ref);
+            if (!(vc.z() > 0.02) || !vc.allFinite() || vc.z() < min_cos_fov * vc.norm()) {
+              ok = false;
+            } else {
+              uv = cam.Project(vc);
+              if (!uv.allFinite())
+                ok = false;
+            }
+          }
+          if (!ok)
+            continue;
+        } else {
+          if (!(vc.z() > 0.02) || !vc.allFinite() || vc.z() < min_cos_fov * vc.norm())
+            continue;
+          uv = cam.Project(vc);
+          if (!uv.allFinite())
+            continue;
+        }
+        if (uv.x() < 0.0 || uv.x() >= double(cam.width) || uv.y() < 0.0 ||
+            uv.y() >= double(cam.height))
+          continue;
+        const double dx_c = (uv.x() - cx) / fx, dy_c = (uv.y() - cy) / fy;
+        if (dx_c * dx_c + dy_c * dy_c > max_r2)
+          continue;
+
+        const int gx = std::clamp(int(std::floor(uv.x() * sx)), 0, gw - 1);
+        const int gy = std::clamp(int(std::floor(uv.y() * sy)), 0, gh - 1);
+        const float d_ray = float(vc.norm());
+        if (!(d_ray >= float(kMinDistM)) || !(d_ray <= float(kMaxDistM)))
+          continue;
+        const uint32_t pix = uint32_t(gy * gw + gx);
+        if (zbuf[pix] == 0.f) {
+          zbuf[pix] = d_ray;
+          wbuf[pix] = vp.weight;
+          direct_buf[pix] = is_direct ? 1 : 0;
+          touched.push_back(pix);
+        } else if (is_direct && !direct_buf[pix] && d_ray <= zbuf[pix] * 1.06f + 0.02f) {
+          zbuf[pix] = d_ray;
+          wbuf[pix] = vp.weight;
+          direct_buf[pix] = 1;
+        } else if (d_ray < zbuf[pix] &&
+                   (is_direct || !direct_buf[pix] || d_ray < zbuf[pix] - 0.02f)) {
+          zbuf[pix] = d_ray;
+          wbuf[pix] = vp.weight;
+          direct_buf[pix] = is_direct ? 1 : 0;
+        }
+      }
+
+      if (touched.empty())
+        continue;
+      std::sort(touched.begin(), touched.end());
+      auto& out_list = result[im_id];
+      out_list.reserve(touched.size());
+      for (const uint32_t pix : touched) {
+        const int y = int(pix / uint32_t(gw));
+        const int x = int(pix % uint32_t(gw));
+        const float d = zbuf[pix];
+        float mmin = d;
+        const int y0 = std::max(0, y - 2), y1 = std::min(gh - 1, y + 2);
+        const int x0 = std::max(0, x - 2), x1 = std::min(gw - 1, x + 2);
+        for (int yy = y0; yy <= y1; ++yy) {
+          const size_t row = size_t(yy) * size_t(gw);
+          for (int xx = x0; xx <= x1; ++xx) {
+            const float dq = zbuf[row + size_t(xx)];
+            if (dq > 0.f && dq < mmin)
+              mmin = dq;
           }
         }
-        if (!ok)
-          continue;
-      } else {
-        if (!(vc.z() > 0.02) || !vc.allFinite())
-          continue;
-        uv = cam.Project(vc);
-        if (!uv.allFinite())
-          continue;
+        if (d <= mmin * 1.06f + 0.02f)
+          out_list.push_back({pix, d, wbuf[pix], direct_buf[pix]});
       }
-      if (uv.x() < 0.0 || uv.x() >= double(cam.width) || uv.y() < 0.0 ||
-          uv.y() >= double(cam.height))
-        continue;
-      const double dx_c = (uv.x() - cx) / fx, dy_c = (uv.y() - cy) / fy;
-      if (dx_c * dx_c + dy_c * dy_c > max_r2)
-        continue;
-
-      const int gx = std::clamp(int(std::floor(uv.x() * sx)), 0, gw - 1);
-      const int gy = std::clamp(int(std::floor(uv.y() * sy)), 0, gh - 1);
-      const float d_ray = float(vc.norm());
-      if (!(d_ray >= float(kMinDistM)) || !(d_ray <= float(kMaxDistM)))
-        continue;
-      const uint32_t pix = uint32_t(gy * gw + gx);
-      if (zbuf[pix] == 0.f) {
-        zbuf[pix] = d_ray;
-        wbuf[pix] = vp.weight;
-        direct_buf[pix] = is_direct ? 1 : 0;
-        touched.push_back(pix);
-      } else if (is_direct && !direct_buf[pix] && d_ray <= zbuf[pix] * 1.06f + 0.02f) {
-        zbuf[pix] = d_ray;
-        wbuf[pix] = vp.weight;
-        direct_buf[pix] = 1;
-      } else if (d_ray < zbuf[pix] &&
-                 (is_direct || !direct_buf[pix] || d_ray < zbuf[pix] - 0.02f)) {
-        zbuf[pix] = d_ray;
-        wbuf[pix] = vp.weight;
-        direct_buf[pix] = is_direct ? 1 : 0;
+      for (const uint32_t pix : touched) {
+        zbuf[pix] = 0.f;
+        wbuf[pix] = 0.f;
+        direct_buf[pix] = 0;
       }
-    }
-
-    if (touched.empty())
-      return;
-    std::sort(touched.begin(), touched.end());
-    auto& out_list = result[im_id];
-    out_list.reserve(touched.size());
-    for (const uint32_t pix : touched) {
-      const int y = int(pix / uint32_t(gw));
-      const int x = int(pix % uint32_t(gw));
-      const float d = zbuf[pix];
-      float mmin = d;
-      const int y0 = std::max(0, y - 2), y1 = std::min(gh - 1, y + 2);
-      const int x0 = std::max(0, x - 2), x1 = std::min(gw - 1, x + 2);
-      for (int yy = y0; yy <= y1; ++yy) {
-        const size_t row = size_t(yy) * size_t(gw);
-        for (int xx = x0; xx <= x1; ++xx) {
-          const float dq = zbuf[row + size_t(xx)];
-          if (dq > 0.f && dq < mmin)
-            mmin = dq;
-        }
-      }
-      if (d <= mmin * 1.06f + 0.02f)
-        out_list.push_back({pix, d, wbuf[pix], direct_buf[pix]});
+      touched.clear();
     }
   });
   return result;
@@ -2909,19 +2939,25 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
                        SupervisionLasProjections* precomputed_las,
-                       const Reconstruction* visual_sfm_model) {
+                       std::optional<Reconstruction> visual_sfm_model) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
   const auto sfm_started = Clock::now();
   auto sfm_anchors_per_image = BuildVisualSfmDepthAnchors(
       visual_sfm_model ? *visual_sfm_model : model, model, options.max_size, motion);
+  // Release the pre-cleanup model immediately before MoGe-2 inference and pack writing.
+  visual_sfm_model.reset();
+#ifndef GEOSUN_DELIVERY_MODE
   size_t total_sfm_anchors = 0;
   for (const auto& v : sfm_anchors_per_image)
     total_sfm_anchors += v.size();
   Log("Supervision visual SfM depth anchors: " + std::to_string(total_sfm_anchors) + " across " +
       std::to_string(model.Registered()) + " images in " + std::to_string(Seconds(sfm_started)) +
       " s");
+#else
+  (void)sfm_started;
+#endif
 
   std::optional<SupervisionLasProjections> owned_las;
   SupervisionLasProjections* las_proj = precomputed_las;

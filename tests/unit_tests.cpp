@@ -1374,10 +1374,12 @@ void TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored() {
       las_depth.At<float>(y, x) = float(eval_true_depth(r));
     }
 
+  MogeSsiResult anchored_res;
   {
     const std::vector<SfmDepthAnchor> empty_sfm;
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &las_depth, nullptr, true, true, &empty_sfm);
+    anchored_res = EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &las_depth, nullptr, true,
+                                     true, &empty_sfm);
+    const MogeSsiResult& res = anchored_res;
     const auto& la = res.report.at("las_alignment");
     const double ov_err = la.at("face_overlap_median_rel_err").get<double>();
     Require(ov_err < 0.025,
@@ -1403,7 +1405,8 @@ void TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored() {
     Require(med_seam < 0.08, "Coupled multi-face alignment should keep median seam error < 8 cm");
   }
 
-  // 2) Metric source provided (all-zero LAS) -> unanchored component abstains depth_u16=0, keeps normals.
+  // 2) Metric source provided (all-zero LAS) -> unanchored component abstains both depth_u16=0 and
+  // normal_oct16=0 to uphold the `has_normal => has_depth` supervision.pack contract.
   {
     Image zero_las = Image::Create(160, 160, 1, PixelType::F32, true);
     const MogeSsiResult res =
@@ -1412,10 +1415,75 @@ void TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored() {
     Require(la.at("unanchored_abstained_pixels").get<size_t>() > 1000,
             "All-zero metric LAS should report unanchored abstained pixels");
     const uint16_t* du16 = res.depth_u16.Data<uint16_t>();
-    for (size_t i = 0; i < res.depth_u16.Pixels(); ++i)
+    const uint16_t* no16 = res.normal_oct16.Data<uint16_t>();
+    for (size_t i = 0; i < res.depth_u16.Pixels(); ++i) {
       Require(du16[i] == 0, "Unanchored metric-mode component must set depth_u16 to 0");
-    Require(res.normal_oct16.At<uint16_t>(80, 80) != 0,
-            "Unanchored depth abstention must preserve camera-space MoGe normals");
+      Require(no16[i] == 0, "Unanchored depth abstention must also zero normal_oct16 (has_normal => has_depth)");
+    }
+    // Verify a pack containing both an anchored frame and an abstained frame passes
+    // TryVerifySupervisionPack cleanly (enforcing `has_normal => has_depth`).
+    TempDirGuard tmp("abstained_pack");
+    const fs::path pack_path = tmp.path / "supervision.pack";
+    SceneBundle b;
+    b.flags = SceneBundle::kFlagHasMasks | SceneBundle::kFlagHasDepths |
+              SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSupervision |
+              SceneBundle::kFlagHasSupervisionPack | SceneBundle::kFlagNormalsOct16 |
+              SceneBundle::kFlagMasksBand2Bit;
+    b.selected_images = 2;
+    b.registered_images = 2;
+    b.cameras.resize(1);
+    b.cameras[0].camera_id = 1;
+    b.cameras[0].model_id = SceneBundle::kModelOpenCvFisheye;
+    b.cameras[0].image_width = 160;
+    b.cameras[0].image_height = 160;
+    b.cameras[0].sup_width = 160;
+    b.cameras[0].sup_height = 160;
+    b.images.resize(2);
+    b.images[0].image_id = 1;
+    b.images[0].camera_id = 1;
+    b.images[0].name = "L/anchored.JPG";
+    b.images[0].depth_min_m = float(anchored_res.min_distance);
+    b.images[0].depth_max_m = float(anchored_res.max_distance);
+    b.images[1].image_id = 2;
+    b.images[1].camera_id = 1;
+    b.images[1].name = "L/abstained.JPG";
+    b.images[1].depth_min_m = float(res.min_distance);
+    b.images[1].depth_max_m = float(res.max_distance);
+
+    const auto mask_packed = PackMaskBands2Bit(allowed.Data<uint8_t>(), allowed.Pixels(), false);
+    auto make_chunk = [&](uint32_t img_id, const MogeSsiResult& r) {
+      SupervisionChunkData chunk;
+      chunk.image_id = img_id;
+      chunk.mask_w = 160;
+      chunk.mask_h = 160;
+      chunk.sup_w = 160;
+      chunk.sup_h = 160;
+      chunk.channels = kPackChannelMask | kPackChannelDepth | kPackChannelNormal;
+      chunk.mask_packed = mask_packed;
+      chunk.depth_u16.assign(r.depth_u16.Data<uint16_t>(),
+                             r.depth_u16.Data<uint16_t>() + r.depth_u16.Pixels());
+      chunk.normal_oct16.assign(r.normal_oct16.Data<uint16_t>(),
+                                r.normal_oct16.Data<uint16_t>() + r.normal_oct16.Pixels());
+      return chunk;
+    };
+    {
+      SupervisionPackWriter w(pack_path, 2);
+      const auto bytes0 =
+          EncodeSupervisionChunk(make_chunk(1, anchored_res), kPackCodecByteShuffleZlib1);
+      w.WriteChunkBytes(bytes0.data(), bytes0.size(), b.images[0].pack_offset,
+                        b.images[0].pack_bytes);
+      const auto bytes1 = EncodeSupervisionChunk(make_chunk(2, res), kPackCodecByteShuffleZlib1);
+      w.WriteChunkBytes(bytes1.data(), bytes1.size(), b.images[1].pack_offset,
+                        b.images[1].pack_bytes);
+      w.Finalize();
+    }
+    std::string verify_err;
+    SupervisionPackStats stats;
+    Require(TryVerifySupervisionPack(pack_path, b, &stats, verify_err),
+            "Abstained unanchored frame must pass TryVerifySupervisionPack: " + verify_err);
+    Require(stats.image_depth_pixels.size() == 2 && stats.image_depth_pixels[1] == 0 &&
+                stats.image_normal_pixels[1] == 0 && stats.total_depth_pixels > 0,
+            "Abstained frame pack stats must report zero valid depth and normal pixels for image 1");
   }
 
   // 3) Metric-free invocation (las_depth == nullptr && sfm_anchors == nullptr) keeps valid relative depths.
@@ -1426,6 +1494,38 @@ void TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored() {
             "Metric-free call must still emit valid overlap-coupled relative depth_u16");
     Require(res.metric_depth.At<float>(80, 80) > 0.5f,
             "Metric-free call must still populate metric_depth");
+  }
+
+  // 4) Component-wide >= 32 anchors split as < 32 per individual face (e.g. 20 anchors on each of
+  // two overlapping faces = 40 total) must keep the component anchored and accurately scaled.
+  {
+    Image partial_las = Image::Create(160, 160, 1, PixelType::F32, true);
+    std::vector<size_t> placed_per_face(lens.faces.size(), 0);
+    for (int y = 0; y < 160; ++y) {
+      for (int x = 0; x < 160; ++x) {
+        const size_t i = size_t(y) * 160 + size_t(x);
+        if (lens.counts[i] != 1)
+          continue;
+        const auto& s0 = lens.samples[i][0];
+        if (s0.face >= 2 || s0.weight < 0.25f || placed_per_face[s0.face] >= 20)
+          continue;
+        const float* rp = &lens.rays.At<float>(y, x, 0);
+        const Eigen::Vector3d r(rp[0], rp[1], rp[2]);
+        partial_las.At<float>(y, x) = float(eval_true_depth(r));
+        ++placed_per_face[s0.face];
+      }
+    }
+    Require(placed_per_face[0] == 20 && placed_per_face[1] == 20,
+            "Expected 20 sparse anchors on each of faces 0 and 1");
+    const MogeSsiResult res = EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &partial_las,
+                                                nullptr, true, true, nullptr);
+    Require(res.report.at("las_alignment").at("unanchored_abstained_pixels").get<size_t>() == 0,
+            "Connected component with 40 pooled anchors (>= 32) must NOT abstain even if each face has < 32");
+    Require(res.depth_u16.At<uint16_t>(80, 80) >= 1311,
+            "Component-anchored frame must emit valid depth_u16");
+    Require(std::abs(double(res.metric_depth.At<float>(80, 80)) -
+                     eval_true_depth(Eigen::Vector3d(0.0, 0.0, 1.0))) < 0.10,
+            "Component-anchored frame must recover accurate metric scale from pooled anchors");
   }
 }
 
@@ -1587,6 +1687,42 @@ void TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression() {
             "Continuous far-wall MoGe compression must have zero false LAS penetration rejections");
     Require(std::abs(double(res.metric_depth.At<float>(48, 86)) - 2.0 * std::exp(1.15) * 1.30) < 0.45,
             "Compressed far wall must remain anchored to true LAS depth");
+  }
+
+  // 6) Long upstream coherent wall (80 px > max_steps=48 on 160x160) with slightly lower upstream r
+  // must reset step_cnt at coherent rim seeds so an adjacent 30x30 parallel hole is still rejected.
+  {
+    Camera g160;
+    g160.label = "L";
+    g160.width = 160;
+    g160.height = 160;
+    g160.params = {200.0, 200.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens160 = PlanMonocularLens(g160, g160, 64, FaceHalfDegrees);
+    Image allow160 = Image::Create(160, 160, 1, PixelType::U8, false);
+    std::memset(allow160.Data<uint8_t>(), 255, allow160.ByteSize());
+
+    FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    Image las_depth = Image::Create(160, 160, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(160 * 160, code_front);
+    for (int y = 0; y < 160; ++y)
+      for (int x = 0; x < 160; ++x) {
+        const bool in_hole = (x >= 95 && x < 125 && y >= 95 && y < 125);
+        // Slightly lower upstream LAS (-2.5% near x=0,y=0 -> 0% at x=94,y=94) propagates through
+        // 94 pixels up to the hole rim; without resetting step_cnt at rim seeds, propagation dies
+        // before crossing the 30x30 hole!
+        const float u = std::clamp(float(std::min(x, y)) / 94.0f, 0.f, 1.f);
+        const float d_fg = 1.95f + 0.05f * u;
+        las_depth.At<float>(y, x) = in_hole ? 2.50f : d_fg;
+      }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens160, {face}, allow160, nullptr, 1, &las_depth, &las_codes);
+    const size_t rej =
+        res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>();
+    Require(rej >= 600,
+            "Coherent rim seeds must reset geodesic step_cnt so hole after long upstream wall is still rejected");
+    Require(std::abs(double(res.metric_depth.At<float>(110, 110)) - 2.0) < 0.04,
+            "Hole behind long upstream coherent wall must stay smooth at foreground depth");
   }
 }
 
@@ -1908,6 +2044,23 @@ void TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall() {
     }
   }
   Require(saw_occluder, "Expected foreground 0.70 m occluder anchor near camera 0 centre");
+
+  // 2) Verify rolling-shutter projection (motion != nullptr) and visual_model != delivery_model
+  // (cleaned delivery model has zero 3D points while pre-cleanup visual_model retains them).
+  {
+    Reconstruction cleaned_delivery = model;
+    cleaned_delivery.points.clear();
+    ShutterMotion motion;
+    motion.axis = 1;
+    motion.readout = {0.025, 0.025};
+    motion.velocity.assign(model.images.size(), Eigen::Vector3d(0.8, 0.0, 0.0));
+    motion.rotation.assign(model.images.size(), Eigen::Vector3d(0.0, 0.05, 0.0));
+    const auto rs_anchors = BuildVisualSfmDepthAnchors(model, cleaned_delivery, 256, &motion);
+    Require(rs_anchors.size() == cleaned_delivery.images.size(),
+            "Expected anchor vector per image under rolling shutter");
+    Require(rs_anchors[0].size() >= 20,
+            "Pre-cleanup visual_model must supply rolling-shutter anchors even when delivery_model points were pruned");
+  }
 }
 
 void TestRecolorPlyDiffuseRejectsSkyCorner() {

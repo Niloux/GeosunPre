@@ -154,7 +154,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
                        SupervisionLasProjections* precomputed_las = nullptr,
-                       const Reconstruction* visual_sfm_model = nullptr);
+                       std::optional<Reconstruction> visual_sfm_model = std::nullopt);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

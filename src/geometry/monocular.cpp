@@ -641,6 +641,8 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
   }
 
   // 1) Collect per-face metric anchor pairs & robust initial per-face scale estimates.
+  std::vector<std::vector<MetricAnchorPair>> raw_pairs(F);
+  std::vector<size_t> raw_high_conf(F, 0);
   std::vector<std::vector<MetricAnchorPair>> inliers(F);
   std::vector<double> a_scale_init(F, 1.0);
   std::vector<double> rel_scale_err(F, 0.0);
@@ -651,7 +653,7 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
 
   if (has_metric_source) {
     for (size_t f = 0; f < F; ++f) {
-      std::vector<MetricAnchorPair> pairs;
+      auto& pairs = raw_pairs[f];
       pairs.reserve(face_samples[f].size() / 4 + 16);
       size_t high_conf_pairs = 0;
       for (const auto& item : face_samples[f]) {
@@ -674,6 +676,7 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
           pairs.push_back({double(item.distance), double(sfm_depth[item.pixel]), w_sfm});
         }
       }
+      raw_high_conf[f] = high_conf_pairs;
       if (pairs.size() < MinimumComponentMetricAnchors)
         continue;
 
@@ -830,20 +833,27 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
     }
     std::sort(comp.begin(), comp.end());
 
-    size_t comp_anchors = 0;
-    for (const size_t f : comp)
-      comp_anchors += inliers[f].size();
-
-    if (has_metric_source && comp_anchors < MinimumComponentMetricAnchors) {
-      for (const size_t f : comp)
-        res.face_anchored[f] = 0;
-      continue;
+    bool any_direct = false;
+    size_t comp_raw_anchors = 0;
+    size_t comp_raw_high_conf = 0;
+    if (has_metric_source) {
+      for (const size_t f : comp) {
+        if (has_direct_scale[f])
+          any_direct = true;
+        comp_raw_anchors += raw_pairs[f].size();
+        comp_raw_high_conf += raw_high_conf[f];
+      }
+      if (!any_direct && comp_raw_anchors < MinimumComponentMetricAnchors) {
+        for (const size_t f : comp)
+          res.face_anchored[f] = 0;
+        continue;
+      }
     }
 
     // Seed scales across the connected component via overlap median ratios.
     std::vector<uint8_t> seeded(F, 0);
     std::queue<size_t> sq;
-    if (has_metric_source) {
+    if (has_metric_source && any_direct) {
       for (const size_t f : comp) {
         if (has_direct_scale[f]) {
           seeded[f] = 1;
@@ -885,12 +895,111 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
       }
     }
 
-    // 4) Joint 2*C x 2*C Cauchy IRLS over this connected component (up to 2 passes if shift
+    if (has_metric_source) {
+      if (any_direct) {
+        // Retain metric anchors on partially-anchored faces (< 32 anchors individually) using
+        // their overlap-propagated scale seed so they contribute to the coupled IRLS solve.
+        for (const size_t f : comp) {
+          if (has_direct_scale[f] || raw_pairs[f].empty())
+            continue;
+          const double a0 = a_scale_init[f];
+          if (!std::isfinite(a0) || a0 <= 0.05 || a0 >= 20.0)
+            continue;
+          for (const auto& p : raw_pairs[f]) {
+            const double r = p.d_anchor / p.d_face;
+            if (r >= 0.35 * a0 && r <= 2.8 * a0)
+              inliers[f].push_back(p);
+          }
+          if (!inliers[f].empty())
+            res.face_metric_aligned[f] = 1;
+        }
+      } else {
+        // No individual face had >= 32 anchors, but the connected component has >= 32 pooled raw
+        // anchors: fit a single component-wide metric scale on top of the relative overlap scales.
+        const bool filter_init = comp_raw_high_conf >= MinimumComponentMetricAnchors;
+        std::vector<double> buf;
+        buf.reserve(comp_raw_anchors);
+        for (const size_t f : comp) {
+          const double rel_a = a_scale_init[f];
+          if (!(rel_a > 0.0) || !std::isfinite(rel_a))
+            continue;
+          for (const auto& p : raw_pairs[f]) {
+            if (!filter_init || p.conf >= 0.25)
+              buf.push_back(p.d_anchor / (rel_a * p.d_face));
+          }
+        }
+        const double g0 = buf.empty() ? 0.0 : QuantileInPlace(buf, 0.5);
+        size_t pooled_high_conf_inliers = 0;
+        if (std::isfinite(g0) && g0 > 0.05 && g0 < 20.0) {
+          for (const size_t f : comp) {
+            const double rel_a = a_scale_init[f];
+            if (!(rel_a > 0.0) || !std::isfinite(rel_a))
+              continue;
+            for (const auto& p : raw_pairs[f]) {
+              const double r = p.d_anchor / (rel_a * p.d_face);
+              if (r >= 0.35 * g0 && r <= 2.8 * g0) {
+                if (p.conf >= 0.25)
+                  ++pooled_high_conf_inliers;
+                inliers[f].push_back(p);
+              }
+            }
+          }
+        }
+        size_t pooled_inliers = 0;
+        for (const size_t f : comp)
+          pooled_inliers += inliers[f].size();
+        double g_sc = 0.0;
+        if (pooled_inliers >= MinimumComponentMetricAnchors) {
+          const bool filter_scale = pooled_high_conf_inliers >= MinimumComponentMetricAnchors;
+          std::vector<double> ratios;
+          ratios.reserve(pooled_inliers);
+          for (const size_t f : comp) {
+            const double rel_a = a_scale_init[f];
+            for (const auto& p : inliers[f]) {
+              if (!filter_scale || p.conf >= 0.25)
+                ratios.push_back(p.d_anchor / (rel_a * p.d_face));
+            }
+          }
+          if (!ratios.empty())
+            g_sc = QuantileInPlace(ratios, 0.5);
+        }
+        bool scales_ok = std::isfinite(g_sc) && g_sc > 0.05 && g_sc < 20.0;
+        if (scales_ok) {
+          for (const size_t f : comp) {
+            const double af = g_sc * a_scale_init[f];
+            if (!std::isfinite(af) || af <= 0.05 || af >= 20.0) {
+              scales_ok = false;
+              break;
+            }
+          }
+        }
+        if (!scales_ok || pooled_inliers < MinimumComponentMetricAnchors) {
+          for (const size_t f : comp) {
+            inliers[f].clear();
+            res.face_anchored[f] = 0;
+          }
+          continue;
+        }
+        for (const size_t f : comp) {
+          a_scale_init[f] *= g_sc;
+          res.face_a[f] = a_scale_init[f];
+          if (!inliers[f].empty())
+            res.face_metric_aligned[f] = 1;
+        }
+      }
+      size_t comp_anchors = 0;
+      for (const size_t f : comp)
+        comp_anchors += inliers[f].size();
+      if (comp_anchors < MinimumComponentMetricAnchors) {
+        for (const size_t f : comp)
+          res.face_anchored[f] = 0;
+        continue;
+      }
+    }
+
+    // 4) Joint 2*C x 2*C Cauchy IRLS over this connected component (re-solving if shift
     // guardrails trip on any face).
     const size_t C = comp.size();
-    std::vector<int> f_to_local(F, -1);
-    for (size_t ci = 0; ci < C; ++ci)
-      f_to_local[comp[ci]] = int(ci);
 
     std::vector<double> face_conf_sum(C, 0.0);
     for (size_t ci = 0; ci < C; ++ci) {
@@ -1038,38 +1147,47 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
 
     const bool any_shift_or_multi = (C > 1) || (comp_allow_shift[0] != 0);
     if (any_shift_or_multi && run_irls()) {
-      bool need_retry = false;
-      for (size_t ci = 0; ci < C; ++ci) {
-        const size_t f = comp[ci];
-        if (!comp_allow_shift[ci])
-          continue;
-        bool ok = std::isfinite(cur_a[ci]) && std::isfinite(cur_b[ci]) &&
-                  cur_a[ci] > 0.25 * a_scale_init[f] && cur_a[ci] < 2.5 * a_scale_init[f] &&
-                  std::abs(cur_b[ci]) <= std::min(2.0, 0.85 * d_p50[f]) &&
-                  (cur_a[ci] * df_p01[f] + cur_b[ci]) > 0.05;
-        if (ok && C == 1 && !inliers[f].empty()) {
-          std::vector<double> errs(inliers[f].size());
-          for (size_t k = 0; k < inliers[f].size(); ++k)
-            errs[k] = std::abs(cur_a[ci] * inliers[f][k].d_face + cur_b[ci] -
-                               inliers[f][k].d_anchor) /
-                      inliers[f][k].d_anchor;
-          if (!(QuantileInPlace(errs, 0.5) < 0.98 * rel_scale_err[f]))
-            ok = false;
+      for (size_t attempt = 0; attempt < C; ++attempt) {
+        bool need_retry = false;
+        for (size_t ci = 0; ci < C; ++ci) {
+          const size_t f = comp[ci];
+          if (!comp_allow_shift[ci])
+            continue;
+          bool ok = std::isfinite(cur_a[ci]) && std::isfinite(cur_b[ci]) &&
+                    cur_a[ci] > 0.25 * a_scale_init[f] && cur_a[ci] < 2.5 * a_scale_init[f] &&
+                    std::abs(cur_b[ci]) <= std::min(2.0, 0.85 * d_p50[f]) &&
+                    (cur_a[ci] * df_p01[f] + cur_b[ci]) > 0.05;
+          if (ok && C == 1 && !inliers[f].empty()) {
+            std::vector<double> errs(inliers[f].size());
+            for (size_t k = 0; k < inliers[f].size(); ++k)
+              errs[k] = std::abs(cur_a[ci] * inliers[f][k].d_face + cur_b[ci] -
+                                 inliers[f][k].d_anchor) /
+                        inliers[f][k].d_anchor;
+            if (!(QuantileInPlace(errs, 0.5) < 0.98 * rel_scale_err[f]))
+              ok = false;
+          }
+          if (!ok) {
+            comp_allow_shift[ci] = 0;
+            need_retry = true;
+          }
         }
-        if (!ok) {
-          comp_allow_shift[ci] = 0;
-          cur_a[ci] = a_scale_init[f];
-          cur_b[ci] = 0.0;
-          need_retry = true;
-        }
-      }
-      if (need_retry) {
+        if (!need_retry)
+          break;
         for (size_t ci = 0; ci < C; ++ci) {
           cur_a[ci] = a_scale_init[comp[ci]];
           cur_b[ci] = 0.0;
         }
-        if (C > 1 || comp_allow_shift[0] != 0)
-          run_irls();
+        if (C > 1 || comp_allow_shift[0] != 0) {
+          if (!run_irls()) {
+            for (size_t ci = 0; ci < C; ++ci) {
+              cur_a[ci] = a_scale_init[comp[ci]];
+              cur_b[ci] = 0.0;
+            }
+            break;
+          }
+        } else {
+          break;
+        }
       }
       for (size_t ci = 0; ci < C; ++ci) {
         const size_t f = comp[ci];
@@ -1307,8 +1425,8 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     size_t sfm_inliers = 0;
     for (const auto& s : sfm_samples) {
       const double local_las_conf =
-          (las_clean_ptr && las_clean_ptr[s.pixel] > 0.f && las_conf_ptr)
-              ? double(las_conf_ptr[s.pixel])
+          (las_clean_ptr && las_clean_ptr[s.pixel] > 0.f)
+              ? (las_conf_ptr ? double(las_conf_ptr[s.pixel]) : 1.0)
               : 0.0;
       // Guard against occluded covisible background SfM points overriding healthy foreground LAS.
       if (!s.is_direct && local_las_conf >= 0.25 && las_has_val[s.pixel] &&
@@ -1587,7 +1705,7 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
         const float cand = out[p] + a_dir + kDepthStepBeta * dlog;
         if (cand < out[q]) {
           out[q] = cand;
-          step_cnt[q] = step_cnt[p] + 1;
+          step_cnt[q] = (r_seed[q] < 1e5f) ? 0 : (step_cnt[p] + 1);
         }
       }
     }
@@ -2252,11 +2370,13 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const auto encode_norm = [](double v) -> uint8_t {
     return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
   };
-  // Always encode camera-space normals for allowed pixels independently of depth abstention.
+  // Encode camera-space normals only where valid metric depth is emitted, preserving the
+  // `has_normal => has_depth` contract enforced by supervision.pack verification and GeosunSplat.
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
-      if (!allowed_ptr[i] || !has_normal[i])
+      if (!allowed_ptr[i] || !has_normal[i] || !(merged_weight[i] > 0.0) ||
+          !std::isfinite(merged[i]) || !(merged[i] > 0.0))
         continue;
       const auto& n = blended_normals[i];
       out.normal_oct16.At<uint16_t>(y, x) = EncodeOct16Normal(n[0], n[1], n[2]);
