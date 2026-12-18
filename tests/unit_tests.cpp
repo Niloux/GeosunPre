@@ -1316,6 +1316,119 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
   }
 }
 
+void TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored() {
+  Camera grid;
+  grid.label = "L";
+  grid.width = 160;
+  grid.height = 160;
+  grid.params = {60.0, 60.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  Require(lens.faces.size() >= 2, "Wide fisheye test grid should produce multiple overlapping faces");
+
+  Image allowed = Image::Create(160, 160, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+  // 1) Overlapping multi-face scene with an anchor-free LAS void covering the face 0 / ring seam.
+  // True depth smoothly ramps from 1.2 m near centre to 3.8 m at outer rim. Face 1..N carry a
+  // quadratic distortion on their far periphery so independent per-face affine fits jump at the seam.
+  auto eval_true_depth = [](const Eigen::Vector3d& r) -> double {
+    const double th = std::acos(std::clamp(r.z(), -1.0, 1.0));
+    return 1.2 + 2.0 * th;
+  };
+  std::vector<FaceEstimate> faces(lens.faces.size());
+  for (size_t f = 0; f < lens.faces.size(); ++f) {
+    faces[f].distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    faces[f].normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    faces[f].metric_scale = 1.0;
+    faces[f].valid = 64 * 64;
+    const Eigen::Matrix3d rt = lens.faces[f].rotation.transpose();
+    const double half = 0.5 * 64.0 - 0.5;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        Eigen::Vector3d ray_f((double(x) - half) / lens.focal, (double(y) - half) / lens.focal, 1.0);
+        ray_f.normalize();
+        const Eigen::Vector3d r = (rt * ray_f).normalized();
+        const double dt = eval_true_depth(r);
+        // Face 0 is near-metric; outer faces have scale 0.65 plus slight far-end warp that causes
+        // independent per-face affine fits to diverge sharply at the inner seam when LAS is absent there.
+        const double df = (f == 0) ? dt : (0.65 * dt + 0.14 * std::max(0.0, dt - 2.4) * std::max(0.0, dt - 2.4));
+        faces[f].distance.At<float>(y, x) = float(df);
+        float* np = &faces[f].normal.At<float>(y, x, 0);
+        np[0] = float(-r.x());
+        np[1] = float(-r.y());
+        np[2] = float(-r.z());
+      }
+  }
+
+  Image las_depth = Image::Create(160, 160, 1, PixelType::F32, true);
+  for (int y = 0; y < 160; ++y)
+    for (int x = 0; x < 160; ++x) {
+      const float* rp = &lens.rays.At<float>(y, x, 0);
+      if (rp[0] == 0.f && rp[1] == 0.f && rp[2] == 0.f)
+        continue;
+      const Eigen::Vector3d r(rp[0], rp[1], rp[2]);
+      const double th = std::acos(std::clamp(r.z(), -1.0, 1.0));
+      // Leave the overlap seam ring (32..56 deg) completely void of LAS anchors.
+      if (th >= 0.56 && th <= 0.98)
+        continue;
+      las_depth.At<float>(y, x) = float(eval_true_depth(r));
+    }
+
+  {
+    const std::vector<SfmDepthAnchor> empty_sfm;
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &las_depth, nullptr, true, true, &empty_sfm);
+    const auto& la = res.report.at("las_alignment");
+    const double ov_err = la.at("face_overlap_median_rel_err").get<double>();
+    Require(ov_err < 0.025,
+            "Coupled multi-face alignment should keep overlap relative discrepancy < 2.5%");
+    // Check seam pixels in the LAS-void overlap band stay close to true surface.
+    std::vector<double> seam_errs;
+    for (int y = 0; y < 160; ++y)
+      for (int x = 0; x < 160; ++x) {
+        const float* rp = &lens.rays.At<float>(y, x, 0);
+        if (rp[0] == 0.f && rp[1] == 0.f && rp[2] == 0.f)
+          continue;
+        const Eigen::Vector3d r(rp[0], rp[1], rp[2]);
+        const double th = std::acos(std::clamp(r.z(), -1.0, 1.0));
+        if (th >= 0.62 && th <= 0.90) {
+          const float dm = res.metric_depth.At<float>(y, x);
+          Require(dm > 0.5f, "Anchor-free seam connected to anchored faces should be smoothly filled");
+          seam_errs.push_back(std::abs(double(dm) - eval_true_depth(r)));
+        }
+      }
+    Require(!seam_errs.empty(), "Expected seam pixels in test grid");
+    std::sort(seam_errs.begin(), seam_errs.end());
+    const double med_seam = seam_errs[seam_errs.size() / 2];
+    Require(med_seam < 0.08, "Coupled multi-face alignment should keep median seam error < 8 cm");
+  }
+
+  // 2) Metric source provided (all-zero LAS) -> unanchored component abstains depth_u16=0, keeps normals.
+  {
+    Image zero_las = Image::Create(160, 160, 1, PixelType::F32, true);
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &zero_las, nullptr, true, true, nullptr);
+    const auto& la = res.report.at("las_alignment");
+    Require(la.at("unanchored_abstained_pixels").get<size_t>() > 1000,
+            "All-zero metric LAS should report unanchored abstained pixels");
+    const uint16_t* du16 = res.depth_u16.Data<uint16_t>();
+    for (size_t i = 0; i < res.depth_u16.Pixels(); ++i)
+      Require(du16[i] == 0, "Unanchored metric-mode component must set depth_u16 to 0");
+    Require(res.normal_oct16.At<uint16_t>(80, 80) != 0,
+            "Unanchored depth abstention must preserve camera-space MoGe normals");
+  }
+
+  // 3) Metric-free invocation (las_depth == nullptr && sfm_anchors == nullptr) keeps valid relative depths.
+  {
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, nullptr, nullptr, true, true, nullptr);
+    Require(res.depth_u16.At<uint16_t>(80, 80) >= 1311,
+            "Metric-free call must still emit valid overlap-coupled relative depth_u16");
+    Require(res.metric_depth.At<float>(80, 80) > 0.5f,
+            "Metric-free call must still populate metric_depth");
+  }
+}
+
 void TestRecolorPlyDiffuseRejectsSkyCorner() {
   const fs::path tmp_dir =
       fs::temp_directory_path() / ("geosunpre_recolor_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -4929,6 +5042,8 @@ int main() {
       {"ExportNormalizedJpeg_StripsExif", geosun::TestExportNormalizedJpegStripsExif},
       {"Monocular_LasNormalFusionAndDepthAlignment",
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
+      {"Monocular_CoupledFacesEliminateSeamAndAbstainUnanchored",
+       geosun::TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
       {"RecolorPlyDiffuse_ThinWallSingleSideHemisphere",
        geosun::TestRecolorPlyDiffuseThinWallSingleSideHemisphere},

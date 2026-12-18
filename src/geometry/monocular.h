@@ -78,11 +78,16 @@ struct MogeSsiResult {
   std::vector<double> face_scales;
   Json report;
 };
-// Aligns each MoGe-2 face to cleaned LAS metric ray distances (falling back to overlap median
-// ratios where LAS support is sparse), applies an edge-preserving 3D bilateral grid log-residual
-// refinement anchored to LAS, blends ray distance and camera-facing unit normals onto the
-// supervision grid (rotating fused normals back to each readout-line camera frame when omega is
-// nonzero), masks by allowed, and encodes SSI 16-bit depth + Oct16 (and optional RGB8) normals.
+struct SfmDepthAnchor {
+  uint32_t pixel = 0;   // Linear index y * w + x on the supervision grid
+  float depth_m = 0.f;  // Metric ray distance from camera centre (with readout motion applied)
+  float weight = 1.f;   // Visual triangulation quality weight in (0, 1]
+};
+// Aligns MoGe-2 faces jointly via overlap-coupled affine Cauchy IRLS to cleaned LAS and optional
+// visual SfM metric ray distances, applies an edge-preserving 3D bilateral grid log-residual
+// refinement, blends ray distance and camera-facing unit normals onto the supervision grid
+// (rotating fused normals back to each readout-line camera frame when omega is nonzero), masks by
+// allowed, and encodes SSI 16-bit depth + Oct16 (and optional RGB8) normals.
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
                                 ImageView allowed,
@@ -91,5 +96,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const Image* las_depth = nullptr,
                                 const std::vector<uint32_t>* las_normal_codes = nullptr,
                                 bool need_moge_invalid = true,
-                                bool need_normal_rgb = true);
+                                bool need_normal_rgb = true,
+                                const std::vector<SfmDepthAnchor>* sfm_anchors = nullptr);
 }  // namespace geosun

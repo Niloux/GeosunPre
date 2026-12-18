@@ -2,12 +2,14 @@
 #include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
 #include "io/scene_bundle.h"
+#include <Eigen/Cholesky>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <queue>
 
 namespace geosun {
 namespace {
@@ -570,131 +572,533 @@ Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
   return las_clean;
 }
 
-struct LasPair {
+struct MetricAnchorPair {
   double d_face = 0.0;
-  double d_las = 0.0;
+  double d_anchor = 0.0;
   double conf = 1.0;
 };
 
-void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allowed_ptr,
-                  const float* las_clean_ptr, const float* las_conf_ptr, double& out_a,
-                  double& out_b, bool& out_aligned) {
-  out_a = 1.0;
-  out_b = 0.0;
-  out_aligned = false;
-  if (!las_clean_ptr)
-    return;
+struct FaceOverlapPair {
+  size_t f1 = 0;
+  size_t f2 = 0;
+  double d1 = 0.0;
+  double d2 = 0.0;
+  double weight = 0.0;
+};
 
-  std::vector<LasPair> pairs;
-  pairs.reserve(list.size() / 4);
-  size_t high_conf_pairs = 0;
-  for (const auto& item : list) {
-    if (!allowed_ptr[item.pixel] || item.weight < MinimumFaceFitWeight ||
-        !(item.distance > 0.05f) || !std::isfinite(item.distance))
-      continue;
-    const float d_las = las_clean_ptr[item.pixel];
-    if (d_las > 0.f) {
-      const double conf = las_conf_ptr ? double(las_conf_ptr[item.pixel]) : 1.0;
-      if (conf <= 0.0)
+struct CoupledFaceFitResult {
+  std::vector<double> face_a;
+  std::vector<double> face_b;
+  std::vector<uint8_t> face_metric_aligned;
+  std::vector<uint8_t> face_anchored;
+  size_t aligned_faces = 0;
+  double overlap_median_rel_err = 0.0;
+};
+
+constexpr size_t MinimumComponentMetricAnchors = 32;
+constexpr size_t MaxOverlapSamplesPerFacePair = 4096;
+constexpr double CoupledOverlapWeight = 0.40;
+constexpr double CoupledOverlapCauchyScale = 0.04;
+
+CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSample>>& face_samples,
+                                     size_t pixels, const uint8_t* allowed_ptr,
+                                     const float* las_clean_ptr, const float* las_conf_ptr,
+                                     const std::vector<SfmDepthAnchor>* sfm_anchors,
+                                     bool has_metric_source) {
+  const size_t F = face_samples.size();
+  CoupledFaceFitResult res;
+  res.face_a.assign(F, 1.0);
+  res.face_b.assign(F, 0.0);
+  res.face_metric_aligned.assign(F, 0);
+  res.face_anchored.assign(F, 1);
+  if (F == 0)
+    return res;
+
+  std::vector<float> sfm_depth;
+  std::vector<float> sfm_weight;
+  if (sfm_anchors && !sfm_anchors->empty()) {
+    sfm_depth.assign(pixels, 0.f);
+    sfm_weight.assign(pixels, 0.f);
+    for (const auto& a : *sfm_anchors) {
+      if (a.pixel < pixels && a.depth_m > 0.05f && std::isfinite(a.depth_m) && a.weight > 0.f &&
+          allowed_ptr[a.pixel]) {
+        if (sfm_depth[a.pixel] <= 0.f || a.depth_m < sfm_depth[a.pixel]) {
+          sfm_depth[a.pixel] = a.depth_m;
+          sfm_weight[a.pixel] = a.weight;
+        }
+      }
+    }
+  }
+
+  // 1) Collect per-face metric anchor pairs & robust initial per-face scale estimates.
+  std::vector<std::vector<MetricAnchorPair>> inliers(F);
+  std::vector<double> a_scale_init(F, 1.0);
+  std::vector<double> rel_scale_err(F, 0.0);
+  std::vector<double> d_p50(F, 2.0);
+  std::vector<double> df_p01(F, 0.2);
+  std::vector<uint8_t> allow_shift(F, 0);
+  std::vector<uint8_t> has_direct_scale(F, 0);
+
+  if (has_metric_source) {
+    for (size_t f = 0; f < F; ++f) {
+      std::vector<MetricAnchorPair> pairs;
+      pairs.reserve(face_samples[f].size() / 4 + 16);
+      size_t high_conf_pairs = 0;
+      for (const auto& item : face_samples[f]) {
+        if (!allowed_ptr[item.pixel] || item.weight < MinimumFaceFitWeight ||
+            !(item.distance > 0.05f) || !std::isfinite(item.distance))
+          continue;
+        const float d_las = las_clean_ptr ? las_clean_ptr[item.pixel] : 0.f;
+        const double las_c =
+            (d_las > 0.f) ? (las_conf_ptr ? double(las_conf_ptr[item.pixel]) : 1.0) : 0.0;
+        if (las_c > 0.0) {
+          if (las_c >= 0.25)
+            ++high_conf_pairs;
+          pairs.push_back({double(item.distance), double(d_las), las_c});
+        }
+        if (!sfm_depth.empty() && sfm_depth[item.pixel] > 0.f) {
+          const double w_sfm = (las_c <= 0.1) ? (4.0 * double(sfm_weight[item.pixel]))
+                                              : double(sfm_weight[item.pixel]);
+          ++high_conf_pairs;
+          pairs.push_back({double(item.distance), double(sfm_depth[item.pixel]), w_sfm});
+        }
+      }
+      if (pairs.size() < MinimumComponentMetricAnchors)
         continue;
-      if (conf >= 0.25)
-        ++high_conf_pairs;
-      pairs.push_back({double(item.distance), double(d_las), conf});
+
+      const bool filter_init = high_conf_pairs >= MinimumComponentMetricAnchors;
+      std::vector<double> buf;
+      buf.reserve(pairs.size());
+      for (const auto& p : pairs) {
+        if (!filter_init || p.conf >= 0.25)
+          buf.push_back(p.d_anchor / p.d_face);
+      }
+      if (buf.empty())
+        continue;
+      const double a0 = QuantileInPlace(buf, 0.5);
+      if (!std::isfinite(a0) || a0 <= 0.05 || a0 >= 20.0)
+        continue;
+
+      size_t high_conf_inliers = 0;
+      inliers[f].reserve(pairs.size());
+      for (const auto& p : pairs) {
+        const double r = p.d_anchor / p.d_face;
+        if (r >= 0.35 * a0 && r <= 2.8 * a0) {
+          if (p.conf >= 0.25)
+            ++high_conf_inliers;
+          inliers[f].push_back(p);
+        }
+      }
+      if (inliers[f].size() < MinimumComponentMetricAnchors) {
+        inliers[f].clear();
+        continue;
+      }
+
+      const bool filter_scale = high_conf_inliers >= MinimumComponentMetricAnchors;
+      std::vector<double> ratios;
+      ratios.reserve(inliers[f].size());
+      for (const auto& p : inliers[f]) {
+        if (!filter_scale || p.conf >= 0.25)
+          ratios.push_back(p.d_anchor / p.d_face);
+      }
+      const double asc = QuantileInPlace(ratios, 0.5);
+      if (!std::isfinite(asc) || asc <= 0.05 || asc >= 20.0) {
+        inliers[f].clear();
+        continue;
+      }
+      a_scale_init[f] = asc;
+      res.face_a[f] = asc;
+      has_direct_scale[f] = 1;
+      res.face_metric_aligned[f] = 1;
+
+      std::vector<double> errs(inliers[f].size()), d_vals(inliers[f].size()),
+          df_vals(inliers[f].size());
+      for (size_t k = 0; k < inliers[f].size(); ++k) {
+        errs[k] = std::abs(asc * inliers[f][k].d_face - inliers[f][k].d_anchor) /
+                  inliers[f][k].d_anchor;
+        d_vals[k] = inliers[f][k].d_anchor;
+        df_vals[k] = inliers[f][k].d_face;
+      }
+      rel_scale_err[f] = QuantileInPlace(errs, 0.5);
+      const auto qs = QuantilesInPlace<3>(d_vals, {0.10, 0.50, 0.90});
+      d_p50[f] = qs[1];
+      df_p01[f] = QuantileInPlace(df_vals, 0.01);
+      if (inliers[f].size() >= MinimumFaceLasSamples &&
+          qs[2] / std::max(qs[0], 0.1) >= 1.25 && (qs[2] - qs[0]) >= 0.40) {
+        allow_shift[f] = 1;
+      }
     }
   }
-  if (pairs.size() < MinimumFaceLasSamples)
-    return;
 
-  const bool filter_init = high_conf_pairs >= MinimumFaceLasSamples;
-  std::vector<double> buf;
-  buf.reserve(pairs.size());
-  for (const auto& p : pairs) {
-    if (!filter_init || p.conf >= 0.25)
-      buf.push_back(p.d_las / p.d_face);
-  }
-  const double a_init = QuantileInPlace(buf, 0.5);
-  if (!std::isfinite(a_init) || a_init <= 0.05 || a_init >= 20.0)
-    return;
-
-  std::vector<LasPair> inliers;
-  inliers.reserve(pairs.size());
-  size_t high_conf_inliers = 0;
-  for (const auto& p : pairs) {
-    const double r = p.d_las / p.d_face;
-    if (r >= 0.35 * a_init && r <= 2.8 * a_init) {
-      if (p.conf >= 0.25)
-        ++high_conf_inliers;
-      inliers.push_back(p);
+  // 2) Collect compact pairwise overlap samples across all shared allowed pixels.
+  std::vector<std::vector<FaceOverlapPair>> pair_overlaps(F * F);
+  if (F > 1) {
+    constexpr uint8_t kEmpty = 255;
+    std::vector<uint8_t> seen_f0(pixels, kEmpty), seen_f1(pixels, kEmpty);
+    std::vector<float> seen_d0(pixels, 0.f), seen_d1(pixels, 0.f);
+    std::vector<float> seen_w0(pixels, 0.f), seen_w1(pixels, 0.f);
+    for (size_t f = 0; f < F; ++f) {
+      for (const auto& item : face_samples[f]) {
+        const size_t p = item.pixel;
+        if (!allowed_ptr[p] || !(item.distance > 0.05f) || !std::isfinite(item.distance) ||
+            !(item.weight > 0.f))
+          continue;
+        if (seen_f0[p] == kEmpty) {
+          seen_f0[p] = uint8_t(f);
+          seen_d0[p] = item.distance;
+          seen_w0[p] = item.weight;
+        } else {
+          const size_t fa = size_t(seen_f0[p]);
+          if (fa < f) {
+            pair_overlaps[fa * F + f].push_back(
+                {fa, f, double(seen_d0[p]), double(item.distance),
+                 std::sqrt(double(seen_w0[p]) * double(item.weight))});
+          }
+          if (seen_f1[p] == kEmpty) {
+            seen_f1[p] = uint8_t(f);
+            seen_d1[p] = item.distance;
+            seen_w1[p] = item.weight;
+          } else {
+            const size_t fb = size_t(seen_f1[p]);
+            if (fb < f) {
+              pair_overlaps[fb * F + f].push_back(
+                  {fb, f, double(seen_d1[p]), double(item.distance),
+                   std::sqrt(double(seen_w1[p]) * double(item.weight))});
+            }
+          }
+        }
+      }
+    }
+    // Deterministically cap samples per face pair to bound solve time.
+    for (size_t f1 = 0; f1 < F; ++f1) {
+      for (size_t f2 = f1 + 1; f2 < F; ++f2) {
+        auto& ov = pair_overlaps[f1 * F + f2];
+        if (ov.size() > MaxOverlapSamplesPerFacePair) {
+          std::vector<FaceOverlapPair> sub;
+          sub.reserve(MaxOverlapSamplesPerFacePair);
+          const double step = double(ov.size()) / double(MaxOverlapSamplesPerFacePair);
+          for (size_t k = 0; k < MaxOverlapSamplesPerFacePair; ++k) {
+            const size_t idx = std::min(ov.size() - 1, size_t(double(k) * step));
+            sub.push_back(ov[idx]);
+          }
+          ov.swap(sub);
+        }
+      }
     }
   }
-  if (inliers.size() < MinimumFaceLasSamples)
-    return;
 
-  const bool filter_scale = high_conf_inliers >= MinimumFaceLasSamples;
-  std::vector<double> ratios;
-  ratios.reserve(inliers.size());
-  for (const auto& p : inliers) {
-    if (!filter_scale || p.conf >= 0.25)
-      ratios.push_back(p.d_las / p.d_face);
-  }
-  const double a_scale = QuantileInPlace(ratios, 0.5);
-  if (!std::isfinite(a_scale) || a_scale <= 0.05 || a_scale >= 20.0)
-    return;
-
-  std::vector<double> errs(inliers.size()), las_vals(inliers.size()), df_vals(inliers.size());
-  for (size_t k = 0; k < inliers.size(); ++k) {
-    errs[k] = std::abs(a_scale * inliers[k].d_face - inliers[k].d_las) / inliers[k].d_las;
-    las_vals[k] = inliers[k].d_las;
-    df_vals[k] = inliers[k].d_face;
-  }
-  const double rel_scale = QuantileInPlace(errs, 0.5);
-  out_a = a_scale;
-  out_b = 0.0;
-  out_aligned = true;
-
-  const auto las_qs = QuantilesInPlace<3>(las_vals, {0.10, 0.50, 0.90});
-  const double las_p10 = las_qs[0];
-  const double las_p50 = las_qs[1];
-  const double las_p90 = las_qs[2];
-  const double df_p01 = QuantileInPlace(df_vals, 0.01);
-  if (!(las_p90 / std::max(las_p10, 0.1) >= 1.25 && las_p90 - las_p10 >= 0.40))
-    return;
-
-  double a = a_scale, b = 0.0;
-  std::vector<double> rel_err(inliers.size());
-  for (int iter = 0; iter < 8; ++iter) {
-    for (size_t k = 0; k < inliers.size(); ++k)
-      rel_err[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
-    const double scale = std::max(0.04, 2.0 * QuantileInPlace(rel_err, 0.5));
-    const double inv_scale = 1.0 / scale;
-    double sxx = 0.0, sx1 = 0.0, s11 = 0.0, sxy = 0.0, sy = 0.0;
-    for (size_t k = 0; k < inliers.size(); ++k) {
-      const double inv_y = 1.0 / inliers[k].d_las;
-      const double u = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) * inv_y * inv_scale;
-      const double w = inliers[k].conf / (1.0 + u * u);
-      const double xn = inliers[k].d_face * inv_y;
-      sxx += w * xn * xn;
-      sx1 += w * xn * inv_y;
-      s11 += w * inv_y * inv_y;
-      sxy += w * xn;
-      sy += w * inv_y;
+  // 3) Build overlap connected components and propagate scale seeds via BFS.
+  std::vector<std::vector<size_t>> adj(F);
+  for (size_t f1 = 0; f1 < F; ++f1) {
+    for (size_t f2 = f1 + 1; f2 < F; ++f2) {
+      if (pair_overlaps[f1 * F + f2].size() >= MinimumScaleOverlapSamples) {
+        adj[f1].push_back(f2);
+        adj[f2].push_back(f1);
+      }
     }
-    const double det = sxx * s11 - sx1 * sx1;
-    if (!(det > 1e-12))
-      return;
-    a = (sxy * s11 - sy * sx1) / det;
-    b = (sxx * sy - sx1 * sxy) / det;
   }
 
-  for (size_t k = 0; k < inliers.size(); ++k)
-    errs[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
-  const double rel_affine = QuantileInPlace(errs, 0.5);
-  if (std::isfinite(a) && std::isfinite(b) && a > 0.25 * a_scale && a < 2.5 * a_scale &&
-      std::abs(b) <= std::min(2.0, 0.85 * las_p50) && (a * df_p01 + b) > 0.05 &&
-      rel_affine < 0.98 * rel_scale) {
-    out_a = a;
-    out_b = b;
+  std::vector<uint8_t> visited(F, 0);
+  for (size_t start = 0; start < F; ++start) {
+    if (visited[start])
+      continue;
+    std::vector<size_t> comp;
+    std::queue<size_t> q;
+    visited[start] = 1;
+    q.push(start);
+    while (!q.empty()) {
+      const size_t u = q.front();
+      q.pop();
+      comp.push_back(u);
+      for (const size_t v : adj[u]) {
+        if (!visited[v]) {
+          visited[v] = 1;
+          q.push(v);
+        }
+      }
+    }
+    std::sort(comp.begin(), comp.end());
+
+    size_t comp_anchors = 0;
+    for (const size_t f : comp)
+      comp_anchors += inliers[f].size();
+
+    if (has_metric_source && comp_anchors < MinimumComponentMetricAnchors) {
+      for (const size_t f : comp)
+        res.face_anchored[f] = 0;
+      continue;
+    }
+
+    // Seed scales across the connected component via overlap median ratios.
+    std::vector<uint8_t> seeded(F, 0);
+    std::queue<size_t> sq;
+    if (has_metric_source) {
+      for (const size_t f : comp) {
+        if (has_direct_scale[f]) {
+          seeded[f] = 1;
+          sq.push(f);
+        }
+      }
+    } else {
+      const size_t f0 = comp.front();
+      res.face_a[f0] = 1.0;
+      a_scale_init[f0] = 1.0;
+      seeded[f0] = 1;
+      sq.push(f0);
+    }
+    while (!sq.empty()) {
+      const size_t u = sq.front();
+      sq.pop();
+      for (const size_t v : adj[u]) {
+        if (seeded[v])
+          continue;
+        const size_t f1 = std::min(u, v), f2 = std::max(u, v);
+        const auto& ov = pair_overlaps[f1 * F + f2];
+        std::vector<double> ratios;
+        ratios.reserve(ov.size());
+        for (const auto& s : ov) {
+          const double du = (u == f1) ? s.d1 : s.d2;
+          const double dv = (u == f1) ? s.d2 : s.d1;
+          if (du > 0.05 && dv > 0.05)
+            ratios.push_back((res.face_a[u] * du) / dv);
+        }
+        if (!ratios.empty()) {
+          const double a_prop = QuantileInPlace(ratios, 0.5);
+          if (std::isfinite(a_prop) && a_prop > 0.05 && a_prop < 20.0) {
+            res.face_a[v] = a_prop;
+            a_scale_init[v] = a_prop;
+          }
+        }
+        seeded[v] = 1;
+        sq.push(v);
+      }
+    }
+
+    // 4) Joint 2*C x 2*C Cauchy IRLS over this connected component (up to 2 passes if shift
+    // guardrails trip on any face).
+    const size_t C = comp.size();
+    std::vector<int> f_to_local(F, -1);
+    for (size_t ci = 0; ci < C; ++ci)
+      f_to_local[comp[ci]] = int(ci);
+
+    std::vector<double> face_conf_sum(C, 0.0);
+    for (size_t ci = 0; ci < C; ++ci) {
+      const size_t f = comp[ci];
+      double s = 0.0;
+      for (const auto& p : inliers[f])
+        s += p.conf;
+      face_conf_sum[ci] = s;
+    }
+
+    std::vector<double> cur_a(C), cur_b(C, 0.0);
+    std::vector<uint8_t> comp_allow_shift(C, 0);
+    for (size_t ci = 0; ci < C; ++ci) {
+      cur_a[ci] = res.face_a[comp[ci]];
+      comp_allow_shift[ci] = has_metric_source ? allow_shift[comp[ci]] : 0;
+    }
+
+    auto run_irls = [&]() -> bool {
+      std::vector<double> a = cur_a;
+      std::vector<double> b = cur_b;
+      std::vector<double> all_data_err;
+      for (int iter = 0; iter < 8; ++iter) {
+        double data_scale = 0.04;
+        if (has_metric_source) {
+          all_data_err.clear();
+          for (size_t ci = 0; ci < C; ++ci) {
+            const size_t f = comp[ci];
+            for (const auto& p : inliers[f]) {
+              all_data_err.push_back(std::abs(a[ci] * p.d_face + b[ci] - p.d_anchor) / p.d_anchor);
+            }
+          }
+          if (!all_data_err.empty())
+            data_scale = std::max(0.04, 2.0 * QuantileInPlace(all_data_err, 0.5));
+        }
+        const double inv_data_scale = 1.0 / data_scale;
+        const double inv_ov_scale = 1.0 / CoupledOverlapCauchyScale;
+
+        Eigen::MatrixXd H = Eigen::MatrixXd::Zero(int(2 * C), int(2 * C));
+        Eigen::VectorXd g = Eigen::VectorXd::Zero(int(2 * C));
+
+        if (has_metric_source) {
+          for (size_t ci = 0; ci < C; ++ci) {
+            const size_t f = comp[ci];
+            if (inliers[f].empty() || !(face_conf_sum[ci] > 0.0))
+              continue;
+            const double face_weight_cap =
+                std::min(1.0, double(inliers[f].size()) / double(MinimumFaceLasSamples));
+            const double norm_f = face_weight_cap / face_conf_sum[ci];
+            const int ia = int(2 * ci), ib = ia + 1;
+            double h_aa = 0.0, h_ab = 0.0, h_bb = 0.0, g_a = 0.0, g_b = 0.0;
+            for (const auto& p : inliers[f]) {
+              const double inv_y = 1.0 / p.d_anchor;
+              const double err = std::abs(a[ci] * p.d_face + b[ci] - p.d_anchor) * inv_y;
+              const double u = err * inv_data_scale;
+              const double w = norm_f * p.conf / (1.0 + u * u);
+              const double xn = p.d_face * inv_y;
+              h_aa += w * xn * xn;
+              h_ab += w * xn * inv_y;
+              h_bb += w * inv_y * inv_y;
+              g_a += w * xn;
+              g_b += w * inv_y;
+            }
+            H(ia, ia) += h_aa;
+            H(ia, ib) += h_ab;
+            H(ib, ia) += h_ab;
+            H(ib, ib) += h_bb;
+            g(ia) += g_a;
+            g(ib) += g_b;
+          }
+        }
+
+        // Pairwise overlap continuity terms.
+        for (size_t ci = 0; ci < C; ++ci) {
+          for (size_t cj = ci + 1; cj < C; ++cj) {
+            const size_t f1 = comp[ci], f2 = comp[cj];
+            const auto& ov = pair_overlaps[f1 * F + f2];
+            if (ov.size() < MinimumScaleOverlapSamples)
+              continue;
+            double w_sum = 0.0;
+            for (const auto& s : ov)
+              w_sum += s.weight;
+            if (!(w_sum > 0.0))
+              continue;
+            const double ov_norm = CoupledOverlapWeight / w_sum;
+            const int ia1 = int(2 * ci), ib1 = ia1 + 1;
+            const int ia2 = int(2 * cj), ib2 = ia2 + 1;
+            for (const auto& s : ov) {
+              const double d1_hat = std::max(0.05, a[ci] * s.d1 + b[ci]);
+              const double d2_hat = std::max(0.05, a[cj] * s.d2 + b[cj]);
+              const double d_bar = std::max(0.20, 0.5 * (d1_hat + d2_hat));
+              const double inv_db = 1.0 / d_bar;
+              const double res_ov = std::abs(d1_hat - d2_hat) * inv_db;
+              const double u = res_ov * inv_ov_scale;
+              const double w = ov_norm * s.weight / (1.0 + u * u);
+              const double j0 = s.d1 * inv_db;
+              const double j1 = inv_db;
+              const double j2 = -s.d2 * inv_db;
+              const double j3 = -inv_db;
+              const int idx[4] = {ia1, ib1, ia2, ib2};
+              const double jac[4] = {j0, j1, j2, j3};
+              for (int r = 0; r < 4; ++r) {
+                for (int c = r; c < 4; ++c) {
+                  const double v = w * jac[r] * jac[c];
+                  H(idx[r], idx[c]) += v;
+                  if (r != c)
+                    H(idx[c], idx[r]) += v;
+                }
+              }
+            }
+          }
+        }
+
+        // Shift locking / mild shift regularization / metric-free gauge fix.
+        for (size_t ci = 0; ci < C; ++ci) {
+          const size_t f = comp[ci];
+          const int ia = int(2 * ci), ib = ia + 1;
+          H(ia, ia) += 1e-9;
+          if (!comp_allow_shift[ci]) {
+            H(ib, ib) += 1e9;
+          } else {
+            const double d_ref = std::max(0.5, d_p50[f]);
+            H(ib, ib) += 1e-3 / (d_ref * d_ref);
+          }
+        }
+        if (!has_metric_source) {
+          H(0, 0) += 1e9;
+          g(0) += 1e9 * 1.0;
+        }
+
+        const Eigen::LDLT<Eigen::MatrixXd> ldlt(H);
+        if (ldlt.info() != Eigen::Success)
+          return false;
+        const Eigen::VectorXd sol = ldlt.solve(g);
+        if (!sol.allFinite())
+          return false;
+        for (size_t ci = 0; ci < C; ++ci) {
+          a[ci] = sol(int(2 * ci));
+          b[ci] = comp_allow_shift[ci] ? sol(int(2 * ci + 1)) : 0.0;
+        }
+      }
+      cur_a = std::move(a);
+      cur_b = std::move(b);
+      return true;
+    };
+
+    const bool any_shift_or_multi = (C > 1) || (comp_allow_shift[0] != 0);
+    if (any_shift_or_multi && run_irls()) {
+      bool need_retry = false;
+      for (size_t ci = 0; ci < C; ++ci) {
+        const size_t f = comp[ci];
+        if (!comp_allow_shift[ci])
+          continue;
+        bool ok = std::isfinite(cur_a[ci]) && std::isfinite(cur_b[ci]) &&
+                  cur_a[ci] > 0.25 * a_scale_init[f] && cur_a[ci] < 2.5 * a_scale_init[f] &&
+                  std::abs(cur_b[ci]) <= std::min(2.0, 0.85 * d_p50[f]) &&
+                  (cur_a[ci] * df_p01[f] + cur_b[ci]) > 0.05;
+        if (ok && C == 1 && !inliers[f].empty()) {
+          std::vector<double> errs(inliers[f].size());
+          for (size_t k = 0; k < inliers[f].size(); ++k)
+            errs[k] = std::abs(cur_a[ci] * inliers[f][k].d_face + cur_b[ci] -
+                               inliers[f][k].d_anchor) /
+                      inliers[f][k].d_anchor;
+          if (!(QuantileInPlace(errs, 0.5) < 0.98 * rel_scale_err[f]))
+            ok = false;
+        }
+        if (!ok) {
+          comp_allow_shift[ci] = 0;
+          cur_a[ci] = a_scale_init[f];
+          cur_b[ci] = 0.0;
+          need_retry = true;
+        }
+      }
+      if (need_retry) {
+        for (size_t ci = 0; ci < C; ++ci) {
+          cur_a[ci] = a_scale_init[comp[ci]];
+          cur_b[ci] = 0.0;
+        }
+        if (C > 1 || comp_allow_shift[0] != 0)
+          run_irls();
+      }
+      for (size_t ci = 0; ci < C; ++ci) {
+        const size_t f = comp[ci];
+        if (std::isfinite(cur_a[ci]) && cur_a[ci] > 0.05 && cur_a[ci] < 20.0 &&
+            std::isfinite(cur_b[ci])) {
+          res.face_a[f] = cur_a[ci];
+          res.face_b[f] = comp_allow_shift[ci] ? cur_b[ci] : 0.0;
+        } else {
+          res.face_a[f] = a_scale_init[f];
+          res.face_b[f] = 0.0;
+        }
+      }
+    }
   }
+
+  for (size_t f = 0; f < F; ++f) {
+    if (res.face_metric_aligned[f] && res.face_anchored[f])
+      ++res.aligned_faces;
+  }
+
+  // 5) Compute post-alignment overlap median relative discrepancy across anchored pairs.
+  if (F > 1) {
+    std::vector<double> ov_errs;
+    for (size_t f1 = 0; f1 < F; ++f1) {
+      if (!res.face_anchored[f1])
+        continue;
+      for (size_t f2 = f1 + 1; f2 < F; ++f2) {
+        if (!res.face_anchored[f2])
+          continue;
+        for (const auto& s : pair_overlaps[f1 * F + f2]) {
+          const double d1 = std::max(0.05, res.face_a[f1] * s.d1 + res.face_b[f1]);
+          const double d2 = std::max(0.05, res.face_a[f2] * s.d2 + res.face_b[f2]);
+          ov_errs.push_back(std::abs(d1 - d2) / std::max(0.20, 0.5 * (d1 + d2)));
+        }
+      }
+    }
+    if (!ov_errs.empty())
+      res.overlap_median_rel_err = QuantileInPlace(ov_errs, 0.5);
+  }
+  return res;
 }
 
 void BlurGrid3D(std::vector<double>& grid, int gy, int gx, int gz, int passes) {
@@ -1158,7 +1562,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const Image* las_depth,
                                 const std::vector<uint32_t>* las_normal_codes,
                                 bool need_moge_invalid,
-                                bool need_normal_rgb) {
+                                bool need_normal_rgb,
+                                const std::vector<SfmDepthAnchor>* sfm_anchors) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
       allowed.channels != 1 || allowed.width != w || allowed.height != h)
@@ -1322,67 +1727,40 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       blended_normals);
   const float* las_conf_ptr = las_conf.empty() ? nullptr : las_conf.data();
 
-  // Align each face to cleaned LAS metric ray distance when supported, then merge remaining faces
-  // via overlapping median scale ratios against already merged faces.
-  std::vector<double> face_a(face_count, 1.0);
-  std::vector<double> face_b(face_count, 0.0);
-  std::vector<uint8_t> face_las_aligned(face_count, 0);
-  size_t las_aligned_faces = 0;
-  for (size_t f = 0; f < face_count; ++f) {
-    bool aligned = false;
-    FitFaceToLas(face_samples[f], allowed_ptr, las_clean_ptr, las_conf_ptr, face_a[f], face_b[f],
-                 aligned);
-    if (aligned) {
-      face_las_aligned[f] = 1;
-      ++las_aligned_faces;
-    }
-  }
+  const bool has_metric_source =
+      (las_clean_ptr != nullptr) || (sfm_anchors != nullptr && !sfm_anchors->empty());
+
+  // Jointly align all faces via overlap-coupled affine Cauchy IRLS to metric anchors.
+  CoupledFaceFitResult fit = FitFacesCoupled(
+      face_samples, pixels, allowed_ptr, las_clean_ptr, las_conf_ptr, sfm_anchors,
+      has_metric_source);
 
   std::vector<double> merged(pixels, 0.0);
   std::vector<double> merged_weight(pixels, 0.0);
-  auto merge_face = [&](size_t f, bool use_shift) {
-    const double a = face_a[f], b = face_b[f];
-    for (const auto& item : face_samples[f]) {
-      if (!(item.distance > 0.f) || !std::isfinite(item.distance) || !(item.weight > 0.f))
+  auto rebuild_merged = [&]() {
+    std::fill(merged.begin(), merged.end(), 0.0);
+    std::fill(merged_weight.begin(), merged_weight.end(), 0.0);
+    for (size_t f = 0; f < face_count; ++f) {
+      if (!fit.face_anchored[f])
         continue;
-      const double d = use_shift ? std::max(0.05, a * double(item.distance) + b)
-                                 : a * double(item.distance);
-      const double total = merged_weight[item.pixel] + double(item.weight);
-      merged[item.pixel] =
-          (merged[item.pixel] * merged_weight[item.pixel] + d * double(item.weight)) / total;
-      merged_weight[item.pixel] = total;
-    }
-  };
-
-  for (size_t f = 0; f < face_count; ++f)
-    if (face_las_aligned[f])
-      merge_face(f, true);
-
-  std::vector<float> ratios;
-  for (size_t f = 0; f < face_count; ++f) {
-    if (face_las_aligned[f])
-      continue;
-    const auto& list = face_samples[f];
-    ratios.clear();
-    for (const auto& item : list) {
-      if (allowed_ptr[item.pixel] && merged_weight[item.pixel] > 0.0 && item.distance > 0.f &&
-          std::isfinite(item.distance))
-        ratios.push_back(float(merged[item.pixel] / double(item.distance)));
-    }
-    if (ratios.size() < MinimumScaleOverlapSamples) {
-      ratios.clear();
-      for (const auto& item : list) {
-        if (merged_weight[item.pixel] > 0.0 && item.distance > 0.f &&
-            std::isfinite(item.distance))
-          ratios.push_back(float(merged[item.pixel] / double(item.distance)));
+      const double a = fit.face_a[f], b = fit.face_b[f];
+      for (const auto& item : face_samples[f]) {
+        if (!(item.distance > 0.f) || !std::isfinite(item.distance) || !(item.weight > 0.f))
+          continue;
+        const double d = std::max(0.05, a * double(item.distance) + b);
+        const double total = merged_weight[item.pixel] + double(item.weight);
+        merged[item.pixel] =
+            (merged[item.pixel] * merged_weight[item.pixel] + d * double(item.weight)) / total;
+        merged_weight[item.pixel] = total;
       }
     }
-    if (ratios.size() >= MinimumScaleOverlapSamples) {
-      const auto mid = ratios.begin() + ptrdiff_t(ratios.size() / 2);
-      std::nth_element(ratios.begin(), mid, ratios.end());
-      face_a[f] = double(*mid);
-    }
-    merge_face(f, false);
+  };
+  rebuild_merged();
+
+  size_t unanchored_abstained_pixels = 0;
+  for (size_t i = 0; i < pixels; ++i) {
+    if (allowed_ptr[i] && has_normal[i] && !(merged_weight[i] > 0.0))
+      ++unanchored_abstained_pixels;
   }
 
   const BilateralStats bilateral = ApplyBilateralLasRefinement(
@@ -1415,7 +1793,26 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         md_row[x] = float(merged[i]);
     }
   }
-  out.face_scales = face_a;
+  out.face_scales = fit.face_a;
+
+  const auto encode_norm = [](double v) -> uint8_t {
+    return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
+  };
+  // Always encode camera-space normals for allowed pixels independently of depth abstention.
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * w + x;
+      if (!allowed_ptr[i] || !has_normal[i])
+        continue;
+      const auto& n = blended_normals[i];
+      out.normal_oct16.At<uint16_t>(y, x) = EncodeOct16Normal(n[0], n[1], n[2]);
+      if (need_normal_rgb) {
+        uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
+        rgb[0] = encode_norm(n[2]);
+        rgb[1] = encode_norm(n[1]);
+        rgb[2] = encode_norm(n[0]);
+      }
+    }
 
   if (!valid_depths.empty()) {
     const auto d_qs = QuantilesInPlace<2>(valid_depths, {0.001, 0.999});
@@ -1424,9 +1821,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     out.min_distance = min_d;
     out.max_distance = max_d;
     const double denom = std::max(max_d - min_d, 1e-6);
-    const auto encode_norm = [](double v) -> uint8_t {
-      return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
-    };
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
         const size_t i = size_t(y) * w + x;
@@ -1437,16 +1831,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
         out.depth_u16.At<uint16_t>(y, x) =
             uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
-        if (has_normal[i]) {
-          const auto& n = blended_normals[i];
-          out.normal_oct16.At<uint16_t>(y, x) = EncodeOct16Normal(n[0], n[1], n[2]);
-          if (need_normal_rgb) {
-            uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
-            rgb[0] = encode_norm(n[2]);
-            rgb[1] = encode_norm(n[1]);
-            rgb[2] = encode_norm(n[0]);
-          }
-        }
       }
   }
 
@@ -1455,20 +1839,22 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     face_rows.push_back({{"valid_pixels", faces[f].valid},
                          {"shift", faces[f].shift},
                          {"metric_scale", faces[f].metric_scale},
-                         {"aligned_scale", face_a[f]},
-                         {"aligned_shift", face_b[f]},
-                         {"las_aligned", face_las_aligned[f] != 0}});
+                         {"aligned_scale", fit.face_a[f]},
+                         {"aligned_shift", fit.face_b[f]},
+                         {"las_aligned", fit.face_metric_aligned[f] != 0}});
   }
   out.report = {{"min_distance_m", out.min_distance},
                 {"max_distance_m", out.max_distance},
-                {"face_scales", face_a},
+                {"face_scales", fit.face_a},
                 {"faces", std::move(face_rows)},
                 {"las_alignment",
                  {{"las_valid_pixels", bilateral.las_valid_pixels},
                   {"las_inlier_pixels", bilateral.las_inlier_pixels},
-                  {"las_aligned_faces", las_aligned_faces},
+                  {"las_aligned_faces", fit.aligned_faces},
                   {"bilateral_applied", bilateral.bilateral_applied},
-                  {"las_median_abs_err_m", bilateral.las_median_abs_err_m}}},
+                  {"las_median_abs_err_m", bilateral.las_median_abs_err_m},
+                  {"face_overlap_median_rel_err", fit.overlap_median_rel_err},
+                  {"unanchored_abstained_pixels", unanchored_abstained_pixels}}},
                 {"las_normal_fusion",
                  {{"las_normal_pixels", normal_fusion.las_normal_pixels},
                   {"fused_pixels", normal_fusion.fused_pixels},
