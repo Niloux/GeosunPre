@@ -1561,6 +1561,144 @@ void TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression() {
   }
 }
 
+void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+
+  Camera grid;
+  grid.label = "L";
+  grid.width = 96;
+  grid.height = 96;
+  grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+  const uint32_t code_front = encode_oct({0.f, 0.f, -1.f});
+  const std::vector<uint32_t> las_codes(96 * 96, code_front);
+
+  // 1) Left wall (x < 48, true 2.0 m) has +12 cm drifted LAS (2.12 m) and sparse SfM anchors ONLY
+  // in x in [8, 28], leaving x in [32, 44] blank; right wall (x >= 48, true 3.5 m) has exact LAS.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = (x < 32) ? 2.00f : 3.50f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.f;
+        np[1] = 0.f;
+        np[2] = -1.f;
+      }
+
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = (x < 48) ? 2.12f : 3.50f;
+
+    std::vector<SfmDepthAnchor> sfm;
+    for (int y = 12; y <= 84; y += 8) {
+      for (int x = 8; x <= 28; x += 5)
+        sfm.push_back({uint32_t(y * 96 + x), 2.00f, 1.0f});
+      for (int x = 58; x <= 86; x += 7)
+        sfm.push_back({uint32_t(y * 96 + x), 3.50f, 1.0f});
+    }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, true, &sfm);
+    const auto& la = res.report.at("las_alignment");
+    Require(la.at("las_drift_suppressed_pixels").get<size_t>() > 500,
+            "Coherent +12 cm LAS drift on left wall must suppress drifted LAS pixels");
+    Require(la.at("sfm_anchor_pixels").get<size_t>() >= 60,
+            "Reliable SfM anchors should be reported in las_alignment");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 18)) - 2.00) < 0.03,
+            "Drifted left wall at SfM-anchored pixels must align to visual SfM (2.00 m)");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 38)) - 2.00) < 0.03,
+            "Blank white wall adjacent to SfM anchors must smoothly follow visual plane (2.00 m)");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 72)) - 3.50) < 0.02,
+            "Non-drifted right wall must stay tightly aligned to LAS (3.50 m)");
+  }
+
+  // 2) Glass window seeing 15 m outdoor trees vs 2.0 m solid frame: huge jump excluded (zero drift).
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 2.00f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.f;
+        np[1] = 0.f;
+        np[2] = -1.f;
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = 2.00f;
+
+    std::vector<SfmDepthAnchor> sfm;
+    for (int y = 24; y < 72; y += 8)
+      for (int x = 24; x < 64; x += 8)
+        sfm.push_back({uint32_t(y * 96 + x), 15.0f, 1.0f});
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, true, &sfm);
+    Require(res.report.at("las_alignment").at("las_drift_suppressed_pixels").get<size_t>() == 0,
+            "Huge glass-vs-tree depth jumps (|delta| > 0.35) must never trigger drift suppression");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 48)) - 2.00) < 0.02,
+            "Solid frame depth must remain unaffected by outdoor glass SfM outliers");
+  }
+
+  // 3) Zero-drift scene with +-1.2 cm alternating SfM jitter: zero drift suppression.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 2.50f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.f;
+        np[1] = 0.f;
+        np[2] = -1.f;
+      }
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = 2.50f;
+
+    std::vector<SfmDepthAnchor> sfm;
+    int idx = 0;
+    for (int y = 12; y <= 84; y += 9)
+      for (int x = 12; x <= 84; x += 9)
+        sfm.push_back({uint32_t(y * 96 + x), 2.50f + (((idx++ & 1) == 0) ? 0.012f : -0.012f), 1.0f});
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, true, &sfm);
+    Require(res.report.at("las_alignment").at("las_drift_suppressed_pixels").get<size_t>() == 0,
+            "Sub-2cm zero-drift jitter must produce zero LAS drift suppression");
+  }
+}
+
 void TestRecolorPlyDiffuseRejectsSkyCorner() {
   const fs::path tmp_dir =
       fs::temp_directory_path() / ("geosunpre_recolor_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -5178,6 +5316,8 @@ int main() {
        geosun::TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored},
       {"Monocular_GeodesicPenetrationRejectsHoleGuardsWiresAndCompression",
        geosun::TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression},
+      {"Monocular_SfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift",
+       geosun::TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
       {"RecolorPlyDiffuse_ThinWallSingleSideHemisphere",
        geosun::TestRecolorPlyDiffuseThinWallSingleSideHemisphere},
