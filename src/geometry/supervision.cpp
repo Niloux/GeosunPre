@@ -27,15 +27,15 @@
 namespace geosun {
 namespace {
 #ifdef GEOSUN_DELIVERY_MODE
-constexpr const char* SupervisionSource = "p_ssi";
-constexpr const char* DepthSource = "p_ssi";
-constexpr const char* DepthAlignment = "p_align_v3";
+constexpr const char* SupervisionSource = "p_route_b";
+constexpr const char* DepthSource = "p_sdepth";
+constexpr const char* DepthAlignment = "p_salign_v1";
 constexpr const char* NormalSource = "p_norm";
 constexpr const char* NormalAlignment = "p_nalign_v1";
 #else
-constexpr const char* SupervisionSource = "moge2_ssi";
-constexpr const char* DepthSource = "moge2_ssi";
-constexpr const char* DepthAlignment = "las_sfm_coupled_bilateral_v3";
+constexpr const char* SupervisionSource = "las_sfm_moge2_v4";
+constexpr const char* DepthSource = "las_sfm_sparse";
+constexpr const char* DepthAlignment = "sparse_las_sfm_verified_v1";
 constexpr const char* NormalSource = "moge2_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v1";
 #endif
@@ -1168,8 +1168,6 @@ std::pair<uint64_t, uint64_t> CountsOct16(ImageView depth, ImageView normal_oct1
       if (has_depth && d[x] < MinValidSsiDepth)
         throw std::runtime_error("SSI depth pixel outside [0.02, 1.0] * 65535 range");
       if (has_normal) {
-        if (!has_depth)
-          throw std::runtime_error("Normal has no corresponding valid SSI depth");
         float nx = 0.0f, ny = 0.0f, nz = 0.0f;
         if (!DecodeOct16Normal(n[x], nx, ny, nz))
           throw std::runtime_error("Nonunit encoded octahedral normal");
@@ -1197,8 +1195,6 @@ std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
       if (has_depth && d[x] < MinValidSsiDepth)
         throw std::runtime_error("SSI depth pixel outside [0.02, 1.0] * 65535 range");
       if (has_normal) {
-        if (!has_depth)
-          throw std::runtime_error("Normal has no corresponding valid SSI depth");
         const double norm = squares[n[0]] + squares[n[1]] + squares[n[2]];
         if (std::abs(norm - 1) > .025)
           throw std::runtime_error("Nonunit encoded normal");
@@ -1745,6 +1741,75 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
     }
   }
   return oob_ignored;
+}
+void ApplySupervisionIgnoreMasksAndRequantize(MogeSsiResult& ssi, const Image& oob_grid,
+                                              const Image& indoor_sky_grid) {
+  bool zeroed_any_depth = false;
+  const auto zero_supervision_where = [&](const Image& mask_grid) {
+    if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
+      return;
+    uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
+    float* obs_f32 = ssi.observed_depth.Empty() ? nullptr : ssi.observed_depth.Data<float>();
+    uint16_t* np_oct = ssi.normal_oct16.Data<uint16_t>();
+    uint8_t* np_u8 = ssi.normal_rgb.Empty() ? nullptr : ssi.normal_rgb.Data<uint8_t>();
+    const size_t grid_n = mask_grid.Pixels();
+    for (size_t k = 0; k < grid_n; ++k) {
+      if (mask_grid.bytes[k]) {
+        if (dp_u16[k] != 0)
+          zeroed_any_depth = true;
+        dp_u16[k] = 0;
+        if (obs_f32)
+          obs_f32[k] = 0.0f;
+        np_oct[k] = 0;
+        if (np_u8) {
+          np_u8[3 * k] = 0;
+          np_u8[3 * k + 1] = 0;
+          np_u8[3 * k + 2] = 0;
+        }
+      }
+    }
+  };
+  zero_supervision_where(oob_grid);
+  zero_supervision_where(indoor_sky_grid);
+  if (zeroed_any_depth && !ssi.observed_depth.Empty()) {
+    uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
+    const float* obs = ssi.observed_depth.Data<float>();
+    const size_t grid_n = ssi.depth_u16.Pixels();
+    std::vector<double> kept_depths;
+    kept_depths.reserve(grid_n);
+    for (size_t k = 0; k < grid_n; ++k) {
+      if (dp_u16[k] != 0 && std::isfinite(obs[k]) && obs[k] > 0.0f)
+        kept_depths.push_back(double(obs[k]));
+    }
+    if (!kept_depths.empty()) {
+      auto q_at = [&](double q) -> double {
+        const size_t idx = std::min(kept_depths.size() - 1,
+                                    size_t(std::floor(q * double(kept_depths.size() - 1))));
+        std::nth_element(kept_depths.begin(), kept_depths.begin() + ptrdiff_t(idx),
+                         kept_depths.end());
+        return kept_depths[idx];
+      };
+      const double min_d = std::max(0.05, q_at(0.001));
+      const double max_d = std::max(min_d + 1e-3, q_at(0.999));
+      const double denom = std::max(max_d - min_d, 1e-6);
+      ssi.min_distance = min_d;
+      ssi.max_distance = max_d;
+      ssi.report["min_distance_m"] = min_d;
+      ssi.report["max_distance_m"] = max_d;
+      for (size_t k = 0; k < grid_n; ++k) {
+        if (dp_u16[k] != 0 && std::isfinite(obs[k]) && obs[k] > 0.0f) {
+          const double clamped = std::clamp(double(obs[k]), min_d, max_d);
+          const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
+          dp_u16[k] = uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
+        }
+      }
+    } else {
+      ssi.min_distance = 0.0;
+      ssi.max_distance = 0.0;
+      ssi.report["min_distance_m"] = 0.0;
+      ssi.report["max_distance_m"] = 0.0;
+    }
+  }
 }
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
                                   float raw_las_depth, bool moge_invalid, float metric_depth,
@@ -3243,71 +3308,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               indoor_sky_grid = BuildIndoorSkyIgnoreGrid(
                   *plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr, full_mask);
             }
-            bool zeroed_any_depth = false;
-            const auto zero_supervision_where = [&](const Image& mask_grid) {
-              if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
-                return;
-              uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-              uint16_t* np_oct = ssi.normal_oct16.Data<uint16_t>();
-              uint8_t* np_u8 = ssi.normal_rgb.Empty() ? nullptr : ssi.normal_rgb.Data<uint8_t>();
-              const size_t grid_n = mask_grid.Pixels();
-              for (size_t k = 0; k < grid_n; ++k) {
-                if (mask_grid.bytes[k]) {
-                  if (dp_u16[k] != 0)
-                    zeroed_any_depth = true;
-                  dp_u16[k] = 0;
-                  np_oct[k] = 0;
-                  if (np_u8) {
-                    np_u8[3 * k] = 0;
-                    np_u8[3 * k + 1] = 0;
-                    np_u8[3 * k + 2] = 0;
-                  }
-                }
-              }
-            };
-            zero_supervision_where(oob_grid);
-            zero_supervision_where(indoor_sky_grid);
-            if (zeroed_any_depth && !ssi.metric_depth.Empty()) {
-              uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-              const float* md = ssi.metric_depth.Data<float>();
-              const size_t grid_n = ssi.depth_u16.Pixels();
-              std::vector<double> kept_depths;
-              kept_depths.reserve(grid_n);
-              for (size_t k = 0; k < grid_n; ++k) {
-                if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.0f)
-                  kept_depths.push_back(double(md[k]));
-              }
-              if (!kept_depths.empty()) {
-                auto q_at = [&](double q) -> double {
-                  const size_t idx = std::min(
-                      kept_depths.size() - 1,
-                      size_t(std::floor(q * double(kept_depths.size() - 1))));
-                  std::nth_element(kept_depths.begin(), kept_depths.begin() + ptrdiff_t(idx),
-                                   kept_depths.end());
-                  return kept_depths[idx];
-                };
-                const double min_d = std::max(0.05, q_at(0.001));
-                const double max_d = std::max(min_d + 1e-3, q_at(0.999));
-                const double denom = std::max(max_d - min_d, 1e-6);
-                ssi.min_distance = min_d;
-                ssi.max_distance = max_d;
-                ssi.report["min_distance_m"] = min_d;
-                ssi.report["max_distance_m"] = max_d;
-                for (size_t k = 0; k < grid_n; ++k) {
-                  if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.0f) {
-                    const double clamped = std::clamp(double(md[k]), min_d, max_d);
-                    const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
-                    dp_u16[k] = uint16_t(
-                        std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
-                  }
-                }
-              } else {
-                ssi.min_distance = 0.0;
-                ssi.max_distance = 0.0;
-                ssi.report["min_distance_m"] = 0.0;
-                ssi.report["max_distance_m"] = 0.0;
-              }
-            }
+            ApplySupervisionIgnoreMasksAndRequantize(ssi, oob_grid, indoor_sky_grid);
             const auto valid = CountsOct16(ssi.depth_u16, ssi.normal_oct16);
             uint64_t depth_file_size = 0;
             uint64_t normal_file_size = 0;

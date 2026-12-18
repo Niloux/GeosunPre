@@ -573,7 +573,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::unordered_map<uint32_t, std::pair<float, float>> depth_ranges;
   if (options.enabled) {
     bundle.flags |= SceneBundle::kFlagHasSupervision | SceneBundle::kFlagHasDepths |
-                    SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSsiDepth |
+                    SceneBundle::kFlagHasNormals | SceneBundle::kFlagSparseObservedDepth |
                     SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
                     SceneBundle::kFlagHasMetricDepthRanges | SceneBundle::kFlagNormalsOct16;
     if (options.fuse_moge_sky ||
@@ -714,9 +714,10 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
 
   if ((bundle.flags & SceneBundle::kFlagHasSupervisionPack) == 0u ||
       (bundle.flags & SceneBundle::kFlagMasksBand2Bit) == 0u)
-    throw std::runtime_error("scene.dat v3 missing required supervision pack flags");
-  if (has_supervision && (bundle.flags & SceneBundle::kFlagNormalsOct16) == 0u)
-    throw std::runtime_error("scene.dat v3 missing kFlagNormalsOct16");
+    throw std::runtime_error("scene.dat v4 missing required supervision pack flags");
+  if (has_supervision && ((bundle.flags & SceneBundle::kFlagNormalsOct16) == 0u ||
+                          (bundle.flags & SceneBundle::kFlagSparseObservedDepth) == 0u))
+    throw std::runtime_error("scene.dat v4 missing kFlagNormalsOct16 or kFlagSparseObservedDepth");
   if (bundle.cameras.size() != 2)
     throw std::runtime_error("Invalid scene.dat camera table size");
 

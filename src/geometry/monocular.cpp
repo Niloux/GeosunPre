@@ -529,19 +529,8 @@ struct FacePixelSample {
 };
 constexpr size_t MinimumFaceLasSamples = 256;
 constexpr float MinimumFaceFitWeight = 0.1f;
-constexpr size_t MinimumBilateralLasSamples = 256;
-constexpr double BilateralPosLogGate = 0.45;
-constexpr double BilateralNegLogGate = 0.85;
-constexpr float BilateralNegGateMinConf = 0.25f;
-constexpr double BilateralCauchyScalePass0 = 0.25;
-constexpr double BilateralCauchyScalePass1 = 0.18;
-constexpr double BilateralSigmaR = 0.25;
-constexpr double BilateralDamping = 2.0;
-constexpr double BilateralMaxPosLogShift = 0.45;
-constexpr double BilateralMaxNegLogShift = 0.85;
+constexpr float MinObservedLasConf = 0.25f;
 constexpr double SfmBilateralMaxLogResidual = 0.35;
-constexpr double SfmBilateralCellBoost = 16.0;
-constexpr size_t MinimumBilateralSfmAnchors = 16;
 
 Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
   if (las_depth.Empty())
@@ -1269,237 +1258,69 @@ void BlurGrid3D(std::vector<double>& grid, int gy, int gx, int gz, int passes) {
   }
 }
 
-struct BilateralStats {
-  size_t las_valid_pixels = 0;
-  size_t las_inlier_pixels = 0;
-  bool bilateral_applied = false;
-  double las_median_abs_err_m = 0.0;
+struct ObservedDepthStats {
+  size_t las_pixels = 0;
+  size_t sfm_pixels = 0;
+  size_t allowed_pixels = 0;
 };
 
-BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_ptr,
-                                           const float* las_clean_ptr, const float* las_conf_ptr,
-                                           const std::vector<Eigen::Vector3f>& decoded_las_n,
-                                           const std::vector<uint8_t>& decoded_las_n_valid,
-                                           const std::vector<uint8_t>& has_normal,
-                                           const std::vector<Eigen::Vector3f>& blended_normals,
-                                           const std::vector<SfmDepthAnchor>* sfm_anchors,
-                                           const std::vector<double>& merged_weight,
-                                           std::vector<double>& merged) {
-  BilateralStats stats;
-  const bool have_sfm = sfm_anchors != nullptr && !sfm_anchors->empty();
-  if (!las_clean_ptr && !have_sfm)
-    return stats;
-
-  const size_t pixels = size_t(w) * size_t(h);
-  const bool have_las_normals =
-      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
-  const double sigma_s = std::max(16.0, double(std::max(w, h)) / 32.0);
-  const int gy = int(std::ceil(double(h) / sigma_s)) + 2;
-  const int gx = int(std::ceil(double(w) / sigma_s)) + 2;
-
-  struct PassConfig {
-    double neg_gate;
-    double cauchy_scale;
-    double max_neg_shift;
-    double max_pos_shift;
-  };
-  const std::array<PassConfig, 2> passes{{
-      {BilateralNegLogGate, BilateralCauchyScalePass0, BilateralMaxNegLogShift,
-       BilateralMaxPosLogShift},
-      {BilateralPosLogGate, BilateralCauchyScalePass1, BilateralMaxPosLogShift,
-       BilateralMaxPosLogShift},
-  }};
-
-  std::vector<double> log_merged(pixels, 0.0);
-  std::vector<double> log_las(pixels, 0.0);
-  std::vector<uint8_t> base_ok(pixels, 0);
-  std::vector<uint8_t> las_has_val(pixels, 0);
+// Assembles strictly verified sparse observed metric ray depths (m):
+//   1) Raw occlusion-cleaned LAS where geometric confidence >= MinObservedLasConf (excludes holes,
+//      normal-mismatched leakages, geodesic hole penetrations, and SfM-flagged drifted LAS);
+//   2) Reliable visual SfM anchors where LAS is absent or drift-suppressed (preferring physically
+//      unoccluded direct observations and guarding covisible anchors behind healthy foreground LAS).
+ObservedDepthStats AssembleObservedDepth(size_t pixels, const uint8_t* allowed_ptr,
+                                         const float* las_clean_ptr, const float* las_conf_ptr,
+                                         const std::vector<SfmDepthAnchor>* sfm_anchors,
+                                         std::vector<float>& out_observed) {
+  ObservedDepthStats stats;
+  out_observed.assign(pixels, 0.0f);
   for (size_t i = 0; i < pixels; ++i) {
-    if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) &&
-        merged[i] > 0.05) {
-      base_ok[i] = 1;
-      log_merged[i] = std::log(merged[i]);
-      if (las_clean_ptr && las_clean_ptr[i] > 0.f && (!las_conf_ptr || las_conf_ptr[i] > 0.f)) {
-        las_has_val[i] = 1;
-        log_las[i] = std::log(double(las_clean_ptr[i]));
-      }
+    if (!allowed_ptr[i])
+      continue;
+    ++stats.allowed_pixels;
+    if (las_clean_ptr && las_clean_ptr[i] > 0.05f && std::isfinite(las_clean_ptr[i]) &&
+        (!las_conf_ptr || las_conf_ptr[i] >= MinObservedLasConf)) {
+      out_observed[i] = las_clean_ptr[i];
+      ++stats.las_pixels;
     }
   }
-
-  struct SfmBilateralSample {
-    size_t pixel = 0;
-    double log_d = 0.0;
-    double weight = 1.0;
-    uint8_t is_direct = 1;
-  };
-  std::vector<SfmBilateralSample> sfm_samples;
-  if (have_sfm) {
-    sfm_samples.reserve(sfm_anchors->size());
+  if (sfm_anchors && !sfm_anchors->empty()) {
+    std::vector<float> best_d(pixels, 0.0f);
+    std::vector<float> best_w(pixels, 0.0f);
+    std::vector<uint8_t> best_dir(pixels, 0u);
     for (const auto& a : *sfm_anchors) {
-      if (a.pixel < pixels && base_ok[a.pixel] && a.depth_m > 0.05f && std::isfinite(a.depth_m) &&
-          a.weight > 0.f) {
-        sfm_samples.push_back(
-            {size_t(a.pixel), std::log(double(a.depth_m)), double(a.weight), a.is_direct});
+      if (a.pixel >= pixels || !allowed_ptr[a.pixel] || out_observed[a.pixel] > 0.0f)
+        continue;
+      if (!(a.depth_m > 0.05f) || !std::isfinite(a.depth_m) || !(a.weight > 0.0f))
+        continue;
+      if (!a.is_direct && las_clean_ptr && las_clean_ptr[a.pixel] > 0.05f &&
+          (!las_conf_ptr || las_conf_ptr[a.pixel] >= 0.15f) &&
+          a.depth_m > las_clean_ptr[a.pixel] * 1.05f) {
+        continue;
+      }
+      const size_t p = size_t(a.pixel);
+      bool take = (best_d[p] <= 0.0f);
+      if (!take) {
+        if (a.is_direct != best_dir[p])
+          take = (a.is_direct > best_dir[p]);
+        else if (a.weight != best_w[p])
+          take = (a.weight > best_w[p]);
+        else
+          take = (a.depth_m < best_d[p]);
+      }
+      if (take) {
+        best_d[p] = a.depth_m;
+        best_w[p] = a.weight;
+        best_dir[p] = a.is_direct;
       }
     }
-  }
-
-  std::vector<double> valid_log_d;
-  std::vector<size_t> las_pixels;
-  std::vector<size_t> last_inliers;
-  for (const auto& pass : passes) {
-    valid_log_d.clear();
-    las_pixels.clear();
-    valid_log_d.reserve(pixels);
     for (size_t i = 0; i < pixels; ++i) {
-      if (!base_ok[i])
-        continue;
-      valid_log_d.push_back(log_merged[i]);
-      if (las_has_val[i])
-        las_pixels.push_back(i);
-    }
-    stats.las_valid_pixels = las_pixels.size();
-    const bool enough_anchors = las_pixels.size() >= MinimumBilateralLasSamples ||
-                                sfm_samples.size() >= MinimumBilateralSfmAnchors;
-    if (!enough_anchors || valid_log_d.size() < 64)
-      break;
-
-    const auto ld_qs = QuantilesInPlace<2>(valid_log_d, {0.005, 0.995});
-    const double ld_min = ld_qs[0];
-    const double ld_max = std::max(ld_min + 0.25, ld_qs[1]);
-    const int gz = std::clamp(int(std::ceil((ld_max - ld_min) / BilateralSigmaR)) + 3, 4, 48);
-    const double sigma_r = (ld_max - ld_min) / double(std::max(1, gz - 3));
-    const size_t stride_y = size_t(gx) * size_t(gz);
-    const size_t stride_x = size_t(gz);
-
-    std::vector<double> grid_num(size_t(gy) * stride_y, 0.0);
-    std::vector<double> grid_den(size_t(gy) * stride_y, 0.0);
-    std::vector<size_t> inlier_pixels;
-    inlier_pixels.reserve(las_pixels.size());
-
-    auto splat_residual = [&](size_t i, double lm, double r, double w_pix) {
-      const int y = int(i / size_t(w)), x = int(i % size_t(w));
-      const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-      const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-      const double fz = std::clamp((lm - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-      const int iy = int(fy), ix = int(fx), iz = int(fz);
-      const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-      const double wy[2] = {1.0 - dy, dy};
-      const double wx[2] = {1.0 - dx, dx};
-      const double wz[2] = {1.0 - dz, dz};
-      for (int oy = 0; oy < 2; ++oy)
-        for (int ox = 0; ox < 2; ++ox) {
-          const size_t base =
-              size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-          const double wxy = w_pix * wy[oy] * wx[ox];
-          for (int oz = 0; oz < 2; ++oz) {
-            const double ww = wxy * wz[oz];
-            grid_num[base + size_t(oz)] += ww * r;
-            grid_den[base + size_t(oz)] += ww;
-          }
-        }
-    };
-
-    for (const size_t i : las_pixels) {
-      const double lm = log_merged[i];
-      const double r = log_las[i] - lm;
-      double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
-      if (r > 0.05 && have_las_normals && decoded_las_n_valid[i] && has_normal[i]) {
-        const float cos_ang = decoded_las_n[i].dot(blended_normals[i]);
-        const float t = std::clamp((cos_ang - 0.55f) / (0.80f - 0.55f), 0.f, 1.f);
-        const float w_n = t * t * (3.f - 2.f * t);
-        c_pix *= double(w_n);
-        if (!(c_pix > 0.0))
-          continue;
+      if (best_d[i] > 0.0f) {
+        out_observed[i] = best_d[i];
+        ++stats.sfm_pixels;
       }
-      const double neg_gate =
-          c_pix >= double(BilateralNegGateMinConf) ? pass.neg_gate : BilateralPosLogGate;
-      if (r > BilateralPosLogGate || r < -neg_gate)
-        continue;
-      inlier_pixels.push_back(i);
-      const double u = r / pass.cauchy_scale;
-      splat_residual(i, lm, r, c_pix / (1.0 + u * u));
     }
-    stats.las_inlier_pixels = inlier_pixels.size();
-
-    size_t sfm_inliers = 0;
-    for (const auto& s : sfm_samples) {
-      const double local_las_conf =
-          (las_clean_ptr && las_clean_ptr[s.pixel] > 0.f)
-              ? (las_conf_ptr ? double(las_conf_ptr[s.pixel]) : 1.0)
-              : 0.0;
-      // Guard against occluded covisible background SfM points overriding healthy foreground LAS.
-      if (!s.is_direct && local_las_conf >= 0.25 && las_has_val[s.pixel] &&
-          (s.log_d - log_las[s.pixel]) > 0.05)
-        continue;
-      const double lm = log_merged[s.pixel];
-      const double r = s.log_d - lm;
-      if (std::abs(r) > SfmBilateralMaxLogResidual)
-        continue;
-      ++sfm_inliers;
-      const double u = r / pass.cauchy_scale;
-      // Only apply strong SfM cell boost where LAS is absent or drift-suppressed; healthy 5 mm LAS
-      // retains full authority when zero drift is detected.
-      const double sfm_boost =
-          1.0 + (SfmBilateralCellBoost - 1.0) * (1.0 - std::clamp(local_las_conf, 0.0, 1.0));
-      splat_residual(s.pixel, lm, r, (sfm_boost * s.weight) / (1.0 + u * u));
-    }
-
-    if (inlier_pixels.size() >= MinimumBilateralLasSamples ||
-        sfm_inliers >= MinimumBilateralSfmAnchors) {
-      BlurGrid3D(grid_num, gy, gx, gz, 2);
-      BlurGrid3D(grid_den, gy, gx, gz, 2);
-      for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-          const size_t i = size_t(y) * size_t(w) + size_t(x);
-          if (!base_ok[i])
-            continue;
-          const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-          const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-          const double fz =
-              std::clamp((log_merged[i] - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-          const int iy = int(fy), ix = int(fx), iz = int(fz);
-          const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-          const double wy[2] = {1.0 - dy, dy};
-          const double wx[2] = {1.0 - dx, dx};
-          const double wz[2] = {1.0 - dz, dz};
-          double s_num = 0.0, s_den = 0.0;
-          for (int oy = 0; oy < 2; ++oy)
-            for (int ox = 0; ox < 2; ++ox) {
-              const size_t base =
-                  size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-              const double wxy = wy[oy] * wx[ox];
-              for (int oz = 0; oz < 2; ++oz) {
-                const double ww = wxy * wz[oz];
-                s_num += ww * grid_num[base + size_t(oz)];
-                s_den += ww * grid_den[base + size_t(oz)];
-              }
-            }
-          const double s =
-              s_den > 1e-6
-                  ? std::clamp(s_num / (s_den + BilateralDamping), -pass.max_neg_shift,
-                               pass.max_pos_shift)
-                  : 0.0;
-          log_merged[i] += s;
-        }
-      stats.bilateral_applied = true;
-    }
-    last_inliers = std::move(inlier_pixels);
-  }
-
-  if (stats.bilateral_applied) {
-    for (size_t i = 0; i < pixels; ++i)
-      if (base_ok[i])
-        merged[i] = std::exp(log_merged[i]);
-  }
-
-  if (las_clean_ptr && !last_inliers.empty()) {
-    std::vector<double> abs_errs(last_inliers.size());
-    for (size_t k = 0; k < last_inliers.size(); ++k) {
-      const size_t i = last_inliers[k];
-      abs_errs[k] = std::abs(merged[i] - double(las_clean_ptr[i]));
-    }
-    stats.las_median_abs_err_m = QuantileInPlace(abs_errs, 0.5);
   }
   return stats;
 }
@@ -1654,7 +1475,10 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
         continue;
       std::sort(r_buf.begin(), r_buf.begin() + n_buf);
       const float r_med = r_buf[size_t(n_buf / 2)];
-      if (r_med >= -0.10f && r_med <= 0.35f)
+      // Allow up to ~2x foreground MoGe overshoot (r_med >= -0.75) on locally 3x3-coherent,
+      // normal-consistent foreground surfaces so intact foreground rims still bracket deeper
+      // penetrating glass/hole hits, while clamping the propagated seed floor at -0.03.
+      if (r_med >= -0.75f && r_med <= 0.35f)
         r_seed[i] = std::max(r_med, -0.03f);
     }
   }
@@ -1976,7 +1800,7 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
   for (size_t i = 0; i < pixels; ++i) {
     const float d = las_clean_ptr[i];
     if (!allowed_ptr[i] || !(d > 0.f) || !decoded_las_n_valid[i] ||
-        (las_conf_ptr && las_conf_ptr[i] < 0.10f))
+        (las_conf_ptr && las_conf_ptr[i] < MinObservedLasConf))
       continue;
     const Eigen::Vector3f& n = decoded_las_n[i];
     const float* rp = rays_ptr + 3 * i;
@@ -2328,26 +2152,19 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     rebuild_merged();
   }
 
-  size_t unanchored_abstained_pixels = 0;
-  for (size_t i = 0; i < pixels; ++i) {
-    if (allowed_ptr[i] && has_normal[i] && !(merged_weight[i] > 0.0))
-      ++unanchored_abstained_pixels;
-  }
-
-  const BilateralStats bilateral = ApplyBilateralLasRefinement(
-      w, h, allowed_ptr, las_clean_ptr, las_conf_ptr, decoded_las_n, decoded_las_n_valid,
-      has_normal, blended_normals, sfm_anchors, merged_weight, merged);
   const NormalFusionStats normal_fusion =
       FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, las_conf_ptr, decoded_las_n,
                      decoded_las_n_valid, merged, merged_weight, has_normal, blended_normals);
 
-  std::vector<double> valid_depths;
-  valid_depths.reserve(pixels);
+  std::vector<float> observed;
+  const ObservedDepthStats obs_stats =
+      AssembleObservedDepth(pixels, allowed_ptr, las_clean_ptr, las_conf_ptr, sfm_anchors, observed);
+
+  std::vector<double> valid_observed_depths;
+  valid_observed_depths.reserve(obs_stats.las_pixels + obs_stats.sfm_pixels);
   for (size_t i = 0; i < pixels; ++i) {
-    if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-        !(merged[i] > 0.0))
-      continue;
-    valid_depths.push_back(merged[i]);
+    if (observed[i] > 0.0f && std::isfinite(observed[i]))
+      valid_observed_depths.push_back(double(observed[i]));
   }
 
   MogeSsiResult out;
@@ -2356,11 +2173,14 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   if (need_normal_rgb)
     out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
   out.moge_invalid = std::move(moge_invalid);
+  out.observed_depth = Image::Create(w, h, 1, PixelType::F32, true);
   out.metric_depth = Image::Create(w, h, 1, PixelType::F32, true);
   for (int y = 0; y < h; ++y) {
+    float* obs_row = out.observed_depth.Row<float>(y);
     float* md_row = out.metric_depth.Row<float>(y);
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
+      obs_row[x] = observed[i];
       if (merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.0)
         md_row[x] = float(merged[i]);
     }
@@ -2370,13 +2190,11 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const auto encode_norm = [](double v) -> uint8_t {
     return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
   };
-  // Encode camera-space normals only where valid metric depth is emitted, preserving the
-  // `has_normal => has_depth` contract enforced by supervision.pack verification and GeosunSplat.
+  // Route B: dense camera-space normals are completely decoupled from sparse depth_u16.
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
-      if (!allowed_ptr[i] || !has_normal[i] || !(merged_weight[i] > 0.0) ||
-          !std::isfinite(merged[i]) || !(merged[i] > 0.0))
+      if (!allowed_ptr[i] || !has_normal[i])
         continue;
       const auto& n = blended_normals[i];
       out.normal_oct16.At<uint16_t>(y, x) = EncodeOct16Normal(n[0], n[1], n[2]);
@@ -2388,8 +2206,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       }
     }
 
-  if (!valid_depths.empty()) {
-    const auto d_qs = QuantilesInPlace<2>(valid_depths, {0.001, 0.999});
+  if (!valid_observed_depths.empty()) {
+    const auto d_qs = QuantilesInPlace<2>(valid_observed_depths, {0.001, 0.999});
     const double min_d = std::max(0.05, d_qs[0]);
     const double max_d = std::max(min_d + 1e-3, d_qs[1]);
     out.min_distance = min_d;
@@ -2398,10 +2216,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
         const size_t i = size_t(y) * w + x;
-        if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-            !(merged[i] > 0.0))
+        if (!(observed[i] > 0.0f) || !std::isfinite(observed[i]))
           continue;
-        const double clamped = std::clamp(merged[i], min_d, max_d);
+        const double clamped = std::clamp(double(observed[i]), min_d, max_d);
         const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
         out.depth_u16.At<uint16_t>(y, x) =
             uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
@@ -2417,21 +2234,23 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                          {"aligned_shift", fit.face_b[f]},
                          {"las_aligned", fit.face_metric_aligned[f] != 0}});
   }
+  const double obs_cov =
+      obs_stats.allowed_pixels > 0
+          ? double(obs_stats.las_pixels + obs_stats.sfm_pixels) / double(obs_stats.allowed_pixels)
+          : 0.0;
   out.report = {{"min_distance_m", out.min_distance},
                 {"max_distance_m", out.max_distance},
                 {"face_scales", fit.face_a},
                 {"faces", std::move(face_rows)},
                 {"las_alignment",
-                 {{"las_valid_pixels", bilateral.las_valid_pixels},
-                  {"las_inlier_pixels", bilateral.las_inlier_pixels},
+                 {{"observed_las_pixels", obs_stats.las_pixels},
+                  {"observed_sfm_pixels", obs_stats.sfm_pixels},
+                  {"observed_depth_coverage", obs_cov},
                   {"las_aligned_faces", fit.aligned_faces},
-                  {"bilateral_applied", bilateral.bilateral_applied},
-                  {"las_median_abs_err_m", bilateral.las_median_abs_err_m},
                   {"las_penetration_rejected_pixels", las_penetration_rejected_pixels},
                   {"las_drift_suppressed_pixels", drift.drift_suppressed_pixels},
                   {"sfm_anchor_pixels", drift.valid_sfm_anchors},
-                  {"face_overlap_median_rel_err", fit.overlap_median_rel_err},
-                  {"unanchored_abstained_pixels", unanchored_abstained_pixels}}},
+                  {"face_overlap_median_rel_err", fit.overlap_median_rel_err}}},
                 {"las_normal_fusion",
                  {{"las_normal_pixels", normal_fusion.las_normal_pixels},
                   {"fused_pixels", normal_fusion.fused_pixels},

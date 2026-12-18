@@ -26,7 +26,7 @@ namespace geosun {
 
 struct SceneBundle {
   static constexpr uint32_t kMagic = 0x31425347u;  // "GSB1"
-  static constexpr uint32_t kVersion = 3u;
+  static constexpr uint32_t kVersion = 4u;
   static constexpr uint8_t kModelPinhole = 1u;
   static constexpr uint8_t kModelOpenCvFisheye = 5u;
 
@@ -48,6 +48,7 @@ struct SceneBundle {
     kFlagHasSupervisionPack = 1u << 14,
     kFlagNormalsOct16 = 1u << 15,
     kFlagMasksBand2Bit = 1u << 16,
+    kFlagSparseObservedDepth = 1u << 17,
   };
 
   struct CameraRecord {
@@ -1218,10 +1219,6 @@ inline bool TryVerifySupervisionPack(const std::filesystem::path& path, const Sc
           ++valid_depths;
         }
         if (n != 0u) {
-          if (d == 0u) {
-            out_error = "Octahedral normal without valid depth in supervision.pack for " + rec.name;
-            return false;
-          }
           float nx = 0.0f, ny = 0.0f, nz = 0.0f;
           if (!DecodeOct16Normal(n, nx, ny, nz)) {
             out_error = "Invalid octahedral normal code in supervision.pack for " + rec.name;
@@ -1234,6 +1231,15 @@ inline bool TryVerifySupervisionPack(const std::filesystem::path& path, const Sc
           }
           ++valid_normals;
         }
+      }
+      if (valid_depths == 0u) {
+        if (rec.depth_min_m != 0.0f || rec.depth_max_m != 0.0f) {
+          out_error = "Zero-depth frame must have zero depth_min_m/depth_max_m for " + rec.name;
+          return false;
+        }
+      } else if (!(rec.depth_max_m > rec.depth_min_m) || !(rec.depth_max_m > 0.0f)) {
+        out_error = "Depth-bearing frame has invalid depth range for " + rec.name;
+        return false;
       }
       if (out_stats) {
         out_stats->image_depth_pixels[s.index] = valid_depths;
