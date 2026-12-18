@@ -903,6 +903,44 @@
 
 - **未验证项**：其余 7 场景（含 `厦门室内`、`小场景`）仅完成 20 镜头离线仿真校验（`sim_rig_20cam.py`），未重跑全流程；尚未对 `work/室内-rigsobel` 交付下游 `GeosunSplat` 训练对比，亦未编译运行 `GEOSUN_DELIVERY_MODE=1` 交付态二进制。
 
+---
+
+## 30. 监督深度跨面耦合、LAS 缺失穿洞拦截与清理前视觉 SfM 漂移仲裁（`las_sfm_coupled_bilateral_v3`，2026-12-18）
+
+- **问题根因与设计目标**（仅修复 `GeosunPre` 上游监督缺陷，不改原始 `points3D.ply`、不改 `SceneBundle v3` / `supervision.pack` 二进制格式、不改下游 `GeosunSplat`）：
+  1. **`展厅` 前台弧面 LAS 缺失区凹陷**：① 原 `ComputeLasDepthConfidence` 对法向夹角 `>= 60°`（`cos < 0.50`）残留 `0.15` 保底置信度，导致透过前台 LAS 空洞漏射到后方地板/墙体的背景回波仍拖凹前景监督；② 原 `EncodeMogeSsiMaps` 逐子图独立拟合仿射参数 `(a_f, b_f)`，无重叠连续约束，空洞接缝处相邻子图偏移差高达 `48 cm`；③ 原 `CleanLasDepth` 仅局部 `5×5` 最小过滤，无法拦截与前景法向近似平行的背墙/底座大块穿透。
+  2. **`厦门室内` 非刚性漂移 LAS 导致双层墙/浮字撕裂**：大厅 `ORIGIN` 墙等区域原始 LAS 相对多视角视觉 SfM 存在 `15–18 cm` 局部非刚性漂移，而 `cleanup` 阶段按 `> 10 cm` 剔除了漂移区视觉点，导出阶段仅凭 `cleaned.bin` 与漂移 LAS 校准 MoGe-2，将 `91.7%` 墙面监督锁死在漂移 LAS 平面，与 RGB 光度视差（视觉 SfM 平面）正面冲突。
+- **核心算法改动与独立审查收口**（`v2` 提交 `f10195a..8c7601b`）：
+  1. **多面重叠耦合仿射对齐与孤立分量弃权**（[src/geometry/monocular.cpp](../src/geometry/monocular.cpp) `FitFacesCoupled`）：联合 `2F×2F` Cauchy IRLS（`Eigen::LDLT`）同时求解各子图 `(a_f, b_f)` 并施加相邻子图重叠区软连续耦合项，支持跨重叠连通分量汇集 `>= 32` 个米制锚点（含单面 `< 32` 的弱锚定子图）；仅当整个连通分量米制锚点 `< 32` 时弃权，并严格同步将 `depth_u16` 与 `normal_oct16`/`normal_rgb` 置 `0`（遵守 `has_normal => has_depth` 交付包契约）。
+  2. **无保底法向置信度与四轴对向夹逼穿洞拦截**（[src/geometry/monocular.cpp](../src/geometry/monocular.cpp) `ComputeLasDepthConfidence` / `RejectLasHolePenetration` / `FuseLasNormals`）：法向夹角 `>= 60°` 直接归零（取消 `0.15` 保底）；在 MoGe 自身连续表面边上沿 `L↔R`、`U↔D`、`TL↔BR`、`TR↔BL` 四轴执行有界深度感知单向传播（`step = 0.25/max(w,h) + 0.35*|Δlog d_moge|`、步数上限 `max(48, max(w,h)/8)`、相干前景边缘种子重置 `step_cnt = 0`）并取同轴对向最大值、四轴最小值构成夹逼包络 `r_env`，精准拦截空洞内平行背墙穿透（`r > thr && r - r_env > thr`，`thr = max(0.09, 0.06/d)`），同时在数学上规避单调远景压缩（实测初版无界 `min`-DP 在 `展厅` 远室误杀 `10–21%` 引发 `-2.3 m` 塌陷，改四轴夹逼后完全消除）；`FuseLasNormals` 补齐 `las_conf >= 0.10` 门控。
+  3. **清理前同半球视觉 SfM 深度锚点与直视三维双边漂移仲裁**（[src/geometry/supervision.cpp](../src/geometry/supervision.cpp) `BuildVisualSfmDepthAnchors`、[src/geometry/monocular.cpp](../src/geometry/monocular.cpp) `SuppressDriftedLas`、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)）：在 `cleanup.used == true` 时读取清理前 `work/cache/<cleanup.source_model>.bin` 并按值移入 `ExportSupervision`、提取完毕立即 `reset()` 释放峰值内存；按纯视觉指标筛选三角化点并区分本帧直视（`is_direct = 1`）与近距共视（`<= 1.5 m`、`>= 20` 共享轨迹），结合同观测半球约束（`cos >= 0.50`）、KB8 半视场折返防护、精确卷帘投影与 worker 池化稀疏 `5×5` z-buffer 生成锚点；`SuppressDriftedLas` 仅使用无遮挡直视锚点在 `(x, y, log d_moge)` 空间估计相干漂移场（`s_ct 0.75..2.0`、`coh 0.72..0.88`、`4..8 cm` 门限与 `|δ| <= 0.35` 玻璃豁免），双边细化中按 `1 - las_conf` 缩放 SfM 单元权并过滤健康前景 LAS 背后的遮挡共视 SfM 点（初版 `3.0 m` 共视与无条件 `16×` 权曾在 `展厅` 误抑 `2.9%` 像素并拉偏白柱 `+50 cm`，加固后 `drift_sup` 降 `37×` 至 `0.08%`、白柱误差归零）；对齐标识升级为 `depth_alignment = "las_sfm_coupled_bilateral_v3"`（交付态 `p_align_v3`）。
+  4. **构建、单测与交付审计**：Ninja Release `/W4` 0 新增警告，`CTest` **`2/2`（100%，含跨面耦合/弃权 pack 契约/长壁 `step_cnt` 重置/四轴穿洞/远景压缩/SfM 漂移仲裁/薄墙背侧拦截等新增 TDD 回归单测）**；`build.ps1 -Delivery` 编译 `gs_pre.exe` 与 `geosun_sdk.dll` 0 新增警告，二进制字符串审计 `las_sfm_coupled_bilateral` / `las_face_bilateral` / `moge2` / `MoGe-2` / `visual SfM` / `pre-cleanup` 全部 `0` 命中；同步更新 [docs/supervision.md](supervision.md) 与 [docs/output.md](output.md)。
+
+- **双实景端到端预处理与下游 `GeosunSplat` 零改动试训对照**（RTX 5070 Ti，`output/` 基线只读未改动，实验产物均留存于 `work/`；注：两场景均基于提交 `93d07c6` 导出并在 `8c7601b` 完成审查收口，两场景 `unanchored_abstained = 0`）：
+  1. **`GeosunPre` 监督导出对比（均通过 `geosunpre check` `passed: true`）**：
+
+| 场景与对比目录 | `depth_alignment` | `las_med_err` (`p50 / p90`) | `face_overlap` `p50` | `pen_rej` | `drift_sup` | `sfm_anchors` (`耗时`) | 关键几何对比 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| **`展厅`** 基线 ([output/展厅](../output/展厅)) | `las_face_bilateral_v2` | `1.34 / 2.52 cm` | — | `0` | `0` | `0` | Top-18 前台视角 `hole_dx med = +3.74 cm`（`>6 cm` `6/18`），`cam 491` `f4/f5` 偏移差 `48 cm` |
+| **`展厅` 修复** ([work/展厅-supfix2](../work/展厅-supfix2)) | `las_sfm_coupled_bilateral_v3` | **`1.13 / 2.21 cm`** | `3.49%` | `7.34M` (`1.80%`) | `0.32M` (`0.08%`) | `2.11M` (`0.36 s`) | Top-18 `hole_dx med = +3.01 cm`（`>6 cm` `4/18`），`cam 491` 偏移差缩至 `26 cm`，全图稳定度 `0.28 cm` |
+| **`厦门室内`** 基线 ([output/厦门室内](../output/厦门室内)) | `las_face_bilateral_v2` | `0.97 / 1.82 cm` | — | `0` | `0` | `0` | `ORIGIN` 墙全 65 视角 `SupDepth` `91.7%` 锁在 LAS（仅 `0.8%` 在视觉 SfM 面）；旧版 `rig_occluder` 误掩 `43.4M` 边缘像素 |
+| **`厦门室内` 修复** ([work/厦门室内-supfix](../work/厦门室内-supfix)) | `las_sfm_coupled_bilateral_v3` | **`0.82 / 1.55 cm`** | `2.90%` | `2.91M` (`0.45%`) | `4.56M` (`0.71%`) | `2.29M` (`0.46 s`) | `ORIGIN` 墙 `SupDepth` 视觉 SfM 面占比 `0.8% -> 38.6%`（**`48×`**，`uid=864` `+1.7 -> +13.2 cm`、`id=33` `+17.1 cm`）；无漂移西侧 `uid=200/500` `drift_sup = 0` |
+
+  2. **下游 `GeosunSplat` 默认参数试训对比**：
+
+| 场景与训练输出目录 | 步数 / 评测视角 | `Full(PPISP)` PSNR / SSIM | `Diffuse(PPISP)` PSNR / SSIM | `LPIPS` / `DISTS` | `Hole<0.95` / `Depth AbsRel` / `FloaterGap` | 目标缺陷局部 3DGS 几何指标 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| **`展厅`** 基线 ([output/展厅/output](../output/展厅/output)) | `28,806` / `588 (all)` | `25.8657 dB` / `0.8615` | `24.5233 dB` / `0.8472` | `0.3293` / `0.1165` | `2.21%` / `0.0863` / `0.0184 m` | 前台中心空洞带 `Y∈[13.8,14.0)` `>6 cm` 占 `8.7%`（`p90 +5.84 cm`）；`128` 个精确 LAS 空格网 `p90 +3.27 cm` / `max +6.29 cm` |
+| **`展厅` 修复** ([work/展厅-supfix2/output](../work/展厅-supfix2/output)) | `31,227` / `588 (all)` | **`25.9685 dB (+0.103)` / `0.8629`** | **`24.6014 dB (+0.078)` / `0.8483`** | **`0.3277` / `0.1156`** | **`1.79%` / `0.0819` / `0.0172 m`** | 同中心带 `>6 cm` 降至 **`2.0%`（`-4.3×`**，`p90 +4.37 cm`）；`128` 空格网 **`p90 +2.76 cm` / `max +4.76 cm`**；完好侧翼稳定 |
+| **`厦门室内`** 基线 ([output/厦门室内/output](../output/厦门室内/output)) | `36,654` / `110 (val)` | `24.5640 dB` / `0.8634`（旧掩码） | `23.7093 dB` / `0.8549`（旧掩码） | `0.4277` / `0.1536` | `0.60%` / `0.1251` / `0.0152 m` | `ORIGIN` 墙 3DGS 视觉面占比 `13.5%`（不透明度占比 `6.7%`），`[+4,+8)cm` LAS 峰 `43.8%`；无漂移西北参考墙 `p50 +9.5 cm, w=7.5 cm` |
+| **`厦门室内` 修复** ([work/厦门室内-supfix/output](../work/厦门室内-supfix/output)) | `36,654` / `110 (val)` | `24.3184 dB` / `0.8627`（含恢复的 `43.4M` 边缘像素） | `23.5092 dB` / `0.8542`（新全量掩码） | `0.4284` / `0.1540` | **`0.55%`** / `0.1311` / **`0.0149 m`** | `ORIGIN` 墙 3DGS 视觉面占比升至 **`26.4%`**（不透明度占比 **`17.2%`, `2.6×`**），`[+4,+8)cm` LAS 峰降至 `29.9%`；西北参考墙 **`p50 +9.4 cm, w=7.7 cm`**（零退化） |
+
+- **实证结论与边界说明**：
+  1. **`展厅`（同掩码、同 `1,983,364` PLY 点纯监督对比）**：所有全局画质与几何指标同步提升，前台弧面严重凹陷（`>6 cm`）削减 `4.3×`；由于白色弧面本身近乎无纹理且原始 `points3D.ply` 在 `224/352` 格网内完全无初始点，残余约 `1.5–2.5 cm` 浅弧度属无初始点大跨度低纹理面的固有下限。
+  2. **`厦门室内`（含 §29 恢复 `43.4M` 误掩边缘像素及重跑 SfM `2.05 mm` 相机位姿差）**：观测到 `ORIGIN` 特征的视角（如 `id=27..33`、`uid=861/864`、`uid=3/8/10`）监督深度已全部对齐视觉 SfM 平面，无漂移西侧参考墙零退化；但 `3DGS` 尚未完全塌缩为单层，根因有二：① 近距离贴墙白墙视角（`id=830..838`, `d = 0.88–1.4 m`）画面内几乎无直视 SfM 特征，逐帧直视仲裁无法感知该白墙与相邻帧已检出的漂移面为同一表面；② 未修改的 `points3D.ply` 仍在漂移 LAS 面初始化了 `5,282` 个点，且 `GeosunSplat` `GrazingSurfelPrior` 对其施加 `20 mm` 贴面约束。若后续需彻底消除严重非刚性 LAS 漂移双层墙，需进一步引入跨视角 3D 空间漂移表面传递与初始化 PLY/面元先验协同过滤。
+- **未验证项**：① 审查收口提交 `8c7601b`（含 `normal_oct16` 弃权同步清零、边缘种子 `step_cnt` 重置、分量汇集锚点与 worker 缓冲池复用）仅通过 `CTest 2/2` 与 `-Delivery` 审计验证，未重跑 `展厅-supfix2` / `厦门室内-supfix` 的二次 `export` 与下游二次试训（两实景 `unanchored_abstained = 0`，核心行为与 `93d07c6` 一致）；② 尚未在室外大场景（如 `电力`、`小场景`）实跑 `las_sfm_coupled_bilateral_v3` 回归。
+
+
 
 
 
