@@ -107,6 +107,12 @@ if (-not $Image -or -not (Test-Path -LiteralPath $Image -PathType Leaf)) {
 }
 
 $expectedBaseVer = ($SdkVersion -replace '-rc\.\d+$', '')
+# ABI version is whatever the public header declares, so it cannot drift from the shipped DLL.
+$sdkHeaderRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $projectRoot 'sdk\include\geosun_sdk.h')
+if ($sdkHeaderRaw -notmatch '#define\s+GEOSUN_SDK_ABI_VERSION\s+(\d+)') {
+    throw 'Cannot parse GEOSUN_SDK_ABI_VERSION from sdk\include\geosun_sdk.h'
+}
+$sdkAbiVersion = [int]$Matches[1]
 $preCmakePath = Join-Path $projectRoot 'CMakeLists.txt'
 $preCmakeRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath $preCmakePath
 if ($preCmakeRaw -notmatch 'project\s*\(\s*GeosunPre\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
@@ -163,7 +169,7 @@ if ($Delivery) {
     $record = [ordered]@{
         name = 'Geosun 3DGS SDK'
         version = $SdkVersion
-        abi_version = 1
+        abi_version = $sdkAbiVersion
         platform = 'Windows-x64'
         files = $sdkFiles
     }
@@ -172,7 +178,7 @@ if ($Delivery) {
     $record = [ordered]@{
         name = 'Geosun 3DGS SDK'
         version = $SdkVersion
-        abi_version = 1
+        abi_version = $sdkAbiVersion
         platform = 'Windows-x64'
         preprocess = [ordered]@{
             version = $pre.version; revision = $pre.revision

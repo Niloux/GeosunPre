@@ -79,6 +79,32 @@ struct TrainOptions {
   }
 };
 
+struct MeshOptions {
+  float texel_size = 0.0f;
+  uint32_t texture_size = 0;
+  uint32_t lod_levels = 0;
+  float texture_sharpen = 0.5f;
+
+  GeosunMeshOptions ToC() const noexcept {
+    GeosunMeshOptions c{};
+    c.struct_size = sizeof(GeosunMeshOptions);
+    c.texel_size = texel_size;
+    c.texture_size = texture_size;
+    c.lod_levels = lod_levels;
+    c.texture_sharpen = texture_sharpen;
+    return c;
+  }
+};
+
+struct OsgbResult {
+  std::filesystem::path osgb_dir;
+  uint64_t mesh_vertices = 0;
+  uint64_t mesh_faces = 0;
+  uint32_t tiles = 0;
+  uint32_t level_files = 0;
+  uint32_t views = 0;
+};
+
 struct TaskStatus {
   GeosunTaskState state = GEOSUN_STATE_IDLE;
   GeosunTaskStage stage = GEOSUN_STAGE_NONE;
@@ -163,12 +189,12 @@ class Client {
   GeosunErrorCode StartPipeline(const PreprocessInput& input,
                                 const std::filesystem::path& output_dir,
                                 const std::optional<TrainOptions>& train_options = std::nullopt) {
-    return StartPreprocessImpl(true, input, output_dir, train_options);
+    return StartPreprocessImpl(true, false, input, output_dir, train_options, std::nullopt);
   }
 
   GeosunErrorCode StartPreprocess(const PreprocessInput& input,
                                   const std::filesystem::path& output_dir) {
-    return StartPreprocessImpl(false, input, output_dir, std::nullopt);
+    return StartPreprocessImpl(false, false, input, output_dir, std::nullopt, std::nullopt);
   }
 
   GeosunErrorCode StartTraining(const std::filesystem::path& dataset_dir,
@@ -183,6 +209,29 @@ class Client {
       c_opt = train_options->ToC();
     return static_cast<GeosunErrorCode>(geosun_sdk_start_training(
         handle_, ds.c_str(), out.c_str(), train_options ? &c_opt : nullptr));
+  }
+
+  GeosunErrorCode StartPipelineWithMesh(
+      const PreprocessInput& input, const std::filesystem::path& output_dir,
+      const std::optional<TrainOptions>& train_options = std::nullopt,
+      const std::optional<MeshOptions>& mesh_options = std::nullopt) {
+    return StartPreprocessImpl(true, true, input, output_dir, train_options, mesh_options);
+  }
+
+  GeosunErrorCode StartMesh(const std::filesystem::path& model_path,
+                            const std::filesystem::path& dataset_dir,
+                            const std::filesystem::path& output_dir,
+                            const std::optional<MeshOptions>& mesh_options = std::nullopt) {
+    if (!handle_)
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    const std::string model = PathToUtf8(model_path);
+    const std::string ds = PathToUtf8(dataset_dir);
+    const std::string out = PathToUtf8(output_dir);
+    GeosunMeshOptions c_opt{};
+    if (mesh_options)
+      c_opt = mesh_options->ToC();
+    return static_cast<GeosunErrorCode>(geosun_sdk_start_mesh(
+        handle_, model.c_str(), ds.c_str(), out.c_str(), mesh_options ? &c_opt : nullptr));
   }
 
   GeosunErrorCode GetStatus(TaskStatus& out) const {
@@ -241,11 +290,29 @@ class Client {
     return GEOSUN_OK;
   }
 
+  GeosunErrorCode GetOsgbResult(OsgbResult& out) const {
+    if (!handle_)
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    GeosunOsgbResult c{};
+    c.struct_size = sizeof(GeosunOsgbResult);
+    const auto rc = static_cast<GeosunErrorCode>(geosun_sdk_get_osgb_result(handle_, &c));
+    if (rc != GEOSUN_OK)
+      return rc;
+    out.osgb_dir = Utf8ToPath(c.osgb_dir);
+    out.mesh_vertices = c.mesh_vertices;
+    out.mesh_faces = c.mesh_faces;
+    out.tiles = c.tiles;
+    out.level_files = c.level_files;
+    out.views = c.views;
+    return GEOSUN_OK;
+  }
+
  private:
-  GeosunErrorCode StartPreprocessImpl(bool full_pipeline,
+  GeosunErrorCode StartPreprocessImpl(bool full_pipeline, bool with_mesh,
                                       const PreprocessInput& input,
                                       const std::filesystem::path& output_dir,
-                                      const std::optional<TrainOptions>& train_options) {
+                                      const std::optional<TrainOptions>& train_options,
+                                      const std::optional<MeshOptions>& mesh_options) {
     if (!handle_)
       return GEOSUN_ERR_INVALID_ARGUMENT;
     std::vector<std::string> dir_strings;
@@ -277,6 +344,13 @@ class Client {
       GeosunTrainOptions c_opt{};
       if (train_options)
         c_opt = train_options->ToC();
+      if (with_mesh) {
+        GeosunMeshOptions c_mesh = MeshOptions{}.ToC();
+        if (mesh_options)
+          c_mesh = mesh_options->ToC();
+        return static_cast<GeosunErrorCode>(geosun_sdk_start_pipeline_with_mesh(
+            handle_, &c_in, out.c_str(), train_options ? &c_opt : nullptr, &c_mesh));
+      }
       return static_cast<GeosunErrorCode>(
           geosun_sdk_start_pipeline(handle_, &c_in, out.c_str(), train_options ? &c_opt : nullptr));
     }

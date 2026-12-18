@@ -497,6 +497,42 @@ bool ValidateTrainOptions(const GeosunTrainOptions* opt, uint32_t& out_iters, ui
   return true;
 }
 
+bool ValidateMeshOptions(const GeosunMeshOptions* opt, float& out_texel_size,
+                         uint32_t& out_texture_size, uint32_t& out_lod_levels,
+                         float& out_texture_sharpen, std::string& out_error) {
+  out_texel_size = 0.f;
+  out_texture_size = 0;
+  out_lod_levels = 0;
+  out_texture_sharpen = -1.f;
+  if (!opt)
+    return true;
+  if (opt->struct_size != sizeof(GeosunMeshOptions)) {
+    out_error = "Invalid GeosunMeshOptions struct_size";
+    return false;
+  }
+  if (!std::isfinite(opt->texel_size) || opt->texel_size < 0.f) {
+    out_error = "texel_size must be a non-negative finite number";
+    return false;
+  }
+  if (opt->texture_size != 0 && (opt->texture_size < 256 || opt->texture_size > 8192)) {
+    out_error = "texture_size must be 0 or within 256..8192";
+    return false;
+  }
+  if (opt->lod_levels > 8) {
+    out_error = "lod_levels must be within 0..8";
+    return false;
+  }
+  if (!std::isfinite(opt->texture_sharpen)) {
+    out_error = "texture_sharpen must be finite";
+    return false;
+  }
+  out_texel_size = opt->texel_size;
+  out_texture_size = opt->texture_size;
+  out_lod_levels = opt->lod_levels;
+  out_texture_sharpen = opt->texture_sharpen;
+  return true;
+}
+
 bool HasAnyExistingFile(const fs::path& dir, const std::initializer_list<const char*> names,
                         std::string& found) {
   std::error_code ec;
@@ -526,6 +562,99 @@ bool ValidateGeosunPreDataset(const fs::path& dataset_dir, std::string& out_erro
   }
   if (!fs::is_regular_file(dataset_dir / "sparse/0/cameras.bin", ec)) {
     out_error = "Dataset missing sparse/0/cameras.bin";
+    return false;
+  }
+  return true;
+}
+
+std::string ReadFileTail(const fs::path& path, std::streamoff max_bytes) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return {};
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size <= 0)
+    return {};
+  const std::streamoff start = size > max_bytes ? size - max_bytes : 0;
+  in.seekg(start, std::ios::beg);
+  std::string tail(static_cast<size_t>(size - start), '\0');
+  in.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+  tail.resize(static_cast<size_t>(in.gcount()));
+  return tail;
+}
+
+bool DirectoryHasAnyFile(const fs::path& dir, std::string& out_error) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec) || ec) {
+    out_error = "Missing OSGB directory: " + PathToUtf8(dir);
+    return false;
+  }
+  fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+  const fs::recursive_directory_iterator end;
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec) || entry_ec)
+      continue;
+    if (it->file_size(entry_ec) > 0 && !entry_ec)
+      return true;
+  }
+  out_error = "OSGB directory has no files: " + PathToUtf8(dir);
+  return false;
+}
+
+bool HasGaussianSplatHeader(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false;
+  std::string line;
+  if (!std::getline(in, line))
+    return false;
+  if (!line.empty() && line.back() == '\r')
+    line.pop_back();
+  if (line != "ply")
+    return false;
+  // The trainer restores a splat model when the header carries opacity, scale and rotation; a PLY
+  // without them is a point cloud or a mesh and would only seed a brand new model.
+  bool has_opacity = false, has_scale = false, has_rotation = false, header_complete = false;
+  for (int i = 0; i < 256 && std::getline(in, line); ++i) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line == "end_header") {
+      header_complete = true;
+      break;
+    }
+    if (line.rfind("property ", 0) != 0)
+      continue;
+    const size_t name_start = line.find_last_of(" \t");
+    if (name_start == std::string::npos)
+      continue;
+    const std::string name = line.substr(name_start + 1);
+    has_opacity |= name == "opacity";
+    has_scale |= name == "scale_0";
+    has_rotation |= name == "rot_0";
+  }
+  return header_complete && has_opacity && has_scale && has_rotation;
+}
+
+// The trainer restores a trained model from a Gaussian splat .ply, a .sog bundle or a .resume
+// checkpoint. A plain point-cloud or mesh .ply would make it initialize a fresh model instead, so
+// it is rejected here rather than turned into a mesh nobody asked for. Checkpoints are passed
+// through untouched: the trainer handles them, but they are not part of the delivery contract.
+bool ValidateMeshModelKind(const fs::path& model_path, std::string& out_error) {
+  auto u8_ext = model_path.extension().u8string();
+  std::string ext(reinterpret_cast<const char*>(u8_ext.data()), u8_ext.size());
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (ext == ".sog" || ext == ".resume")
+    return true;
+  if (ext != ".ply") {
+    out_error = "model_path must be a Gaussian splat .ply or .sog: " + PathToUtf8(model_path);
+    return false;
+  }
+  if (!HasGaussianSplatHeader(model_path)) {
+    out_error = "model_path is not a Gaussian splat PLY (missing opacity/scale/rot properties); "
+                "pass the exported splats.ply or a .sog: " +
+                PathToUtf8(model_path);
     return false;
   }
   return true;
@@ -673,7 +802,23 @@ struct ProgressTailReader {
   }
 };
 
-enum class TaskKind { Pipeline, Preprocess, Training };
+enum class TaskKind { Pipeline, Preprocess, Training, Mesh, PipelineWithMesh };
+
+// Preprocessing runs for these kinds and publishes into <output>/dataset.
+constexpr bool RunsPreprocess(TaskKind kind) noexcept {
+  return kind == TaskKind::Preprocess || kind == TaskKind::Pipeline ||
+         kind == TaskKind::PipelineWithMesh;
+}
+
+// The dataset is published as <output>/dataset instead of the output directory itself.
+constexpr bool PublishesDatasetSubdir(TaskKind kind) noexcept {
+  return kind == TaskKind::Pipeline || kind == TaskKind::PipelineWithMesh;
+}
+
+// Mesh extraction runs after the splats are published.
+constexpr bool RunsMesh(TaskKind kind) noexcept {
+  return kind == TaskKind::Mesh || kind == TaskKind::PipelineWithMesh;
+}
 
 bool FitsFixedPath(const fs::path& p) {
   return PathToUtf8(p).size() < kFixedPathCapacity;
@@ -692,22 +837,28 @@ bool ValidateOutputPathBudget(TaskKind kind, const fs::path& output_dir,
   const fs::path log_dir = output_dir / "logs";
   if (!check(log_dir, "log_dir") || !check(log_dir / "sdk.log", "sdk_log_path"))
     return false;
-  if (kind == TaskKind::Preprocess || kind == TaskKind::Pipeline) {
+  if (RunsPreprocess(kind)) {
     if (!check(log_dir / "preprocess.log", "preprocess_log_path"))
       return false;
-    const fs::path ds = (kind == TaskKind::Pipeline) ? (output_dir / "dataset") : output_dir;
+    const fs::path ds = PublishesDatasetSubdir(kind) ? (output_dir / "dataset") : output_dir;
     if (!check(ds, "dataset_dir"))
       return false;
   }
-  if (kind == TaskKind::Training || kind == TaskKind::Pipeline) {
+  if (kind == TaskKind::Training || PublishesDatasetSubdir(kind)) {
     if (!check(log_dir / "train.log", "train_log_path") ||
         !check(output_dir / "splats_with_background.ply", "output_ply_path") ||
         !check(output_dir / "splats_with_background.sog", "output_sog_path")) {
       return false;
     }
-    if (kind == TaskKind::Training && !check(dataset_dir, "dataset_dir"))
-      return false;
   }
+  if (RunsMesh(kind)) {
+    if (!check(log_dir / "mesh.log", "mesh_log_path") || !check(output_dir / "osgb", "osgb_dir") ||
+        !check(output_dir / ".mesh.pending", "mesh_pending_dir")) {
+      return false;
+    }
+  }
+  if ((kind == TaskKind::Training || kind == TaskKind::Mesh) && !check(dataset_dir, "dataset_dir"))
+    return false;
   return true;
 }
 
@@ -719,6 +870,7 @@ struct TaskSpec {
   fs::path sdk_log_path;
   fs::path preprocess_log_path;
   fs::path train_log_path;
+  fs::path mesh_log_path;
   // Preprocess inputs
   GeosunCameraCalibration left_camera{};
   GeosunCameraCalibration right_camera{};
@@ -731,6 +883,12 @@ struct TaskSpec {
   uint32_t iterations = 0;
   uint32_t cap_max = 0;
   GeosunExportFormat export_format = GEOSUN_EXPORT_PLY;
+  // Mesh options
+  fs::path model_path;
+  float texel_size = 0.f;
+  uint32_t texture_size = 0;
+  uint32_t lod_levels = 0;
+  float texture_sharpen = -1.f;
   // Lock handle held for task duration
   fs::path lock_path;
   UniqueHandle lock_handle;
@@ -801,6 +959,7 @@ struct GeosunSdkInstance {
   mutable std::mutex mutex;
   GeosunTaskStatus status{};
   GeosunTaskResult result{};
+  GeosunOsgbResult osgb_result{};
   std::atomic<bool> cancel_requested{false};
   UniqueHandle active_cancel_event;
   std::thread worker;
@@ -1006,7 +1165,7 @@ struct GeosunSdkInstance {
             break;
           }
         } else {
-          sdk_log.WriteLine("Terminating preprocess job on cancellation");
+          sdk_log.WriteLine("Terminating worker job on cancellation");
           if (in_job)
             TerminateJobObject(job.h, 1);
           else
@@ -1056,20 +1215,23 @@ struct GeosunSdkInstance {
     sdk_log.WriteLine("Task started");
 
     const fs::path pre_final =
-        (spec.kind == TaskKind::Pipeline) ? (spec.output_dir / "dataset") : spec.output_dir;
-    const fs::path pre_out = (spec.kind == TaskKind::Pipeline)
+        PublishesDatasetSubdir(spec.kind) ? (spec.output_dir / "dataset") : spec.output_dir;
+    const fs::path pre_out = PublishesDatasetSubdir(spec.kind)
                                  ? (spec.output_dir / ".dataset.pending")
                                  : (spec.output_dir / ".preprocess.pending");
     bool pipeline_dataset_published = false;
-    auto cleanup_pipeline_pending = [&]() noexcept {
-      if (spec.kind == TaskKind::Pipeline && !pipeline_dataset_published) {
+    const fs::path mesh_pending = spec.output_dir / ".mesh.pending";
+    auto cleanup_pending_outputs = [&]() noexcept {
+      std::error_code clean_ec;
+      if (PublishesDatasetSubdir(spec.kind) && !pipeline_dataset_published)
         CleanupPreprocessScratch(pre_out, true);
-      }
+      if (RunsMesh(spec.kind))
+        fs::remove_all(mesh_pending, clean_ec);
     };
 
     auto finish_failed = [&](GeosunErrorCode code, GeosunTaskStage stage,
                              const std::string& stage_name, const std::string& msg) {
-      cleanup_pipeline_pending();
+      cleanup_pending_outputs();
       sdk_log.WriteLine("Task failed [" + stage_name + "]: " + msg);
       {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1084,14 +1246,14 @@ struct GeosunSdkInstance {
         result.failed_stage = static_cast<int32_t>(stage);
         CopyStringToFixed(result.failed_stage_name, stage_name);
         CopyStringToFixed(result.error_message, msg);
-        if (spec.kind == TaskKind::Pipeline && !pipeline_dataset_published)
+        if (PublishesDatasetSubdir(spec.kind) && !pipeline_dataset_published)
           result.dataset_dir[0] = '\0';
       }
     };
 
     auto finish_cancelled = [&](GeosunTaskStage stage, const std::string& stage_name,
                                 const std::string& msg) {
-      cleanup_pipeline_pending();
+      cleanup_pending_outputs();
       sdk_log.WriteLine("Task cancelled [" + stage_name + "]: " + msg);
       {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1106,16 +1268,192 @@ struct GeosunSdkInstance {
         result.failed_stage = static_cast<int32_t>(stage);
         CopyStringToFixed(result.failed_stage_name, stage_name);
         CopyStringToFixed(result.error_message, msg);
-        if (spec.kind == TaskKind::Pipeline && !pipeline_dataset_published)
+        if (PublishesDatasetSubdir(spec.kind) && !pipeline_dataset_published)
           result.dataset_dir[0] = '\0';
       }
     };
 
+    // Mesh extraction: a trained model becomes a textured OSGB model. It runs on its own for a mesh
+    // task, or after the splats of a pipeline that asked for a model.
+    auto run_mesh_phase = [&](const fs::path& model_path, const fs::path& dataset_dir) -> bool {
+#ifdef GEOSUN_DELIVERY_MODE
+      const fs::path mesh_progress = temp_dir.path / "m_prog.jsonl";
+      const fs::path gsplat_log_dir;
+#else
+      const fs::path mesh_progress = spec.log_dir / "mesh_progress.jsonl";
+      const fs::path gsplat_log_dir = spec.log_dir / "runtime";
+#endif
+      const fs::path pending_ply = mesh_pending / "mesh.ply";
+      const fs::path pending_osgb = mesh_pending / "osgb";
+      std::error_code ec;
+      fs::remove(mesh_progress, ec);
+      fs::remove_all(mesh_pending, ec);
+      fs::create_directories(mesh_pending, ec);
+      if (!gsplat_log_dir.empty())
+        fs::create_directories(gsplat_log_dir, ec);
+      if (ec) {
+        finish_failed(GEOSUN_ERR_IO, GEOSUN_STAGE_MESH, "prepare",
+                      "Failed to create mesh output directory: " + ErrorCodeToUtf8(ec));
+        return false;
+      }
+
+      auto float_arg = [](float value) {
+        std::ostringstream oss;
+        oss << std::setprecision(9) << value;
+        return Utf8ToWide(oss.str());
+      };
+
+      std::vector<std::wstring> mesh_args{
+          L"mesh",           model_path.native(),  L"-d",
+          dataset_dir.native(), L"-o",             pending_ply.native(),
+          L"--osgb",         pending_osgb.native(), L"--progress-file",
+          mesh_progress.native(),
+      };
+      if (spec.texel_size > 0.f) {
+        mesh_args.push_back(L"--texel-size");
+        mesh_args.push_back(float_arg(spec.texel_size));
+      }
+      if (spec.texture_size > 0) {
+        mesh_args.push_back(L"--texture-size");
+        mesh_args.push_back(std::to_wstring(spec.texture_size));
+      }
+      if (spec.lod_levels > 0) {
+        mesh_args.push_back(L"--lod-levels");
+        mesh_args.push_back(std::to_wstring(spec.lod_levels));
+      }
+      if (spec.texture_sharpen >= 0.f) {
+        mesh_args.push_back(L"--texture-sharpen");
+        mesh_args.push_back(float_arg(spec.texture_sharpen));
+      }
+
+      std::string last_mesh_stage = "prepare";
+      std::string last_mesh_err;
+      uint32_t mesh_stage_index = 0;
+      bool mesh_completed = false;
+      uint32_t mesh_faces = 0, mesh_views = 0, osgb_tiles = 0, osgb_level_files = 0;
+
+      SetStatus(GEOSUN_STATE_RUNNING, GEOSUN_STAGE_MESH, 0, 0, 0, 0, "prepare",
+                "Extracting the mesh from the trained model");
+
+      const auto mesh_res = RunManagedProcess(
+          runtime.trainer_exe, mesh_args, spec.mesh_log_path, mesh_progress, gsplat_log_dir, nullptr,
+          false, sdk_log, [&](const Json& ev) {
+            const std::string type = ev.value("type", "");
+            if (type == "stage_start" || type == "stage_done") {
+              last_mesh_stage = ev.value("stage", last_mesh_stage);
+              mesh_stage_index = ev.value("stage_index", mesh_stage_index);
+              SetStatus(GEOSUN_STATE_RUNNING, GEOSUN_STAGE_MESH, mesh_stage_index, 0, 0, 0,
+                        last_mesh_stage,
+                        (type == "stage_start" ? "Running " : "Completed ") + last_mesh_stage);
+            } else if (type == "failed") {
+              if (!ev.value("stage", std::string()).empty())
+                last_mesh_stage = ev.value("stage", last_mesh_stage);
+              last_mesh_err = ev.value("error", std::string());
+            } else if (type == "completed") {
+              mesh_completed = true;
+              mesh_faces = ev.value("faces", uint32_t(0));
+              mesh_views = ev.value("views", uint32_t(0));
+              osgb_tiles = ev.value("tiles", uint32_t(0));
+              osgb_level_files = ev.value("level_files", uint32_t(0));
+            }
+          });
+
+      if (mesh_res.cancelled || cancel_requested.load(std::memory_order_acquire)) {
+        finish_cancelled(GEOSUN_STAGE_MESH, last_mesh_stage, "Mesh extraction cancelled");
+        return false;
+      }
+
+      if (mesh_res.exit_code != 0) {
+        // Memory exhaustion is the one failure the host has to tell apart: the trainer reports it
+        // through its own error type, and the early failures only reach the stage log.
+        const std::string log_tail = ReadFileTail(spec.mesh_log_path, 64 * 1024);
+        auto mentions_memory = [](const std::string& text) {
+          return text.find("ResourceExhausted") != std::string::npos ||
+                 text.find("Not enough RAM") != std::string::npos ||
+                 text.find("bad_alloc") != std::string::npos;
+        };
+        const GeosunErrorCode code = (mentions_memory(last_mesh_err) || mentions_memory(log_tail))
+                                         ? GEOSUN_ERR_INSUFFICIENT_MEMORY
+                                         : GEOSUN_ERR_EXPORT_FAILED;
+#ifdef GEOSUN_DELIVERY_MODE
+        const std::string fallback_err =
+            "Mesh extraction failed (code=" + std::to_string(mesh_res.exit_code) + ")";
+#else
+        const std::string fallback_err =
+            "GeosunSplat exited with code " + std::to_string(mesh_res.exit_code);
+#endif
+        const std::string msg =
+            !last_mesh_err.empty()
+                ? last_mesh_err
+                : (!mesh_res.last_error.empty() ? (fallback_err + " (" + mesh_res.last_error + ")")
+                                                : fallback_err);
+        finish_failed(code, GEOSUN_STAGE_MESH, last_mesh_stage, msg);
+        return false;
+      }
+
+      // Verify and atomically publish the OSGB tree
+      SetStatus(GEOSUN_STATE_RUNNING, GEOSUN_STAGE_PUBLISH, mesh_stage_index, 0, 0, 0,
+                last_mesh_stage, "Verifying and publishing the OSGB model");
+      if (!mesh_completed) {
+        finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_MESH, last_mesh_stage,
+                      "Mesh extraction finished without reporting its outputs");
+        return false;
+      }
+      std::string mesh_err;
+      const auto vertex_count = VerifyPlyFileHeader(pending_ply, mesh_err);
+      if (!vertex_count) {
+        finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_MESH, last_mesh_stage, mesh_err);
+        return false;
+      }
+      if (!DirectoryHasAnyFile(pending_osgb, mesh_err)) {
+        finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_MESH, last_mesh_stage, mesh_err);
+        return false;
+      }
+      const fs::path final_osgb = spec.output_dir / "osgb";
+      DWORD move_err = ERROR_SUCCESS;
+      if (!MoveFileRetry(pending_osgb, final_osgb, move_err)) {
+        finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_PUBLISH, "publish",
+                      "Failed to publish " + PathToUtf8(final_osgb) + " (win32=" +
+                          std::to_string(move_err) + ")");
+        return false;
+      }
+      // The mesh PLY is the trainer's intermediate; only the OSGB tree is a deliverable.
+      fs::remove_all(mesh_pending, ec);
+
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        CopyStringToFixed(osgb_result.osgb_dir, PathToUtf8(final_osgb));
+        osgb_result.mesh_vertices = *vertex_count;
+        osgb_result.mesh_faces = mesh_faces;
+        osgb_result.tiles = osgb_tiles;
+        osgb_result.level_files = osgb_level_files;
+        osgb_result.views = mesh_views;
+      }
+      sdk_log.WriteLine("Mesh extraction phase succeeded");
+      return true;
+    };
+
     try {
 
-    // 1. Preprocessing phase (for Preprocess or Pipeline)
+    // 1. Mesh extraction phase (for Mesh): a trained model becomes a textured OSGB model
+    if (spec.kind == TaskKind::Mesh) {
+      if (!run_mesh_phase(spec.model_path, spec.dataset_dir))
+        return;
+      std::lock_guard<std::mutex> lock(mutex);
+      active_cancel_event.Close();
+      status.state = GEOSUN_STATE_SUCCEEDED;
+      status.stage = GEOSUN_STAGE_PUBLISH;
+      CopyStringToFixed(status.stage_name, "completed");
+      CopyStringToFixed(status.message, "Mesh extraction completed");
+      result.state = GEOSUN_STATE_SUCCEEDED;
+      result.error_code = GEOSUN_OK;
+      sdk_log.WriteLine("Mesh task completed successfully");
+      return;
+    }
+
+    // 3. Preprocessing phase (for Preprocess or Pipeline)
     fs::path active_dataset_dir = spec.dataset_dir;
-    if (spec.kind == TaskKind::Preprocess || spec.kind == TaskKind::Pipeline) {
+    if (RunsPreprocess(spec.kind)) {
       active_dataset_dir = pre_out;
 #ifdef GEOSUN_DELIVERY_MODE
       const fs::path calib_path = temp_dir.path / "calib.json";
@@ -1146,7 +1484,7 @@ struct GeosunSdkInstance {
         return;
       }
       const uint64_t required_disk =
-          (spec.kind == TaskKind::Pipeline)
+          (PublishesDatasetSubdir(spec.kind))
               ? (std::max<uint64_t>(8ULL << 30, input_bytes * 3 / 2) + (6ULL << 30))
               : std::max<uint64_t>(8ULL << 30, input_bytes * 3 / 2);
       std::string disk_err;
@@ -1296,7 +1634,7 @@ struct GeosunSdkInstance {
       }
     }
 
-    // 2. Training phase (for Training or Pipeline)
+    // 4. Training phase (for Training or Pipeline)
 #ifdef GEOSUN_DELIVERY_MODE
     const fs::path train_progress = temp_dir.path / "t_prog.jsonl";
     const fs::path train_pending = spec.output_dir / ".train.pending";
@@ -1477,7 +1815,7 @@ struct GeosunSdkInstance {
       return;
     }
 
-    // 3. Verify and atomically publish exported splats
+    // 5. Verify and atomically publish exported splats
     SetStatus(GEOSUN_STATE_RUNNING, GEOSUN_STAGE_PUBLISH, 0, 0, completed_info.completed_iterations,
               tot_iter, "publish", "Verifying and publishing outputs");
     if (!completed_info.received || completed_info.files.empty()) {
@@ -1560,7 +1898,7 @@ struct GeosunSdkInstance {
       }
       moved_dsts.push_back(p.dst);
     }
-    if (spec.kind == TaskKind::Pipeline) {
+    if (PublishesDatasetSubdir(spec.kind)) {
       DWORD err = ERROR_SUCCESS;
       if (!MoveFileRetry(pre_out, pre_final, err)) {
         for (const auto& m : moved_dsts)
@@ -1574,6 +1912,28 @@ struct GeosunSdkInstance {
       pipeline_dataset_published = true;
     }
     fs::remove_all(train_pending, ec);
+
+    // 6. Mesh phase (for PipelineWithMesh): the splats just published feed the OSGB model
+    if (spec.kind == TaskKind::PipelineWithMesh) {
+      fs::path mesh_model;
+      for (const auto& p : publishes) {
+        if (p.format == "ply" && !p.with_background)
+          mesh_model = p.dst;
+      }
+      if (mesh_model.empty()) {
+        for (const auto& p : publishes) {
+          if (p.format == "sog" && !p.with_background)
+            mesh_model = p.dst;
+        }
+      }
+      if (mesh_model.empty()) {
+        finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_MESH, "prepare",
+                      "Pipeline produced no foreground splat model for the mesh");
+        return;
+      }
+      if (!run_mesh_phase(mesh_model, pre_final))
+        return;
+    }
 
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -1589,7 +1949,7 @@ struct GeosunSdkInstance {
       result.error_code = GEOSUN_OK;
       result.completed_iterations = completed_info.completed_iterations;
       result.has_background = completed_info.has_background ? 1 : 0;
-      if (spec.kind == TaskKind::Pipeline)
+      if (PublishesDatasetSubdir(spec.kind))
         CopyStringToFixed(result.dataset_dir, PathToUtf8(pre_final));
       for (const auto& p : publishes) {
         if (p.format == "ply" && !p.with_background) {
@@ -1662,14 +2022,15 @@ int32_t LaunchTask(GeosunSdkInstance* instance, TaskSpec spec) {
   instance->status.struct_size = sizeof(GeosunTaskStatus);
   instance->status.state = GEOSUN_STATE_RUNNING;
   instance->status.stage = spec.kind == TaskKind::Training ? GEOSUN_STAGE_TRAIN_LOADING
-                                                           : GEOSUN_STAGE_PREPROCESS;
+                           : spec.kind == TaskKind::Mesh ? GEOSUN_STAGE_MESH
+                                                         : GEOSUN_STAGE_PREPROCESS;
+  const char* initial_stage_name = "prepare";
 #ifdef GEOSUN_DELIVERY_MODE
-  CopyStringToFixed(instance->status.stage_name,
-                    spec.kind == TaskKind::Training ? "loading" : "step_1");
-#else
-  CopyStringToFixed(instance->status.stage_name,
-                    spec.kind == TaskKind::Training ? "loading" : "prepare");
+  initial_stage_name = "step_1";
 #endif
+  if (spec.kind == TaskKind::Training)
+    initial_stage_name = "loading";
+  CopyStringToFixed(instance->status.stage_name, initial_stage_name);
   CopyStringToFixed(instance->status.message, "Starting task");
 
   instance->result = {};
@@ -1677,13 +2038,15 @@ int32_t LaunchTask(GeosunSdkInstance* instance, TaskSpec spec) {
   instance->result.state = GEOSUN_STATE_RUNNING;
   instance->result.error_code = GEOSUN_OK;
   instance->result.failed_stage = GEOSUN_STAGE_NONE;
+  instance->osgb_result = {};
+  instance->osgb_result.struct_size = sizeof(GeosunOsgbResult);
   CopyStringToFixed(instance->result.log_dir, PathToUtf8(spec.log_dir));
   CopyStringToFixed(instance->result.sdk_log_path, PathToUtf8(spec.sdk_log_path));
   if (!spec.preprocess_log_path.empty())
     CopyStringToFixed(instance->result.preprocess_log_path, PathToUtf8(spec.preprocess_log_path));
   if (!spec.train_log_path.empty())
     CopyStringToFixed(instance->result.train_log_path, PathToUtf8(spec.train_log_path));
-  if (!spec.dataset_dir.empty() && spec.kind != TaskKind::Pipeline)
+  if (!spec.dataset_dir.empty() && !PublishesDatasetSubdir(spec.kind))
     CopyStringToFixed(instance->result.dataset_dir, PathToUtf8(spec.dataset_dir));
 
   try {
@@ -1700,6 +2063,117 @@ int32_t LaunchTask(GeosunSdkInstance* instance, TaskSpec spec) {
     return GEOSUN_ERR_INTERNAL;
   }
   return GEOSUN_OK;
+}
+
+// Shared entry of StartPipeline and StartPipelineWithMesh: the only difference is whether the mesh
+// phase runs after the splats are published.
+int32_t StartPipelineTask(GeosunSdkInstance* instance, const GeosunPreprocessInput* input,
+                          const char* output_dir_utf8, const GeosunTrainOptions* train_options,
+                          const GeosunMeshOptions* mesh_options, TaskKind kind) {
+  try {
+    if (!instance || !output_dir_utf8 || *output_dir_utf8 == '\0') {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Missing instance or output_dir_utf8");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    std::error_code abs_ec;
+    const fs::path raw_output = Utf8ToPath(output_dir_utf8);
+    const fs::path abs_output = fs::absolute(raw_output, abs_ec);
+    if (abs_ec || abs_output.empty()) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid output_dir_utf8");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+    const fs::path output_dir = abs_output.lexically_normal();
+
+    std::vector<fs::path> img_dirs;
+    fs::path cam_pos, pos, pos_enh, las;
+    std::string err;
+    if (!ValidatePreprocessInputPaths(input, output_dir, img_dirs, cam_pos, pos, pos_enh, las, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    if (!ValidateOutputPathBudget(kind, output_dir, {}, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    uint32_t iters = 0, cap_max = 0;
+    GeosunExportFormat fmt = GEOSUN_EXPORT_PLY;
+    if (!ValidateTrainOptions(train_options, iters, cap_max, fmt, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    float texel_size = 0.f, texture_sharpen = -1.f;
+    uint32_t texture_size = 0, lod_levels = 0;
+    if (RunsMesh(kind) &&
+        !ValidateMeshOptions(mesh_options, texel_size, texture_size, lod_levels, texture_sharpen,
+                             err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    std::string existing;
+    bool output_used = HasAnyExistingFile(
+        output_dir,
+        {"dataset/scene.dat", "scene.dat", "dataset/manifest.json", "manifest.json", "splats.ply",
+         "splats.sog", "splats_with_background.ply", "splats_with_background.sog"},
+        existing);
+    if (!output_used && RunsMesh(kind))
+      output_used = HasAnyExistingFile(output_dir, {"osgb"}, existing);
+    if (output_used) {
+      RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
+      return GEOSUN_ERR_OUTPUT_EXISTS;
+    }
+
+    std::error_code ec;
+    uint64_t las_bytes = 0;
+    if (fs::is_regular_file(las, ec) && !ec) {
+      const uint64_t las_sz = fs::file_size(las, ec);
+      if (!ec)
+        las_bytes = las_sz;
+    }
+    const uint64_t min_required = std::max<uint64_t>(8ULL << 30, las_bytes * 3 / 2) +
+                                  (6ULL << 30) + (RunsMesh(kind) ? (4ULL << 30) : 0ULL);
+    if (!HasEnoughDiskSpace(output_dir, min_required, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, err);
+      return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
+    }
+
+    TaskSpec spec;
+    spec.kind = kind;
+    spec.output_dir = output_dir;
+    spec.dataset_dir = output_dir / "dataset";
+    spec.log_dir = output_dir / "logs";
+    spec.sdk_log_path = spec.log_dir / "sdk.log";
+    spec.preprocess_log_path = spec.log_dir / "preprocess.log";
+    spec.train_log_path = spec.log_dir / "train.log";
+    spec.left_camera = input->left_camera;
+    spec.right_camera = input->right_camera;
+    spec.image_dirs = std::move(img_dirs);
+    spec.camera_pos = std::move(cam_pos);
+    spec.pos = std::move(pos);
+    spec.pos_enh = std::move(pos_enh);
+    spec.las = std::move(las);
+    spec.iterations = iters;
+    spec.cap_max = cap_max;
+    spec.export_format = fmt;
+    if (RunsMesh(kind)) {
+      spec.mesh_log_path = spec.log_dir / "mesh.log";
+      spec.texel_size = texel_size;
+      spec.texture_size = texture_size;
+      spec.lod_levels = lod_levels;
+      spec.texture_sharpen = texture_sharpen;
+    }
+    return LaunchTask(instance, std::move(spec));
+  } catch (const std::exception& e) {
+    RecordSyncError(instance, GEOSUN_ERR_INTERNAL, e.what());
+    return GEOSUN_ERR_INTERNAL;
+  } catch (...) {
+    RecordSyncError(instance, GEOSUN_ERR_INTERNAL, "Internal SDK error");
+    return GEOSUN_ERR_INTERNAL;
+  }
 }
 
 }  // namespace
@@ -1767,90 +2241,17 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline(GeosunSdkInstance* instance,
                                                  const GeosunPreprocessInput* input,
                                                  const char* output_dir_utf8,
                                                  const GeosunTrainOptions* train_options) {
-  try {
-    if (!instance || !output_dir_utf8 || *output_dir_utf8 == '\0') {
-      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Missing instance or output_dir_utf8");
-      return GEOSUN_ERR_INVALID_ARGUMENT;
-    }
+  return StartPipelineTask(instance, input, output_dir_utf8, train_options, nullptr,
+                           TaskKind::Pipeline);
+}
 
-    std::error_code abs_ec;
-    const fs::path raw_output = Utf8ToPath(output_dir_utf8);
-    const fs::path abs_output = fs::absolute(raw_output, abs_ec);
-    if (abs_ec || abs_output.empty()) {
-      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid output_dir_utf8");
-      return GEOSUN_ERR_INVALID_ARGUMENT;
-    }
-    const fs::path output_dir = abs_output.lexically_normal();
-
-    std::vector<fs::path> img_dirs;
-    fs::path cam_pos, pos, pos_enh, las;
-    std::string err;
-    if (!ValidatePreprocessInputPaths(input, output_dir, img_dirs, cam_pos, pos, pos_enh, las, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
-      return GEOSUN_ERR_INVALID_ARGUMENT;
-    }
-
-    if (!ValidateOutputPathBudget(TaskKind::Pipeline, output_dir, {}, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
-      return GEOSUN_ERR_INVALID_ARGUMENT;
-    }
-
-    uint32_t iters = 0, cap_max = 0;
-    GeosunExportFormat fmt = GEOSUN_EXPORT_PLY;
-    if (!ValidateTrainOptions(train_options, iters, cap_max, fmt, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
-      return GEOSUN_ERR_INVALID_ARGUMENT;
-    }
-
-    std::string existing;
-    if (HasAnyExistingFile(output_dir,
-                           {"dataset/scene.dat", "scene.dat", "dataset/manifest.json", "manifest.json",
-                            "splats.ply", "splats.sog", "splats_with_background.ply",
-                            "splats_with_background.sog"},
-                           existing)) {
-      RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
-      return GEOSUN_ERR_OUTPUT_EXISTS;
-    }
-
-    std::error_code ec;
-    uint64_t las_bytes = 0;
-    if (fs::is_regular_file(las, ec) && !ec) {
-      const uint64_t las_sz = fs::file_size(las, ec);
-      if (!ec)
-        las_bytes = las_sz;
-    }
-    const uint64_t min_required = std::max<uint64_t>(8ULL << 30, las_bytes * 3 / 2) + (6ULL << 30);
-    if (!HasEnoughDiskSpace(output_dir, min_required, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, err);
-      return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
-    }
-
-    TaskSpec spec;
-    spec.kind = TaskKind::Pipeline;
-    spec.output_dir = output_dir;
-    spec.dataset_dir = output_dir / "dataset";
-    spec.log_dir = output_dir / "logs";
-    spec.sdk_log_path = spec.log_dir / "sdk.log";
-    spec.preprocess_log_path = spec.log_dir / "preprocess.log";
-    spec.train_log_path = spec.log_dir / "train.log";
-    spec.left_camera = input->left_camera;
-    spec.right_camera = input->right_camera;
-    spec.image_dirs = std::move(img_dirs);
-    spec.camera_pos = std::move(cam_pos);
-    spec.pos = std::move(pos);
-    spec.pos_enh = std::move(pos_enh);
-    spec.las = std::move(las);
-    spec.iterations = iters;
-    spec.cap_max = cap_max;
-    spec.export_format = fmt;
-    return LaunchTask(instance, std::move(spec));
-  } catch (const std::exception& e) {
-    RecordSyncError(instance, GEOSUN_ERR_INTERNAL, e.what());
-    return GEOSUN_ERR_INTERNAL;
-  } catch (...) {
-    RecordSyncError(instance, GEOSUN_ERR_INTERNAL, "Internal SDK error");
-    return GEOSUN_ERR_INTERNAL;
-  }
+GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline_with_mesh(GeosunSdkInstance* instance,
+                                                          const GeosunPreprocessInput* input,
+                                                          const char* output_dir_utf8,
+                                                          const GeosunTrainOptions* train_options,
+                                                          const GeosunMeshOptions* mesh_options) {
+  return StartPipelineTask(instance, input, output_dir_utf8, train_options, mesh_options,
+                           TaskKind::PipelineWithMesh);
 }
 
 GEOSUN_SDK_API int32_t geosun_sdk_start_preprocess(GeosunSdkInstance* instance,
@@ -2009,6 +2410,106 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_training(GeosunSdkInstance* instance,
   }
 }
 
+GEOSUN_SDK_API int32_t geosun_sdk_start_mesh(GeosunSdkInstance* instance,
+                                             const char* model_path_utf8,
+                                             const char* dataset_dir_utf8,
+                                             const char* output_dir_utf8,
+                                             const GeosunMeshOptions* options) {
+  try {
+    if (!instance || !model_path_utf8 || *model_path_utf8 == '\0' || !dataset_dir_utf8 ||
+        *dataset_dir_utf8 == '\0' || !output_dir_utf8 || *output_dir_utf8 == '\0') {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT,
+                      "Missing instance, model_path_utf8, dataset_dir_utf8, or output_dir_utf8");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    std::error_code abs_ec1, abs_ec2, abs_ec3;
+    const fs::path abs_model = fs::absolute(Utf8ToPath(model_path_utf8), abs_ec1);
+    const fs::path abs_ds = fs::absolute(Utf8ToPath(dataset_dir_utf8), abs_ec2);
+    const fs::path abs_out = fs::absolute(Utf8ToPath(output_dir_utf8), abs_ec3);
+    if (abs_ec1 || abs_ec2 || abs_ec3 || abs_model.empty() || abs_ds.empty() || abs_out.empty()) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT,
+                      "Invalid model_path, dataset_dir, or output_dir");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+    const fs::path model_path = abs_model.lexically_normal();
+    const fs::path dataset_dir = abs_ds.lexically_normal();
+    const fs::path output_dir = abs_out.lexically_normal();
+
+    std::error_code ec;
+    std::string err;
+    if (!fs::exists(model_path, ec) || ec) {
+      RecordSyncError(instance, GEOSUN_ERR_NOT_FOUND,
+                      "Missing trained model file: " + PathToUtf8(model_path));
+      return GEOSUN_ERR_NOT_FOUND;
+    }
+    if (!ValidateMeshModelKind(model_path, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+    if (PathContains(dataset_dir, output_dir) || PathContains(output_dir, dataset_dir)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT,
+                      "dataset_dir and output_dir must not overlap");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    if (!ValidateOutputPathBudget(TaskKind::Mesh, output_dir, dataset_dir, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    if (!ValidateGeosunPreDataset(dataset_dir, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_DATASET, err);
+      return GEOSUN_ERR_INVALID_DATASET;
+    }
+
+    float texel_size = 0.f, texture_sharpen = -1.f;
+    uint32_t texture_size = 0, lod_levels = 0;
+    if (!ValidateMeshOptions(options, texel_size, texture_size, lod_levels, texture_sharpen, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, err);
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+
+    std::string existing;
+    if (HasAnyExistingFile(output_dir, {"osgb"}, existing)) {
+      RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
+      return GEOSUN_ERR_OUTPUT_EXISTS;
+    }
+
+    uint64_t model_bytes = 0;
+    if (fs::is_regular_file(model_path, ec) && !ec) {
+      const uint64_t size = fs::file_size(model_path, ec);
+      if (!ec)
+        model_bytes = size;
+    }
+    const uint64_t min_required = std::max<uint64_t>(4ULL << 30, model_bytes * 4);
+    if (!HasEnoughDiskSpace(output_dir, min_required, err)) {
+      RecordSyncError(instance, GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, err);
+      return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
+    }
+
+    TaskSpec spec;
+    spec.kind = TaskKind::Mesh;
+    spec.output_dir = output_dir;
+    spec.dataset_dir = dataset_dir;
+    spec.model_path = model_path;
+    spec.log_dir = output_dir / "logs";
+    spec.sdk_log_path = spec.log_dir / "sdk.log";
+    spec.mesh_log_path = spec.log_dir / "mesh.log";
+    spec.texel_size = texel_size;
+    spec.texture_size = texture_size;
+    spec.lod_levels = lod_levels;
+    spec.texture_sharpen = texture_sharpen;
+    return LaunchTask(instance, std::move(spec));
+  } catch (const std::exception& e) {
+    RecordSyncError(instance, GEOSUN_ERR_INTERNAL, e.what());
+    return GEOSUN_ERR_INTERNAL;
+  } catch (...) {
+    RecordSyncError(instance, GEOSUN_ERR_INTERNAL, "Internal SDK error");
+    return GEOSUN_ERR_INTERNAL;
+  }
+}
+
 GEOSUN_SDK_API int32_t geosun_sdk_get_status(GeosunSdkInstance* instance,
                                              GeosunTaskStatus* out_status) {
   try {
@@ -2043,6 +2544,19 @@ GEOSUN_SDK_API int32_t geosun_sdk_get_result(GeosunSdkInstance* instance,
       return GEOSUN_ERR_INVALID_ARGUMENT;
     std::lock_guard<std::mutex> lock(instance->mutex);
     *out_result = instance->result;
+    return GEOSUN_OK;
+  } catch (...) {
+    return GEOSUN_ERR_INTERNAL;
+  }
+}
+
+GEOSUN_SDK_API int32_t geosun_sdk_get_osgb_result(GeosunSdkInstance* instance,
+                                                  GeosunOsgbResult* out_result) {
+  try {
+    if (!instance || !out_result || out_result->struct_size != sizeof(GeosunOsgbResult))
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    std::lock_guard<std::mutex> lock(instance->mutex);
+    *out_result = instance->osgb_result;
     return GEOSUN_OK;
   } catch (...) {
     return GEOSUN_ERR_INTERNAL;
