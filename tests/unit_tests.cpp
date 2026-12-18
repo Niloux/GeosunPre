@@ -26,6 +26,7 @@
 #endif
 #include <ceres/ceres.h>
 #include "sfm/shutter.h"
+#include "sfm/shutter_internal.h"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -4291,6 +4292,273 @@ void TestKeypointDetectorBorderAndRuntimeParsing() {
   Require(threw_invalid, "Arguments::Integer overflow must throw std::invalid_argument");
 }
 
+void TestRigLinkWorldOriginTranslationInvariance() {
+  // Verify RigLink + RigExtrinsic + PredictCompanionPose are strictly world-origin invariant
+  // under asynchronous rig frames: translating the world by +120/-250/+45 m must yield identical
+  // optimized camera centers (to < 1e-5 m), and a 25 mm cantilever error on a single frame far
+  // from the world origin must be pulled back to < 3 mm rather than canceled by lever-arm rotation.
+  const Camera cam0 = MakeFisheyeCamera(0);
+  const Camera cam1 = MakeFisheyeCamera(1);
+  Pose gt_rig;
+  gt_rig.Set(
+      Eigen::Quaterniond(Eigen::AngleAxisd(0.14, Eigen::Vector3d(0.2, 0.95, -0.25).normalized())),
+      Eigen::Vector3d(0.095, -0.012, 0.008));
+
+  auto run_with_shift = [&](const Eigen::Vector3d& world_shift) {
+    const size_t n_frames = 8;
+    const size_t n_images = n_frames * 2;
+    Reconstruction model;
+    model.cameras = {cam0, cam1};
+    model.images.resize(n_images);
+    std::vector<Eigen::Vector3d> nav(n_images);
+    std::vector<RigFrame> frames;
+    std::vector<Eigen::Vector3d> gt_centers(n_images);
+
+    for (size_t f = 0; f < n_frames; ++f) {
+      const double t = double(f) * 0.8;
+      const Eigen::Vector3d p_r =
+          world_shift + Eigen::Vector3d(t * 1.1, 0.35 * std::sin(t), 0.2 * std::cos(0.7 * t));
+      const Eigen::Vector3d p_l =
+          p_r + Eigen::Vector3d(0.06, 0.015 * std::cos(t), -0.008 * std::sin(t));
+      const Eigen::Quaterniond q_br(
+          Eigen::AngleAxisd(0.25 * std::sin(0.5 * t), Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(0.10 * std::cos(0.6 * t), Eigen::Vector3d::UnitX()));
+      const Eigen::Quaterniond dR(
+          Eigen::AngleAxisd(0.025, Eigen::Vector3d(0.3, -0.2, 0.9).normalized()));
+      const Eigen::Vector3d dt = p_l - dR * p_r;
+      const Eigen::Quaterniond q_r = q_br.conjugate();
+      const uint32_t l = uint32_t(2 * f), r = uint32_t(2 * f + 1);
+      RigFrame rf{l, r, 0.056, false, dR, dt};
+
+      model.images[r].camera = 1;
+      model.images[r].registered = true;
+      model.images[r].pose.Set(q_r, -(q_r * p_r));
+      const Pose pl_gt = PredictCompanionPose(model.images[r].pose, gt_rig, rf, false);
+      model.images[l].camera = 0;
+      model.images[l].registered = true;
+      model.images[l].pose = pl_gt;
+
+      // Roundtrip check on PredictCompanionPose for both directions.
+      const Pose pr_back = PredictCompanionPose(pl_gt, gt_rig, rf, true);
+      RequireNear(pr_back.Center(), model.images[r].pose.Center(), 1e-11,
+                  "PredictCompanionPose roundtrip center mismatch");
+      RequireNearScalar(pr_back.Rotation().angularDistance(model.images[r].pose.Rotation()), 0.0,
+                        1e-11, "PredictCompanionPose roundtrip rotation mismatch");
+
+      gt_centers[l] = pl_gt.Center();
+      gt_centers[r] = model.images[r].pose.Center();
+      nav[l] = gt_centers[l];
+      nav[r] = gt_centers[r];
+      frames.push_back(rf);
+    }
+
+    // Generate 3D points observed across R images (and L images except f=5, simulating a
+    // disconnected cantilever on frame 5's L camera that is perturbed by -25 mm in Z and 0.15 deg).
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> ux(-2.0, 9.0), uy(-4.0, 4.0), uz(3.0, 9.0);
+    for (int k = 0; k < 90; ++k) {
+      ModelPoint pt;
+      pt.xyz = world_shift + Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+      for (uint32_t i = 0; i < n_images; ++i) {
+        if (i == 10)  // Leave frame 5 L disconnected from shared tracks to test RigLink pull directly
+          continue;
+        const Eigen::Vector3d v = model.images[i].pose.Apply(pt.xyz);
+        if (v.z() <= 1.0)
+          continue;
+        const Eigen::Vector2d px = model.cameras[model.images[i].camera].Project(v);
+        if (px.x() >= 200 && px.x() <= 3400 && px.y() >= 200 && px.y() <= 3400) {
+          const uint32_t fid = uint32_t(model.images[i].pixels.size());
+          model.images[i].pixels.push_back(px);
+          model.images[i].points.push_back(model.points.size());
+          pt.track.push_back({i, fid});
+        }
+      }
+      if (pt.track.size() >= 3)
+        model.points.push_back(std::move(pt));
+      else
+        for (const auto& o : pt.track)
+          model.images[o.image].points.pop_back(), model.images[o.image].pixels.pop_back();
+    }
+
+    // Add frame-5 L's own local 2-view points projected from the TRUE pose before perturbing
+    // frame-5 L's initial pose by -25 mm Z and +0.15 deg, AND inject 0.20 deg async rotation
+    // jitter on frame 5's delta_rotation (so R_R != R_ext * R_L_tilde at convergence — under a
+    // world-origin-dependent RigLink, ||world_shift|| ~ 280 m would create ~980 mm fake error!).
+    for (int k = 0; k < 12; ++k) {
+      const Eigen::Vector3d pw =
+          world_shift + Eigen::Vector3d(3.5 + 0.3 * k, -1.0 + 0.2 * (k % 5), 4.5 + 0.2 * (k % 3));
+      const Eigen::Vector3d v8 = model.images[8].pose.Apply(pw);
+      const Eigen::Vector3d v10 = model.images[10].pose.Apply(pw);
+      if (v8.z() <= 1.0 || v10.z() <= 1.0)
+        continue;
+      const uint32_t f8 = uint32_t(model.images[8].pixels.size());
+      const uint32_t f10 = uint32_t(model.images[10].pixels.size());
+      model.images[8].pixels.push_back(cam0.Project(v8));
+      model.images[8].points.push_back(model.points.size());
+      model.images[10].pixels.push_back(cam0.Project(v10));
+      model.images[10].points.push_back(model.points.size());
+      model.points.push_back({pw, {127, 127, 127}, 0.0, {{8, f8}, {10, f10}}});
+    }
+    const Eigen::Vector3d pert_c = gt_centers[10] + Eigen::Vector3d(0.0, 0.0, -0.025);
+    const Eigen::Quaterniond pert_q =
+        (Eigen::Quaterniond(Eigen::AngleAxisd(0.15 * Pi / 180.0, Eigen::Vector3d::UnitX())) *
+         model.images[10].pose.Rotation())
+            .normalized();
+    model.images[10].pose.Set(pert_q, -(pert_q * pert_c));
+    // Inject 0.20 deg rotation-only jitter into frame 5's async delta_rotation (keeping the body
+    // positions p_l, p_r fixed so delta_t = p_l - dR_noisy * p_r stays consistent with world_shift).
+    const Eigen::Quaterniond rot_jitter(
+        Eigen::AngleAxisd(0.20 * Pi / 180.0, Eigen::Vector3d(0.6, -0.5, 0.62).normalized()));
+    const Eigen::Vector3d p_r5 = gt_centers[11];
+    const Eigen::Vector3d p_l5 =
+        p_r5 + Eigen::Vector3d(0.06, 0.015 * std::cos(4.0), -0.008 * std::sin(4.0));
+    frames[5].delta_rotation = (frames[5].delta_rotation * rot_jitter).normalized();
+    frames[5].delta_translation = p_l5 - frames[5].delta_rotation * p_r5;
+
+    // Verify RigExtrinsic is strictly world-origin invariant.
+    Pose solved_rig;
+    Require(RigExtrinsic(model, frames, solved_rig), "RigExtrinsic failed at shifted origin");
+
+    std::set<uint64_t> selected;
+    for (uint64_t pid = 0; pid < model.points.size(); ++pid)
+      selected.insert(pid);
+    const Json opt = Optimize(model, {cam0, cam1}, "fixed", 2, 80, {}, {}, nav, selected, nullptr,
+                              frames, {}, false, {}, {}, 1e-10);
+    Require(opt.at("converged").get<bool>(), "RigLink invariance BA did not converge");
+    return std::tuple<Eigen::Vector3d, Eigen::Vector3d, Eigen::Vector3d>{
+        solved_rig.Translation(),
+        (model.images[10].pose.Center() - gt_centers[10]).eval(),
+        (model.images[11].pose.Center() - gt_centers[11]).eval()};
+  };
+
+  const auto [rig_t0, err_l0, err_r0] = run_with_shift(Eigen::Vector3d::Zero());
+  const auto [rig_t1, err_l1, err_r1] = run_with_shift(Eigen::Vector3d(120.0, -250.0, 45.0));
+  RequireNear(rig_t0, rig_t1, 1e-10, "RigExtrinsic translation is not world-origin invariant");
+  RequireNear(err_l0, Eigen::Vector3d::Zero(), 0.003,
+              "RigLink failed to pull perturbed frame back at origin");
+  RequireNear(err_l1, Eigen::Vector3d::Zero(), 0.003,
+              "RigLink failed to pull perturbed frame back at shifted origin");
+  RequireNear(err_l0, err_l1, 1e-5, "RigLink optimization is not world-origin invariant (L)");
+  RequireNear(err_r0, err_r1, 1e-5, "RigLink optimization is not world-origin invariant (R)");
+}
+
+void TestShutterMergeSplitTracksRespectsConflictAndReprojGate() {
+  const Camera cam0 = MakeFisheyeCamera(0);
+  Reconstruction model;
+  model.cameras = {cam0, cam0};
+  model.images.resize(4);
+  ShutterMotion motion;
+  motion.axis = 1;
+  motion.readout = {0.030, 0.030};
+  motion.rotation.resize(4);
+  motion.velocity.resize(4);
+
+  for (uint32_t i = 0; i < 4; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    const Eigen::Vector3d c(double(i) * 0.6, 0.0, 0.0);
+    const Eigen::Quaterniond q(Eigen::AngleAxisd(0.05 * double(i), Eigen::Vector3d::UnitY()));
+    model.images[i].pose.Set(q, -(q * c));
+    motion.rotation[i] = Eigen::Vector3d(0.005, -0.008, 0.002);
+    motion.velocity[i] = Eigen::Vector3d(0.8, 0.0, 0.0);
+  }
+
+  auto proj_rs = [&](uint32_t img, const Eigen::Vector3d& pw) {
+    const Eigen::Vector3d v_ref = model.images[img].pose.Apply(pw);
+    Eigen::Vector2d px = cam0.Project(v_ref);
+    for (int it = 0; it < 6; ++it)
+      px = cam0.Project(motion.Apply(img, 0, motion.Fraction(cam0, px), v_ref));
+    return px;
+  };
+
+  // Landmark 0 split into p0 (views 0,1) and p1 (views 2,3) -> must merge cleanly.
+  const Eigen::Vector3d pw_good(0.9, -0.4, 4.5);
+  // Distinct landmark 1 (p2 in views 0,1; p3 in views 2,3 at a DIFFERENT 3D location) -> must
+  // NOT merge because cross-reprojection fails PreGatePx (9.0 px).
+  const Eigen::Vector3d pw_bad_a(0.3, 0.7, 3.8);
+  const Eigen::Vector3d pw_bad_b(1.4, 0.9, 5.2);
+  // Conflicting landmark (p4 in views 0,1; p5 in views 1,2 sharing image 1 with different
+  // feature!) -> must NOT merge because of image conflict.
+  const Eigen::Vector3d pw_conf(0.8, 0.2, 5.0);
+  // Near-miss landmark (p6 in views 0,1; p7 in views 2,3 displaced by ~7.5 px in Y plus +3 px
+  // residual in view 3): passes PreGatePx (9.0 px) on pair (1,2), but fails VerifyGatePx (4.5 px)
+  // across the full 4-view refit.
+  const Eigen::Vector3d pw_near_a(-0.4, -0.5, 4.2);
+  const Eigen::Vector3d pw_near_b(-0.4, -0.5 + 0.028, 4.2);
+
+  auto add_pt = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& views,
+                    const Eigen::Vector3d& jitter = Eigen::Vector3d::Zero()) {
+    const uint64_t pid = model.points.size();
+    ModelPoint mp;
+    mp.xyz = xyz + jitter;
+    for (uint32_t v : views) {
+      const uint32_t fid = uint32_t(model.images[v].pixels.size());
+      model.images[v].pixels.push_back(proj_rs(v, xyz));
+      model.images[v].points.push_back(pid);
+      mp.track.push_back({v, fid});
+    }
+    model.points.push_back(std::move(mp));
+    return pid;
+  };
+
+  const uint64_t p0 = add_pt(pw_good, {0, 1}, Eigen::Vector3d(0.005, -0.003, 0.004));
+  const uint64_t p1 = add_pt(pw_good, {2, 3}, Eigen::Vector3d(-0.004, 0.005, -0.003));
+  const uint64_t p2 = add_pt(pw_bad_a, {0, 1});
+  const uint64_t p3 = add_pt(pw_bad_b, {2, 3});
+  const uint64_t p4 = add_pt(pw_conf, {0, 1});
+  const uint64_t p5 = add_pt(pw_conf, {1, 2});
+  const uint64_t p6 = add_pt(pw_near_a, {0, 1});
+  const uint64_t p7 = add_pt(pw_near_b, {2, 3});
+  model.images[3].pixels.back().y() += 3.0;
+  // Confirm p6/p7 actually sits strictly between VerifyGatePx (4.5) and PreGatePx (9.0) on (1,2).
+  const double cross_near_a = ShutterError(model, motion, {2, 3}, model.points[p6].xyz);
+  const double cross_near_b = ShutterError(model, motion, {1, 4}, model.points[p7].xyz);
+  Require(cross_near_a > 5.0 && cross_near_a < 9.0 && cross_near_b > 5.0 && cross_near_b < 9.0,
+          "Expected near-miss pair cross-reprojection between 5 and 9 px");
+
+  TempDirGuard tmp("shutter_merge");
+  // Missing matches archive must fail loudly rather than silently returning 0 merges.
+  bool threw_missing = false;
+  try {
+    (void)MergeShutterTracks(tmp.path, model, motion, 2);
+  } catch (const std::runtime_error&) {
+    threw_missing = true;
+  }
+  Require(threw_missing, "MergeShutterTracks must throw when cache/matches.bin is missing");
+
+  fs::create_directories(tmp.path / "cache");
+  {
+    MatchArchiveWriter writer(MatchesPath(tmp.path));
+    // Pair (1, 2): p0<->p1 (valid), p2<->p3 (>9 px), p4<->p5 (image 1 conflict), p6<->p7 (verify).
+    MatchSet ms{1, 2, {{0, 0, 0.95f}, {1, 1, 0.90f}, {2, 2, 0.92f}, {4, 3, 0.88f}}};
+    writer.Append(ms);
+    writer.Flush();
+  }
+
+  // Also check workers<=0 clamping and multi-worker determinism.
+  Reconstruction model_w0 = model;
+  const Json report_w0 = MergeShutterTracks(tmp.path, model_w0, motion, 0);
+  const Json report = MergeShutterTracks(tmp.path, model, motion, 4);
+  Require(report.at("merged_points").get<size_t>() == 1 &&
+              report_w0.at("merged_points").get<size_t>() == 1,
+          "Expected exactly 1 duplicate point merged (for both workers=0 and workers=4)");
+  Require(report.at("candidate_components").get<size_t>() == 2,
+          "Expected 2 candidate components (p0/p1 accepted, p6/p7 rejected by VerifyGatePx)");
+  Require(model.points[p0].track.size() == 4 && model.points[p1].track.empty(),
+          "Valid split rolling-shutter track did not merge into winner point p0");
+  Require(model.images[2].points[0] == p0 && model.images[3].points[0] == p0,
+          "Merged image feature references were not updated to winner point p0");
+  RequireNear(model.points[p0].xyz, pw_good, 1e-6, "Merged rolling-shutter 3D point drifted");
+  RequireNear(model_w0.points[p0].xyz, model.points[p0].xyz, 1e-12,
+              "MergeShutterTracks must be deterministic across worker counts");
+  Require(model.points[p2].track.size() == 2 && model.points[p3].track.size() == 2,
+          "False far-away match must not merge");
+  Require(model.points[p4].track.size() == 2 && model.points[p5].track.size() == 2,
+          "Image-conflicting tracks must not merge");
+  Require(model.points[p6].track.size() == 2 && model.points[p7].track.size() == 2,
+          "Near-miss pair failing VerifyGatePx (4.5 px) must not merge");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -4362,6 +4630,10 @@ int main() {
       {"Frontend_RimSemanticAndTemporalFill", geosun::TestFrontendRimSemanticAndTemporalFill},
       {"KeypointDetector_BorderAndRuntimeParsing",
        geosun::TestKeypointDetectorBorderAndRuntimeParsing},
+      {"RigLink_WorldOriginTranslationInvariance",
+       geosun::TestRigLinkWorldOriginTranslationInvariance},
+      {"Shutter_MergeSplitTracksRespectsConflictAndReprojGate",
+       geosun::TestShutterMergeSplitTracksRespectsConflictAndReprojGate},
   };
   for (const auto& c : cases) {
     try {

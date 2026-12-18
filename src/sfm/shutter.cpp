@@ -4,6 +4,9 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
 #include <algorithm>
+#include <atomic>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -273,17 +276,18 @@ Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
                           bool missing_is_right) {
   Pose predicted;
   if (missing_is_right) {
-    const Eigen::Quaterniond q_lt = (known.Rotation() * f.delta_rotation).normalized();
-    const Eigen::Vector3d t_lt = known.Rotation() * f.delta_translation + known.Translation();
-    predicted.Set((rig.Rotation() * q_lt).normalized(),
-                  rig.Rotation() * t_lt + rig.Translation());
+    const Eigen::Quaterniond q_r =
+        (rig.Rotation() * known.Rotation() * f.delta_rotation).normalized();
+    const Eigen::Vector3d c_lt =
+        f.delta_rotation.conjugate() * (known.Center() - f.delta_translation);
+    const Eigen::Vector3d c_r = c_lt - q_r.conjugate() * rig.Translation();
+    predicted.Set(q_r, -(q_r * c_r));
   } else {
-    const Eigen::Quaterniond q_lt = (rig.Rotation().conjugate() * known.Rotation()).normalized();
-    const Eigen::Vector3d t_lt =
-        rig.Rotation().conjugate() * (known.Translation() - rig.Translation());
-    const Eigen::Quaterniond q_l = (q_lt * f.delta_rotation.conjugate()).normalized();
-    const Eigen::Vector3d t_l = t_lt - q_l * f.delta_translation;
-    predicted.Set(q_l, t_l);
+    const Eigen::Quaterniond q_l =
+        (rig.Rotation().conjugate() * known.Rotation() * f.delta_rotation.conjugate()).normalized();
+    const Eigen::Vector3d c_lt = known.Center() + known.Rotation().conjugate() * rig.Translation();
+    const Eigen::Vector3d c_l = f.delta_rotation * c_lt + f.delta_translation;
+    predicted.Set(q_l, -(q_l * c_l));
   }
   return predicted;
 }
@@ -329,10 +333,7 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
     const bool move_right = nav_dev(f.right) > nav_dev(f.left);
     const uint32_t target = move_right ? f.right : f.left;
     const uint32_t anchor = move_right ? f.left : f.right;
-    Pose snapped = PredictCompanionPose(model.images[anchor].pose, rig, f, move_right);
-    if (err_rot <= 1.5 * Pi / 180)
-      snapped.Set(model.images[target].pose.Rotation(),
-                  -(model.images[target].pose.Rotation() * snapped.Center()));
+    const Pose snapped = PredictCompanionPose(model.images[anchor].pose, rig, f, move_right);
     if ((snapped.Center() - inputs.navigation[target]).norm() < NavigationGate) {
       max_shift = std::max(max_shift, (snapped.Center() - model.images[target].pose.Center()).norm());
       model.images[target].pose = snapped;
@@ -343,33 +344,293 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
     return 0;
   std::vector<uint64_t> touched;
   for (uint64_t id = 0; id < model.points.size(); ++id) {
-    const auto& p = model.points[id];
-    if (p.track.size() >= 2 &&
-        std::any_of(p.track.begin(), p.track.end(), [&](const Observation& o) {
+    auto& p = model.points[id];
+    if (p.track.size() < 2 ||
+        !std::any_of(p.track.begin(), p.track.end(), [&](const Observation& o) {
           return moved.count(o.image) != 0;
-        }) &&
-        HasPositiveReferenceDepth(model, p))
-      touched.push_back(id);
+        }))
+      continue;
+    if (!HasPositiveReferenceDepth(model, p)) {
+      p.error = INFINITY;
+      continue;
+    }
+    touched.push_back(id);
   }
   const double max_point_shift = std::max(5.0, 4.0 * max_shift);
-  ParallelFor(touched.size(), workers, 64, [&](size_t k) {
+  ParallelFor(touched.size(), std::max(1, workers), 64, [&](size_t k) {
     auto& p = model.points[touched[k]];
     Eigen::Vector3d candidate = p.xyz;
+    bool accepted = false;
     try {
       RefinePoint(model, p.track, candidate);
+      if (candidate.allFinite() && (candidate - p.xyz).norm() <= max_point_shift) {
+        accepted = true;
+        for (const auto& o : p.track)
+          if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3) {
+            accepted = false;
+            break;
+          }
+      }
     } catch (const std::runtime_error&) {
-      return;
+      accepted = false;
     }
-    if (!candidate.allFinite() || (candidate - p.xyz).norm() > max_point_shift)
-      return;
-    for (const auto& o : p.track)
-      if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3)
-        return;
-    p.xyz = candidate;
+    if (accepted)
+      p.xyz = candidate;
+    p.error = model.PointError(p);
   });
   return moved.size();
 }
+void RotateVelocitiesForReanchored(const Reconstruction& source, const Reconstruction& model,
+                                   std::vector<Eigen::Vector3d>& velocity) {
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered)
+      velocity[i] =
+          (model.images[i].pose.Rotation() * source.images[i].pose.Rotation().conjugate()) *
+          velocity[i];
+}
+Json MergeShutterTracksWithIndex(const fs::path& matches_path, const MatchArchiveIndex& index,
+                                 Reconstruction& model, const ShutterMotion& motion, int workers) {
+  const auto started = Clock::now();
+  constexpr double PreGatePx = 9.0;
+  constexpr double VerifyGatePx = 4.5;
+  const int safe_workers = std::max(1, workers);
+
+  std::vector<std::pair<std::pair<uint32_t, uint32_t>, uint64_t>> active_pairs;
+  active_pairs.reserve(index.size());
+  for (const auto& entry : index) {
+    const uint32_t a = entry.first.first, b = entry.first.second;
+    if (a < model.images.size() && b < model.images.size() && model.images[a].registered &&
+        model.images[b].registered)
+      active_pairs.push_back(entry);
+  }
+  if (active_pairs.empty())
+    return {{"merged_points", 0},
+            {"merged_components", 0},
+            {"candidate_components", 0},
+            {"seconds", Seconds(started)}};
+  std::sort(active_pairs.begin(), active_pairs.end(),
+            [](const auto& x, const auto& y) { return x.second < y.second; });
+
+  const size_t read_threads = std::min<size_t>(size_t(safe_workers), active_pairs.size());
+  std::vector<std::map<std::pair<uint64_t, uint64_t>, size_t>> thread_votes(read_threads);
+  std::atomic<size_t> next_pair{0};
+  ParallelFor(read_threads, int(read_threads), 1, [&](size_t tid) {
+    std::ifstream stream(matches_path, std::ios::binary);
+    if (!stream)
+      throw std::runtime_error("Cannot read matches archive during shutter track merge");
+    auto& local_votes = thread_votes[tid];
+    for (;;) {
+      const size_t k = next_pair.fetch_add(1);
+      if (k >= active_pairs.size())
+        break;
+      const uint32_t a = active_pairs[k].first.first, b = active_pairs[k].first.second;
+      const auto ms = ReadMatchRecord(stream, active_pairs[k].second, a, b);
+      const auto& img_a = model.images[a];
+      const auto& img_b = model.images[b];
+      for (const auto& m : ms.matches) {
+        if (m.a >= img_a.points.size() || m.b >= img_b.points.size() ||
+            m.a >= img_a.pixels.size() || m.b >= img_b.pixels.size())
+          continue;
+        const uint64_t pa = img_a.points[m.a], pb = img_b.points[m.b];
+        if (pa == NoPoint || pb == NoPoint || pa == pb || pa >= model.points.size() ||
+            pb >= model.points.size())
+          continue;
+        if (model.points[pa].track.empty() || model.points[pb].track.empty())
+          continue;
+        const double ea = ShutterError(model, motion, {b, m.b}, model.points[pa].xyz);
+        if (!std::isfinite(ea) || ea > PreGatePx)
+          continue;
+        const double eb = ShutterError(model, motion, {a, m.a}, model.points[pb].xyz);
+        if (!std::isfinite(eb) || eb > PreGatePx)
+          continue;
+        const auto edge = pa < pb ? std::make_pair(pa, pb) : std::make_pair(pb, pa);
+        ++local_votes[edge];
+      }
+    }
+  });
+
+  std::map<std::pair<uint64_t, uint64_t>, size_t> edge_votes;
+  for (const auto& lv : thread_votes)
+    for (const auto& [edge, count] : lv)
+      edge_votes[edge] += count;
+  if (edge_votes.empty())
+    return {{"merged_points", 0},
+            {"merged_components", 0},
+            {"candidate_components", 0},
+            {"seconds", Seconds(started)}};
+
+  struct CandidateEdge {
+    uint64_t a = 0, b = 0;
+    size_t votes = 0;
+  };
+  std::vector<CandidateEdge> edges;
+  edges.reserve(edge_votes.size());
+  for (const auto& [edge, votes] : edge_votes)
+    edges.push_back({edge.first, edge.second, votes});
+  std::sort(edges.begin(), edges.end(), [](const CandidateEdge& x, const CandidateEdge& y) {
+    if (x.votes != y.votes)
+      return x.votes > y.votes;
+    return x.a != y.a ? x.a < y.a : x.b < y.b;
+  });
+
+  // Deterministic conflict-free union-find over candidate point IDs.
+  std::map<uint64_t, uint64_t> parent;
+  std::map<uint64_t, std::vector<uint32_t>> comp_images;
+  auto init_node = [&](uint64_t id) {
+    if (parent.count(id))
+      return;
+    parent[id] = id;
+    std::vector<uint32_t> imgs;
+    imgs.reserve(model.points[id].track.size());
+    for (const auto& o : model.points[id].track)
+      imgs.push_back(o.image);
+    std::sort(imgs.begin(), imgs.end());
+    imgs.erase(std::unique(imgs.begin(), imgs.end()), imgs.end());
+    comp_images.emplace(id, std::move(imgs));
+  };
+  auto find_root = [&](uint64_t id) {
+    uint64_t r = id;
+    while (parent[r] != r)
+      r = parent[r];
+    while (parent[id] != r) {
+      const uint64_t next = parent[id];
+      parent[id] = r;
+      id = next;
+    }
+    return r;
+  };
+  for (const auto& e : edges) {
+    init_node(e.a);
+    init_node(e.b);
+    uint64_t ra = find_root(e.a), rb = find_root(e.b);
+    if (ra == rb)
+      continue;
+    if (comp_images[ra].size() < comp_images[rb].size() ||
+        (comp_images[ra].size() == comp_images[rb].size() && rb < ra))
+      std::swap(ra, rb);
+    const auto& ia = comp_images[ra];
+    const auto& ib = comp_images[rb];
+    bool conflict = false;
+    size_t p = 0, q = 0;
+    while (p < ia.size() && q < ib.size()) {
+      if (ia[p] == ib[q]) {
+        conflict = true;
+        break;
+      }
+      if (ia[p] < ib[q])
+        ++p;
+      else
+        ++q;
+    }
+    if (conflict)
+      continue;
+    std::vector<uint32_t> merged_imgs;
+    merged_imgs.reserve(ia.size() + ib.size());
+    std::merge(ia.begin(), ia.end(), ib.begin(), ib.end(), std::back_inserter(merged_imgs));
+    parent[rb] = ra;
+    comp_images[ra] = std::move(merged_imgs);
+    comp_images.erase(rb);
+  }
+
+  std::map<uint64_t, std::vector<uint64_t>> grouped;
+  for (const auto& [id, _] : parent)
+    grouped[find_root(id)].push_back(id);
+  std::vector<std::vector<uint64_t>> components;
+  for (auto& [_, members] : grouped) {
+    if (members.size() < 2)
+      continue;
+    std::sort(members.begin(), members.end());
+    components.push_back(std::move(members));
+  }
+  if (components.empty())
+    return {{"merged_points", 0},
+            {"merged_components", 0},
+            {"candidate_components", 0},
+            {"seconds", Seconds(started)}};
+
+  struct MergeOutcome {
+    bool valid = false;
+    uint64_t winner = NoPoint;
+    Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+    std::vector<Observation> track;
+  };
+  std::vector<MergeOutcome> outcomes(components.size());
+  ParallelFor(components.size(), safe_workers, 32, [&](size_t idx) {
+    const auto& members = components[idx];
+    uint64_t winner = members[0];
+    std::map<uint32_t, uint32_t> image_feat;
+    for (const uint64_t id : members) {
+      const auto& pt = model.points[id];
+      if (pt.track.size() > model.points[winner].track.size() ||
+          (pt.track.size() == model.points[winner].track.size() && id < winner))
+        winner = id;
+      for (const auto& o : pt.track) {
+        const auto ins = image_feat.emplace(o.image, o.feature);
+        if (!ins.second && ins.first->second != o.feature)
+          return;
+      }
+    }
+    std::vector<Observation> track;
+    track.reserve(image_feat.size());
+    for (const auto& [img, feat] : image_feat)
+      track.push_back({img, feat});
+    Eigen::Vector3d candidate = model.points[winner].xyz;
+    try {
+      RefineShutterPoint(model, motion, track, candidate);
+    } catch (const std::runtime_error&) {
+      return;
+    }
+    if (!candidate.allFinite())
+      return;
+    for (const auto& o : track) {
+      if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3 ||
+          Exposed(model, motion, o, candidate).z() <= 1e-3)
+        return;
+      const double err = ShutterError(model, motion, o, candidate);
+      if (!std::isfinite(err) || err > VerifyGatePx)
+        return;
+    }
+    outcomes[idx] = {true, winner, candidate, std::move(track)};
+  });
+
+  size_t merged_points = 0;
+  size_t merged_components = 0;
+  for (size_t idx = 0; idx < components.size(); ++idx) {
+    auto& out = outcomes[idx];
+    if (!out.valid)
+      continue;
+    ++merged_components;
+    for (const uint64_t id : components[idx]) {
+      if (id != out.winner) {
+        model.points[id].track.clear();
+        ++merged_points;
+      }
+    }
+    model.points[out.winner].xyz = out.xyz;
+    model.points[out.winner].track = std::move(out.track);
+    model.points[out.winner].error = ShutterPointError(model, motion, model.points[out.winner]);
+    for (const auto& o : model.points[out.winner].track)
+      model.images[o.image].points[o.feature] = out.winner;
+  }
+  return {{"merged_points", merged_points},
+          {"merged_components", merged_components},
+          {"candidate_components", components.size()},
+          {"seconds", Seconds(started)}};
+}
 }  // namespace
+
+// Rolling-shutter counterpart of SfM CompleteTracks: once rolling-shutter and rig-constrained BA
+// resolves global-shutter cantilever drift, unify duplicate 3D tracks whose archived LoMa matches
+// now agree under exact rolling-shutter projection.
+Json MergeShutterTracks(const fs::path& work, Reconstruction& model, const ShutterMotion& motion,
+                        int workers) {
+  const auto matches_path = MatchesPath(work);
+  if (work.empty() || !fs::exists(matches_path))
+    throw std::runtime_error("Missing matches archive during shutter track merge: " +
+                             matches_path.u8string());
+  const auto index = IndexMatchArchive(matches_path, false);
+  return MergeShutterTracksWithIndex(matches_path, index, model, motion, workers);
+}
 
 Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& motion, int workers,
                             std::vector<double>& shift) {
@@ -575,11 +836,13 @@ AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& source,
   AxisScreen screen;
   screen.axis = axis;
   auto model = source;
-  ReanchorRigOutliers(model, inputs, workers);
+  const size_t reanchored = ReanchorRigOutliers(model, inputs, workers);
   ShutterMotion motion;
   motion.axis = axis;
   motion.rotation.assign(source.images.size(), Eigen::Vector3d::Zero());
   motion.velocity = inputs.velocity;
+  if (reanchored)
+    RotateVelocitiesForReanchored(source, model, motion.velocity);
   std::set<uint64_t> active_screen_tracks;
   for (const uint64_t id : screen_tracks)
     if (HasPositiveShutterDepth(model, motion, model.points[id]))
@@ -611,13 +874,21 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   auto& result = evaluated.correction;
   auto model = source;
   const size_t reanchored = ReanchorRigOutliers(model, inputs, workers);
-  if (reanchored)
+  std::vector<PlaneConstraint> active_planes = inputs.training_planes;
+  if (reanchored) {
     Log("Re-anchored " + std::to_string(reanchored) + " rig-outlier poses before shutter BA");
+    active_planes.clear();
+    for (const auto& plane : LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache))
+      if (inputs.training.count(plane.point))
+        active_planes.push_back(plane);
+  }
   auto& motion = result.motion;
   const size_t n = source.images.size();
   motion.axis = axis;
   motion.rotation.assign(n, Eigen::Vector3d::Zero());
   motion.velocity = inputs.velocity;
+  if (reanchored)
+    RotateVelocitiesForReanchored(source, model, motion.velocity);
   for (size_t c = 0; c < 2; ++c)
     motion.readout[c] = std::clamp(initial_readout[c], -.04, .04);
   std::set<uint64_t> active_training;
@@ -632,7 +903,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   report = {{"readout_axis", axis ? "rows" : "columns"}, {"used", false}};
   // Synchronous L/R reference (middle-line) poses are rigid; this is the only BA given the rig.
   report["optimization"] =
-      Optimize(model, scene.cameras, "principal", ba_workers, 150, {}, inputs.training_planes,
+      Optimize(model, scene.cameras, "principal", ba_workers, 150, {}, active_planes,
                inputs.navigation, ba_training, &motion, inputs.frames, {}, false,
                inputs.imu_omega, {}, 1e-7);
   RefitExcludedShutterTracks(model, motion, active_training, ba_training, workers);
@@ -755,6 +1026,15 @@ Json StructuralChecks(const Reconstruction& source, const Reconstruction& candid
   const auto& alt_images =
       baseline_quality ? baseline_quality->at("images") : source_quality.at("images");
   const auto& candidate_images = candidate_quality.at("images");
+  const double source_p90 = source_quality.at("reprojection_px").at("p90");
+  const auto& full_p90 = candidate_quality.at("reprojection_px").at("p90");
+  // Floor the per-image reference at min(source_p90, full_p90): a severed cantilever frame with
+  // mostly 2-view overfit tracks can have an artificially low source P90; once re-anchored and
+  // stitched back into multi-view tracks its P90 normalizes toward the scene's global P90 without
+  // constituting a degradation. Capping at source_p90 prevents a degraded candidate from loosening
+  // its own floor.
+  const double scene_p90_floor =
+      full_p90.is_number() ? std::min(source_p90, full_p90.get<double>()) : source_p90;
   bool per_image_stable = true;
   for (size_t i = 0; i < source.images.size(); ++i) {
     if (!source.images[i].registered)
@@ -763,13 +1043,12 @@ Json StructuralChecks(const Reconstruction& source, const Reconstruction& candid
     const auto& b_p90 = alt_images[i].at("reprojection_px").at("p90");
     const auto& c_p90 = candidate_images[i].at("reprojection_px").at("p90");
     if (!a_p90.is_number() || !b_p90.is_number() || !c_p90.is_number() ||
-        c_p90.get<double>() > std::max(a_p90.get<double>(), b_p90.get<double>()) * 1.1 + .1) {
+        c_p90.get<double>() >
+            std::max({a_p90.get<double>(), b_p90.get<double>(), scene_p90_floor}) * 1.1 + .1) {
       per_image_stable = false;
       break;
     }
   }
-  const double source_p90 = source_quality.at("reprojection_px").at("p90");
-  const auto& full_p90 = candidate_quality.at("reprojection_px").at("p90");
   return {{"visual_acceptance", candidate_quality.at("passed")},
           {"per_image_stability", per_image_stable},
           {"full_reprojection",
@@ -789,11 +1068,14 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
   const size_t reanchored = ReanchorRigOutliers(model, inputs, workers);
   if (reanchored)
     Log("Re-anchored " + std::to_string(reanchored) + " rig-outlier poses for global rig fallback");
+  const auto active_planes =
+      reanchored ? LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache)
+                 : inputs.planes;
   std::set<uint64_t> active_points;
   for (uint64_t id = 0; id < model.points.size(); ++id)
     if (model.points[id].track.size() >= 2 && HasPositiveReferenceDepth(model, model.points[id]))
       active_points.insert(id);
-  const auto opt = Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, inputs.planes,
+  const auto opt = Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, active_planes,
                             inputs.navigation, active_points, nullptr, inputs.frames, {}, false,
                             inputs.imu_omega);
   bool cleared = false;
@@ -814,7 +1096,7 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
     correction.report["global_rig_fallback"] = {{"used", false},
                                                 {"reanchored_images", reanchored},
                                                 {"rig_frames", inputs.frames.size()},
-                                                {"surface_constraints", inputs.planes.size()},
+                                                {"surface_constraints", active_planes.size()},
                                                 {"checks", checks},
                                                 {"failed_checks", failed},
                                                 {"seconds", Seconds(started)}};
@@ -830,7 +1112,7 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
   correction.report["global_rig_fallback"] = {{"used", true},
                                               {"reanchored_images", reanchored},
                                               {"rig_frames", inputs.frames.size()},
-                                              {"surface_constraints", inputs.planes.size()},
+                                              {"surface_constraints", active_planes.size()},
                                               {"optimization", opt},
                                               {"checks", checks},
                                               {"seconds", Seconds(started)}};
@@ -852,7 +1134,7 @@ void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& input
 }
 
 namespace {
-void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
+void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Reconstruction& source,
                            ShutterInputs& inputs, int workers, const AlignmentLimits& limits,
                            int ba_workers, EvaluatedAxis& accepted_axis) {
   const auto started = Clock::now();
@@ -921,28 +1203,62 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
       }
     }
   }
-  for (uint32_t i = 0; i < model.images.size(); ++i)
-    if (model.images[i].registered)
-      UpdateImageVelocity(model, polish_kinematics, motion, i);
-  std::set<uint64_t> all_tracks;
-  for (uint64_t id = 0; id < model.points.size(); ++id) {
-    const auto& point = model.points[id];
-    if (point.track.size() < 2 || !HasPositiveShutterDepth(model, motion, point))
-      continue;
-    all_tracks.insert(id);
-    model.points[id].error = ShutterPointError(model, motion, model.points[id]);
-  }
+  constexpr int MaxPolishMergeRounds = 6;
+  constexpr size_t MinExtraRoundMerges = 16;
+  const auto matches_path = MatchesPath(work);
+  if (work.empty() || !fs::exists(matches_path))
+    throw std::runtime_error("Missing matches archive during shutter track merge: " +
+                             matches_path.u8string());
+  const auto match_index = IndexMatchArchive(matches_path, false);
   auto& report = accepted_axis.correction.report;
-  const auto polish_ba_tracks = SelectShutterBaTracks(model, all_tracks);
-  const auto polish_planes = LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache);
-  Log("Rolling-shutter polish: " + std::to_string(polish_ba_tracks.size()) + "/" +
-      std::to_string(all_tracks.size()) + " BA tracks, " +
-      std::to_string(polish_planes.size()) + " LAS planes");
-  const auto polish_opt =
-      Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, polish_planes,
-               inputs.navigation, polish_ba_tracks, &motion, polish_frames, {}, false,
-               polish_omega, {}, 1e-7, polish_imu_sigma);
-  RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
+  std::set<uint64_t> all_tracks;
+  std::set<uint64_t> polish_ba_tracks;
+  std::vector<PlaneConstraint> polish_planes;
+  Json polish_opt;
+  Json track_merge_rounds = Json::array();
+  size_t total_merged_points = 0, total_merged_components = 0;
+  for (int round = 0; round < MaxPolishMergeRounds; ++round) {
+    for (uint32_t i = 0; i < model.images.size(); ++i)
+      if (model.images[i].registered)
+        UpdateImageVelocity(model, polish_kinematics, motion, i);
+    const Json track_merge =
+        MergeShutterTracksWithIndex(matches_path, match_index, model, motion, workers);
+    const size_t merged_points = track_merge.at("merged_points").get<size_t>();
+    const size_t merged_components = track_merge.at("merged_components").get<size_t>();
+    total_merged_points += merged_points;
+    total_merged_components += merged_components;
+    track_merge_rounds.push_back(track_merge);
+    if (merged_points)
+      Log("Rolling-shutter track merge (round " + std::to_string(round + 1) + "): unified " +
+          std::to_string(merged_points) + " duplicate points across " +
+          std::to_string(merged_components) + " tracks");
+    if (round > 0 && merged_points < MinExtraRoundMerges) {
+      if (merged_points)
+        for (auto it = all_tracks.begin(); it != all_tracks.end();)
+          it = model.points[*it].track.empty() ? all_tracks.erase(it) : std::next(it);
+      break;
+    }
+    all_tracks.clear();
+    for (uint64_t id = 0; id < model.points.size(); ++id) {
+      const auto& point = model.points[id];
+      if (point.track.size() < 2 || !HasPositiveShutterDepth(model, motion, point))
+        continue;
+      all_tracks.insert(id);
+      model.points[id].error = ShutterPointError(model, motion, model.points[id]);
+    }
+    polish_ba_tracks = SelectShutterBaTracks(model, all_tracks);
+    polish_planes = LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache);
+    Log("Rolling-shutter polish (round " + std::to_string(round + 1) + "): " +
+        std::to_string(polish_ba_tracks.size()) + "/" + std::to_string(all_tracks.size()) +
+        " BA tracks, " + std::to_string(polish_planes.size()) + " LAS planes");
+    polish_opt = Optimize(model, scene.cameras, "principal", ba_workers, round == 0 ? 100 : 60, {},
+                          polish_planes, inputs.navigation, polish_ba_tracks, &motion,
+                          polish_frames, {}, false, polish_omega, {}, 1e-7, polish_imu_sigma);
+    RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
+  }
+  const Json track_merge = {{"merged_points", total_merged_points},
+                            {"merged_components", total_merged_components},
+                            {"rounds", track_merge_rounds}};
   for (uint32_t i = 0; i < model.images.size(); ++i)
     if (model.images[i].registered)
       UpdateImageVelocity(model, polish_kinematics, motion, i);
@@ -975,6 +1291,7 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
     report["polish"] = {{"used", false},
                         {"tracks", all_tracks.size()},
                         {"ba_tracks", polish_ba_tracks.size()},
+                        {"track_merge", track_merge},
                         {"surface_constraints", polish_planes.size()},
                         {"readout_s", motion.readout},
                         {"max_rotation_rad", max_rot},
@@ -1005,6 +1322,7 @@ void PolishAcceptedShutter(const Scene& scene, const Reconstruction& source,
   report["polish"] = {{"used", true},
                       {"tracks", all_tracks.size()},
                       {"ba_tracks", polish_ba_tracks.size()},
+                      {"track_merge", track_merge},
                       {"surface_constraints", polish_planes.size()},
                       {"half_window_ms", hw_ms},
                       {"imu_shutter_sigma_deg", sigma_deg},
@@ -1065,11 +1383,8 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
       std::to_string(inputs.frames.size()) + " pairs), imu_attitude=" +
       std::string(inputs.imu_attitude_verified ? "verified" : "unavailable"));
   for (const auto& plane : inputs.planes)
-    if (inputs.training.count(plane.point)) {
+    if (inputs.training.count(plane.point))
       inputs.training_planes.push_back(plane);
-      // Keep the accepted LAS offset; the constraints hold the metric frame, not a new fit.
-      inputs.training_planes.back().center = source.points[plane.point].xyz;
-    }
   // Screen both readout axes sequentially on a compact multi-view track subset so the full BA runs
   // uncontended on ba_workers for the winning axis, falling back to the second axis if the first
   // fails acceptance or screening does not unambiguously separate them.
@@ -1140,7 +1455,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
     }
   }
   if (best.correction.accepted) {
-    PolishAcceptedShutter(scene, source, inputs, workers, limits, ba_workers, best);
+    PolishAcceptedShutter(scene, work, source, inputs, workers, limits, ba_workers, best);
     RescueRigFrames(scene, work, inputs, workers, limits, ba_workers, best);
   } else if (!inputs.frames.empty()) {
     GlobalRigFallback(scene, source, inputs, workers, limits, ba_workers, best.correction);

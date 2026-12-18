@@ -268,7 +268,8 @@ struct Position {
 };
 // A rig frame: the R pose is the rig extrinsic applied to the L pose (propagated by delta_T_w
 // across asynchronous L/R trigger offsets). Residuals are the rotation (rad) and translation
-// (m, R camera frame) differences over their sigmas.
+// (m, R camera frame, strictly world-origin invariant via camera centers) differences over their
+// sigmas.
 struct RigLink {
   Eigen::Quaterniond delta_q = Eigen::Quaterniond::Identity();
   Eigen::Vector3d delta_t = Eigen::Vector3d::Zero();
@@ -279,21 +280,27 @@ struct RigLink {
     const T ql[] = {left[3], left[0], left[1], left[2]},
             qr[] = {right[3], right[0], right[1], right[2]},
             qe[] = {rig[3], rig[0], rig[1], rig[2]},
-            dq[] = {T(delta_q.w()), T(delta_q.x()), T(delta_q.y()), T(delta_q.z())};
-    const T dt[] = {T(delta_t.x()), T(delta_t.y()), T(delta_t.z())};
-    T ql_tilde[4], rotated_dt[3], tl_tilde[3], predicted[4], difference[4], moved[3];
+            dq[] = {T(delta_q.w()), T(delta_q.x()), T(delta_q.y()), T(delta_q.z())},
+            dq_inv[] = {T(delta_q.w()), T(-delta_q.x()), T(-delta_q.y()), T(-delta_q.z())};
+    T ql_tilde[4], predicted[4], difference[4];
     ceres::QuaternionProduct(ql, dq, ql_tilde);
-    ceres::QuaternionRotatePoint(ql, dt, rotated_dt);
-    for (int i = 0; i < 3; ++i)
-      tl_tilde[i] = rotated_dt[i] + left[4 + i];
     ceres::QuaternionProduct(qe, ql_tilde, predicted);
     const T inverse[] = {predicted[0], -predicted[1], -predicted[2], -predicted[3]};
     ceres::QuaternionProduct(qr, inverse, difference);
     const T sign = difference[0] < T(0) ? T(-2) : T(2);
-    ceres::QuaternionRotatePoint(qe, tl_tilde, moved);
+    T cl[3], cr[3], cl_shifted[3], cl_tilde[3], baseline_w[3], baseline_r[3];
+    Center(left, cl);
+    Center(right, cr);
+    cl_shifted[0] = cl[0] - T(delta_t.x());
+    cl_shifted[1] = cl[1] - T(delta_t.y());
+    cl_shifted[2] = cl[2] - T(delta_t.z());
+    ceres::QuaternionRotatePoint(dq_inv, cl_shifted, cl_tilde);
+    for (int i = 0; i < 3; ++i)
+      baseline_w[i] = cl_tilde[i] - cr[i];
+    ceres::QuaternionRotatePoint(qr, baseline_w, baseline_r);
     for (int i = 0; i < 3; ++i) {
       r[i] = sign * difference[i + 1] / T(rot_sigma);
-      r[i + 3] = (right[4 + i] - moved[i] - rig[4 + i]) / T(pos_sigma);
+      r[i + 3] = (baseline_r[i] - rig[4 + i]) / T(pos_sigma);
     }
     return true;
   }
@@ -443,12 +450,13 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
     const auto& right = m.images[f.right];
     if (!left.registered || !right.registered)
       continue;
-    const Eigen::Quaterniond q_l_tilde = (left.pose.Rotation() * f.delta_rotation).normalized();
-    const Eigen::Vector3d t_l_tilde =
-        left.pose.Rotation() * f.delta_translation + left.pose.Translation();
+    const Eigen::Quaterniond dq = f.delta_rotation.normalized();
+    const Eigen::Quaterniond q_l_tilde = (left.pose.Rotation() * dq).normalized();
     const Eigen::Quaterniond q = (right.pose.Rotation() * q_l_tilde.conjugate()).normalized();
+    const Eigen::Vector3d c_l_tilde =
+        dq.conjugate() * (left.pose.Center() - f.delta_translation);
     rotations.push_back(q);
-    translations.push_back(right.pose.Translation() - q * t_l_tilde);
+    translations.push_back(right.pose.Rotation() * (c_l_tilde - right.pose.Center()));
   }
   if (rotations.size() < 4)
     return false;

@@ -845,6 +845,40 @@
 - **室内回归（`work/厦门室内-v3-pack` 1,000 步 -> [work/厦门室内-v3-pack-geomfix2-smoke](../work/厦门室内-v3-pack-geomfix2-smoke)）**：`Diffuse PSNR` `21.4845 -> 21.5617 dB`（`+0.077 dB`），`Full PSNR` `21.6481 -> 21.7369 dB`（`+0.089 dB`），`PhotoAligned` `22.3244 -> 22.3751 dB`，无穿墙/反射退化。
 - **未验证项**：尚未跑 `厦门室内-v3-pack` 完整步数训练，亦未在其他大场景（如 `展厅`/`电力`）复跑 Batch 2 导出与下游训练。
 
+---
+
+## 28. `小场景` 庭院地砖双层重影根因修复（`RigLink` 杠杆臂 + 离群重锚/LAS 平面中心 + 卷帘迭代轨迹合并，2026-12-18）
+
+- **问题现象与四重根因定位**（`work/小场景-v3-pack-wallfix/output` 红框灰砖庭院与 `00090-L` 区域）：
+  1. **上游全局快门 SfM 悬臂漂移引发轨迹断裂**：`85L..93L` 在全局快门 SfM 期间局部漂移最高 `-10.1 cm Z / 1.27°`，超过 `CompleteTracks` 4.5 px 阈值，导致 `93L ↔ 94L` 共享三维点跌至 `0`、`85L..93L ↔ 85R..93R` 同帧共享点全部为 `0`（分裂成两套独立三维点）；
+  2. **`RigLink` 世界原点杠杆臂耦合缺陷**（[src/sfm/optimization.cpp](../src/sfm/optimization.cpp)）：原残差 `t_R - R_ext t_L_tilde - t_ext` 展开含 `-(R_R - R_ext R_L_tilde) C_R`，在 `||C_R|| ≈ 15–17 m` 时仅需 `0.06°` 旋转差即可凭空制造 `18 mm` 虚假平移残差，令 Ceres 将 `90L`/`93L` 真实 `18.6–24.0 mm` 位姿误差抵消至 `< 5 mm` 残差，未能拉回偏移帧；
+  3. **`ReanchorRigOutliers` 半截重锚与 `training_planes` 漂移中心覆写**（[src/sfm/shutter.cpp](../src/sfm/shutter.cpp)）：`ReanchorRigOutliers` 对位置离群帧在 `err_rot <= 1.5°` 时保留了漂移旋转（`0.94°–1.27°`）；同时 `CorrectRollingShutter` 将 `inputs.training_planes.back().center` 覆写为 `aligned.bin` 中已漂移 `-29..-54 mm` 的视觉点坐标，在 `CorrectAlongAxis` BA 中把重锚后的 `86L..93L` 重新拉低；
+  4. **`shutter` 阶段缺少卷帘轨迹合并**：卷帘与刚性 Rig 对齐合拢全局快门漂移后，从未在卷帘投影模型下统一已分裂的重复三维点，导致两套地砖点云并存并在 3DGS 训练中烤出双层伸缩缝与双层砖缝（`93L vs 94L` 地砖正射错位 `3.79 cm`、`90L vs 94L` `3.60 cm`、`86R vs 86L` `2.86 cm`）。
+- **无补丁根治改动与单测**（`GeosunPre`，`0` `/W4` 新增警告，CTest **`2/2`（`geosunpre_unit_tests 50/50` + `geosun_sdk_unit_tests`）**）：
+  1. [src/sfm/optimization.cpp](../src/sfm/optimization.cpp)：将 `RigLink::operator()` 与 `RigExtrinsic` 统一重构为严格 `SE(3)` 世界原点平移不变的相机中心基线残差 `R_R (c_L_tilde - c_R) - t_ext`（`c_L_tilde = ΔR_w^T (c_L - Δt_w)`），同步统一 [src/sfm/shutter.cpp](../src/sfm/shutter.cpp) `PredictCompanionPose`；
+  2. [src/sfm/shutter.cpp](../src/sfm/shutter.cpp)：`ReanchorRigOutliers` 改为全 6 自由度重锚；移除 `inputs.training_planes` 漂移点中心覆写，并在 `CorrectAlongAxis` 发生重锚时基于重锚后点云重新关联训练集真实 LAS 平面（保持留出集隔离）；
+  3. [src/sfm/shutter_internal.h](../src/sfm/shutter_internal.h) / [src/sfm/shutter.cpp](../src/sfm/shutter.cpp)：新增确定性 `MergeShutterTracks`（扫描 `cache/matches.bin`、9.0 px 卷帘交叉重投影预筛、无图像冲突并查集聚类、`RefineShutterPoint` 并行重拟合与全观测正深度 + 4.5 px 严格校验），在 `PolishAcceptedShutter` 中构建 `MergeShutterTracks ↔ Polish BA` 迭代不动点循环（最多 6 轮、追加轮 `< 16` 点早停，统计写入 `polish.track_merge`）；
+  4. [tests/unit_tests.cpp](../tests/unit_tests.cpp)：新增 `RigLink_WorldOriginTranslationInvariance`（原点 vs `+(120,-250,45) m` 下异步 Rig + `-25 mm` 悬臂扰动与 `0.20°` 旋转抖动验证 `< 1e-5 m` 严格平移不变性与 `< 3 mm` 恢复）与 `Shutter_MergeSplitTracksRespectsConflictAndReprojGate`（覆盖合法合并、`PreGatePx`/`VerifyGatePx` 门控、图像冲突拒绝、`workers=0` 夹紧与确定性及缺失归档抛错），并同步更新 [docs/reconstruction.md](reconstruction.md)。
+  5. **独立 Code Review 收口加固**：`ReanchorRigOutliers` 同步刷新受影响点 `p.error`（非正深度置 `INFINITY`）并在 `ScreenAlongAxis`/`CorrectAlongAxis` 同步旋转重锚帧 `motion.velocity`；`GlobalRigFallback` 重锚后同样重关联真实 LAS 平面；`MergeShutterTracks` 缺失 `cache/matches.bin` 明确抛错、`PolishAcceptedShutter` 复用单次 `MatchArchiveIndex` 并按文件偏移顺序读盘、早停同步裁剪 `all_tracks` 计数；`StructuralChecks` 单图 `per_image_stability` 以 `min(source_p90, full_p90)` 托底（避免 `00092-L`/`00093-L` 断轨 2-view 虚低原值 `1.896/1.927 px` 在缝合回归正常多视图误差 `2.197/2.260 px` 时误拒 `polish`）。收口版在 [work/小场景-rigfix-rev2.work](../work/小场景-rigfix-rev2.work) 复核通过（`shutter` `46.25 s`，`polish.used=true`，`4,054` 点合并，`val_after 0.8645/2.4108 px`，`plane_after 3.58/14.16 mm` / 重关联 `3.49/13.12 mm`）。
+- **实景验证对照**：
+  - **`小场景` 几何与正射地砖对齐**（复用 `work/小场景` 前置缓存运行 `shutter -> cleanup -> export` + `check`，产物留存于 [work/小场景-rigfix-final](../work/小场景-rigfix-final)，`geosunpre check` `passed: true`，`296/296` 注册，`115,987` 点，`414,908` 观测；`shutter` `47.90 s`、6 轮轨迹合并收敛 `3503 -> 301 -> 159 -> 62 -> 21 -> 7` 合计合并 `4,053` 重复点）：
+    - 轨迹缝合：`93L ↔ 94L` 共享三维点 `0 -> 96`；`85L..93L ↔ 85R..93R` 同帧共享点 `[0×9] -> [44, 49, 37, 34, 29, 27, 25, 28, 13]`；
+    - 庭院精确卷帘正射地砖互相关错位（20 cm 局部 LAS 高程面，基线 `work/小场景-v3-pack-wallfix` vs `work/小场景-rigfix-final`）：`93L vs 94L` `3.79 -> 0.18 cm`（**-95.3%**）、`90L vs 94L` `3.60 -> 0.39 cm`（**-89.2%**）、`90L vs 130L`（反向通次）`2.86 -> 0.72 cm`（**-74.8%**）、`86L vs 130L` `4.68 -> 0.41 cm`（**-91.2%**）、`87L vs 130L` `2.53 -> 0.02 cm`（**-99.2%**）、`85R vs 90L` `2.84 -> 0.10 cm`（**-96.5%**）、同帧 `86R vs 86L` `2.86 -> 0.40 cm`、`87R vs 87L` `2.92 -> 0.29 cm`；
+    - 留出验证与平面拟合：`val_after` `0.8747 / 2.4114 -> 0.8646 / 2.4105 px`，`plane_after` `3.67 / 14.03 -> 3.57 / 14.16 mm`；全场景 8×8 网格系统畸变残差中位仅 `0.087 px (L) / 0.137 px (R)`，单图均值平移中位 `0.022 px`（最大 `0.075 px`）。
+  - **下游 `GeosunSplat` 全量 19,093 步实训与视觉验证**（[work/小场景-rigfix-final/output](../work/小场景-rigfix-final/output)，RTX 5070 Ti，默认 `scene_policy`，37 留出视角）：
+
+| 对比项 | 耗时 / 活跃高斯 | `Full(PPISP)` PSNR / SSIM | `Diffuse(PPISP)` PSNR / SSIM / L1 | `PhotoAligned` / `LPIPS` / `DISTS` | `Depth` MAE / AbsRel / RMSE / FloaterGap | 庭院关键留出视角 (`00087-R` / `00095-R` / `00090-L`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 基线 (`work/小场景-v3-pack-wallfix-splat`) | `413.8 s` / `2,510,077` | `22.6585 dB` / `0.7776` | `21.0790 dB` / `0.7483` / `0.0588` | `21.6352 dB` / `0.3872` / `0.1456` | `0.1374 m` / `0.0410` / `0.5631 m` / `0.0370 m` | `23.60 dB (0.792)` / `21.29 dB (0.763)` / `19.41 dB (0.703)` |
+| **修复后 (`work/小场景-rigfix-final/output`)** | **`397.7 s`** / `2,509,445` | **`22.7732 dB (+0.115)` / `0.7817`** | **`21.1603 dB (+0.081)` / `0.7525` / `0.0585`** | **`21.7374 dB (+0.102)` / `0.3840` / `0.1427`** | **`0.1349 m` / `0.0396` / `0.5573 m` / `0.0361 m`** | **`24.38 dB (+0.78, 0.811)` / `21.64 dB (+0.36, 0.784)` / `19.51 dB (+0.10, 0.717)`** |
+
+  - 同视角透视与正射俯视 3DGS PLY 渲染目检确认：红框内双层伸缩缝与双层地砖网格已完全消除，恢复为清晰单层锐利砖缝。
+  - **跨场景回归（`厦门室内`，878 图同步 Rig，列读出，38 幅离群重锚 + `rig_rescue 10/10`，产物留存于 [work/厦门室内-rigfix.work](../work/厦门室内-rigfix.work)）**：`shutter`（`214.76 s`，4 轮合并 `3312 -> 202 -> 33 -> 13` 合计 `3,560` 重复点）与 `cleanup`（`17.01 s`）均验收通过；`polish.used` 由 `false`（基线未通过）转为 **`true`**，`plane_after` 由 `15.10 / 54.58 mm` 降至 **`11.07 / 47.06 mm`**，`val_after` `1.2410 / 3.4809 -> 1.2394 / 3.4776 px`，同步 Rig 位置误差 `p99 15.42 -> 12.12 mm`、`max 22.93 -> 17.22 mm`，L/R 读出时间差 `2.9 µs -> 0.15 µs`。
+- **关于下游“标定矫正”（`calibration_correction`）调研结论**：
+  - `GeosunSplat 2.0` 有意移除了旧版 LFS 的逐图 `9×9` 2D 三次样条像素级形变场（162 DoF/图，`train_config.def:3`）。经本轮 `GeosunPre` 物理建模与优化修复后，`小场景` 镜头系统畸变残差仅 `0.09–0.14 px`、单图均值漂移 `0.022 px`，已无系统标定误差可供 2D 橡皮筋形变场修补；且对周期性砖缝 `3.5–4.0 cm`（12–15 px）错位，局部线性化 2D 形变场易落入局部极小并破坏 3D 极线与 LAS 深度/法向监督一致性。结论：**不建议重新引入 2D `9×9` 像素级形变场**；若后续面向非刚性 SLAM/LAS 局部块偏移（如大跨度无闭环室内）或无 IMU 手持场景确有微调需求，应优先在下游引入**强正则、小界限、零均值约束的 6-DoF `SE(3)` 位姿微调**而非 2D 网格形变。
+- **未验证项**：尚未对 `展厅`、`电力`、`树林` 重跑 `shutter` 回归，亦未重跑 `小场景` 从 `prepare` 起始的全量零缓存重建与 `gs_pre.exe` 交付包冒烟校验。
+
+
 
 
 
