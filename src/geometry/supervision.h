@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry/model.h"
+#include "geometry/monocular.h"
 #include "io/scene.h"
 #include <future>
 #include <memory>
@@ -137,14 +138,23 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     const SupervisionOptions& options, const ShutterMotion* motion = nullptr,
     LasSurfelCache* surfel_cache = nullptr, bool save_rgb = false,
     std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr);
-// Exports pure MoGe-2 SSI depth and OpenCV camera-frame normal maps. With motion, faces are
-// rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
+// Extracts reliable multi-view visual SfM depth anchors per registered delivery image using
+// same-hemisphere nearby covisibility, exact rolling-shutter projection, and 5x5 occlusion
+// cleaning. Typically fed the pre-cleanup shutter/aligned model so LAS-drifted regions retain
+// camera-consistent visual anchors.
+std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
+    const Reconstruction& visual_model, const Reconstruction& delivery_model, int max_size,
+    const ShutterMotion* motion = nullptr);
+// Exports MoGe-2 SSI depth and OpenCV camera-frame normal maps aligned to LAS + visual SfM.
+// With motion, faces are rectified along omega and fused normals are rotated back to each pixel's
+// readout-line camera.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion = nullptr,
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
-                       SupervisionLasProjections* precomputed_las = nullptr);
+                       SupervisionLasProjections* precomputed_las = nullptr,
+                       const Reconstruction* visual_sfm_model = nullptr);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

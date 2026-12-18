@@ -20,4 +20,7 @@ Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>
 Json FailedChecks(const Json& checks);
 Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
                            const AlignmentLimits& limits, const fs::path& las_sample_cache = {});
+// Fixed-camera 3D triangulation uncertainty proxy (metres) used by cleanup and visual SfM anchor
+// filtering.
+double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& point);
 }  // namespace geosun

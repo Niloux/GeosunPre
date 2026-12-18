@@ -1,4 +1,5 @@
 #include "geometry/supervision.h"
+#include "alignment/alignment.h"
 #include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
 #include "gpu/inference.h"
@@ -27,13 +28,13 @@ namespace {
 #ifdef GEOSUN_DELIVERY_MODE
 constexpr const char* SupervisionSource = "p_ssi";
 constexpr const char* DepthSource = "p_ssi";
-constexpr const char* DepthAlignment = "p_align_v2";
+constexpr const char* DepthAlignment = "p_align_v3";
 constexpr const char* NormalSource = "p_norm";
 constexpr const char* NormalAlignment = "p_nalign_v1";
 #else
 constexpr const char* SupervisionSource = "moge2_ssi";
 constexpr const char* DepthSource = "moge2_ssi";
-constexpr const char* DepthAlignment = "las_face_bilateral_v2";
+constexpr const char* DepthAlignment = "las_sfm_coupled_bilateral_v3";
 constexpr const char* NormalSource = "moge2_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v1";
 #endif
@@ -2602,13 +2603,312 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
   return proj;
 }
 
+std::vector<std::vector<SfmDepthAnchor>> BuildVisualSfmDepthAnchors(
+    const Reconstruction& visual_model, const Reconstruction& delivery_model, int max_size,
+    const ShutterMotion* motion) {
+  const size_t num_images = delivery_model.images.size();
+  std::vector<std::vector<SfmDepthAnchor>> result(num_images);
+  if (num_images == 0 || visual_model.points.empty() ||
+      visual_model.images.size() != delivery_model.images.size())
+    return result;
+
+  constexpr size_t kMinTrackLen = 3;
+  constexpr double kMaxReprojPx = 2.0;
+  constexpr double kMaxParallaxCos = 0.9993908270190958;  // cos(2.0 deg)
+  constexpr double kMaxSigmaM = 0.035;
+  constexpr double kMinViewConsistency = 0.35;
+  constexpr double kMaxNeighborDistM = 3.0;
+  constexpr uint32_t kMinSharedTracks = 10;
+  constexpr double kMinDistM = 0.25;
+  constexpr double kMaxDistM = 25.0;
+  constexpr double kMinHemisphereCos = 0.50;
+
+  std::vector<Eigen::Vector3d> visual_centers(num_images, Eigen::Vector3d::Zero());
+  std::vector<Eigen::Vector3d> delivery_centers(num_images, Eigen::Vector3d::Zero());
+  for (size_t i = 0; i < num_images; ++i) {
+    if (visual_model.images[i].registered)
+      visual_centers[i] = visual_model.images[i].pose.Center();
+    if (delivery_model.images[i].registered)
+      delivery_centers[i] = delivery_model.images[i].pose.Center();
+  }
+
+  struct ValidVisualPoint {
+    Eigen::Vector3d xyz;
+    Eigen::Vector3d mean_view_dir;
+    float weight = 1.f;
+  };
+  std::vector<ValidVisualPoint> valid_pts;
+  valid_pts.reserve(visual_model.points.size() / 2 + 16);
+  std::vector<std::vector<uint32_t>> img_direct_pts(num_images);
+  std::vector<std::vector<uint32_t>> pt_track_imgs;
+  pt_track_imgs.reserve(visual_model.points.size() / 2 + 16);
+
+  std::vector<Eigen::Vector3d> dirs;
+  std::vector<uint32_t> uniq_imgs;
+  for (const auto& pt : visual_model.points) {
+    if (pt.track.size() < kMinTrackLen || !std::isfinite(pt.error) || pt.error < 0.0 ||
+        pt.error > kMaxReprojPx || !pt.xyz.allFinite())
+      continue;
+    dirs.clear();
+    uniq_imgs.clear();
+    bool positive_ok = true;
+    for (const auto& o : pt.track) {
+      if (o.image >= num_images || !visual_model.images[o.image].registered) {
+        positive_ok = false;
+        break;
+      }
+      const Eigen::Vector3d vc = visual_model.images[o.image].pose.Apply(pt.xyz);
+      if (!(vc.z() > 0.05) || !vc.allFinite()) {
+        positive_ok = false;
+        break;
+      }
+      const Eigen::Vector3d dv = visual_centers[o.image] - pt.xyz;
+      const double len = dv.norm();
+      if (!(len > 0.05)) {
+        positive_ok = false;
+        break;
+      }
+      dirs.push_back(dv / len);
+      uniq_imgs.push_back(o.image);
+    }
+    if (!positive_ok || dirs.size() < kMinTrackLen)
+      continue;
+
+    double min_cos = 1.0;
+    for (size_t a = 0; a < dirs.size(); ++a) {
+      for (size_t b = a + 1; b < dirs.size(); ++b) {
+        min_cos = std::min(min_cos, dirs[a].dot(dirs[b]));
+      }
+    }
+    if (min_cos > kMaxParallaxCos)
+      continue;
+
+    const double sigma = FixedCameraPositionSigma(visual_model, pt);
+    if (!std::isfinite(sigma) || sigma > kMaxSigmaM)
+      continue;
+
+    Eigen::Vector3d v_sum = Eigen::Vector3d::Zero();
+    for (const auto& d : dirs)
+      v_sum += d;
+    const double v_norm = v_sum.norm();
+    if (!(v_norm >= kMinViewConsistency * double(dirs.size())))
+      continue;
+
+    std::sort(uniq_imgs.begin(), uniq_imgs.end());
+    uniq_imgs.erase(std::unique(uniq_imgs.begin(), uniq_imgs.end()), uniq_imgs.end());
+    if (uniq_imgs.size() < kMinTrackLen)
+      continue;
+
+    const uint32_t vp_idx = uint32_t(valid_pts.size());
+    const float w = float(std::clamp(1.0 / (1.0 + sigma / 0.015), 0.25, 1.0));
+    valid_pts.push_back({pt.xyz, v_sum / v_norm, w});
+    for (const uint32_t im_id : uniq_imgs) {
+      if (delivery_model.images[im_id].registered)
+        img_direct_pts[im_id].push_back(vp_idx);
+    }
+    pt_track_imgs.push_back(uniq_imgs);
+  }
+
+  if (valid_pts.empty())
+    return result;
+
+  // Build nearby covisibility adjacency among registered delivery images (<= 3.0 m, >= 10 shared
+  // valid tracks).
+  std::vector<std::unordered_map<uint32_t, uint32_t>> shared_counts(num_images);
+  constexpr double kMaxNbrDistSq = kMaxNeighborDistM * kMaxNeighborDistM;
+  for (const auto& imgs : pt_track_imgs) {
+    const size_t k_lim = std::min<size_t>(imgs.size(), 32);
+    for (size_t a = 0; a < k_lim; ++a) {
+      const uint32_t ia = imgs[a];
+      if (!delivery_model.images[ia].registered)
+        continue;
+      for (size_t b = a + 1; b < k_lim; ++b) {
+        const uint32_t ib = imgs[b];
+        if (!delivery_model.images[ib].registered)
+          continue;
+        if ((delivery_centers[ia] - delivery_centers[ib]).squaredNorm() > kMaxNbrDistSq)
+          continue;
+        ++shared_counts[ia][ib];
+        ++shared_counts[ib][ia];
+      }
+    }
+  }
+  std::vector<std::vector<uint32_t>> neighbors(num_images);
+  for (size_t i = 0; i < num_images; ++i) {
+    for (const auto& [nbr, cnt] : shared_counts[i]) {
+      if (cnt >= kMinSharedTracks)
+        neighbors[i].push_back(nbr);
+    }
+    std::sort(neighbors[i].begin(), neighbors[i].end());
+  }
+  shared_counts.clear();
+  pt_track_imgs.clear();
+
+  // Precompute per-lens supervision grid cameras and valid FOV radii.
+  std::array<Camera, 2> grid_cams;
+  std::array<double, 2> cam_radii{};
+  for (size_t cid = 0; cid < delivery_model.cameras.size(); ++cid) {
+    if (delivery_model.cameras[cid].width > 0 && delivery_model.cameras[cid].height > 0) {
+      grid_cams[cid] = MapCamera(delivery_model.cameras[cid], max_size);
+      cam_radii[cid] = delivery_model.cameras[cid].Radius(FieldOfViewDegrees);
+    }
+  }
+
+  std::vector<uint32_t> registered_ids;
+  registered_ids.reserve(num_images);
+  for (uint32_t i = 0; i < num_images; ++i) {
+    if (delivery_model.images[i].registered)
+      registered_ids.push_back(i);
+  }
+  const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  ParallelFor(registered_ids.size(), workers, 4, [&](size_t idx) {
+    const uint32_t im_id = registered_ids[idx];
+    const auto& im = delivery_model.images[im_id];
+    const Camera& cam = delivery_model.cameras[im.camera];
+    const Camera& gcam = grid_cams[im.camera];
+    if (cam.width <= 0 || cam.height <= 0 || gcam.width <= 0 || gcam.height <= 0)
+      return;
+
+    std::vector<uint32_t> cand = img_direct_pts[im_id];
+    for (const uint32_t nbr : neighbors[im_id]) {
+      const auto& nb_pts = img_direct_pts[nbr];
+      cand.insert(cand.end(), nb_pts.begin(), nb_pts.end());
+    }
+    if (cand.empty())
+      return;
+    std::sort(cand.begin(), cand.end());
+    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+
+    const int gw = gcam.width, gh = gcam.height;
+    const double sx = double(gw) / double(cam.width);
+    const double sy = double(gh) / double(cam.height);
+    const double fx = cam.params[0], fy = cam.params[1];
+    const double cx = cam.params[2], cy = cam.params[3];
+    const double max_r2 = cam_radii[im.camera] * cam_radii[im.camera];
+    const Eigen::Vector3d C = delivery_centers[im_id];
+    const bool rolling = motion != nullptr;
+
+    // Sparse z-buffer on supervision grid (only touched pixels recorded for fast 5x5 occlusion check).
+    std::vector<float> zbuf(size_t(gw) * size_t(gh), 0.f);
+    std::vector<float> wbuf(size_t(gw) * size_t(gh), 0.f);
+    std::vector<uint32_t> touched;
+    touched.reserve(std::min<size_t>(cand.size(), 4096));
+
+    for (const uint32_t p_idx : cand) {
+      const auto& vp = valid_pts[p_idx];
+      const Eigen::Vector3d dv = C - vp.xyz;
+      const double d_ref = dv.norm();
+      if (d_ref < kMinDistM || d_ref > kMaxDistM)
+        continue;
+      if ((dv / d_ref).dot(vp.mean_view_dir) < kMinHemisphereCos)
+        continue;
+
+      const Eigen::Vector3d v_ref = im.pose.Apply(vp.xyz);
+      Eigen::Vector3d vc = v_ref;
+      Eigen::Vector2d uv = Eigen::Vector2d::Zero();
+      if (rolling) {
+        double s = 0.0;
+        bool ok = true;
+        for (int it = 0; it < 3; ++it) {
+          vc = motion->Apply(im_id, im.camera, s, v_ref);
+          if (!(vc.z() > 0.02) || !vc.allFinite()) {
+            ok = false;
+            break;
+          }
+          uv = cam.Project(vc);
+          if (!uv.allFinite()) {
+            ok = false;
+            break;
+          }
+          s = std::clamp(motion->Fraction(cam, uv), -0.5, 0.5);
+        }
+        if (ok) {
+          vc = motion->Apply(im_id, im.camera, s, v_ref);
+          if (!(vc.z() > 0.02) || !vc.allFinite()) {
+            ok = false;
+          } else {
+            uv = cam.Project(vc);
+            if (!uv.allFinite())
+              ok = false;
+          }
+        }
+        if (!ok)
+          continue;
+      } else {
+        if (!(vc.z() > 0.02) || !vc.allFinite())
+          continue;
+        uv = cam.Project(vc);
+        if (!uv.allFinite())
+          continue;
+      }
+      if (uv.x() < 0.0 || uv.x() >= double(cam.width) || uv.y() < 0.0 ||
+          uv.y() >= double(cam.height))
+        continue;
+      const double dx_c = (uv.x() - cx) / fx, dy_c = (uv.y() - cy) / fy;
+      if (dx_c * dx_c + dy_c * dy_c > max_r2)
+        continue;
+
+      const int gx = std::clamp(int(std::floor(uv.x() * sx)), 0, gw - 1);
+      const int gy = std::clamp(int(std::floor(uv.y() * sy)), 0, gh - 1);
+      const float d_ray = float(vc.norm());
+      if (!(d_ray >= float(kMinDistM)) || !(d_ray <= float(kMaxDistM)))
+        continue;
+      const uint32_t pix = uint32_t(gy * gw + gx);
+      if (zbuf[pix] == 0.f) {
+        zbuf[pix] = d_ray;
+        wbuf[pix] = vp.weight;
+        touched.push_back(pix);
+      } else if (d_ray < zbuf[pix]) {
+        zbuf[pix] = d_ray;
+        wbuf[pix] = vp.weight;
+      }
+    }
+
+    if (touched.empty())
+      return;
+    std::sort(touched.begin(), touched.end());
+    auto& out_list = result[im_id];
+    out_list.reserve(touched.size());
+    for (const uint32_t pix : touched) {
+      const int y = int(pix / uint32_t(gw));
+      const int x = int(pix % uint32_t(gw));
+      const float d = zbuf[pix];
+      float mmin = d;
+      const int y0 = std::max(0, y - 2), y1 = std::min(gh - 1, y + 2);
+      const int x0 = std::max(0, x - 2), x1 = std::min(gw - 1, x + 2);
+      for (int yy = y0; yy <= y1; ++yy) {
+        const size_t row = size_t(yy) * size_t(gw);
+        for (int xx = x0; xx <= x1; ++xx) {
+          const float dq = zbuf[row + size_t(xx)];
+          if (dq > 0.f && dq < mmin)
+            mmin = dq;
+        }
+      }
+      if (d <= mmin * 1.06f + 0.02f)
+        out_list.push_back({pix, d, wbuf[pix]});
+    }
+  });
+  return result;
+}
+
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
-                       SupervisionLasProjections* precomputed_las) {
+                       SupervisionLasProjections* precomputed_las,
+                       const Reconstruction* visual_sfm_model) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
+
+  const auto sfm_started = Clock::now();
+  auto sfm_anchors_per_image = BuildVisualSfmDepthAnchors(
+      visual_sfm_model ? *visual_sfm_model : model, model, options.max_size, motion);
+  size_t total_sfm_anchors = 0;
+  for (const auto& v : sfm_anchors_per_image)
+    total_sfm_anchors += v.size();
+  Log("Supervision visual SfM depth anchors: " + std::to_string(total_sfm_anchors) + " across " +
+      std::to_string(model.Registered()) + " images in " + std::to_string(Seconds(sfm_started)) +
+      " s");
 
   std::optional<SupervisionLasProjections> owned_las;
   SupervisionLasProjections* las_proj = precomputed_las;
@@ -2867,13 +3167,16 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
           [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),
            estimates = std::move(estimates), las_depth = std::move(loaded.las_depth),
            las_normal_codes = std::move(loaded.las_normal_codes),
+           sfm_anchors = std::move(sfm_anchors_per_image[id]),
            static_pixels = loaded.static_pixels]() mutable {
             const Eigen::Vector3d* omega_ptr = rolling_moge ? &omega : nullptr;
             const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
+            const std::vector<SfmDepthAnchor>* sfm_ptr =
+                sfm_anchors.empty() ? nullptr : &sfm_anchors;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis,
-                                         las_ptr, las_norm_ptr, write_mask, debug_png);
+                                         las_ptr, las_norm_ptr, write_mask, debug_png, sfm_ptr);
             Image oob_grid;
             const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;

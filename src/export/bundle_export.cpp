@@ -461,9 +461,21 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
     surfel_cache.reset();
+    std::optional<Reconstruction> visual_sfm_model;
+    if (report.value("selected_model", std::string()) == "cleaned" &&
+        report.contains("cleanup") && report.at("cleanup").is_object()) {
+      const std::string src = report.at("cleanup").value("source_model", std::string());
+      if (src == "shutter" || src == "aligned") {
+        const fs::path src_path = work / "cache" / (src + ".bin");
+        if (fs::is_regular_file(src_path))
+          visual_sfm_model.emplace(ReadModel(src_path));
+      }
+    }
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
-        [roi_future]() { return roi_future.get(); }, &*precomputed_las);
+        [roi_future]() { return roi_future.get(); }, &*precomputed_las,
+        visual_sfm_model ? &*visual_sfm_model : nullptr);
+    visual_sfm_model.reset();
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
     for (const auto& row : supervision.at("images")) {

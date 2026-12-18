@@ -1699,6 +1699,115 @@ void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
   }
 }
 
+void TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall() {
+  Reconstruction model;
+  for (int c = 0; c < 2; ++c) {
+    Camera cam;
+    cam.label = c == 0 ? "L" : "R";
+    cam.width = 1024;
+    cam.height = 1024;
+    cam.params = {480.0, 480.0, 512.0, 512.0, 0.0, 0.0, 0.0, 0.0};
+    model.cameras[size_t(c)] = cam;
+  }
+
+  // 4 front cameras at z = 0 looking +Z, and 4 back cameras at z = 2.65 m looking -Z (distance
+  // 2.65 m <= 3.0 m, simulating opposite sides of a 15 cm thin partition wall).
+  model.images.resize(8);
+  const double xs[4] = {-0.6, -0.2, 0.2, 0.6};
+  const Eigen::Quaterniond q_front(Eigen::Matrix3d::Identity());
+  Eigen::Matrix3d R_back;
+  R_back << -1, 0, 0, 0, 1, 0, 0, 0, -1;
+  const Eigen::Quaterniond q_back(R_back);
+  for (int k = 0; k < 4; ++k) {
+    model.images[size_t(k)].camera = 0;
+    model.images[size_t(k)].registered = true;
+    model.images[size_t(k)].pose.Set(q_front, -(q_front * Eigen::Vector3d(xs[k], 0.0, 0.0)));
+
+    model.images[size_t(4 + k)].camera = 0;
+    model.images[size_t(4 + k)].registered = true;
+    model.images[size_t(4 + k)].pose.Set(q_back, -(q_back * Eigen::Vector3d(xs[k], 0.0, 2.65)));
+  }
+
+  auto add_point = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& cams, double err) {
+    const uint64_t pid = model.points.size();
+    ModelPoint pt;
+    pt.xyz = xyz;
+    pt.error = err;
+    for (const uint32_t im_id : cams) {
+      const Eigen::Vector3d vc = model.images[im_id].pose.Apply(xyz);
+      if (!(vc.z() > 0.05))
+        continue;
+      const Eigen::Vector2d px = model.cameras[model.images[im_id].camera].Project(vc);
+      const uint32_t fidx = uint32_t(model.images[im_id].pixels.size());
+      model.images[im_id].pixels.push_back(px);
+      model.images[im_id].points.push_back(pid);
+      pt.track.push_back({im_id, fidx});
+    }
+    model.points.push_back(std::move(pt));
+  };
+
+  // Front-wall points at z = 2.0 m observed by cameras 1, 2, 3 (NOT directly by camera 0, so
+  // camera 0 must receive them via same-hemisphere covisibility!). Also add 12 shared front-side
+  // points observed by all 4 front cameras so cameras 0..3 are strongly covisible (>= 10 tracks).
+  for (int k = 0; k < 12; ++k) {
+    const double px = -0.8 + 0.14 * double(k);
+    const double py = (k % 2 == 0) ? -0.55 : 0.55;
+    add_point({px, py, 2.00}, {0, 1, 2, 3}, 0.5);
+  }
+  for (int k = 0; k < 15; ++k) {
+    const double px = -0.7 + 0.10 * double(k);
+    const double py = -0.25 + 0.03 * double(k % 5);
+    add_point({px, py, 2.00}, {1, 2, 3}, 0.5);
+  }
+
+  // Back-wall points at z = 2.15 m observed ONLY by back cameras 4..7 (opposite hemisphere!).
+  // Also add 12 shared doorway points visible to BOTH front camera 0 and back cameras 4..7 (e.g.
+  // along x = +3.5 m, z = 1.32 m, well within front/back 160 deg fisheye FOV) so front and back
+  // cameras ARE covisible (>= 10 shared tracks, dist 2.65 m <= 3.0 m), forcing the same-hemisphere
+  // gate (dot >= 0.50) itself to block every back-wall point!
+  for (int k = 0; k < 12; ++k) {
+    const double py = -0.5 + 0.09 * double(k);
+    add_point({2.4, py, 1.32}, {0, 1, 2, 3, 4, 5, 6, 7}, 0.5);
+  }
+  for (int k = 0; k < 20; ++k) {
+    const double px = -0.5 + 0.05 * double(k);
+    add_point({px, 0.30, 2.15}, {4, 5, 6, 7}, 0.5);
+  }
+
+  // High-reprojection outlier at (-0.9, -0.8, 2.0) and tiny-parallax outlier at (+0.9, -0.8, 120.0).
+  add_point({-0.9, -0.8, 2.00}, {0, 1, 2, 3}, 5.0);
+  add_point({0.9, -0.8, 120.0}, {0, 1, 2, 3}, 0.5);
+
+  // Foreground occluder at (-0.6, 0.0, 1.0) directly in front of camera 0 centre ray, with a back
+  // wall point directly behind it at (-0.6, 0.0, 2.0) + 1 px offset.
+  add_point({-0.6, 0.0, 1.00}, {0, 1, 2, 3}, 0.5);
+  add_point({-0.59, 0.0, 2.00}, {0, 1, 2, 3}, 0.5);
+
+  const auto anchors = BuildVisualSfmDepthAnchors(model, model, 256, nullptr);
+  Require(anchors.size() == model.images.size(), "Expected one anchor list per model image");
+  const auto& a0 = anchors[0];
+  Require(a0.size() >= 20, "Camera 0 should receive direct + covisible front-wall SfM anchors");
+
+  bool saw_occluder = false;
+  for (const auto& a : a0) {
+    const int x = int(a.pixel % 256u);
+    const int y = int(a.pixel / 256u);
+    // Back-wall points project around y = 128 + 120 * (0.30 / 2.15) ~= 145; none may leak through!
+    Require(!(y >= 140 && y <= 150 && a.depth_m > 2.08f),
+            "Opposite-hemisphere back-wall SfM points must never bleed through thin partition wall");
+    // High-error outlier (-0.9, -0.8, 2.0) projects near (110, 80); far tiny-parallax outlier > 25m.
+    Require(a.depth_m <= 25.0f, "Far low-parallax outlier must be rejected");
+    Require(!(std::abs(x - 110) <= 2 && std::abs(y - 80) <= 2),
+            "High-reprojection outlier must be rejected");
+    // Near occluder at camera 0 centre (128, 128) must be kept while occluded 2.0 m point in 5x5 is stripped.
+    if (std::abs(x - 128) <= 2 && std::abs(y - 128) <= 2) {
+      Require(a.depth_m < 1.15f, "5x5 occlusion filter must strip 2.0 m point behind 1.0 m occluder");
+      saw_occluder = true;
+    }
+  }
+  Require(saw_occluder, "Expected foreground 1.0 m occluder anchor near camera 0 centre");
+}
+
 void TestRecolorPlyDiffuseRejectsSkyCorner() {
   const fs::path tmp_dir =
       fs::temp_directory_path() / ("geosunpre_recolor_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -5318,6 +5427,8 @@ int main() {
        geosun::TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression},
       {"Monocular_SfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift",
        geosun::TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift},
+      {"Supervision_CovisibleSfmAnchorsRejectBackSideThinWall",
+       geosun::TestSupervisionCovisibleSfmAnchorsRejectBackSideThinWall},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
       {"RecolorPlyDiffuse_ThinWallSingleSideHemisphere",
        geosun::TestRecolorPlyDiffuseThinWallSingleSideHemisphere},

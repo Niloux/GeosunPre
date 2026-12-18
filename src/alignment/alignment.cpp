@@ -320,7 +320,6 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
 
 }  // namespace
 
-namespace {
 double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& point) {
   // Local uncertainty proxy with camera parameters fixed, not absolute accuracy.
   Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
@@ -335,6 +334,8 @@ double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& p
       Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(information).eigenvalues().eval();
   return std::max(.5, point.error) / std::sqrt(std::max(eigen[0], 1e-18));
 }
+
+namespace {
 std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction& model,
                                         const LasHeader& header, double maximum,
                                         const fs::path& las_sample_cache, Json& report) {
