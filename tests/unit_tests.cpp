@@ -1429,6 +1429,138 @@ void TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored() {
   }
 }
 
+void TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression() {
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+
+  Camera grid;
+  grid.label = "R";
+  grid.width = 96;
+  grid.height = 96;
+  grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  Require(lens.faces.size() == 1, "Single front face expected for penetration unit test");
+
+  Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+  auto make_flat_face = [](float d_val, Eigen::Vector3f n_val) {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = d_val;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = n_val.x();
+        np[1] = n_val.y();
+        np[2] = n_val.z();
+      }
+    return face;
+  };
+
+  const uint32_t code_front = encode_oct({0.f, 0.f, -1.f});
+  const uint32_t code_floor = encode_oct({0.f, 1.f, 0.f});
+
+  // 1) 30x30 LAS hole penetrating to 1.25x PARALLEL back wall (same normal, within old e^0.45 gate).
+  {
+    const FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) =
+            (x >= 33 && x < 63 && y >= 33 && y < 63) ? 2.50f : 2.00f;
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const size_t rej = res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>();
+    // CleanLasDepth's 5x5 min-filter strips the 2-px rim of the 30x30 hole (leaving 26x26 = 676).
+    Require(rej >= 600, "Geodesic penetration filter should reject >= 600 surviving parallel hole pixels");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 48)) - 2.0) < 0.03,
+            "Parallel back-wall LAS hole penetration must not pull foreground concave");
+    Require(std::abs(double(res.metric_depth.At<float>(10, 10)) - 2.0) < 0.02,
+            "Intact foreground boundary around hole must remain exact");
+  }
+
+  // 2) 30x30 LAS hole penetrating to 1.35x PERPENDICULAR floor (90 deg normal mismatch).
+  {
+    const FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const bool in_hole = (x >= 33 && x < 63 && y >= 33 && y < 63);
+        las_depth.At<float>(y, x) = in_hole ? 2.70f : 2.00f;
+        las_codes[size_t(y) * 96 + size_t(x)] = in_hole ? code_floor : code_front;
+      }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    Require(std::abs(double(res.metric_depth.At<float>(48, 48)) - 2.0) < 0.03,
+            "Perpendicular floor LAS hole penetration must not pull foreground concave");
+    const uint8_t* rgb = &res.normal_rgb.At<uint8_t>(48, 48, 0);
+    const double nz = double(rgb[0]) / 127.5 - 1.0;
+    Require(nz < -0.98, "Rejected floor penetration normal must not fuse into foreground normal");
+  }
+
+  // 3) Legitimate smooth +15%..+22% MoGe underestimate on continuous wall: zero false rejection.
+  {
+    FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x)
+        face.distance.At<float>(y, x) = 1.95f + 0.13f * (float(x) / 63.0f);
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = 2.40f;
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    Require(res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>() == 0,
+            "Smooth continuous wall with +15..22% MoGe underestimate must have zero false rejections");
+    Require(std::abs(double(res.metric_depth.At<float>(48, 12)) - 2.40) < 0.03 &&
+                std::abs(double(res.metric_depth.At<float>(48, 84)) - 2.40) < 0.03,
+            "Smooth wall should align cleanly to 2.40 m across entire width");
+  }
+
+  // 4) Thin 1-px foreground wire (1.5 m) across flat 3.0 m background must not poison r_env.
+  {
+    const FaceEstimate face = make_flat_face(3.0f, {0.f, 0.f, -1.f});
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const bool on_wire = (y == 48);
+        las_depth.At<float>(y, x) = on_wire ? 1.50f : 3.00f;
+        las_codes[size_t(y) * 96 + size_t(x)] = on_wire ? 0u : code_front;
+      }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    Require(res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>() == 0,
+            "Thin foreground wire must not seed r_env and reject valid background");
+    Require(std::abs(double(res.metric_depth.At<float>(20, 48)) - 3.0) < 0.03 &&
+                std::abs(double(res.metric_depth.At<float>(76, 48)) - 3.0) < 0.03,
+            "Background around thin wire must remain aligned to 3.0 m");
+  }
+}
+
 void TestRecolorPlyDiffuseRejectsSkyCorner() {
   const fs::path tmp_dir =
       fs::temp_directory_path() / ("geosunpre_recolor_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -5044,6 +5176,8 @@ int main() {
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
       {"Monocular_CoupledFacesEliminateSeamAndAbstainUnanchored",
        geosun::TestMonocularCoupledFacesEliminateSeamAndAbstainUnanchored},
+      {"Monocular_GeodesicPenetrationRejectsHoleGuardsWiresAndCompression",
+       geosun::TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},
       {"RecolorPlyDiffuse_ThinWallSingleSideHemisphere",
        geosun::TestRecolorPlyDiffuseThinWallSingleSideHemisphere},

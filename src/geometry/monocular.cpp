@@ -1149,6 +1149,10 @@ struct BilateralStats {
 
 BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_ptr,
                                            const float* las_clean_ptr, const float* las_conf_ptr,
+                                           const std::vector<Eigen::Vector3f>& decoded_las_n,
+                                           const std::vector<uint8_t>& decoded_las_n_valid,
+                                           const std::vector<uint8_t>& has_normal,
+                                           const std::vector<Eigen::Vector3f>& blended_normals,
                                            const std::vector<double>& merged_weight,
                                            std::vector<double>& merged) {
   BilateralStats stats;
@@ -1156,6 +1160,8 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     return stats;
 
   const size_t pixels = size_t(w) * size_t(h);
+  const bool have_las_normals =
+      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
   const double sigma_s = std::max(16.0, double(std::max(w, h)) / 32.0);
   const int gy = int(std::ceil(double(h) / sigma_s)) + 2;
   const int gx = int(std::ceil(double(w) / sigma_s)) + 2;
@@ -1224,7 +1230,15 @@ BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_
     for (const size_t i : las_pixels) {
       const double lm = log_merged[i];
       const double r = log_las[i] - lm;
-      const double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
+      double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
+      if (r > 0.05 && have_las_normals && decoded_las_n_valid[i] && has_normal[i]) {
+        const float cos_ang = decoded_las_n[i].dot(blended_normals[i]);
+        const float t = std::clamp((cos_ang - 0.55f) / (0.80f - 0.55f), 0.f, 1.f);
+        const float w_n = t * t * (3.f - 2.f * t);
+        c_pix *= double(w_n);
+        if (!(c_pix > 0.0))
+          continue;
+      }
       const double neg_gate =
           c_pix >= double(BilateralNegGateMinConf) ? pass.neg_gate : BilateralPosLogGate;
       if (r > BilateralPosLogGate || r < -neg_gate)
@@ -1384,13 +1398,168 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
         w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
         if (has_normal[i]) {
           const float cos_ang = n_las.dot(blended_normals[i]);
-          w_norm = 0.15f + 0.85f * SmoothRamp(cos_ang, 0.50f, 0.866f);
+          w_norm = SmoothRamp(cos_ang, 0.50f, 0.866f);
         }
       }
-      conf[i] = std::clamp(w_coh * w_inc * w_norm, 0.05f, 1.0f);
+      conf[i] = (w_norm <= 0.f) ? 0.f : std::clamp(w_coh * w_inc * w_norm, 0.05f, 1.0f);
     }
   }
   return conf;
+}
+
+// Rejects background LAS hits penetrating through foreground LAS voids (including parallel back
+// walls whose normals agree with the foreground) by propagating a Lipschitz lower envelope of
+// r = log(d_las / d_moge) across MoGe-continuous surface edges.
+size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
+                                const std::vector<double>& merged,
+                                const std::vector<double>& merged_weight,
+                                const std::vector<uint8_t>& has_normal,
+                                const std::vector<Eigen::Vector3f>& blended_normals,
+                                const float* las_clean_ptr,
+                                const std::vector<Eigen::Vector3f>& decoded_las_n,
+                                const std::vector<uint8_t>& decoded_las_n_valid,
+                                std::vector<float>& las_conf) {
+  const size_t pixels = size_t(w) * size_t(h);
+  if (!las_clean_ptr || las_conf.size() != pixels)
+    return 0;
+
+  const bool have_las_normals =
+      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
+  std::vector<uint8_t> m_ok(pixels, 0);
+  std::vector<float> log_m(pixels, 0.f);
+  std::vector<float> r_val(pixels, 0.f);
+  std::vector<uint8_t> l_ok(pixels, 0);
+  for (size_t i = 0; i < pixels; ++i) {
+    if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.05) {
+      m_ok[i] = 1;
+      log_m[i] = std::log(float(merged[i]));
+      if (las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f) {
+        l_ok[i] = 1;
+        r_val[i] = std::log(las_clean_ptr[i]) - log_m[i];
+      }
+    }
+  }
+
+  // 1) Seed r_env only from locally 3x3-coherent on-surface LAS pixels (suppresses stray points
+  // and thin foreground wires from seeding a negative basin).
+  constexpr float kInf = 1e6f;
+  std::vector<float> r_env(pixels, kInf);
+  std::array<float, 9> r_buf{};
+  for (int y = 0; y < h; ++y) {
+    const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * size_t(w) + size_t(x);
+      if (!l_ok[i])
+        continue;
+      if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
+          decoded_las_n[i].dot(blended_normals[i]) < 0.75f)
+        continue;
+      const float d_i = las_clean_ptr[i];
+      const float tol = 0.06f * d_i + 0.03f;
+      const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
+      int n_coh = 0;
+      int n_buf = 0;
+      for (int yy = y0; yy <= y1; ++yy) {
+        const size_t row = size_t(yy) * size_t(w);
+        for (int xx = x0; xx <= x1; ++xx) {
+          const size_t q = row + size_t(xx);
+          if (!l_ok[q])
+            continue;
+          const float d_q = las_clean_ptr[q];
+          if (std::abs(d_q - d_i) <= tol) {
+            if (q != i)
+              ++n_coh;
+            r_buf[size_t(n_buf++)] = r_val[q];
+          }
+        }
+      }
+      if (n_coh < 4 || n_buf == 0)
+        continue;
+      std::sort(r_buf.begin(), r_buf.begin() + n_buf);
+      const float r_med = r_buf[size_t(n_buf / 2)];
+      if (r_med >= -0.10f && r_med <= 0.35f)
+        r_env[i] = std::max(r_med, -0.03f);
+    }
+  }
+
+  // 2) Two rounds of 4-direction Lipschitz DP across MoGe-continuous edges.
+  constexpr float kTauD = 0.04f;
+  constexpr float kTauN = 0.90f;
+  const float alpha_step = 0.70f / float(std::max(1, std::max(w, h)));
+  auto edge_continuous = [&](size_t a, size_t b) -> bool {
+    if (!m_ok[a] || !m_ok[b])
+      return false;
+    if (std::abs(log_m[a] - log_m[b]) >= kTauD)
+      return false;
+    if (has_normal[a] && has_normal[b] && blended_normals[a].dot(blended_normals[b]) <= kTauN)
+      return false;
+    return true;
+  };
+  for (int round = 0; round < 2; ++round) {
+    // Top -> Bottom
+    for (int y = 1; y < h; ++y) {
+      const size_t row = size_t(y) * size_t(w);
+      const size_t prev = size_t(y - 1) * size_t(w);
+      for (int x = 0; x < w; ++x) {
+        const size_t p = prev + size_t(x), q = row + size_t(x);
+        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
+          const float cand = r_env[p] + alpha_step;
+          if (cand < r_env[q])
+            r_env[q] = cand;
+        }
+      }
+    }
+    // Bottom -> Top
+    for (int y = h - 2; y >= 0; --y) {
+      const size_t row = size_t(y) * size_t(w);
+      const size_t next = size_t(y + 1) * size_t(w);
+      for (int x = 0; x < w; ++x) {
+        const size_t p = next + size_t(x), q = row + size_t(x);
+        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
+          const float cand = r_env[p] + alpha_step;
+          if (cand < r_env[q])
+            r_env[q] = cand;
+        }
+      }
+    }
+    // Left -> Right
+    for (int y = 0; y < h; ++y) {
+      const size_t row = size_t(y) * size_t(w);
+      for (int x = 1; x < w; ++x) {
+        const size_t p = row + size_t(x - 1), q = row + size_t(x);
+        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
+          const float cand = r_env[p] + alpha_step;
+          if (cand < r_env[q])
+            r_env[q] = cand;
+        }
+      }
+    }
+    // Right -> Left
+    for (int y = 0; y < h; ++y) {
+      const size_t row = size_t(y) * size_t(w);
+      for (int x = w - 2; x >= 0; --x) {
+        const size_t p = row + size_t(x + 1), q = row + size_t(x);
+        if (r_env[p] < 1e5f && edge_continuous(p, q)) {
+          const float cand = r_env[p] + alpha_step;
+          if (cand < r_env[q])
+            r_env[q] = cand;
+        }
+      }
+    }
+  }
+
+  // 3) Zero out confidence for penetrating background hits strictly deeper than both MoGe and r_env.
+  size_t rejected = 0;
+  for (size_t i = 0; i < pixels; ++i) {
+    if (!l_ok[i] || !(r_env[i] < 1e5f))
+      continue;
+    const float thr = std::max(0.07f, 0.04f / std::max(float(merged[i]), 0.5f));
+    if (r_val[i] > thr && (r_val[i] - r_env[i]) > thr) {
+      las_conf[i] = 0.f;
+      ++rejected;
+    }
+  }
+  return rejected;
 }
 
 struct NormalFusionStats {
@@ -1403,7 +1572,7 @@ struct NormalFusionStats {
 };
 
 NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t* allowed_ptr,
-                                 const float* las_clean_ptr,
+                                 const float* las_clean_ptr, const float* las_conf_ptr,
                                  const std::vector<Eigen::Vector3f>& decoded_las_n,
                                  const std::vector<uint8_t>& decoded_las_n_valid,
                                  const std::vector<double>& merged,
@@ -1422,7 +1591,8 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
   std::vector<Eigen::Vector3f> las_p(pixels, Eigen::Vector3f::Zero());
   for (size_t i = 0; i < pixels; ++i) {
     const float d = las_clean_ptr[i];
-    if (!allowed_ptr[i] || !(d > 0.f) || !decoded_las_n_valid[i])
+    if (!allowed_ptr[i] || !(d > 0.f) || !decoded_las_n_valid[i] ||
+        (las_conf_ptr && las_conf_ptr[i] < 0.10f))
       continue;
     const Eigen::Vector3f& n = decoded_las_n[i];
     const float* rp = rays_ptr + 3 * i;
@@ -1722,10 +1892,14 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     }
   }
 
-  const std::vector<float> las_conf = ComputeLasDepthConfidence(
+  std::vector<float> las_conf = ComputeLasDepthConfidence(
       w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n, decoded_las_n_valid, has_normal,
       blended_normals);
   const float* las_conf_ptr = las_conf.empty() ? nullptr : las_conf.data();
+  size_t initial_las_conf_pixels = 0;
+  for (const float c : las_conf)
+    if (c > 0.f)
+      ++initial_las_conf_pixels;
 
   const bool has_metric_source =
       (las_clean_ptr != nullptr) || (sfm_anchors != nullptr && !sfm_anchors->empty());
@@ -1757,6 +1931,16 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   };
   rebuild_merged();
 
+  const size_t las_penetration_rejected_pixels = RejectLasHolePenetration(
+      w, h, allowed_ptr, merged, merged_weight, has_normal, blended_normals, las_clean_ptr,
+      decoded_las_n, decoded_las_n_valid, las_conf);
+  if (initial_las_conf_pixels > 0 &&
+      las_penetration_rejected_pixels * 100 >= initial_las_conf_pixels) {
+    fit = FitFacesCoupled(face_samples, pixels, allowed_ptr, las_clean_ptr, las_conf_ptr,
+                          sfm_anchors, has_metric_source);
+    rebuild_merged();
+  }
+
   size_t unanchored_abstained_pixels = 0;
   for (size_t i = 0; i < pixels; ++i) {
     if (allowed_ptr[i] && has_normal[i] && !(merged_weight[i] > 0.0))
@@ -1764,9 +1948,10 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   }
 
   const BilateralStats bilateral = ApplyBilateralLasRefinement(
-      w, h, allowed_ptr, las_clean_ptr, las_conf_ptr, merged_weight, merged);
+      w, h, allowed_ptr, las_clean_ptr, las_conf_ptr, decoded_las_n, decoded_las_n_valid,
+      has_normal, blended_normals, merged_weight, merged);
   const NormalFusionStats normal_fusion =
-      FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n,
+      FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, las_conf_ptr, decoded_las_n,
                      decoded_las_n_valid, merged, merged_weight, has_normal, blended_normals);
 
   std::vector<double> valid_depths;
@@ -1853,6 +2038,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                   {"las_aligned_faces", fit.aligned_faces},
                   {"bilateral_applied", bilateral.bilateral_applied},
                   {"las_median_abs_err_m", bilateral.las_median_abs_err_m},
+                  {"las_penetration_rejected_pixels", las_penetration_rejected_pixels},
                   {"face_overlap_median_rel_err", fit.overlap_median_rel_err},
                   {"unanchored_abstained_pixels", unanchored_abstained_pixels}}},
                 {"las_normal_fusion",
