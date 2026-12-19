@@ -439,7 +439,9 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
       AddF32InPlace(sum_gn, gn);
     }
 
-    const float inv_n = 1.0f / float(selected.size());
+    // Sobel3x3F32 computes the unnormalized 3x3 kernel (ramp slope 1 -> magnitude 8);
+    // divide by 8 so RigMinGradNorm and RigCohEps operate on unit per-pixel gradient scale.
+    const float inv_n = 1.0f / (8.0f * float(selected.size()));
     const Image mean_mag = MagnitudeF32(ScaleF32(sum_gx, inv_n), ScaleF32(sum_gy, inv_n));
     const Image gn_mean = ScaleF32(sum_gn, inv_n);
     const Image g_coh = DivAddEpsF32(mean_mag, gn_mean, float(RigCohEps));

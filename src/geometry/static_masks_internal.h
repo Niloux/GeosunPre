@@ -30,9 +30,10 @@ inline constexpr double RigMinMoveDistM = 0.8;
 inline constexpr double RigFallbackMoveDistM = 0.4;
 inline constexpr size_t RigMinFrames = 12;
 inline constexpr size_t RigMaxFrames = 48;
+// Thresholds on unit per-pixel luminance gradient scale (Sobel3x3F32 / 8).
 inline constexpr float RigMinGradCoh = 0.62f;
-inline constexpr float RigMinGradNorm = 0.028f;
-inline constexpr float RigCohEps = 0.03f;
+inline constexpr float RigMinGradNorm = 0.025f;
+inline constexpr float RigCohEps = 0.012f;
 inline constexpr int RigMinCompArea = 12;
 inline constexpr int RigDilateRadius = 4;
 inline constexpr double RigMaxCompShare = 0.06;

@@ -537,7 +537,8 @@ bool PredictImageRotation(const Scene& scene, const Reconstruction& model,
 bool SolvePnPKnownRotation(const Camera& cam, const ModelImage& image,
                            const std::vector<Eigen::Vector3d>& xyz,
                            const std::vector<uint32_t>& features, const Eigen::Matrix3d& R_pred,
-                           const Eigen::Vector3d* navigation, uint32_t id, Pose& out_pose) {
+                           const Eigen::Vector3d* navigation, uint32_t id, Pose& out_pose,
+                           size_t* out_inliers, size_t* out_cells) {
   const size_t n = xyz.size();
   if (n < 24)
     return false;
@@ -659,22 +660,26 @@ bool SolvePnPKnownRotation(const Camera& cam, const ModelImage& image,
   if (cur_support < MinimumImageObservations || cur_cells < MinimumImageCells)
     return false;
   out_pose = cur;
+  if (out_inliers)
+    *out_inliers = cur_support;
+  if (out_cells)
+    *out_cells = cur_cells;
   return true;
 }
 
-namespace {
 // With the model in the navigation frame, pose hypotheses whose centre is beyond the navigation
 // gate are rejected: repeated texture can otherwise support a pose shifted along the pattern.
-bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>& pairs,
-              const std::vector<size_t>& neighbors, uint32_t id,
-              const Eigen::Vector3d* navigation, ImuPriorContext& imu, bool in_nav_frame) {
-  std::vector<Eigen::Vector3d> xyz;
-  std::vector<Eigen::Vector2d> xy;
-  std::vector<uint32_t> features;
-  std::vector<uint64_t> identities;
-  if (Correspondences(model, pairs, neighbors, id, &xyz, &xy, &features, &identities) < 24)
-    return false;
-  auto& image = model.images[id];
+PoseEstimate EstimateImagePose(const Scene& scene, const Reconstruction& model,
+                               const std::vector<Pair>& pairs,
+                               const std::vector<size_t>& neighbors, uint32_t id,
+                               const std::vector<Eigen::Vector3d>& xyz,
+                               const std::vector<uint32_t>& features,
+                               const Eigen::Vector3d* navigation, const ImuPriorContext& imu,
+                               bool in_nav_frame) {
+  PoseEstimate result;
+  if (xyz.size() < 24)
+    return result;
+  const auto& image = model.images[id];
   const auto& cam = model.cameras[image.camera];
   Pose selected;
   size_t maximum = 0;
@@ -733,6 +738,7 @@ bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>
     }
   }
   bool free_ok = false;
+  size_t free_cells = 0;
   if (maximum >= 24) {
     for (int round = 0; round < 2; ++round) {
       std::vector<Eigen::Vector3d> fit_points;
@@ -758,33 +764,134 @@ bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>
       if (v.z() > 0 && (cam.Project(v) - pixel).norm() <= 6)
         cells.insert(cam.CoverageCell(pixel));
     }
-    free_ok = maximum >= MinimumImageObservations && cells.size() >= MinimumImageCells;
+    free_cells = cells.size();
+    free_ok = maximum >= MinimumImageObservations && free_cells >= MinimumImageCells;
   }
   Eigen::Matrix3d R_pred;
   if (PredictImageRotation(scene, model, pairs, neighbors, id, imu, in_nav_frame, R_pred)) {
     if (!free_ok) {
       Pose known_pose;
-      if (!SolvePnPKnownRotation(cam, image, xyz, features, R_pred, navigation, id, known_pose))
-        return false;
-      selected = known_pose;
-      ++imu.pnp_rescued;
-    } else {
-      const double angle_err =
-          RotationAngleDeg(selected.Rotation().toRotationMatrix() * R_pred.transpose());
-      if (angle_err > 3.0) {
-        Pose known_pose;
-        if (SolvePnPKnownRotation(cam, image, xyz, features, R_pred, navigation, id, known_pose)) {
-          selected = known_pose;
-          ++imu.pnp_overruled;
-        } else if (angle_err > 8.0) {
-          ++imu.pnp_rejected;
-          return false;
-        }
+      size_t known_inliers = 0, known_cells = 0;
+      if (!SolvePnPKnownRotation(cam, image, xyz, features, R_pred, navigation, id, known_pose,
+                                 &known_inliers, &known_cells))
+        return result;
+      result.ok = true;
+      result.pose = known_pose;
+      result.inliers = known_inliers;
+      result.occupied_cells = known_cells;
+      result.imu_action = PoseEstimate::ImuAction::Rescued;
+      return result;
+    }
+    const double angle_err =
+        RotationAngleDeg(selected.Rotation().toRotationMatrix() * R_pred.transpose());
+    if (angle_err > 3.0) {
+      Pose known_pose;
+      size_t known_inliers = 0, known_cells = 0;
+      if (SolvePnPKnownRotation(cam, image, xyz, features, R_pred, navigation, id, known_pose,
+                                &known_inliers, &known_cells)) {
+        result.ok = true;
+        result.pose = known_pose;
+        result.inliers = known_inliers;
+        result.occupied_cells = known_cells;
+        result.imu_action = PoseEstimate::ImuAction::Overruled;
+        return result;
+      }
+      if (angle_err > 8.0) {
+        result.imu_action = PoseEstimate::ImuAction::Rejected;
+        return result;
       }
     }
   } else if (!free_ok) {
-    return false;
+    return result;
   }
+  result.ok = true;
+  result.pose = selected;
+  result.inliers = maximum;
+  result.occupied_cells = free_cells;
+  return result;
+}
+
+Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model,
+                                 const std::vector<Pair>& pairs,
+                                 const std::vector<std::vector<size_t>>& adjacency,
+                                 const std::vector<Eigen::Vector3d>& positions,
+                                 const ImuPriorContext& imu, bool in_nav_frame,
+                                 const std::vector<uint32_t>& missing) {
+  std::vector<uint32_t> sorted_missing = missing;
+  std::sort(sorted_missing.begin(), sorted_missing.end());
+  size_t frontier_candidates = 0;
+  std::vector<double> nav_errors;
+  Json rejected_samples = Json::array();
+  for (uint32_t id : sorted_missing) {
+    if (id >= model.images.size() || model.images[id].registered || id >= adjacency.size())
+      continue;
+    std::vector<Eigen::Vector3d> xyz;
+    std::vector<Eigen::Vector2d> xy;
+    std::vector<uint32_t> features;
+    std::vector<uint64_t> identities;
+    const size_t cand_obs =
+        Correspondences(model, pairs, adjacency[id], id, &xyz, &xy, &features, &identities);
+    if (cand_obs < 24)
+      continue;
+    ++frontier_candidates;
+    if (!in_nav_frame || id >= positions.size() || !positions[id].allFinite())
+      continue;
+    const PoseEstimate est = EstimateImagePose(scene, model, pairs, adjacency[id], id, xyz,
+                                               features, nullptr, imu, true);
+    if (!est.ok)
+      continue;
+    const double nav_err_m = (est.pose.Center() - positions[id]).norm();
+    if (!std::isfinite(nav_err_m) || nav_err_m <= NavigationGate)
+      continue;
+    nav_errors.push_back(nav_err_m);
+    rejected_samples.push_back({{"image_index", id},
+                                {"name", id < scene.images.size() ? scene.images[id].name : ""},
+                                {"candidate_observations", cand_obs},
+                                {"inliers", est.inliers},
+                                {"occupied_cells", est.occupied_cells},
+                                {"nav_err_m", nav_err_m}});
+  }
+  Json err_summary = nullptr;
+  if (!nav_errors.empty()) {
+    std::sort(nav_errors.begin(), nav_errors.end());
+    err_summary = {{"min", nav_errors.front()},
+                   {"median", Quantile(nav_errors, 0.5)},
+                   {"p90", Quantile(nav_errors, 0.9)},
+                   {"max", nav_errors.back()}};
+  }
+  return {{"stalled", true},
+          {"unregistered_images", sorted_missing.size()},
+          {"frontier_candidates", frontier_candidates},
+          {"navigation_gate_active", in_nav_frame},
+          {"navigation_gate_m", NavigationGate},
+          {"navigation_gate_rejected_images", rejected_samples.size()},
+          {"navigation_gate_error_m", std::move(err_summary)},
+          {"rejected_samples", std::move(rejected_samples)}};
+}
+
+namespace {
+bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>& pairs,
+              const std::vector<size_t>& neighbors, uint32_t id,
+              const Eigen::Vector3d* navigation, ImuPriorContext& imu, bool in_nav_frame) {
+  std::vector<Eigen::Vector3d> xyz;
+  std::vector<Eigen::Vector2d> xy;
+  std::vector<uint32_t> features;
+  std::vector<uint64_t> identities;
+  if (Correspondences(model, pairs, neighbors, id, &xyz, &xy, &features, &identities) < 24)
+    return false;
+  const PoseEstimate est = EstimateImagePose(scene, model, pairs, neighbors, id, xyz, features,
+                                             navigation, imu, in_nav_frame);
+  if (est.imu_action == PoseEstimate::ImuAction::Rescued)
+    ++imu.pnp_rescued;
+  else if (est.imu_action == PoseEstimate::ImuAction::Overruled)
+    ++imu.pnp_overruled;
+  else if (est.imu_action == PoseEstimate::ImuAction::Rejected)
+    ++imu.pnp_rejected;
+  if (!est.ok)
+    return false;
+  auto& image = model.images[id];
+  const auto& cam = model.cameras[image.camera];
+  const Pose& selected = est.pose;
   image.pose = selected;
   image.registered = true;
   for (size_t i = 0; i < xyz.size(); ++i) {
@@ -1381,6 +1488,8 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   if (navigation_frame.value("method", "") == "similarity")
     similarity_realigned = true;
   rebuild_reg_neighbors();
+  Json stall_diagnostics;
+  bool stalled_at_growth = false;
   for (;;) {
     bool stalled = false;
     while (m.Registered() < m.images.size()) {
@@ -1514,24 +1623,42 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           continue;
         }
       }
-      Json missing = Json::array();
+      std::vector<uint32_t> missing_ids;
       for (uint32_t id = 0; id < m.images.size(); ++id)
         if (!m.images[id].registered)
-          missing.push_back(id);
+          missing_ids.push_back(id);
+      Json missing(missing_ids);
       WriteJson(work / "cache/unregistered.json", missing);
       save_checkpoint();
 #ifndef GEOSUN_DELIVERY_MODE
-      for (uint32_t id : missing.get<std::vector<uint32_t>>())
+      stall_diagnostics = DiagnoseStallNavigationGate(
+          scene, m, pairs, adjacency, positions, imu, !nav.empty(), missing_ids);
+      for (uint32_t id : missing_ids)
         Log("Unregistered " + scene.images[id].name + ": " +
             std::to_string(Correspondences(m, pairs, adjacency[id], id)) +
             " candidate observations");
-#endif
       Log("SfM stalled at " + std::to_string(m.Registered()) + "/" +
           std::to_string(m.images.size()));
+      const size_t nav_rejected =
+          stall_diagnostics.value("navigation_gate_rejected_images", size_t(0));
+      if (nav_rejected > 0) {
+        const auto& err = stall_diagnostics.at("navigation_gate_error_m");
+        Log("SfM stall diagnostics: " + std::to_string(nav_rejected) + "/" +
+            std::to_string(stall_diagnostics.value("frontier_candidates", size_t(0))) +
+            " frontier unregistered images (" + std::to_string(missing_ids.size()) +
+            " total unregistered) had valid visual poses rejected by NavigationGate (" +
+            std::to_string(NavigationGate) + " m); nav_err min=" +
+            std::to_string(err.at("min").get<double>()) + " m, med=" +
+            std::to_string(err.at("median").get<double>()) + " m, max=" +
+            std::to_string(err.at("max").get<double>()) +
+            " m (check upstream POS/SLAM drift)");
+      }
+#endif
       if (!allow_partial)
-        throw RegistrationIncomplete(missing.get<std::vector<uint32_t>>());
+        throw RegistrationIncomplete(missing_ids);
       Log("Finalize registered subset");
       stalled = true;
+      stalled_at_growth = true;
       break;
     }
     }
@@ -1621,6 +1748,16 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   ColorPoints(m, colors);
   const double color_seconds = Seconds(color_started);
   compaction.ExpandInPlace(m);
+  if (stall_diagnostics.is_null()) {
+    stall_diagnostics = {{"stalled", stalled_at_growth},
+                         {"unregistered_images", m.images.size() - m.Registered()},
+                         {"frontier_candidates", 0},
+                         {"navigation_gate_active", !nav.empty()},
+                         {"navigation_gate_m", NavigationGate},
+                         {"navigation_gate_rejected_images", 0},
+                         {"navigation_gate_error_m", nullptr},
+                         {"rejected_samples", Json::array()}};
+  }
   report = {{"verified_pairs", std::count_if(pairs.begin(), pairs.end(),
                                              [](const auto& p) { return !p.inliers.empty(); })},
             {"tracks", graph.tracks.size()},
@@ -1649,6 +1786,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
               {"attempted_images", guided_attempted},
               {"registered_images", guided_registered},
               {"seconds", guided_rescue_seconds}}},
+            {"stall_diagnostics", stall_diagnostics},
             {"guided_densify", guided_densify_report},
             {"unassigned_completion", unassigned_completion},
             {"pre_calibration_completion", calibration_completion},

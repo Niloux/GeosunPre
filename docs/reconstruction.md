@@ -31,7 +31,7 @@ SfM 先以视觉种子定标（非断点续跑时先基于 200 Hz IMU 一致性�
 
 增量增长停滞时，若处于导航系且存在未注册帧，先执行最多 3 轮几何引导补注册（`GuidedRegisterStalled`）：对已构建的单遍线性量化描述子表 `PointDescriptors`（每三维点 `int16_t[256]` 均值，避免磁盘随机抖动），结合 `IMU` 预测旋转与 `NavigationPositions` 在 `12 m` 或 `12 s` 邻域内做 `24 px` 宽窗 16 px 空间网格预筛与描述子余弦匹配（`cos >= 0.76`、`margin >= 0.04` 或高精度例外 `0.88 / 4.0 px`），恢复被 SfM 压缩剔除的特征索引并运行 `SolvePnPKnownRotation` 注册。增长结束后、终局 `calibrate("principal", 150)` 前执行一次几何引导轨迹加密（`GuidedDensifyTracks`）：按配对邻接并入 `8 m` 内至多 `16` 个最近已注册邻域三维点，以 `4.5 px` 窗口、`cos >= 0.78`、`margin >= 0.04`（例外 `0.90 / 2.0 px`）及 `>= 1.5°` 视差门限恢复未分配特征观测，逐点 `RefinePoint` 并校验全轨迹重投影 `<= 4.0 px` 后并入模型，详情分别记入 `cache/sfm.json` 的 `guided_rescue` 与 `guided_densify`。
 
-SfM 默认不自动补匹配；首次停滞并完成 `guided_rescue` 尝试后，对已注册部分完成 `guided_densify`、终局优化、几何验收及 LAS 配准，通过后照常交付 COLMAP。配置 `sfm_repair_rounds` 可设为 `0`（默认）、`1` 或 `2`，表示停滞或照片支撑不足时最多补匹配的轮数，用完后处理已注册部分。交付仅包含已注册照片及其掩码，`manifest.json` 和 `quality.json` 的 `registration` 保存注册数量与未注册照片名单；`complete=false` 表示部分注册。验收不通过仍明确报错。
+SfM 默认不自动补匹配；首次停滞并完成 `guided_rescue` 尝试后，对未注册边界候选帧（至少 24 个 2D-3D 对应）执行只读无导航门限视觉位姿诊断，记录视觉位姿成立（满足观测数、覆盖格及 IMU 旋转一致性）但因偏离导航超过 `NavigationGate (0.25 m)` 而被拦截的帧数与导航误差分布（写入 `cache/sfm.json` 的 `stall_diagnostics` 并在存在拦截时输出摘要日志，不放宽任何注册门限），随后对已注册部分完成 `guided_densify`、终局优化、几何验收及 LAS 配准，通过后照常交付 COLMAP。配置 `sfm_repair_rounds` 可设为 `0`（默认）、`1` 或 `2`，表示停滞或照片支撑不足时最多补匹配的轮数，用完后处理已注册部分。交付仅包含已注册照片及其掩码，`manifest.json` 和 `quality.json` 的 `registration` 保存注册数量与未注册照片名单；`complete=false` 表示部分注册。验收不通过仍明确报错。
 
 ## 配置与并行
 
