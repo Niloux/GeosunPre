@@ -1067,6 +1067,48 @@
   - **结论**：双室内场景以**减少 `31%–38%` 高斯数量**（由 `scene_policy` 随净化后 `points3D.ply` 自适应收紧 `max_cap`）全面超越所有 `3.0M` 基线：`Raw PSNR` `+0.67 ~ +0.75 dB`、`PA-PSNR` `+0.53 ~ +0.58 dB`（vs `v5`）且较 `nodepth` 再胜 `+0.17 ~ +0.24 dB`、`Hole<95%` 暴降 **`18×–21×`**（`0.075% / 0.204%`），且上游单目深度图彻底恢复稠密平滑（`cov 99.96%–99.98%`）。注：`展厅` `LPIPS` 略高 `0.005–0.012` 与 `max_cap` 自动从 `3.0M` 缩至 `2.07M` 减少高频微面片预算有关，若目检发现高频细节不足可后续复核 `scene_policy` 容量推导系数。
   - **未验证项**：① 依用户指令暂未跑室外场景（`小场景` / `电力` / `树林`）的 `v5mono` 4-Band / `Sky` / `Transition` 回归验证；② 两个室内场景最终 `.ply`（[work/厦门室内-v5mono/output/厦门室内.ply](../work/厦门室内-v5mono/output/厦门室内.ply)、[work/展厅-v5mono/output/展厅.ply](../work/展厅-v5mono/output/展厅.ply)）尚待用户在 GUI 3D 视口目检 `ORIGIN` 墙、走廊地面、墙角与展厅前台弧面。
 
+## 34. 仅 `GeosunSplat` 恢复 `v1.2.4` 平整化与清脏机制（`v124fix`，2026-12-19）
+
+- **动机**：§33 `v5mono` 在 2D 指标大幅领先，但用户 GUI 3D 目检发现平面仍有波浪起伏、局部脏点未清干净。对重构前 `v1.2.4` 做双仓只读审计后，依用户指示先**不改 `GeosunPre`、不改 `GrazingSurfelPrior`**，直接在 `GeosunSplat` 侧恢复 6 项核心机制，并在已导出的 `work/厦门室内-v5mono` 与 `work/展厅-v5mono` 上直接对照验证（结果写入独立 `output-v124fix/`，保留原 `output/` 供双盲目检）。
+
+- **`GeosunSplat` 6 项核心改动与构建/单测验证**：
+  1. **自适应相机走廊胶囊**（[src/engine/density/mrnf_controller.cu](../../GeosunSplat/src/engine/density/mrnf_controller.cu)、[src/engine/trainer.cpp](../../GeosunSplat/src/engine/trainer.cpp)）：去掉 `0.15 m` 硬帽（`camera_capsule_radius_m = 0.0f`），恢复 `min(0.55*d10, 0.85*d5, 1.50*median_d10)`（`d5 < 0.06 m` 禁用防削贴墙站）、`4*max(r_i, r_j)` 最近+反向连边、`<= 4` 初始点占用校验与 `0.60×` 缩容兜底（同时将碰撞端点的残留站球上限同步约束至 `<= 0.60*r`，杜绝门框处端球鼓出穿墙），并在 `FinalCleanup` 启用胶囊清理；
+  2. **光栅器内 `ColorVarianceLoss (0.05)`**（[src/engine/raster/{raster_api.hpp,raster_backward.cu}](../../GeosunSplat/src/engine/raster/raster_backward.cu)、[src/model/train_config.def](../../GeosunSplat/src/model/train_config.def)、[src/gui/params_panel.cpp](../../GeosunSplat/src/gui/params_panel.cpp)）：复用反传 SMEM 代数并入 `u_i`/`pix_S`（零额外全局显存、零额外 `pix_cv_buf`），`1500` 步线性预热，压制与背景色不一致的浮游脏点；
+  3. **恢复 `v1.2.4` L1/开方 `depth_distortion` + 连续对数-T `median_depth`**（[src/engine/raster/{raster_forward.cu,raster_backward.cu}](../../GeosunSplat/src/engine/raster/raster_forward.cu)、[src/engine/losses/geometry_losses.{hpp,cu}](../../GeosunSplat/src/engine/losses/geometry_losses.cu)）：前向常规与 Split-K 均改为连续对数透射率插值 `median_depth` 并补齐前后 2 面片加权反传；恢复 `rho = sqrt(var/max(e,0.8)^2 + 0.002^2)` 对数饱和 + `0.5%` log-Charbonnier `mean-median` + `alpha > 0.50` + 先验深度 3×3 `3.5%` 跳变门控；
+  4. **收回 `means_lr` 与初始尺度上限**（[src/model/gaussian_model.{hpp,cu}](../../GeosunSplat/src/model/gaussian_model.cu)、[src/engine/optim/joint_adam_optimizer.{hpp,cu}](../../GeosunSplat/src/engine/optim/joint_adam_optimizer.cu)）：`means_lr` 改回 `2.17871e-5 * median_scene_size`（中心 80% `p10..p90` 中位轴跨度，两场景约 `16 m` → 初始步长 `~3.5e-4`，衰减终值 `2e-7`）；初始尺度上限从 `10.0 m` 改回 `0.1 * median_scene_size`；
+  5. **取消 `Solid` 不透明豁免并恢复常规清脏节奏**（[src/engine/losses/splat_regularizer.cu](../../GeosunSplat/src/engine/losses/splat_regularizer.cu)、[src/engine/density/mrnf_controller.{hpp,cu}](../../GeosunSplat/src/engine/density/mrnf_controller.cu)）：`opacity_reg = 0.005` 全局均等；`opacity_decay = 0.004*(1-t)` 全局均等（仅放过 `>= 6× median` 巨大背衬面片）；`scale_decay` 全量生效；恢复 `v1.2.4` `retire_lowest_reach`（`1.5%` 线性递减至 `grow_until`）与 `exchange_share = 0.05`；恢复 `FinalCleanup` 无条件 `op < 0.04` / `world_oversize` / `scale_collapse` 清理及精修期 `PolishClip` 屏占比截断；
+  6. **关掉波浪烤入项并收紧 Anchored-SSI 深度监督**（[src/engine/losses/geometry_losses.{hpp,cu}](../../GeosunSplat/src/engine/losses/geometry_losses.cu)）：默认关闭 `normal_consistency_weight = 0.0`（不再用 `sg(n_d)` 反烤法向）与 `normal_error_map_weight = 0.0`（不再向 MRNF 灌入法向分裂误差）；去掉整图 `0.5*std_d` 过度稀释，改用标定相对逆深度 Geman-McClure（`c_rel = max(0.05, 0.015*d)`、`c_grad = 0.03`、`w_exp=0.20`、`w_grad=0.16`、`depth_late_floor=0.05`），并补回直接 `median_depth` 监督（`w_med = 0.16`，`iter >= normal_start_iter` 且 `alpha >= 0.50` 生效）。
+  - **全预设编译与单测**：`build-tests` **`132/132`（100% PASS）**（新增 3 项 TDD 单测覆盖连续对数-T `median_depth` + `ColorVarianceLoss` 有限差分、`FinalCleanup` 无条件清理 + `PolishClip`、直接 `median_depth` 监督梯度）；`windows-release`、`windows-headless`、`windows-delivery` 均**零警告**构建并冒烟通过（`gs_train.exe` 拒绝 `--color-variance-weight`）。
+
+- **双室内实景对照（同份 `v5mono` 数据集，默认参数重训，导出 `.ply` `--eval-only` 与 3D 几何探针）**：
+  1. **2D 留出评测指标对照**：
+
+| 场景 / 版本 | 活跃高斯 / 耗时 | `Raw PSNR` | `PA-PSNR` | `SSIM` | `FLIP` | `LPIPS` | `DISTS` | `Hole<95%` | `Alpha` | 逐视角胜率（`v124fix` vs `v5` / `v5mono`） |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| 厦门 `v5` (路线 B) | `2,974,647` | `21.272` | `23.725` | `0.8486` | `0.2834` | `0.4445` | `0.1621` | `1.371%` | `0.9967` | — |
+| 厦门 `nodepth` | `2,965,466` | `21.464` | `24.065` | `0.8530` | `0.2800` | `0.4388` | **`0.1561`** | `0.684%` | `0.9978` | — |
+| 厦门 `v5mono` | `1,857,461` / `731 s` | **`22.023`** | **`24.308`** | **`0.8586`** | **`0.2640`** | **`0.4365`** | `0.1570` | **`0.075%`** | **`0.9996`** | — |
+| **厦门 `v124fix`** ([output-v124fix](../work/厦门室内-v5mono/output-v124fix)) | `1,859,468` / `782 s` | `21.853` (`-0.17`) | `24.130` (`-0.18`) | `0.8573` | `0.2679` | `0.4429` | `0.1603` | `0.124%` | `0.9990` | vs `v5`: PA `100/110` (`+0.37 dB`), SSIM `104/110`；vs `v5mono`: PA `9/110`（走廊平墙 `uid=464` `+0.52 dB -> 25.90`；首帧 `uid=0` `-0.70 dB`） |
+| 展厅 `v5` (路线 B) | `2,995,794` | `22.252` | `24.117` | `0.8207` | `0.2581` | `0.3604` | `0.1301` | `4.337%` | `0.9912` | — |
+| 展厅 `nodepth` | `2,995,453` | `22.501` | `24.469` | `0.8259` | `0.2540` | **`0.3531`** | **`0.1251`** | `2.605%` | `0.9941` | — |
+| 展厅 `v5mono` | `2,074,486` / `543 s` | **`22.918`** | **`24.642`** | **`0.8276`** | **`0.2459`** | `0.3650` | `0.1284` | **`0.204%`** | **`0.9990`** | — |
+| **展厅 `v124fix`** ([output-v124fix](../work/展厅-v5mono/output-v124fix)) | `2,075,189` / `607 s` | `22.757` (`-0.16`) | `24.512` (`-0.13`) | `0.8214` | `0.2495` | `0.3843` | `0.1321` | `0.659%` | `0.9977` | vs `v5`: PA `69/74` (`+0.39 dB`), Hole95 `74/74`；vs `v5mono`: PA `15/74`（首帧 `uid=0` `-1.60 dB`） |
+
+  2. **3D 平面平整度与脏点清理探针（导出 `.ply` 实测，0.5 m 格网中位厚度）**：
+
+| 场景 / 版本 | 地板局部 `IQR` / `p90-p10` | 天花板局部 `IQR` / `p90-p10`（全局 `IQR`） | 面片厚度 `smin_p90` / `smax_max` | `op_mean` / `op < 0.15` / `op >= 0.80` | 训练期累计清理（`cap` 胶囊 / 低触达 `dz` 回收） |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 厦门 `v5mono` | `46.9 mm` / `97.3 mm` | `37.4 mm` / `81.4 mm` (`63.7 mm`) | `0.6 mm` / `1.53 m` | `0.586` / `11.49%` / `37.0%` | `cap=44` / `dz=17,274` |
+| **厦门 `v124fix`** | **`31.2 mm (-33.5%)` / `64.2 mm (-34.0%)`** | **`23.0 mm (-38.5%)` / `44.0 mm (-46.0%)`** (**`45.2 mm`**) | **`0.4 mm` / `1.08 m`** | `0.532` / **`9.06%`** / `22.1%` | **`cap=83 (1.9×)` / `dz=445,739 (26×)`** |
+| 展厅 `v5mono` | `22.4 mm` / `49.7 mm` | `35.4 mm` / `93.0 mm` (`106.3 mm`) | `1.8 mm` / `1.68 m` | `0.657` / `4.78%` / `42.0%` | `cap=10` / `dz=16,936` |
+| **展厅 `v124fix`** | **`17.4 mm (-22.3%)` / `35.1 mm (-29.4%)`** | **`33.3 mm` / `82.2 mm (-11.6%)`** (**`101.7 mm`**) | **`1.2 mm` / `1.33 m`** | `0.622` / **`3.06% (-36%)`** / `32.1%` | **`cap=68 (6.8×)` / `dz=482,167 (28×)`** |
+
+- **分析与后续决策点**：
+  - **3D 几何平整度与清脏收益显著**：两场景地板、天花板局部厚度 `p90-p10` 同步下降 **`12%–46%`**（厦门天花板从 `81.4 mm` 压至 `44.0 mm`、地板从 `97.3 mm` 压至 `64.2 mm`；展厅地板从 `49.7 mm` 压至 `35.1 mm`），面片更薄（`smin_p90` 均 `-33%`）、低不透明雾点占比更低（展厅 `op<0.15` 降 `-36%`）、胶囊与低触达回收显著活跃。
+  - **2D 指标轻微回吐的原因**：全局 `opacity_reg = 0.005`（`2.5×`）叠加全局 `opacity_decay` 与高频 `retire_lowest_reach`（累计淘汰 `446k–482k`），把 `op >= 0.80` 实体占比拉低了 `10–15 pt`、边缘/首帧（`uid=0`）`Hole<95%` 略升，同时 `means_lr` 收回约一半（`~3.5e-4`）导致高频细节 `LPIPS` 略软。
+  - **未验证项**：① 室外场景（`小场景` / `电力` / `树林`）暂未运行；② 新产物 [work/厦门室内-v5mono/output-v124fix/厦门室内.ply](../work/厦门室内-v5mono/output-v124fix/厦门室内.ply) 与 [work/展厅-v5mono/output-v124fix/展厅.ply](../work/展厅-v5mono/output-v124fix/展厅.ply) 待用户在 GUI 3D 视口与原 `output/*.ply` 并排目检，确认平面平整度与干净度达标后，再决定是否回调 `opacity_reg` / `retire_lowest_reach` 以追回 2D 锐度或继续推进上游 `GeosunPre` 修正。
+
+
 
 
 
