@@ -530,7 +530,11 @@ struct FacePixelSample {
 constexpr size_t MinimumFaceLasSamples = 256;
 constexpr float MinimumFaceFitWeight = 0.1f;
 constexpr float MinObservedLasConf = 0.25f;
-constexpr double SfmBilateralMaxLogResidual = 0.35;
+
+float SmoothRamp(float v, float lo, float hi) {
+  const float t = std::clamp((v - lo) / (hi - lo), 0.f, 1.f);
+  return t * t * (3.f - 2.f * t);
+}
 
 Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
   if (las_depth.Empty())
@@ -568,6 +572,7 @@ struct MetricAnchorPair {
   double d_face = 0.0;
   double d_anchor = 0.0;
   double conf = 1.0;
+  uint8_t is_sfm = 0;
 };
 
 struct FaceOverlapPair {
@@ -584,6 +589,7 @@ struct CoupledFaceFitResult {
   std::vector<uint8_t> face_metric_aligned;
   std::vector<uint8_t> face_anchored;
   size_t aligned_faces = 0;
+  size_t sfm_anchor_pixels = 0;
   double overlap_median_rel_err = 0.0;
 };
 
@@ -621,6 +627,8 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
             (a.is_direct && !sfm_direct[a.pixel] && a.depth_m <= sfm_depth[a.pixel] * 1.06f + 0.02f) ||
             (a.depth_m < sfm_depth[a.pixel] && (a.is_direct || !sfm_direct[a.pixel]));
         if (better) {
+          if (sfm_depth[a.pixel] <= 0.f)
+            ++res.sfm_anchor_pixels;
           sfm_depth[a.pixel] = a.depth_m;
           sfm_weight[a.pixel] = a.weight;
           sfm_direct[a.pixel] = a.is_direct;
@@ -629,10 +637,15 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
     }
   }
 
-  // 1) Collect per-face metric anchor pairs & robust initial per-face scale estimates.
+  // 1) Collect per-face metric anchor pairs (Tier-1 visual SfM + Tier-2 LAS) & robust initial
+  // per-face scale estimates.
   std::vector<std::vector<MetricAnchorPair>> raw_pairs(F);
   std::vector<size_t> raw_high_conf(F, 0);
+  std::vector<size_t> raw_sfm_count(F, 0);
   std::vector<std::vector<MetricAnchorPair>> inliers(F);
+  std::vector<size_t> sfm_inlier_count(F, 0);
+  std::vector<size_t> high_conf_inlier_count(F, 0);
+  std::vector<uint8_t> sfm_span_ok(F, 0);
   std::vector<double> a_scale_init(F, 1.0);
   std::vector<double> rel_scale_err(F, 0.0);
   std::vector<double> d_p50(F, 2.0);
@@ -645,6 +658,7 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
       auto& pairs = raw_pairs[f];
       pairs.reserve(face_samples[f].size() / 4 + 16);
       size_t high_conf_pairs = 0;
+      size_t sfm_pairs = 0;
       for (const auto& item : face_samples[f]) {
         if (!allowed_ptr[item.pixel] || item.weight < MinimumFaceFitWeight ||
             !(item.distance > 0.05f) || !std::isfinite(item.distance))
@@ -655,25 +669,27 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
         if (las_c > 0.0) {
           if (las_c >= 0.25)
             ++high_conf_pairs;
-          pairs.push_back({double(item.distance), double(d_las), las_c});
+          pairs.push_back({double(item.distance), double(d_las), las_c, 0});
         }
         if (!sfm_depth.empty() && sfm_depth[item.pixel] > 0.f &&
             (las_c <= 0.1 || sfm_direct[item.pixel])) {
-          const double w_sfm = (las_c <= 0.1) ? (4.0 * double(sfm_weight[item.pixel]))
-                                              : double(sfm_weight[item.pixel]);
+          const double w_sfm = 4.0 * double(sfm_weight[item.pixel]) * double(item.weight);
           ++high_conf_pairs;
-          pairs.push_back({double(item.distance), double(sfm_depth[item.pixel]), w_sfm});
+          ++sfm_pairs;
+          pairs.push_back({double(item.distance), double(sfm_depth[item.pixel]), w_sfm, 1});
         }
       }
       raw_high_conf[f] = high_conf_pairs;
+      raw_sfm_count[f] = sfm_pairs;
       if (pairs.size() < MinimumComponentMetricAnchors)
         continue;
 
-      const bool filter_init = high_conf_pairs >= MinimumComponentMetricAnchors;
+      const bool prefer_sfm_init = sfm_pairs >= MinimumComponentMetricAnchors;
+      const bool filter_init = !prefer_sfm_init && (high_conf_pairs >= MinimumComponentMetricAnchors);
       std::vector<double> buf;
       buf.reserve(pairs.size());
       for (const auto& p : pairs) {
-        if (!filter_init || p.conf >= 0.25)
+        if (prefer_sfm_init ? (p.is_sfm != 0) : (!filter_init || p.conf >= 0.25))
           buf.push_back(p.d_anchor / p.d_face);
       }
       if (buf.empty())
@@ -683,11 +699,14 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
         continue;
 
       size_t high_conf_inliers = 0;
+      size_t sfm_inliers = 0;
       inliers[f].reserve(pairs.size());
       for (const auto& p : pairs) {
         const double r = p.d_anchor / p.d_face;
         if (r >= 0.35 * a0 && r <= 2.8 * a0) {
-          if (p.conf >= 0.25)
+          if (p.is_sfm)
+            ++sfm_inliers;
+          if (p.is_sfm || p.conf >= 0.25)
             ++high_conf_inliers;
           inliers[f].push_back(p);
         }
@@ -696,17 +715,23 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
         inliers[f].clear();
         continue;
       }
+      sfm_inlier_count[f] = sfm_inliers;
+      high_conf_inlier_count[f] = high_conf_inliers;
 
-      const bool filter_scale = high_conf_inliers >= MinimumComponentMetricAnchors;
+      const bool prefer_sfm_scale = sfm_inliers >= MinimumComponentMetricAnchors;
+      const bool filter_scale =
+          !prefer_sfm_scale && (high_conf_inliers >= MinimumComponentMetricAnchors);
       std::vector<double> ratios;
       ratios.reserve(inliers[f].size());
       for (const auto& p : inliers[f]) {
-        if (!filter_scale || p.conf >= 0.25)
+        if (prefer_sfm_scale ? (p.is_sfm != 0) : (!filter_scale || p.conf >= 0.25))
           ratios.push_back(p.d_anchor / p.d_face);
       }
       const double asc = QuantileInPlace(ratios, 0.5);
       if (!std::isfinite(asc) || asc <= 0.05 || asc >= 20.0) {
         inliers[f].clear();
+        sfm_inlier_count[f] = 0;
+        high_conf_inlier_count[f] = 0;
         continue;
       }
       a_scale_init[f] = asc;
@@ -714,19 +739,33 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
       has_direct_scale[f] = 1;
       res.face_metric_aligned[f] = 1;
 
-      std::vector<double> errs(inliers[f].size()), d_vals(inliers[f].size()),
-          df_vals(inliers[f].size());
-      for (size_t k = 0; k < inliers[f].size(); ++k) {
-        errs[k] = std::abs(asc * inliers[f][k].d_face - inliers[f][k].d_anchor) /
-                  inliers[f][k].d_anchor;
-        d_vals[k] = inliers[f][k].d_anchor;
-        df_vals[k] = inliers[f][k].d_face;
+      if (prefer_sfm_scale) {
+        std::vector<double> sfm_d_vals;
+        sfm_d_vals.reserve(sfm_inliers);
+        for (const auto& p : inliers[f])
+          if (p.is_sfm)
+            sfm_d_vals.push_back(p.d_anchor);
+        const auto sqs = QuantilesInPlace<2>(sfm_d_vals, {0.10, 0.90});
+        if (sqs[1] / std::max(sqs[0], 0.1) >= 1.25)
+          sfm_span_ok[f] = 1;
+      }
+
+      std::vector<double> errs, d_vals, df_vals;
+      errs.reserve(inliers[f].size());
+      d_vals.reserve(inliers[f].size());
+      df_vals.reserve(inliers[f].size());
+      for (const auto& p : inliers[f]) {
+        if (prefer_sfm_scale ? (p.is_sfm == 0) : (filter_scale && p.conf < 0.25))
+          continue;
+        errs.push_back(std::abs(asc * p.d_face - p.d_anchor) / p.d_anchor);
+        d_vals.push_back(p.d_anchor);
+        df_vals.push_back(p.d_face);
       }
       rel_scale_err[f] = QuantileInPlace(errs, 0.5);
       const auto qs = QuantilesInPlace<3>(d_vals, {0.10, 0.50, 0.90});
       d_p50[f] = qs[1];
       df_p01[f] = QuantileInPlace(df_vals, 0.01);
-      if (inliers[f].size() >= MinimumFaceLasSamples &&
+      if ((inliers[f].size() >= MinimumFaceLasSamples || prefer_sfm_scale) &&
           qs[2] / std::max(qs[0], 0.1) >= 1.25 && (qs[2] - qs[0]) >= 0.40) {
         allow_shift[f] = 1;
       }
@@ -896,8 +935,13 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
             continue;
           for (const auto& p : raw_pairs[f]) {
             const double r = p.d_anchor / p.d_face;
-            if (r >= 0.35 * a0 && r <= 2.8 * a0)
+            if (r >= 0.35 * a0 && r <= 2.8 * a0) {
+              if (p.is_sfm)
+                ++sfm_inlier_count[f];
+              if (p.is_sfm || p.conf >= 0.25)
+                ++high_conf_inlier_count[f];
               inliers[f].push_back(p);
+            }
           }
           if (!inliers[f].empty())
             res.face_metric_aligned[f] = 1;
@@ -905,7 +949,12 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
       } else {
         // No individual face had >= 32 anchors, but the connected component has >= 32 pooled raw
         // anchors: fit a single component-wide metric scale on top of the relative overlap scales.
-        const bool filter_init = comp_raw_high_conf >= MinimumComponentMetricAnchors;
+        size_t comp_raw_sfm = 0;
+        for (const size_t f : comp)
+          comp_raw_sfm += raw_sfm_count[f];
+        const bool prefer_sfm_init = comp_raw_sfm >= MinimumComponentMetricAnchors;
+        const bool filter_init =
+            !prefer_sfm_init && (comp_raw_high_conf >= MinimumComponentMetricAnchors);
         std::vector<double> buf;
         buf.reserve(comp_raw_anchors);
         for (const size_t f : comp) {
@@ -913,12 +962,13 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
           if (!(rel_a > 0.0) || !std::isfinite(rel_a))
             continue;
           for (const auto& p : raw_pairs[f]) {
-            if (!filter_init || p.conf >= 0.25)
+            if (prefer_sfm_init ? (p.is_sfm != 0) : (!filter_init || p.conf >= 0.25))
               buf.push_back(p.d_anchor / (rel_a * p.d_face));
           }
         }
         const double g0 = buf.empty() ? 0.0 : QuantileInPlace(buf, 0.5);
         size_t pooled_high_conf_inliers = 0;
+        size_t pooled_sfm_inliers = 0;
         if (std::isfinite(g0) && g0 > 0.05 && g0 < 20.0) {
           for (const size_t f : comp) {
             const double rel_a = a_scale_init[f];
@@ -927,8 +977,14 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
             for (const auto& p : raw_pairs[f]) {
               const double r = p.d_anchor / (rel_a * p.d_face);
               if (r >= 0.35 * g0 && r <= 2.8 * g0) {
-                if (p.conf >= 0.25)
+                if (p.is_sfm) {
+                  ++pooled_sfm_inliers;
+                  ++sfm_inlier_count[f];
+                }
+                if (p.is_sfm || p.conf >= 0.25) {
                   ++pooled_high_conf_inliers;
+                  ++high_conf_inlier_count[f];
+                }
                 inliers[f].push_back(p);
               }
             }
@@ -939,13 +995,15 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
           pooled_inliers += inliers[f].size();
         double g_sc = 0.0;
         if (pooled_inliers >= MinimumComponentMetricAnchors) {
-          const bool filter_scale = pooled_high_conf_inliers >= MinimumComponentMetricAnchors;
+          const bool prefer_sfm_scale = pooled_sfm_inliers >= MinimumComponentMetricAnchors;
+          const bool filter_scale =
+              !prefer_sfm_scale && (pooled_high_conf_inliers >= MinimumComponentMetricAnchors);
           std::vector<double> ratios;
           ratios.reserve(pooled_inliers);
           for (const size_t f : comp) {
             const double rel_a = a_scale_init[f];
             for (const auto& p : inliers[f]) {
-              if (!filter_scale || p.conf >= 0.25)
+              if (prefer_sfm_scale ? (p.is_sfm != 0) : (!filter_scale || p.conf >= 0.25))
                 ratios.push_back(p.d_anchor / (rel_a * p.d_face));
             }
           }
@@ -965,6 +1023,8 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
         if (!scales_ok || pooled_inliers < MinimumComponentMetricAnchors) {
           for (const size_t f : comp) {
             inliers[f].clear();
+            sfm_inlier_count[f] = 0;
+            high_conf_inlier_count[f] = 0;
             res.face_anchored[f] = 0;
           }
           continue;
@@ -987,16 +1047,36 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
     }
 
     // 4) Joint 2*C x 2*C Cauchy IRLS over this connected component (re-solving if shift
-    // guardrails trip on any face).
+    // guardrails trip on any face). Visual SfM anchors dominate when a face has >= 32 SfM anchors
+    // (capping total LAS weight to <= 0.25x SfM weight when p90/p10 >= 1.25).
     const size_t C = comp.size();
 
+    std::vector<double> face_las_factor(C, 1.0);
     std::vector<double> face_conf_sum(C, 0.0);
     for (size_t ci = 0; ci < C; ++ci) {
       const size_t f = comp[ci];
-      double s = 0.0;
-      for (const auto& p : inliers[f])
-        s += p.conf;
-      face_conf_sum[ci] = s;
+      double w_sfm = 0.0, w_las = 0.0;
+      for (const auto& p : inliers[f]) {
+        if (p.is_sfm)
+          w_sfm += p.conf;
+        else
+          w_las += p.conf;
+      }
+      double las_fac = 1.0;
+      if (w_sfm > 0.0 && w_las > 0.0) {
+        const double s = double(
+            SmoothRamp(float(sfm_inlier_count[f]), 0.0f, float(MinimumComponentMetricAnchors)));
+        // When face has >= 32 SfM anchors with p90/p10 >= 1.25, cap LAS total weight at <= 0.25x
+        // SfM weight (80% SfM / 20% LAS); on flat single-depth SfM faces cap at <= 0.50x SfM.
+        const double max_sfm_share = sfm_span_ok[f] ? 0.80 : (2.0 / 3.0);
+        const double nat_sfm_share = w_sfm / (w_sfm + w_las);
+        const double target_sfm_share = std::max(nat_sfm_share, s * max_sfm_share);
+        if (target_sfm_share > 0.0 && target_sfm_share < 0.999999) {
+          las_fac = std::min(1.0, (w_sfm * (1.0 - target_sfm_share)) / (target_sfm_share * w_las));
+        }
+      }
+      face_las_factor[ci] = las_fac;
+      face_conf_sum[ci] = w_sfm + las_fac * w_las;
     }
 
     std::vector<double> cur_a(C), cur_b(C, 0.0);
@@ -1016,7 +1096,11 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
           all_data_err.clear();
           for (size_t ci = 0; ci < C; ++ci) {
             const size_t f = comp[ci];
+            const bool use_sfm = sfm_inlier_count[f] >= MinimumComponentMetricAnchors;
+            const bool use_hc = !use_sfm && high_conf_inlier_count[f] >= MinimumComponentMetricAnchors;
             for (const auto& p : inliers[f]) {
+              if (use_sfm ? (p.is_sfm == 0) : (use_hc && p.conf < 0.25))
+                continue;
               all_data_err.push_back(std::abs(a[ci] * p.d_face + b[ci] - p.d_anchor) / p.d_anchor);
             }
           }
@@ -1034,16 +1118,21 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
             const size_t f = comp[ci];
             if (inliers[f].empty() || !(face_conf_sum[ci] > 0.0))
               continue;
-            const double face_weight_cap =
+            const double sfm_cap =
+                std::min(1.0, double(sfm_inlier_count[f]) / double(MinimumComponentMetricAnchors));
+            const double las_cap =
                 std::min(1.0, double(inliers[f].size()) / double(MinimumFaceLasSamples));
+            const double face_weight_cap = std::max(sfm_cap, las_cap);
             const double norm_f = face_weight_cap / face_conf_sum[ci];
+            const double las_fac = face_las_factor[ci];
             const int ia = int(2 * ci), ib = ia + 1;
             double h_aa = 0.0, h_ab = 0.0, h_bb = 0.0, g_a = 0.0, g_b = 0.0;
             for (const auto& p : inliers[f]) {
               const double inv_y = 1.0 / p.d_anchor;
               const double err = std::abs(a[ci] * p.d_face + b[ci] - p.d_anchor) * inv_y;
               const double u = err * inv_data_scale;
-              const double w = norm_f * p.conf / (1.0 + u * u);
+              const double eff_conf = p.is_sfm ? p.conf : (p.conf * las_fac);
+              const double w = norm_f * eff_conf / (1.0 + u * u);
               const double xn = p.d_face * inv_y;
               h_aa += w * xn * xn;
               h_ab += w * xn * inv_y;
@@ -1147,12 +1236,16 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
                     std::abs(cur_b[ci]) <= std::min(2.0, 0.85 * d_p50[f]) &&
                     (cur_a[ci] * df_p01[f] + cur_b[ci]) > 0.05;
           if (ok && C == 1 && !inliers[f].empty()) {
-            std::vector<double> errs(inliers[f].size());
-            for (size_t k = 0; k < inliers[f].size(); ++k)
-              errs[k] = std::abs(cur_a[ci] * inliers[f][k].d_face + cur_b[ci] -
-                                 inliers[f][k].d_anchor) /
-                        inliers[f][k].d_anchor;
-            if (!(QuantileInPlace(errs, 0.5) < 0.98 * rel_scale_err[f]))
+            const bool use_sfm = sfm_inlier_count[f] >= MinimumComponentMetricAnchors;
+            const bool use_hc = !use_sfm && high_conf_inlier_count[f] >= MinimumComponentMetricAnchors;
+            std::vector<double> errs;
+            errs.reserve(inliers[f].size());
+            for (const auto& p : inliers[f]) {
+              if (use_sfm ? (p.is_sfm == 0) : (use_hc && p.conf < 0.25))
+                continue;
+              errs.push_back(std::abs(cur_a[ci] * p.d_face + cur_b[ci] - p.d_anchor) / p.d_anchor);
+            }
+            if (!errs.empty() && !(QuantileInPlace(errs, 0.5) < 0.98 * rel_scale_err[f]))
               ok = false;
           }
           if (!ok) {
@@ -1219,112 +1312,6 @@ CoupledFaceFitResult FitFacesCoupled(const std::vector<std::vector<FacePixelSamp
   return res;
 }
 
-void BlurGrid3D(std::vector<double>& grid, int gy, int gx, int gz, int passes) {
-  std::vector<double> tmp(grid.size());
-  const size_t stride_y = size_t(gx) * size_t(gz);
-  const size_t stride_x = size_t(gz);
-  for (int pass = 0; pass < passes; ++pass) {
-    for (int y = 0; y < gy; ++y) {
-      const int y0 = std::max(0, y - 1), y2 = std::min(gy - 1, y + 1);
-      for (int x = 0; x < gx; ++x)
-        for (int z = 0; z < gz; ++z) {
-          const size_t off = size_t(x) * stride_x + size_t(z);
-          tmp[size_t(y) * stride_y + off] = 0.25 * grid[size_t(y0) * stride_y + off] +
-                                            0.50 * grid[size_t(y) * stride_y + off] +
-                                            0.25 * grid[size_t(y2) * stride_y + off];
-        }
-    }
-    for (int y = 0; y < gy; ++y)
-      for (int x = 0; x < gx; ++x) {
-        const int x0 = std::max(0, x - 1), x2 = std::min(gx - 1, x + 1);
-        const size_t row = size_t(y) * stride_y;
-        for (int z = 0; z < gz; ++z)
-          grid[row + size_t(x) * stride_x + size_t(z)] =
-              0.25 * tmp[row + size_t(x0) * stride_x + size_t(z)] +
-              0.50 * tmp[row + size_t(x) * stride_x + size_t(z)] +
-              0.25 * tmp[row + size_t(x2) * stride_x + size_t(z)];
-      }
-    for (int y = 0; y < gy; ++y)
-      for (int x = 0; x < gx; ++x) {
-        const size_t base = size_t(y) * stride_y + size_t(x) * stride_x;
-        for (int z = 0; z < gz; ++z) {
-          const int z0 = std::max(0, z - 1), z2 = std::min(gz - 1, z + 1);
-          tmp[base + size_t(z)] = 0.25 * grid[base + size_t(z0)] +
-                                  0.50 * grid[base + size_t(z)] +
-                                  0.25 * grid[base + size_t(z2)];
-        }
-      }
-    grid.swap(tmp);
-  }
-}
-
-struct ObservedDepthStats {
-  size_t las_pixels = 0;
-  size_t sfm_pixels = 0;
-  size_t allowed_pixels = 0;
-};
-
-// Assembles strictly verified sparse observed metric ray depths (m):
-//   1) Raw occlusion-cleaned LAS where geometric confidence >= MinObservedLasConf (excludes holes,
-//      normal-mismatched leakages, geodesic hole penetrations, and SfM-flagged drifted LAS);
-//   2) Reliable visual SfM anchors where LAS is absent or drift-suppressed (preferring physically
-//      unoccluded direct observations and guarding covisible anchors behind healthy foreground LAS).
-ObservedDepthStats AssembleObservedDepth(size_t pixels, const uint8_t* allowed_ptr,
-                                         const float* las_clean_ptr, const float* las_conf_ptr,
-                                         const std::vector<SfmDepthAnchor>* sfm_anchors,
-                                         std::vector<float>& out_observed) {
-  ObservedDepthStats stats;
-  out_observed.assign(pixels, 0.0f);
-  for (size_t i = 0; i < pixels; ++i) {
-    if (!allowed_ptr[i])
-      continue;
-    ++stats.allowed_pixels;
-    if (las_clean_ptr && las_clean_ptr[i] > 0.05f && std::isfinite(las_clean_ptr[i]) &&
-        (!las_conf_ptr || las_conf_ptr[i] >= MinObservedLasConf)) {
-      out_observed[i] = las_clean_ptr[i];
-      ++stats.las_pixels;
-    }
-  }
-  if (sfm_anchors && !sfm_anchors->empty()) {
-    std::vector<float> best_d(pixels, 0.0f);
-    std::vector<float> best_w(pixels, 0.0f);
-    std::vector<uint8_t> best_dir(pixels, 0u);
-    for (const auto& a : *sfm_anchors) {
-      if (a.pixel >= pixels || !allowed_ptr[a.pixel] || out_observed[a.pixel] > 0.0f)
-        continue;
-      if (!(a.depth_m > 0.05f) || !std::isfinite(a.depth_m) || !(a.weight > 0.0f))
-        continue;
-      if (!a.is_direct && las_clean_ptr && las_clean_ptr[a.pixel] > 0.05f &&
-          (!las_conf_ptr || las_conf_ptr[a.pixel] >= 0.15f) &&
-          a.depth_m > las_clean_ptr[a.pixel] * 1.05f) {
-        continue;
-      }
-      const size_t p = size_t(a.pixel);
-      bool take = (best_d[p] <= 0.0f);
-      if (!take) {
-        if (a.is_direct != best_dir[p])
-          take = (a.is_direct > best_dir[p]);
-        else if (a.weight != best_w[p])
-          take = (a.weight > best_w[p]);
-        else
-          take = (a.depth_m < best_d[p]);
-      }
-      if (take) {
-        best_d[p] = a.depth_m;
-        best_w[p] = a.weight;
-        best_dir[p] = a.is_direct;
-      }
-    }
-    for (size_t i = 0; i < pixels; ++i) {
-      if (best_d[i] > 0.0f) {
-        out_observed[i] = best_d[i];
-        ++stats.sfm_pixels;
-      }
-    }
-  }
-  return stats;
-}
-
 Eigen::Vector3f DecodeOctahedralNormal(uint32_t code) {
   const uint32_t hi = code >> 16;
   const uint32_t lo = code & 65535u;
@@ -1346,13 +1333,8 @@ Eigen::Vector3f DecodeOctahedralNormal(uint32_t code) {
   return {x * inv, y * inv, z * inv};
 }
 
-float SmoothRamp(float v, float lo, float hi) {
-  const float t = std::clamp((v - lo) / (hi - lo), 0.f, 1.f);
-  return t * t * (3.f - 2.f * t);
-}
-
 // Per-pixel geometric confidence for LAS depth alignment: attenuates isolated thin-structure
-// stray hits, grazing surfaces, and see-through glass/specular mismatches against MoGe normals.
+// stray hits, grazing surfaces, normal-less ghost voxels, and see-through glass mismatches.
 std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
                                              const uint8_t* allowed_ptr, const float* las_clean_ptr,
                                              const std::vector<Eigen::Vector3f>& decoded_las_n,
@@ -1389,554 +1371,24 @@ std::vector<float> ComputeLasDepthConfidence(int w, int h, const Image& rays,
       }
       const float w_coh = 0.15f + 0.85f * SmoothRamp(float(n_coh), 1.0f, 4.0f);
       float w_inc = 1.0f, w_norm = 1.0f;
-      if (have_las_normals && decoded_las_n_valid[i]) {
-        const Eigen::Vector3f& n_las = decoded_las_n[i];
-        const float* rp = rays_ptr + 3 * i;
-        const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
-        w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
-        if (has_normal[i]) {
-          const float cos_ang = n_las.dot(blended_normals[i]);
-          w_norm = SmoothRamp(cos_ang, 0.50f, 0.866f);
+      if (have_las_normals) {
+        if (decoded_las_n_valid[i]) {
+          const Eigen::Vector3f& n_las = decoded_las_n[i];
+          const float* rp = rays_ptr + 3 * i;
+          const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
+          w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
+          if (has_normal[i]) {
+            const float cos_ang = n_las.dot(blended_normals[i]);
+            w_norm = SmoothRamp(cos_ang, 0.50f, 0.866f);
+          }
+        } else {
+          w_norm = 0.15f;
         }
       }
       conf[i] = (w_norm <= 0.f) ? 0.f : std::clamp(w_coh * w_inc * w_norm, 0.05f, 1.0f);
     }
   }
   return conf;
-}
-
-// Rejects background LAS hits penetrating through foreground LAS voids (including parallel back
-// walls whose normals agree with the foreground) by propagating a Lipschitz lower envelope of
-// r = log(d_las / d_moge) across MoGe-continuous surface edges.
-size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
-                                const std::vector<double>& merged,
-                                const std::vector<double>& merged_weight,
-                                const std::vector<uint8_t>& has_normal,
-                                const std::vector<Eigen::Vector3f>& blended_normals,
-                                const float* las_clean_ptr,
-                                const std::vector<Eigen::Vector3f>& decoded_las_n,
-                                const std::vector<uint8_t>& decoded_las_n_valid,
-                                std::vector<float>& las_conf) {
-  const size_t pixels = size_t(w) * size_t(h);
-  if (!las_clean_ptr || las_conf.size() != pixels)
-    return 0;
-
-  const bool have_las_normals =
-      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
-  std::vector<uint8_t> m_ok(pixels, 0);
-  std::vector<float> log_m(pixels, 0.f);
-  std::vector<float> log_las(pixels, 0.f);
-  std::vector<float> r_val(pixels, 0.f);
-  std::vector<uint8_t> l_ok(pixels, 0);
-  for (size_t i = 0; i < pixels; ++i) {
-    if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.05) {
-      m_ok[i] = 1;
-      log_m[i] = std::log(float(merged[i]));
-      if (las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f) {
-        l_ok[i] = 1;
-        log_las[i] = std::log(las_clean_ptr[i]);
-        r_val[i] = log_las[i] - log_m[i];
-      }
-    }
-  }
-
-  // 1) Seed r_seed only from locally 3x3-coherent on-surface LAS pixels (suppresses stray points
-  // and thin foreground wires from seeding a negative basin).
-  constexpr float kInf = 1e6f;
-  std::vector<float> r_seed(pixels, kInf);
-  std::array<float, 9> r_buf{};
-  for (int y = 0; y < h; ++y) {
-    const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
-    for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * size_t(w) + size_t(x);
-      if (!l_ok[i])
-        continue;
-      if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
-          decoded_las_n[i].dot(blended_normals[i]) < 0.75f)
-        continue;
-      const float d_i = las_clean_ptr[i];
-      const float tol = 0.06f * d_i + 0.03f;
-      const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
-      int n_coh = 0;
-      int n_buf = 0;
-      for (int yy = y0; yy <= y1; ++yy) {
-        const size_t row = size_t(yy) * size_t(w);
-        for (int xx = x0; xx <= x1; ++xx) {
-          const size_t q = row + size_t(xx);
-          if (!l_ok[q])
-            continue;
-          const float d_q = las_clean_ptr[q];
-          if (std::abs(d_q - d_i) <= tol) {
-            if (q != i)
-              ++n_coh;
-            r_buf[size_t(n_buf++)] = r_val[q];
-          }
-        }
-      }
-      if (n_coh < 4 || n_buf == 0)
-        continue;
-      std::sort(r_buf.begin(), r_buf.begin() + n_buf);
-      const float r_med = r_buf[size_t(n_buf / 2)];
-      // Allow up to ~2x foreground MoGe overshoot (r_med >= -0.75) on locally 3x3-coherent,
-      // normal-consistent foreground surfaces so intact foreground rims still bracket deeper
-      // penetrating glass/hole hits, while clamping the propagated seed floor at -0.03.
-      if (r_med >= -0.75f && r_med <= 0.35f)
-        r_seed[i] = std::max(r_med, -0.03f);
-    }
-  }
-
-  // 2) Eight-direction geodesic envelopes along MoGe-continuous edges (L<->R, U<->D, TL<->BR,
-  // TR<->BL). Combining the 180-degree opposite-ray bracket with 4-of-8 compass wrap (and 3-of-8
-  // wrap for deep penetrations r > 0.28) catches open-rim holes touching object edges or FOV
-  // borders (e.g. glossy tabletop/desk rims) while kDepthStepBeta + directional wrap still guard
-  // smooth far-wall MoGe compression and one-sided moderate steps.
-  constexpr float kDepthStepBeta = 0.35f;
-  const float alpha_step = 0.25f / float(std::max(1, std::max(w, h)));
-  const int max_steps = std::max(64, std::max(w, h) / 3);
-
-  std::vector<float> r_bracket(pixels, kInf);
-  std::vector<std::array<float, 4>> r_top4(pixels, {kInf, kInf, kInf, kInf});
-  std::vector<float> ray_pos(pixels, kInf);
-  std::vector<float> ray_neg(pixels, kInf);
-  std::vector<float> last_r(pixels, 0.f);
-  std::vector<float> last_log_las(pixels, 0.f);
-  std::vector<int> gap_steps(pixels, 0);
-  std::vector<int> step_cnt(pixels, 0);
-
-  auto push_ray = [&](const std::vector<float>& ray) {
-    for (size_t i = 0; i < pixels; ++i) {
-      const float v = ray[i];
-      auto& t = r_top4[i];
-      if (v >= t[3])
-        continue;
-      if (v < t[0]) {
-        t[3] = t[2];
-        t[2] = t[1];
-        t[1] = t[0];
-        t[0] = v;
-      } else if (v < t[1]) {
-        t[3] = t[2];
-        t[2] = t[1];
-        t[1] = v;
-      } else if (v < t[2]) {
-        t[3] = t[2];
-        t[2] = v;
-      } else {
-        t[3] = v;
-      }
-    }
-  };
-
-  auto scan_ray = [&](int dy, int dx, std::vector<float>& out) {
-    out = r_seed;
-    for (size_t i = 0; i < pixels; ++i) {
-      const bool seeded = (r_seed[i] < 1e5f);
-      step_cnt[i] = seeded ? 0 : max_steps;
-      gap_steps[i] = seeded ? 0 : 100;
-      last_r[i] = seeded ? r_val[i] : 0.f;
-      last_log_las[i] = seeded ? log_las[i] : 0.f;
-    }
-    const bool diag = (dy != 0 && dx != 0);
-    const float tau_d = diag ? 0.055f : 0.04f;
-    const float tau_n = diag ? 0.88f : 0.90f;
-    const float a_dir = diag ? (1.41421356f * alpha_step) : alpha_step;
-    const int y_start = (dy > 0) ? 1 : (dy < 0 ? h - 2 : 0);
-    const int y_end = (dy > 0) ? h : (dy < 0 ? -1 : h);
-    const int y_inc = (dy < 0) ? -1 : 1;
-    const int x_start = (dx > 0) ? 1 : (dx < 0 ? w - 2 : 0);
-    const int x_end = (dx > 0) ? w : (dx < 0 ? -1 : w);
-    const int x_inc = (dx < 0) ? -1 : 1;
-    for (int y = y_start; y != y_end; y += y_inc) {
-      const size_t row = size_t(y) * size_t(w);
-      const size_t prow = size_t(y - dy) * size_t(w);
-      for (int x = x_start; x != x_end; x += x_inc) {
-        const size_t p = prow + size_t(x - dx);
-        if (!(out[p] < 1e5f) || step_cnt[p] >= max_steps)
-          continue;
-        const size_t q = row + size_t(x);
-        if (!m_ok[p] || !m_ok[q])
-          continue;
-        const float dlog = std::abs(log_m[q] - log_m[p]);
-        if (!(dlog < tau_d))
-          continue;
-        if (has_normal[p] && has_normal[q] && !(blended_normals[p].dot(blended_normals[q]) > tau_n))
-          continue;
-        const float cand = out[p] + a_dir + kDepthStepBeta * dlog;
-        if (!(cand < out[q]))
-          continue;
-        // If q lies on the same continuous LAS surface as p (within <= 3-px LiDAR gap and no
-        // sudden jump in raw LAS depth or r = log(d_las / d_moge)), advance the surface anchor
-        // instead of detaching a penetration envelope across smooth far-wall MoGe compression.
-        const bool las_cont =
-            l_ok[q] && (gap_steps[p] <= 3) &&
-            (std::abs(r_val[q] - last_r[p]) <= 0.07f) &&
-            (std::abs(log_las[q] - last_log_las[p]) <= 0.06f * float(gap_steps[p] + 1) + 0.04f);
-        if (las_cont) {
-          if (!(out[q] < 1e5f))
-            out[q] = std::max(r_val[q], -0.03f);
-          last_r[q] = r_val[q];
-          last_log_las[q] = log_las[q];
-          gap_steps[q] = 0;
-          step_cnt[q] = 0;
-        } else {
-          out[q] = cand;
-          last_r[q] = last_r[p];
-          last_log_las[q] = last_log_las[p];
-          gap_steps[q] = gap_steps[p] + 1;
-          step_cnt[q] = step_cnt[p] + 1;
-        }
-      }
-    }
-  };
-
-  constexpr std::array<std::pair<int, int>, 4> kAxes{{{0, 1}, {1, 0}, {1, 1}, {1, -1}}};
-  for (const auto& [dy, dx] : kAxes) {
-    scan_ray(dy, dx, ray_pos);
-    push_ray(ray_pos);
-    scan_ray(-dy, -dx, ray_neg);
-    push_ray(ray_neg);
-    for (size_t i = 0; i < pixels; ++i) {
-      const float bracket = std::max(ray_pos[i], ray_neg[i]);
-      if (bracket < r_bracket[i])
-        r_bracket[i] = bracket;
-    }
-  }
-
-  // 3) Zero out confidence for penetrating background hits strictly deeper than both MoGe and the
-  // foreground rim envelope (enclosed opposite-ray bracket, 4-of-8 compass wrap, or 3-of-8 wrap
-  // for deep >1.32x penetrations touching an object edge or FOV border).
-  size_t rejected = 0;
-  for (size_t i = 0; i < pixels; ++i) {
-    if (!l_ok[i])
-      continue;
-    const float rv = r_val[i];
-    const float thr = std::max(0.09f, 0.06f / std::max(float(merged[i]), 0.5f));
-    const float env_wrap = std::min(r_bracket[i], r_top4[i][3]);
-    const bool rej_wrap = (env_wrap < 1e5f) && (rv > thr) && ((rv - env_wrap) > thr);
-    const float r3 = r_top4[i][2];
-    const bool rej_open_deep = (r3 < 1e5f) && (rv > 0.28f) && ((rv - r3) > 0.20f);
-    if (rej_wrap || rej_open_deep) {
-      las_conf[i] = 0.f;
-      ++rejected;
-    }
-  }
-  return rejected;
-}
-
-struct DriftSuppressionResult {
-  size_t drift_suppressed_pixels = 0;
-  size_t valid_sfm_anchors = 0;
-};
-
-// Detects spatially coherent local LAS drift relative to reliable camera-frame visual SfM anchors
-// in the (x, y, log d_moge) 3D bilateral space, then propagates confirmed drift along coplanar
-// MoGe+normal-continuous surfaces (stopping at room corners, depth jumps, and verified zero-drift
-// anchors) so textureless blank sections of a drifted wall are also suppressed.
-DriftSuppressionResult SuppressDriftedLas(int w, int h, const uint8_t* allowed_ptr,
-                                          const std::vector<double>& merged,
-                                          const std::vector<double>& merged_weight,
-                                          const std::vector<uint8_t>& has_normal,
-                                          const std::vector<Eigen::Vector3f>& blended_normals,
-                                          const float* las_clean_ptr,
-                                          const std::vector<SfmDepthAnchor>* sfm_anchors,
-                                          std::vector<float>& las_conf) {
-  DriftSuppressionResult out;
-  const size_t pixels = size_t(w) * size_t(h);
-  if (!sfm_anchors || sfm_anchors->empty())
-    return out;
-
-  std::vector<double> log_merged(pixels, 0.0);
-  std::vector<uint8_t> m_ok(pixels, 0);
-  std::vector<double> valid_log_d;
-  valid_log_d.reserve(pixels / 2);
-  for (size_t i = 0; i < pixels; ++i) {
-    if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.05) {
-      m_ok[i] = 1;
-      const double lm = std::log(merged[i]);
-      log_merged[i] = lm;
-      valid_log_d.push_back(lm);
-    }
-  }
-  if (valid_log_d.size() < 64)
-    return out;
-
-  struct DriftSample {
-    int x = 0;
-    int y = 0;
-    double lm = 0.0;
-    double delta = 0.0;
-    double weight = 1.0;
-  };
-  std::vector<DriftSample> samples;
-  samples.reserve(sfm_anchors->size());
-  std::array<float, 25> las_buf{};
-  const bool have_las = las_clean_ptr != nullptr && las_conf.size() == pixels;
-
-  for (const auto& a : *sfm_anchors) {
-    if (a.pixel >= pixels || !m_ok[a.pixel] || !(a.depth_m > 0.05f) || !std::isfinite(a.depth_m) ||
-        !(a.weight > 0.f))
-      continue;
-    const double d_m = merged[a.pixel];
-    const double d_s = double(a.depth_m);
-    if (std::abs(std::log(d_s / d_m)) > SfmBilateralMaxLogResidual)
-      continue;
-    ++out.valid_sfm_anchors;
-
-    // Only directly observed (physically unoccluded) SfM points may flag LAS drift; covisible
-    // points can still project behind foreground pillars/corners and are used only after drift
-    // suppression or in LAS voids.
-    if (!have_las || !a.is_direct)
-      continue;
-    const int y = int(a.pixel / size_t(w));
-    const int x = int(a.pixel % size_t(w));
-    if (x < 2 || x >= w - 2 || y < 2 || y >= h - 2)
-      continue;
-    if (!(las_clean_ptr[a.pixel] > 0.05f) || !(las_conf[a.pixel] > 0.f))
-      continue;
-
-    // Require locally smooth MoGe 3x3 patch (exclude object depth silhouettes).
-    double m_min = d_m, m_max = d_m;
-    bool moge_smooth = true;
-    for (int dy = -1; dy <= 1 && moge_smooth; ++dy) {
-      const size_t row = size_t(y + dy) * size_t(w);
-      for (int dx = -1; dx <= 1; ++dx) {
-        const size_t q = row + size_t(x + dx);
-        if (!m_ok[q]) {
-          moge_smooth = false;
-          break;
-        }
-        m_min = std::min(m_min, merged[q]);
-        m_max = std::max(m_max, merged[q]);
-      }
-    }
-    if (!moge_smooth || (m_max - m_min) > 0.08 * d_m)
-      continue;
-
-    // Require locally smooth LAS 5x5 patch (>= 4 valid pixels, tight p90 - p10).
-    int n_las = 0;
-    for (int dy = -2; dy <= 2; ++dy) {
-      const size_t row = size_t(y + dy) * size_t(w);
-      for (int dx = -2; dx <= 2; ++dx) {
-        const size_t q = row + size_t(x + dx);
-        const float dl = las_clean_ptr[q];
-        if (dl > 0.05f && las_conf[q] > 0.f)
-          las_buf[size_t(n_las++)] = dl;
-      }
-    }
-    if (n_las < 4)
-      continue;
-    std::sort(las_buf.begin(), las_buf.begin() + n_las);
-    const double d_las_med = double(las_buf[size_t(n_las / 2)]);
-    const double d_las_p10 = double(las_buf[size_t((n_las - 1) / 10)]);
-    const double d_las_p90 = double(las_buf[size_t((9 * (n_las - 1)) / 10)]);
-    if ((d_las_p90 - d_las_p10) > 0.08 * d_las_med + 0.04)
-      continue;
-
-    const double delta = std::log(d_las_med / d_s);
-    if (std::abs(delta) > SfmBilateralMaxLogResidual)
-      continue;
-    samples.push_back({x, y, log_merged[a.pixel], delta, double(a.weight)});
-  }
-
-  if (!have_las || samples.size() < 4)
-    return out;
-
-  const auto ld_qs = QuantilesInPlace<2>(valid_log_d, {0.005, 0.995});
-  const double ld_min = ld_qs[0];
-  const double ld_max = std::max(ld_min + 0.25, ld_qs[1]);
-  const double sigma_s = std::max(24.0, double(std::max(w, h)) / 20.0);
-  constexpr double kDriftSigmaR = 0.16;
-  const int gy = int(std::ceil(double(h) / sigma_s)) + 2;
-  const int gx = int(std::ceil(double(w) / sigma_s)) + 2;
-  const int gz = std::clamp(int(std::ceil((ld_max - ld_min) / kDriftSigmaR)) + 3, 4, 32);
-  const double sigma_r = (ld_max - ld_min) / double(std::max(1, gz - 3));
-  const size_t stride_y = size_t(gx) * size_t(gz);
-  const size_t stride_x = size_t(gz);
-  const size_t grid_sz = size_t(gy) * stride_y;
-
-  std::vector<double> g_signed(grid_sz, 0.0);
-  std::vector<double> g_abs(grid_sz, 0.0);
-  std::vector<double> g_cnt(grid_sz, 0.0);
-
-  for (const auto& s : samples) {
-    const double fy = std::clamp(double(s.y) / sigma_s, 0.0, double(gy) - 1.001);
-    const double fx = std::clamp(double(s.x) / sigma_s, 0.0, double(gx) - 1.001);
-    const double fz = std::clamp((s.lm - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-    const int iy = int(fy), ix = int(fx), iz = int(fz);
-    const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-    const double wy[2] = {1.0 - dy, dy};
-    const double wx[2] = {1.0 - dx, dx};
-    const double wz[2] = {1.0 - dz, dz};
-    const double abs_d = std::abs(s.delta);
-    for (int oy = 0; oy < 2; ++oy)
-      for (int ox = 0; ox < 2; ++ox) {
-        const size_t base =
-            size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-        const double wxy = s.weight * wy[oy] * wx[ox];
-        for (int oz = 0; oz < 2; ++oz) {
-          const double ww = wxy * wz[oz];
-          g_signed[base + size_t(oz)] += ww * s.delta;
-          g_abs[base + size_t(oz)] += ww * abs_d;
-          g_cnt[base + size_t(oz)] += ww;
-        }
-      }
-  }
-  BlurGrid3D(g_signed, gy, gx, gz, 1);
-  BlurGrid3D(g_abs, gy, gx, gz, 1);
-  BlurGrid3D(g_cnt, gy, gx, gz, 1);
-
-  std::vector<float> local_sup(pixels, 0.f);
-  std::vector<uint8_t> clean_barrier(pixels, 0);
-  std::vector<int> bfs_queue;
-  std::vector<int> bfs_dist(pixels, -1);
-  std::vector<float> bfs_sup(pixels, 0.f);
-  std::vector<Eigen::Vector3f> bfs_seed_n(pixels, Eigen::Vector3f::Zero());
-  std::vector<uint8_t> bfs_has_seed_n(pixels, 0);
-
-  for (int y = 0; y < h; ++y) {
-    const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-    const int iy = int(fy);
-    const double dy = fy - iy;
-    const double wy[2] = {1.0 - dy, dy};
-    for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * size_t(w) + size_t(x);
-      if (!m_ok[i] || !(las_clean_ptr[i] > 0.05f) || !(las_conf[i] > 0.f))
-        continue;
-      const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-      const double fz = std::clamp((log_merged[i] - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-      const int ix = int(fx), iz = int(fz);
-      const double dx = fx - ix, dz = fz - iz;
-      const double wx[2] = {1.0 - dx, dx};
-      const double wz[2] = {1.0 - dz, dz};
-      double s_sig = 0.0, s_ab = 0.0, s_ct = 0.0;
-      for (int oy = 0; oy < 2; ++oy)
-        for (int ox = 0; ox < 2; ++ox) {
-          const size_t base =
-              size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-          const double wxy = wy[oy] * wx[ox];
-          for (int oz = 0; oz < 2; ++oz) {
-            const double ww = wxy * wz[oz];
-            s_sig += ww * g_signed[base + size_t(oz)];
-            s_ab += ww * g_abs[base + size_t(oz)];
-            s_ct += ww * g_cnt[base + size_t(oz)];
-          }
-        }
-      if (!(s_ct > 0.75))
-        continue;
-      const double mu_s = s_sig / s_ct;
-      const double mu_a = s_ab / s_ct;
-      const double coh = std::abs(mu_s) / (mu_a + 1e-4);
-      const double d_m = merged[i];
-      const double d_err = std::abs(std::exp(mu_s) - 1.0) * d_m;
-      const double t_lo = std::max(0.04, 0.025 * d_m);
-      const double t_hi = std::max(0.08, 0.05 * d_m);
-      if (s_ct >= 2.0 && d_err <= 0.5 * t_lo) {
-        clean_barrier[i] = 1;
-        continue;
-      }
-      const float sup = SmoothRamp(float(s_ct), 0.75f, 2.0f) *
-                        SmoothRamp(float(coh), 0.72f, 0.88f) *
-                        SmoothRamp(float(d_err), float(t_lo), float(t_hi));
-      if (sup > 0.f) {
-        local_sup[i] = sup;
-        if (sup >= 0.70f) {
-          bfs_dist[i] = 0;
-          bfs_sup[i] = sup;
-          if (has_normal.size() == pixels && has_normal[i]) {
-            bfs_seed_n[i] = blended_normals[i];
-            bfs_has_seed_n[i] = 1;
-          }
-          bfs_queue.push_back(int(i));
-        }
-      }
-    }
-  }
-
-  // Propagate confirmed local drift across coplanar MoGe+normal-continuous wall sheets so
-  // textureless blank walls connected to drifted textured regions (e.g. signage) are suppressed,
-  // while hard-stopping at depth discontinuities, 90-degree corners (>25.8 deg cumulative turn),
-  // and SfM-verified zero-drift zones.
-  if (!bfs_queue.empty()) {
-    const int max_dist = std::max(96, std::max(w, h) / 2);
-    const bool have_normals = (has_normal.size() == pixels && blended_normals.size() == pixels);
-    std::vector<float> log_las(pixels, 0.f);
-    for (size_t i = 0; i < pixels; ++i)
-      if (las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f)
-        log_las[i] = std::log(las_clean_ptr[i]);
-
-    constexpr std::array<std::pair<int, int>, 8> kNbrs{
-        {{0, 1}, {0, -1}, {1, 0}, {-1, 0}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}}};
-    size_t head = 0;
-    while (head < bfs_queue.size()) {
-      const size_t p = size_t(bfs_queue[head++]);
-      const int dp = bfs_dist[p];
-      if (dp >= max_dist)
-        continue;
-      const int py = int(p / size_t(w));
-      const int px = int(p % size_t(w));
-      const double lm_p = log_merged[p];
-      const bool has_las_p = (las_clean_ptr[p] > 0.05f && las_conf[p] > 0.f);
-      const float ll_p = log_las[p];
-      const bool has_np = have_normals && has_normal[p] != 0;
-      const bool has_sn = bfs_has_seed_n[p] != 0;
-      for (const auto& [dy, dx] : kNbrs) {
-        const int qy = py + dy;
-        const int qx = px + dx;
-        if (qy < 0 || qy >= h || qx < 0 || qx >= w)
-          continue;
-        const size_t q = size_t(qy) * size_t(w) + size_t(qx);
-        if (bfs_dist[q] >= 0 || !m_ok[q] || clean_barrier[q])
-          continue;
-        const bool diag = (dy != 0 && dx != 0);
-        const double tau_m = diag ? 0.045 : 0.035;
-        if (!(std::abs(log_merged[q] - lm_p) < tau_m))
-          continue;
-        const bool has_las_q = (las_clean_ptr[q] > 0.05f && las_conf[q] > 0.f);
-        if (has_las_p && has_las_q) {
-          const float tau_l = diag ? 0.060f : 0.045f;
-          if (!(std::abs(log_las[q] - ll_p) < tau_l))
-            continue;
-        }
-        if (have_normals && has_normal[q]) {
-          const Eigen::Vector3f& nq = blended_normals[q];
-          if (has_np && !(blended_normals[p].dot(nq) > 0.96f))
-            continue;
-          if (has_sn && !(bfs_seed_n[p].dot(nq) > 0.90f))
-            continue;
-        }
-        bfs_dist[q] = dp + 1;
-        bfs_sup[q] = bfs_sup[p];
-        if (has_sn) {
-          bfs_seed_n[q] = bfs_seed_n[p];
-          bfs_has_seed_n[q] = 1;
-        } else if (have_normals && has_normal[q]) {
-          bfs_seed_n[q] = blended_normals[q];
-          bfs_has_seed_n[q] = 1;
-        }
-        bfs_queue.push_back(int(q));
-      }
-    }
-
-    const float taper_lo = 0.85f * float(max_dist);
-    const float taper_hi = float(max_dist);
-    for (size_t i = 0; i < pixels; ++i) {
-      if (bfs_dist[i] >= 0) {
-        const float prop = 1.0f - SmoothRamp(float(bfs_dist[i]), taper_lo, taper_hi);
-        if (prop > local_sup[i])
-          local_sup[i] = prop;
-      }
-    }
-  }
-
-  for (size_t i = 0; i < pixels; ++i) {
-    const float sup = local_sup[i];
-    if (sup > 0.f && las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f) {
-      las_conf[i] *= (1.0f - sup);
-      if (sup >= 0.5f)
-        ++out.drift_suppressed_pixels;
-    }
-  }
-  return out;
 }
 
 struct NormalFusionStats {
@@ -1986,8 +1438,8 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
   constexpr float RadToDeg = 180.f / float(Pi);
   constexpr float Cos12Deg = 0.9781476f;
   constexpr float Cos55Deg = 0.57357644f;
-  constexpr float ExpNeg016 = 0.85214378f;
-  constexpr float ExpPos016 = 1.17351087f;
+  constexpr float ExpNeg008 = 0.92311635f;
+  constexpr float ExpPos008 = 1.08328707f;
   double weight_sum = 0.0;
   std::vector<double> angles_before;
   std::vector<double> angles_after;
@@ -2006,14 +1458,14 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       if (!(d_p < 30.0f))
         continue;
       const float mf = float(merged[i]);
-      if (d_p <= ExpNeg016 * mf || d_p >= ExpPos016 * mf)
+      if (d_p <= ExpNeg008 * mf || d_p >= ExpPos008 * mf)
         continue;
       const float w_dist = 1.f - SmoothRamp(d_p, 15.0f, 30.0f);
 
       const float log_d = std::abs(std::log(d_p / mf));
-      if (!(log_d < 0.16f))
+      if (!(log_d < 0.08f))
         continue;
-      const float w_depth = 1.f - SmoothRamp(log_d, 0.05f, 0.16f);
+      const float w_depth = 1.f - SmoothRamp(log_d, 0.03f, 0.08f);
 
       const float plane_tol = std::max(0.025f, 0.008f * d_p);
       const float max_dd = 0.25f * d_p;
@@ -2273,68 +1725,49 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n, decoded_las_n_valid, has_normal,
       blended_normals);
   const float* las_conf_ptr = las_conf.empty() ? nullptr : las_conf.data();
-  size_t initial_las_conf_pixels = 0;
-  for (const float c : las_conf)
-    if (c > 0.f)
-      ++initial_las_conf_pixels;
 
   const bool has_metric_source =
       (las_clean_ptr != nullptr) || (sfm_anchors != nullptr && !sfm_anchors->empty());
 
-  // Jointly align all faces via overlap-coupled affine Cauchy IRLS to metric anchors.
-  CoupledFaceFitResult fit = FitFacesCoupled(
+  // Jointly align all faces via SfM-primary + robust LAS overlap-coupled affine Cauchy IRLS.
+  const CoupledFaceFitResult fit = FitFacesCoupled(
       face_samples, pixels, allowed_ptr, las_clean_ptr, las_conf_ptr, sfm_anchors,
       has_metric_source);
 
   std::vector<double> merged(pixels, 0.0);
   std::vector<double> merged_weight(pixels, 0.0);
-  auto rebuild_merged = [&]() {
-    std::fill(merged.begin(), merged.end(), 0.0);
-    std::fill(merged_weight.begin(), merged_weight.end(), 0.0);
-    for (size_t f = 0; f < face_count; ++f) {
-      if (!fit.face_anchored[f])
+  for (size_t f = 0; f < face_count; ++f) {
+    if (!fit.face_anchored[f])
+      continue;
+    const double a = fit.face_a[f], b = fit.face_b[f];
+    for (const auto& item : face_samples[f]) {
+      if (!(item.distance > 0.f) || !std::isfinite(item.distance) || !(item.weight > 0.f))
         continue;
-      const double a = fit.face_a[f], b = fit.face_b[f];
-      for (const auto& item : face_samples[f]) {
-        if (!(item.distance > 0.f) || !std::isfinite(item.distance) || !(item.weight > 0.f))
-          continue;
-        const double d = std::max(0.05, a * double(item.distance) + b);
-        const double total = merged_weight[item.pixel] + double(item.weight);
-        merged[item.pixel] =
-            (merged[item.pixel] * merged_weight[item.pixel] + d * double(item.weight)) / total;
-        merged_weight[item.pixel] = total;
-      }
+      const double d = std::max(0.05, a * double(item.distance) + b);
+      const double total = merged_weight[item.pixel] + double(item.weight);
+      merged[item.pixel] =
+          (merged[item.pixel] * merged_weight[item.pixel] + d * double(item.weight)) / total;
+      merged_weight[item.pixel] = total;
     }
-  };
-  rebuild_merged();
-
-  const size_t las_penetration_rejected_pixels = RejectLasHolePenetration(
-      w, h, allowed_ptr, merged, merged_weight, has_normal, blended_normals, las_clean_ptr,
-      decoded_las_n, decoded_las_n_valid, las_conf);
-  const DriftSuppressionResult drift = SuppressDriftedLas(
-      w, h, allowed_ptr, merged, merged_weight, has_normal, blended_normals, las_clean_ptr,
-      sfm_anchors, las_conf);
-  if (initial_las_conf_pixels > 0 &&
-      (las_penetration_rejected_pixels + drift.drift_suppressed_pixels) * 100 >=
-          initial_las_conf_pixels) {
-    fit = FitFacesCoupled(face_samples, pixels, allowed_ptr, las_clean_ptr, las_conf_ptr,
-                          sfm_anchors, has_metric_source);
-    rebuild_merged();
   }
 
   const NormalFusionStats normal_fusion =
       FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, las_conf_ptr, decoded_las_n,
                      decoded_las_n_valid, merged, merged_weight, has_normal, blended_normals);
 
-  std::vector<float> observed;
-  const ObservedDepthStats obs_stats =
-      AssembleObservedDepth(pixels, allowed_ptr, las_clean_ptr, las_conf_ptr, sfm_anchors, observed);
-
-  std::vector<double> valid_observed_depths;
-  valid_observed_depths.reserve(obs_stats.las_pixels + obs_stats.sfm_pixels);
+  size_t allowed_pixels = 0;
+  std::vector<double> valid_depths;
+  valid_depths.reserve(pixels);
+  const float* rays_ptr = lens.rays.Data<float>();
   for (size_t i = 0; i < pixels; ++i) {
-    if (observed[i] > 0.0f && std::isfinite(observed[i]))
-      valid_observed_depths.push_back(double(observed[i]));
+    if (!allowed_ptr[i])
+      continue;
+    const float* rp = rays_ptr + 3 * i;
+    if (rp[0] == 0.f && rp[1] == 0.f && rp[2] == 0.f)
+      continue;
+    ++allowed_pixels;
+    if (merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.05)
+      valid_depths.push_back(merged[i]);
   }
 
   MogeSsiResult out;
@@ -2343,15 +1776,12 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   if (need_normal_rgb)
     out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
   out.moge_invalid = std::move(moge_invalid);
-  out.observed_depth = Image::Create(w, h, 1, PixelType::F32, true);
   out.metric_depth = Image::Create(w, h, 1, PixelType::F32, true);
   for (int y = 0; y < h; ++y) {
-    float* obs_row = out.observed_depth.Row<float>(y);
     float* md_row = out.metric_depth.Row<float>(y);
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
-      obs_row[x] = observed[i];
-      if (merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.0)
+      if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.05)
         md_row[x] = float(merged[i]);
     }
   }
@@ -2360,7 +1790,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const auto encode_norm = [](double v) -> uint8_t {
     return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
   };
-  // Route B: dense camera-space normals are completely decoupled from sparse depth_u16.
+  // Dense camera-space normals remain decoupled from depth anchoring.
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * w + x;
@@ -2376,8 +1806,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       }
     }
 
-  if (!valid_observed_depths.empty()) {
-    const auto d_qs = QuantilesInPlace<2>(valid_observed_depths, {0.001, 0.999});
+  const size_t valid_depth_pixels = valid_depths.size();
+  if (!valid_depths.empty()) {
+    const auto d_qs = QuantilesInPlace<2>(valid_depths, {0.001, 0.999});
     const double min_d = std::max(0.05, d_qs[0]);
     const double max_d = std::max(min_d + 1e-3, d_qs[1]);
     out.min_distance = min_d;
@@ -2386,9 +1817,10 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
         const size_t i = size_t(y) * w + x;
-        if (!(observed[i] > 0.0f) || !std::isfinite(observed[i]))
+        if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
+            !(merged[i] > 0.05))
           continue;
-        const double clamped = std::clamp(double(observed[i]), min_d, max_d);
+        const double clamped = std::clamp(merged[i], min_d, max_d);
         const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
         out.depth_u16.At<uint16_t>(y, x) =
             uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
@@ -2402,24 +1834,19 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                          {"metric_scale", faces[f].metric_scale},
                          {"aligned_scale", fit.face_a[f]},
                          {"aligned_shift", fit.face_b[f]},
-                         {"las_aligned", fit.face_metric_aligned[f] != 0}});
+                         {"metric_aligned", fit.face_metric_aligned[f] != 0}});
   }
-  const double obs_cov =
-      obs_stats.allowed_pixels > 0
-          ? double(obs_stats.las_pixels + obs_stats.sfm_pixels) / double(obs_stats.allowed_pixels)
-          : 0.0;
+  const double valid_cov =
+      allowed_pixels > 0 ? double(valid_depth_pixels) / double(allowed_pixels) : 0.0;
   out.report = {{"min_distance_m", out.min_distance},
                 {"max_distance_m", out.max_distance},
                 {"face_scales", fit.face_a},
                 {"faces", std::move(face_rows)},
                 {"las_alignment",
-                 {{"observed_las_pixels", obs_stats.las_pixels},
-                  {"observed_sfm_pixels", obs_stats.sfm_pixels},
-                  {"observed_depth_coverage", obs_cov},
-                  {"las_aligned_faces", fit.aligned_faces},
-                  {"las_penetration_rejected_pixels", las_penetration_rejected_pixels},
-                  {"las_drift_suppressed_pixels", drift.drift_suppressed_pixels},
-                  {"sfm_anchor_pixels", drift.valid_sfm_anchors},
+                 {{"valid_depth_pixels", valid_depth_pixels},
+                  {"valid_depth_coverage", valid_cov},
+                  {"aligned_faces", fit.aligned_faces},
+                  {"sfm_anchor_pixels", fit.sfm_anchor_pixels},
                   {"face_overlap_median_rel_err", fit.overlap_median_rel_err}}},
                 {"las_normal_fusion",
                  {{"las_normal_pixels", normal_fusion.las_normal_pixels},

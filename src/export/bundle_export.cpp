@@ -289,8 +289,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   };
   const int ply_workers =
       include_ply ? std::clamp(int(std::thread::hardware_concurrency()) / 3, 4, 8) : 1;
-  const int recolor_workers =
-      options.enabled ? std::clamp(int(std::thread::hardware_concurrency()) / 4, 2, 6) : workers;
   const fs::path diffuse_views_path = masks / "diffuse_views.bin";
   const bool run_recolor =
       include_ply && photometric_calibrated && fs::is_regular_file(diffuse_views_path);
@@ -305,11 +303,15 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     }
     ~RoiPromiseGuard() { Fulfill(std::nullopt); }
   };
+  struct LasInitResult {
+    Json init = nullptr;
+    std::vector<uint8_t> vertices_buf;
+  };
   // Declare initialization_job before las_proj_job so las_proj_job unwinds (and fulfills
   // reach_promise) before initialization_job joins.
-  std::future<Json> initialization_job;
+  std::future<LasInitResult> initialization_job;
   struct JoinInitialization {
-    std::future<Json>& job;
+    std::future<LasInitResult>& job;
     ~JoinInitialization() {
       if (job.valid())
         job.wait();
@@ -349,25 +351,16 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (include_ply)
     initialization_job = std::async(std::launch::async, [&] {
       RoiPromiseGuard roi_guard{roi_promise};
-      Json init;
-      std::vector<uint8_t> ply_vertices_buf;
+      LasInitResult res;
       {
         const auto reach_data = reach_future.get();
-        init = ExportLasPly(
+        res.init = ExportLasPly(
             scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
             cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
-            reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr);
+            reach_data.get(), ply_workers, run_recolor ? &res.vertices_buf : nullptr);
       }
       roi_guard.Fulfill(std::nullopt);
-      if (run_recolor) {
-        const Json diffuse_ply = RecolorPlyDiffuseBuffer(
-            ply_vertices_buf, init.at("points").get<uint64_t>(), pending / "sparse/0/points3D.ply",
-            selected, rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
-        init["color"] = "calibrated_multi_view_diffuse_srgb";
-        init["diffuse_recoloring"] = diffuse_ply;
-        init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
-      }
-      return init;
+      return res;
     });
   else
     roi_promise.set_value(std::nullopt);
@@ -458,6 +451,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::optional<SupervisionLasProjections> precomputed_las;
   std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> pack_index;
   std::atomic<uint64_t> mask_only_four_band_pixels{0};
+  std::optional<MonoDepth320Cache> mono_depth_cache;
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
     surfel_cache.reset();
@@ -478,10 +472,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         }
       }
     }
+    if (run_recolor)
+      mono_depth_cache.emplace();
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
         [roi_future]() { return roi_future.get(); }, &*precomputed_las,
-        std::move(visual_sfm_model));
+        std::move(visual_sfm_model), mono_depth_cache ? &*mono_depth_cache : nullptr);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
     for (const auto& row : supervision.at("images")) {
@@ -540,8 +536,27 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     pack_writer.Finalize();
   }
   surfel_cache.reset();
-  Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   precomputed_las.reset();
+  Json initialization = nullptr;
+  if (include_ply) {
+    LasInitResult las_init = initialization_job.get();
+    initialization = std::move(las_init.init);
+    if (run_recolor) {
+      const auto roi_opt = roi_future.get();
+      uint64_t vertex_count = initialization.at("points").get<uint64_t>();
+      const Json clean_and_recolor = CleanMergeAndRecolorPlyBuffer(
+          las_init.vertices_buf, vertex_count, pending / "sparse/0/points3D.ply", selected,
+          rolling ? &uncropped_motion : nullptr, diffuse_views_path,
+          mono_depth_cache ? &*mono_depth_cache : nullptr,
+          (roi_opt && roi_opt->valid) ? &*roi_opt : nullptr, workers);
+      initialization["points"] = vertex_count;
+      initialization["color"] = "calibrated_multi_view_diffuse_srgb";
+      initialization["diffuse_recoloring"] = clean_and_recolor.at("diffuse_recoloring");
+      initialization["las_visibility_cleaning"] = clean_and_recolor.at("las_visibility_cleaning");
+      initialization["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
+    }
+  }
+  mono_depth_cache.reset();
   if (debug_png && supervision_writes_masks) {
     for (size_t i = 0; i < registered.size(); ++i) {
       const auto mask = pending / "masks" / fs::u8path(registered[i]->name + ".png");
@@ -573,7 +588,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::unordered_map<uint32_t, std::pair<float, float>> depth_ranges;
   if (options.enabled) {
     bundle.flags |= SceneBundle::kFlagHasSupervision | SceneBundle::kFlagHasDepths |
-                    SceneBundle::kFlagHasNormals | SceneBundle::kFlagSparseObservedDepth |
+                    SceneBundle::kFlagHasNormals | SceneBundle::kFlagAnchoredMonoDepth |
                     SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
                     SceneBundle::kFlagHasMetricDepthRanges | SceneBundle::kFlagNormalsOct16;
     if (options.fuse_moge_sky ||
@@ -716,8 +731,8 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
       (bundle.flags & SceneBundle::kFlagMasksBand2Bit) == 0u)
     throw std::runtime_error("scene.dat v4 missing required supervision pack flags");
   if (has_supervision && ((bundle.flags & SceneBundle::kFlagNormalsOct16) == 0u ||
-                          (bundle.flags & SceneBundle::kFlagSparseObservedDepth) == 0u))
-    throw std::runtime_error("scene.dat v4 missing kFlagNormalsOct16 or kFlagSparseObservedDepth");
+                          (bundle.flags & SceneBundle::kFlagAnchoredMonoDepth) == 0u))
+    throw std::runtime_error("scene.dat v4 missing kFlagNormalsOct16 or kFlagAnchoredMonoDepth");
   if (bundle.cameras.size() != 2)
     throw std::runtime_error("Invalid scene.dat camera table size");
 

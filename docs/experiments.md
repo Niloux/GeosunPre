@@ -1010,6 +1010,64 @@
   - **结论**：`展厅` 空洞核心 `TOP_VOID` 压至 `+0.04/+1.10 cm`、法线 `>15°` 仅 `0.6%`、内部虚像面片归零；`厦门室内` `ORIGIN` 漂移前层从 `29.9%` 清零至 `0.1%`、视觉真墙占比达 `78.8%`（文字完全锐利无重影）、墙背残渣降 `3.7×`、全场 `op_mean` 恢复至 `0.677`。
   - **未验证项**：① 依用户指令暂未跑室外场景（`厦门室外` / `电力` / `树林` 等含树叶、电线、玻璃、开放天空）的路线 B v5 端到端回归；② 本轮未跑 `--enable-eval` 留出集 `PSNR/SSIM/LPIPS` 评测；③ Phase 2 初始化 `points3D.ply` 漂移点剔除与空洞点云策略尚未实施（`ORIGIN LEFT_BLANK` 残余 `+13.6 cm` 浅过渡源于纯白无纹理墙面上初始化的漂移 LAS 白点）；④ 删除死代码 Layer 2b 后仅复核编译与全套 `130/130` 单元测试（因 v5 训练时 `depth_normal_weight` 默认即为 `0.0`，数值等价未重跑训练）。
 
+---
+
+## 33. 锚定单目稠密深度、初始化点云多视角净化与单向面积压雾（`v5mono` 双仓重构，2026-12-19）
+
+- **动机与前置消融结论（排除“零深度 / 强塑性 / 纯 SfM 初始化”三条旁路）**：
+  - 针对 §32 路线 B（`v5`）中稀疏 LAS GT 深度图残缺破碎、大厅空旷地面漂浮雾团（图 2）、白墙错位双层字（图 1）与墙角孤立碎块（图 3），先后在 `厦门室内` 完成四组定向消融（统一导出的 `.ply` 110 留出视角 `--eval-only`）：
+    1. `nodepth`（关闭深度/自由空间/背面封孔）：`PA-PSNR 23.725 -> 24.065 dB`、`Hole<95% 1.371% -> 0.684%`，证实稀疏脏 LAS 深度确实拖累画质，但无深度约束下漂浮雾团与错位仍残留；
+    2. `plasticity`（激进调大 `means_lr` / 降 `init_opacity` 强塑性）：虽然 `Raw PSNR` 略升，但 `PA-PSNR` 回落至 `23.945 dB`（`uid=0` 跌 `-1.55 dB`、`Hole<95%` 升至 `3.43%`），证明“光靠提位置学习率治不住脏初始化”；
+    3. `sfminit`（放弃 LAS 仅用视觉 SfM 点云初始化）：`PA-PSNR` 跌至 `23.459 dB`、`LPIPS` 恶化至 `0.4521`，且低纹理走廊地板抬升形成 `44 cm` 漂浮地面；
+    4. 结合对 LFS `--profile sfm` 的调研，最终收敛到三支柱无补丁方案：**上游稠密锚定单目深度（SfM 主锚 + LAS 兜底）+ 上游 `points3D.ply` 多视角可见性净化与 SfM 优先合并 + 下游原生鱼眼 `DepthAnchor` 锚定 SSI 深度监督与单向面积压雾**（详见 [设计规格](superpowers/specs/2026-12-19-anchored-mono-depth-and-clean-init-design.md)）。
+
+- **双仓核心改动与全预设编译/单测验证**：
+  1. **支柱 1（`GeosunPre` 稠密锚定 MoGe-2 深度与保守法向融合）**：
+     - [src/io/scene_bundle.h](../src/io/scene_bundle.h)：bit 17 由 `kFlagSparseObservedDepth` 更名为 `kFlagAnchoredMonoDepth`（同步至 `GeosunSplat`）；
+     - [src/geometry/monocular.{h,cpp}](../src/geometry/monocular.cpp)、[src/geometry/supervision.{h,cpp}](../src/geometry/supervision.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：删除路线 B 脆弱启发式（`RejectLasHolePenetration` / `SuppressDriftedLas` / `AssembleObservedDepth`）；`FitFacesCoupled` 改为视觉 SfM 主导（`4×` 权）+ 无有效法向 LAS 降权（`w_norm = 0.15`）+ 健壮 LAS 尺度兜底；将耦合校准后的**稠密 `merged` 深度**直接量化写入 `depth_u16`（`source = moge2_anchored_v5`，`depth_alignment = sfm_las_coupled_irls_v1`）；`FuseLasNormals` 增加深度一致性门控 `|log(d_las / merged)| < 0.08`，阻断漂移/穿洞 LAS 法向污染。同步更新 [docs/output.md](output.md) 与 [docs/supervision.md](supervision.md)。
+  2. **支柱 2（`GeosunPre` `points3D.ply` 多视角自由空间/动态净化 + SfM 优先合并）**：
+     - [src/geometry/photometric.h](../src/geometry/photometric.h)、[src/geometry/photometric_diffuse.cpp](../src/geometry/photometric_diffuse.cpp)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp)：在 `ExportSupervision` 边生成紧凑 320px 边安全最小深度缓存 `MonoDepth320Cache`（`2 mm` uint16 + `65535` 域内动态 `kMaskIgnore` 哨兵，严格不触碰 `kMaskSky=128`）；`CleanMergeAndRecolorPlyBuffer` 对原始 LAS 采样点执行两阶段净化——规则 1（多视角自由空间雕刻 `n_carve >= 3 && n_carve >= 2 * n_support` + 动态孤立点清除 `n_support == 0 && n_ignore >= 2`）与规则 2（无条件合入高质量视觉 SfM 点并抑制其 `< 6 cm` 重复 LAS 及沿视线 `<= 30 cm` / 侧向 `< 8 cm` 漂移 LAS 壳），最后统一多视角漫反射重着色并在 `initialization.json` 记录 `las_visibility_cleaning`。
+     - `GeosunPre` 构建验证：`tools/windows/build.ps1 -Tests` 与 `-Delivery -Tests` 均 **0 新增 `/W4` 警告**，`geosunpre_unit_tests` 与 `geosun_sdk_unit_tests` 全通过。
+  3. **支柱 3（`GeosunSplat` 删除旧封孔/双极熵 + 启动 `DepthAnchor` 锚定 SSI 深度 + 单向面积压雾）**：
+     - [src/io/colmap_reader.{hpp,cpp}](../../GeosunSplat/src/io/colmap_reader.cpp)：随 `points3D.ply` 同步加载 `sparse/0/points3D.bin` 至 `ColmapDataset::sfm_points_xyz`；
+     - [src/engine/raster/{raster_api.hpp,raster_math.cuh,raster_backward.cu}](../../GeosunSplat/src/engine/raster/raster_backward.cu)：删除 `free_space_*` / `behind_surface_*` / `HasExtraDepth`（8→4 模板实例）/ `pix_behind_buf` / `g_opac_dir`；
+     - [src/engine/losses/geometry_losses.{hpp,cu}](../../GeosunSplat/src/engine/losses/geometry_losses.cu)、[src/engine/trainer.{hpp,cpp}](../../GeosunSplat/src/engine/trainer.cpp)：启动期并行拟合每帧原生鱼眼/针孔 `DepthAnchor`（4×4 前景 z-buffer 防穿墙 + 确定性 LMedS + 2 轮 MAD 截断逆深度最小二乘，`< 64` 样本或低相关自动回退 Identity `{a=1, b=0}`）；Layer 1 替换为两阶段固定参考统计 + 边保护平滑采样的逆深度 Geman-McClure + 4 邻域空间梯度对齐（跳过 `> 5%` 跳变、`uint16` 半步量化死区、严格 `value_only_geometry_grad = true` 零 `v_alpha`、`1.0 -> 0.10×` 指数衰减，`depth_loss_weight = 1.0`）；
+     - [src/engine/losses/splat_regularizer.{hpp,cu}](../../GeosunSplat/src/engine/losses/splat_regularizer.cu)、[src/model/train_config.def](../../GeosunSplat/src/model/train_config.def)、[src/gui/{params_panel,outliner_panel}.cpp](../../GeosunSplat/src/gui/params_panel.cpp)：双极 `solid_opacity_entropy` 替换为 LFS 单向面积放大压雾 `vis_opacity_entropy_weight = 0.90`（仅作用于 `Solid && op < 0.30`，`op >= 0.30` / `Transition` / `Sky` 严格为 `0`，`10%→25%` 爬坡、`stop_refine` 后 `0.20×`），温和塑性调整 `opacity_reg = 0.002`、`means_lr = 4.5e-5`、`init_opacity = 0.25`、`peak_blend_ = 0.25`。
+     - `GeosunSplat` 全 4 预设验证：`build-tests` **`129/129`（100% PASS）**、`windows-release` / `windows-headless` / `windows-delivery`（`gs_train.exe` 无内部开关泄漏）全零警告通过。
+
+- **双室内实景端到端全流程对照（零缓存从 `prepare` 重跑，均通过 `geosunpre check`，产物保留于 `work/`，统一导出的 `.ply` `--eval-only` 评测）**：
+  1. **`GeosunPre` 预处理与 `points3D.ply` 净化统计**：
+
+| 场景与输出目录 | 预处理耗时 / 注册 | `Depth / Normal` 覆盖 / `seam_med` / `sfm_anchors` | `points3D.ply` 净化（输入 LAS → 自由空间 / 动态 / 近 SfM 抑制 → 留 LAS + 并 SfM = 终态） | `DepthAnchor` 启动拟合 |
+| --- | :---: | :---: | :---: | :---: |
+| **`厦门室内-v5mono`** ([work/厦门室内-v5mono](../work/厦门室内-v5mono)) | `955 s` / `878/878` | `99.96%` (`642.5M/642.7M`, `1.43 GB`) · `3.08%` · `med 2,372` (`2.13M`) | `1,455,725` → `-59,808` / `-40,712` / `-1,017,667` → `337,538 + 167,028` = **`504,566`** (`68.4%` 重着色) | `648/768` (`84.4%`, `a=0.999, b=-0.0021, corr=0.995`, `1.74 s`) |
+| **`展厅-v5mono`** ([work/展厅-v5mono](../work/展厅-v5mono)) | `572 s` / `588/588` | `99.98%` (`407.9M/407.9M`, `0.94 GB`) · `3.53%` · `med 3,253` (`1.89M`) | `1,983,364` → `-29,441` / `-18,603` / `-1,009,248` → `926,072 + 150,593` = **`1,076,665`** (`70.1%` 重着色) | `501/514` (`97.5%`, `a=1.004, b=-0.0041, corr=0.995`, `1.24 s`) |
+
+  2. **`厦门室内` 五组对照（110 留出视角导出 `.ply` `--eval-only`，训练 `36,654` 步 / `731 s`）**：
+
+| 版本 | 活跃高斯 | `Raw PSNR` | `PA-PSNR` | `SSIM` | `FLIP` | `LPIPS` | `DISTS` | `Hole<95%` (`<50%`) | `Alpha` | 关键诊断视角 `uid=0 / 419 / 464` `PA-PSNR` (`SSIM`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v5` (路线 B) | `2,974,647` | `21.272` | `23.725` | `0.8486` | `0.2834` | `0.4445` | `0.1621` | `1.371%` (`0.001%`) | `0.9967` | `20.10 (.795) / 24.99 (.881) / 25.30 (.950)` |
+| `nodepth` | `2,965,466` | `21.464` | `24.065` | `0.8530` | `0.2800` | `0.4388` | `0.1561` | `0.684%` (`0.000%`) | `0.9978` | `20.27 (.798) / 25.10 (.883) / 24.91 (.949)` |
+| `plasticity` | `2,921,930` | `21.828` | `23.945` | `0.8552` | `0.2671` | `0.4382` | `0.1565` | `0.608%` (`0.002%`) | `0.9979` | `18.72 (.788) / 25.09 (.882) / 24.02 (.942)` |
+| `sfminit` | `2,954,646` | `21.994` | `23.459` | `0.8497` | `0.2553` | `0.4521` | `0.1634` | `0.739%` (`0.006%`) | `0.9975` | `19.82 (.787) / 24.96 (.881) / 24.90 (.951)` |
+| **`v5mono`** ([output](../work/厦门室内-v5mono/output)) | **`1,857,461` (`-38%`)** | **`22.023` (`+0.751`)** | **`24.308` (`+0.583`)** | **`0.8586` (`+0.010`)** | `0.2640` (`-0.019`) | **`0.4365`** | `0.1570` | **`0.075%` (`-18×`, `0.000%`)** | **`0.9996`** | **`20.37 (.811) / 25.41 (.894) / 25.38 (.953)`** |
+
+  - 逐视角胜率（`v5mono` vs `v5` / `nodepth` / `sfminit`）：`PA-PSNR` **`105/110`**（中位 `+0.575 dB`）/ **`93/110`**（中位 `+0.228 dB`）/ **`107/110`**（中位 `+0.810 dB`）；`SSIM` **`104/110`** / **`100/110`** / **`102/110`**；`Hole<95%` **`109/110`** / **`108/110`** / **`109/110`**；图 2 走廊开放空间 `X∈[-10,-4], Y∈[-5.5,-2.5], Z∈[0.05,0.70]`（`op > 0.05`）中空雾团高斯 **`0`** 个，地板高程 `z_p50 = -0.250 m`（紧贴真实地面 `-0.24 m`，彻底无 `sfminit` 的 `44 cm` 漂浮地面）。
+
+  3. **`展厅` 三组对照（74 留出视角导出 `.ply` `--eval-only`，训练 `28,806` 步 / `543 s`）**：
+
+| 版本 | 活跃高斯 | `Raw PSNR` | `PA-PSNR` | `SSIM` | `FLIP` | `LPIPS` | `DISTS` | `Hole<95%` (`<50%`) | `Alpha` | 逐视角胜率（`v5mono` 胜出） |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| `v5` (路线 B) | `2,995,794` | `22.252` | `24.117` | `0.8207` | `0.2581` | `0.3604` | `0.1301` | `4.337%` (`0.018%`) | `0.9912` | `Raw 69/74 · PA 69/74 (+0.501) · SSIM 67/74 · FLIP 61/74 · Hole95 74/74` |
+| `nodepth` | `2,995,453` | `22.501` | `24.469` | `0.8259` | `0.2540` | **`0.3531`** | **`0.1251`** | `2.605%` (`0.011%`) | `0.9941` | `Raw 60/74 · PA 59/74 (+0.150) · SSIM 50/74 · FLIP 48/74 · Hole95 73/74` |
+| **`v5mono`** ([output](../work/展厅-v5mono/output)) | **`2,074,486` (`-31%`)** | **`22.918` (`+0.666`)** | **`24.642` (`+0.525`)** | **`0.8276` (`+0.007`)** | **`0.2459` (`-0.012`)** | `0.3650` | `0.1284` | **`0.204%` (`-21×`, `0.005%`)** | **`0.9990`** | `op_mean = 0.657`, `op<0.01 = 0.0%`, `CropROI removed 0` |
+
+- **实证结论与未验证项**：
+  - **结论**：双室内场景以**减少 `31%–38%` 高斯数量**（由 `scene_policy` 随净化后 `points3D.ply` 自适应收紧 `max_cap`）全面超越所有 `3.0M` 基线：`Raw PSNR` `+0.67 ~ +0.75 dB`、`PA-PSNR` `+0.53 ~ +0.58 dB`（vs `v5`）且较 `nodepth` 再胜 `+0.17 ~ +0.24 dB`、`Hole<95%` 暴降 **`18×–21×`**（`0.075% / 0.204%`），且上游单目深度图彻底恢复稠密平滑（`cov 99.96%–99.98%`）。注：`展厅` `LPIPS` 略高 `0.005–0.012` 与 `max_cap` 自动从 `3.0M` 缩至 `2.07M` 减少高频微面片预算有关，若目检发现高频细节不足可后续复核 `scene_policy` 容量推导系数。
+  - **未验证项**：① 依用户指令暂未跑室外场景（`小场景` / `电力` / `树林`）的 `v5mono` 4-Band / `Sky` / `Transition` 回归验证；② 两个室内场景最终 `.ply`（[work/厦门室内-v5mono/output/厦门室内.ply](../work/厦门室内-v5mono/output/厦门室内.ply)、[work/展厅-v5mono/output/展厅.ply](../work/展厅-v5mono/output/展厅.ply)）尚待用户在 GUI 3D 视口目检 `ORIGIN` 墙、走廊地面、墙角与展厅前台弧面。
+
+
 
 
 

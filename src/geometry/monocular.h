@@ -68,12 +68,11 @@ class MonocularEstimator {
                                      int axis = 1, bool rolling = false);
 };
 struct MogeSsiResult {
-  Image depth_u16;       // PixelType::U16, 1ch: 0 unobserved/hole; sparse observed [min_d, max_d] -> [1311, 65535]
-  Image normal_oct16;    // PixelType::U16, 1ch: 0 invalid; decoupled dense octahedral unit normal in OpenCV frame
-  Image normal_rgb;      // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
-  Image moge_invalid;    // PixelType::U8, 1ch on supervision grid: 255 where w_sum == 0
-  Image observed_depth;  // PixelType::F32, 1ch: verified sparse LAS/SfM ray distance (m), 0 unobserved
-  Image metric_depth;    // PixelType::F32, 1ch: internal coarse aligned MoGe depth (m) for OOB/masking only
+  Image depth_u16;     // PixelType::U16, 1ch: 0 invalid/masked; dense anchored [min_d, max_d] -> [1311, 65535]
+  Image normal_oct16;  // PixelType::U16, 1ch: 0 invalid; decoupled dense octahedral unit normal in OpenCV frame
+  Image normal_rgb;    // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
+  Image moge_invalid;  // PixelType::U8, 1ch on supervision grid: 255 where w_sum == 0
+  Image metric_depth;  // PixelType::F32, 1ch: dense anchored MoGe-2 ray distance (m), 0 invalid/masked
   double min_distance = 0.0;
   double max_distance = 0.0;
   std::vector<double> face_scales;
@@ -85,10 +84,10 @@ struct SfmDepthAnchor {
   float weight = 1.f;     // Visual triangulation quality weight in (0, 1]
   uint8_t is_direct = 1;  // 1 if directly observed by this image (unoccluded), 0 if covisible
 };
-// Route B supervision map builder: blends MoGe-2 camera-facing unit normals across all allowed
-// pixels (decoupled from depth), runs overlap-coupled affine fit purely as internal coarse depth
-// for penetration/drift filtering and OOB/mask generation, fuses coplanar high-confidence LAS
-// normals, and exports strictly verified sparse observed LAS/SfM ray depths into depth_u16.
+// Anchored monocular supervision map builder: blends MoGe-2 camera-facing unit normals across all
+// allowed pixels, runs SfM-primary + robust LAS overlap-coupled affine IRLS across all faces,
+// fuses depth-consistent planar LAS normals (|log(d_las / merged)| < 0.08), and exports dense
+// calibrated ray distances directly into depth_u16.
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
                                 ImageView allowed,

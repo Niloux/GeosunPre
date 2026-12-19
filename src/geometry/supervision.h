@@ -9,6 +9,7 @@
 namespace geosun {
 struct LasReachData;
 struct RoiCropBox;
+struct MonoDepth320Cache;
 struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
@@ -67,8 +68,8 @@ LasSlabPlan EvaluateLasSlabPlan(size_t free_bytes, uint64_t max_bin, bool has_re
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
 // Upsamples a supervision-grid ignore mask and maps static 255 pixels to 0 (never 128/192).
 uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mask);
-// Applies OOB / indoor-sky ignore masks to an encoded supervision frame and re-quantizes remaining
-// sparse depth_u16 strictly from observed_depth (never filling 0 holes from internal metric_depth).
+// Applies OOB / indoor-sky ignore masks to an encoded supervision frame, zeroing masked pixels in
+// depth_u16, metric_depth, and normals, and re-quantizing kept depth_u16 strictly from metric_depth.
 void ApplySupervisionIgnoreMasksAndRequantize(MogeSsiResult& ssi, const Image& oob_grid,
                                               const Image& indoor_sky_grid);
 // Returns true when an outdoor no-LAS shallow below-horizon pixel should stay in 192 (Transition Keep)
@@ -158,7 +159,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
                        SupervisionLasProjections* precomputed_las = nullptr,
-                       std::optional<Reconstruction> visual_sfm_model = std::nullopt);
+                       std::optional<Reconstruction> visual_sfm_model = std::nullopt,
+                       MonoDepth320Cache* mono_depth_out = nullptr);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

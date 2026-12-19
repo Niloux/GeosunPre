@@ -4,6 +4,7 @@
 #include "gpu/supervision_kernels.h"
 #include "gpu/inference.h"
 #include "geometry/monocular.h"
+#include "geometry/photometric.h"
 #include "io/las.h"
 #include "io/scene_bundle.h"
 #include <algorithm>
@@ -27,15 +28,15 @@
 namespace geosun {
 namespace {
 #ifdef GEOSUN_DELIVERY_MODE
-constexpr const char* SupervisionSource = "p_route_b";
-constexpr const char* DepthSource = "p_sdepth";
-constexpr const char* DepthAlignment = "p_salign_v1";
+constexpr const char* SupervisionSource = "p_mono_v5";
+constexpr const char* DepthSource = "p_adepth";
+constexpr const char* DepthAlignment = "p_aalign_v1";
 constexpr const char* NormalSource = "p_norm";
 constexpr const char* NormalAlignment = "p_nalign_v1";
 #else
-constexpr const char* SupervisionSource = "las_sfm_moge2_v4";
-constexpr const char* DepthSource = "las_sfm_sparse";
-constexpr const char* DepthAlignment = "sparse_las_sfm_verified_v1";
+constexpr const char* SupervisionSource = "moge2_anchored_v5";
+constexpr const char* DepthSource = "moge2_anchored_dense";
+constexpr const char* DepthAlignment = "sfm_las_coupled_irls_v1";
 constexpr const char* NormalSource = "moge2_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v1";
 #endif
@@ -1600,6 +1601,7 @@ struct WrittenSupervision {
   uint32_t id;
   Json row;
   std::vector<uint8_t> packed_chunk;
+  std::vector<uint16_t> mono_depth_320;
   uint64_t sky_promoted_pixels = 0;
   uint64_t oob_ignored_pixels = 0;
   uint64_t solid_keep_pixels = 0;
@@ -1607,6 +1609,70 @@ struct WrittenSupervision {
   uint64_t sky_total_pixels = 0;
   uint64_t four_band_mask_pixels = 0;
 };
+
+// Conservative edge-safe downsample of anchored metric_depth onto the 320px grid for PLY
+// visibility carving: stores min valid depth per block (avoiding over-carving object silhouettes)
+// and marks in-domain dynamic/rig ignore blocks (full_mask < 128, excluding OOB/sky) with
+// MonoDepth320Cache::kDynamicIgnoreSentinel.
+std::vector<uint16_t> BuildMonoDepth320Frame(const MonocularLens& lens, const Image& metric_depth,
+                                             const Image& full_mask, const Image& oob_grid,
+                                             const Image& indoor_sky_grid, int mw, int mh) {
+  if (mw <= 0 || mh <= 0 || metric_depth.Empty() || metric_depth.type != PixelType::F32)
+    return {};
+  const int w = metric_depth.width, h = metric_depth.height;
+  const int fw = full_mask.width, fh = full_mask.height;
+  const bool has_mask = !full_mask.Empty() && fw > 0 && fh > 0;
+  const bool has_oob = !oob_grid.Empty() && oob_grid.width == w && oob_grid.height == h;
+  const bool has_isky =
+      !indoor_sky_grid.Empty() && indoor_sky_grid.width == w && indoor_sky_grid.height == h;
+  const float* rays_ptr = lens.rays.Data<float>();
+  std::vector<uint16_t> out(size_t(mw) * size_t(mh), 0u);
+  for (int oy = 0; oy < mh; ++oy) {
+    const int sy0 = std::clamp(int(std::floor(double(oy) * double(h) / double(mh))), 0, h - 1);
+    const int sy1 = std::clamp(
+        std::max(sy0 + 1, int(std::ceil(double(oy + 1) * double(h) / double(mh)))), sy0 + 1, h);
+    for (int ox = 0; ox < mw; ++ox) {
+      const int sx0 = std::clamp(int(std::floor(double(ox) * double(w) / double(mw))), 0, w - 1);
+      const int sx1 = std::clamp(
+          std::max(sx0 + 1, int(std::ceil(double(ox + 1) * double(w) / double(mw)))), sx0 + 1, w);
+      int total = 0, valid = 0, dyn_ignore = 0;
+      float min_d = std::numeric_limits<float>::infinity();
+      for (int y = sy0; y < sy1; ++y) {
+        const float* md_row = metric_depth.Row<float>(y);
+        const uint8_t* oob_row = has_oob ? oob_grid.Row<uint8_t>(y) : nullptr;
+        const uint8_t* isky_row = has_isky ? indoor_sky_grid.Row<uint8_t>(y) : nullptr;
+        const int my = has_mask ? std::clamp(int((double(y) + 0.5) * double(fh) / double(h)), 0, fh - 1) : 0;
+        const uint8_t* fm_row = has_mask ? full_mask.Row<uint8_t>(my) : nullptr;
+        const size_t rbase = size_t(y) * size_t(w);
+        for (int x = sx0; x < sx1; ++x) {
+          ++total;
+          const float d = md_row[x];
+          if (std::isfinite(d) && d > 0.05f) {
+            ++valid;
+            if (d < min_d)
+              min_d = d;
+          } else if (fm_row && !(oob_row && oob_row[x]) && !(isky_row && isky_row[x])) {
+            const float* rp = rays_ptr + 3 * (rbase + size_t(x));
+            if (rp[0] != 0.f || rp[1] != 0.f || rp[2] != 0.f) {
+              const int mx = std::clamp(int((double(x) + 0.5) * double(fw) / double(w)), 0, fw - 1);
+              if (fm_row[mx] < 128u)
+                ++dyn_ignore;
+            }
+          }
+        }
+      }
+      uint16_t code = 0u;
+      if (valid > 0 && valid * 2 >= total && std::isfinite(min_d) && min_d > 0.05f) {
+        code = uint16_t(std::clamp(std::lround(double(min_d) * double(MonoDepth320Cache::kDepthScale)),
+                                   1L, 65534L));
+      } else if (dyn_ignore > 0 && dyn_ignore * 2 >= total) {
+        code = MonoDepth320Cache::kDynamicIgnoreSentinel;
+      }
+      out[size_t(oy) * size_t(mw) + size_t(ox)] = code;
+    }
+  }
+  return out;
+}
 
 class SupervisionWritePool {
  public:
@@ -1749,7 +1815,7 @@ void ApplySupervisionIgnoreMasksAndRequantize(MogeSsiResult& ssi, const Image& o
     if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
       return;
     uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-    float* obs_f32 = ssi.observed_depth.Empty() ? nullptr : ssi.observed_depth.Data<float>();
+    float* md_f32 = ssi.metric_depth.Empty() ? nullptr : ssi.metric_depth.Data<float>();
     uint16_t* np_oct = ssi.normal_oct16.Data<uint16_t>();
     uint8_t* np_u8 = ssi.normal_rgb.Empty() ? nullptr : ssi.normal_rgb.Data<uint8_t>();
     const size_t grid_n = mask_grid.Pixels();
@@ -1758,8 +1824,8 @@ void ApplySupervisionIgnoreMasksAndRequantize(MogeSsiResult& ssi, const Image& o
         if (dp_u16[k] != 0)
           zeroed_any_depth = true;
         dp_u16[k] = 0;
-        if (obs_f32)
-          obs_f32[k] = 0.0f;
+        if (md_f32)
+          md_f32[k] = 0.0f;
         np_oct[k] = 0;
         if (np_u8) {
           np_u8[3 * k] = 0;
@@ -1771,15 +1837,15 @@ void ApplySupervisionIgnoreMasksAndRequantize(MogeSsiResult& ssi, const Image& o
   };
   zero_supervision_where(oob_grid);
   zero_supervision_where(indoor_sky_grid);
-  if (zeroed_any_depth && !ssi.observed_depth.Empty()) {
+  if (zeroed_any_depth && !ssi.metric_depth.Empty()) {
     uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-    const float* obs = ssi.observed_depth.Data<float>();
+    const float* md = ssi.metric_depth.Data<float>();
     const size_t grid_n = ssi.depth_u16.Pixels();
     std::vector<double> kept_depths;
     kept_depths.reserve(grid_n);
     for (size_t k = 0; k < grid_n; ++k) {
-      if (dp_u16[k] != 0 && std::isfinite(obs[k]) && obs[k] > 0.0f)
-        kept_depths.push_back(double(obs[k]));
+      if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.05f)
+        kept_depths.push_back(double(md[k]));
     }
     if (!kept_depths.empty()) {
       auto q_at = [&](double q) -> double {
@@ -1797,8 +1863,8 @@ void ApplySupervisionIgnoreMasksAndRequantize(MogeSsiResult& ssi, const Image& o
       ssi.report["min_distance_m"] = min_d;
       ssi.report["max_distance_m"] = max_d;
       for (size_t k = 0; k < grid_n; ++k) {
-        if (dp_u16[k] != 0 && std::isfinite(obs[k]) && obs[k] > 0.0f) {
-          const double clamped = std::clamp(double(obs[k]), min_d, max_d);
+        if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.05f) {
+          const double clamped = std::clamp(double(md[k]), min_d, max_d);
           const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
           dp_u16[k] = uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
         }
@@ -3004,7 +3070,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
                        SupervisionLasProjections* precomputed_las,
-                       std::optional<Reconstruction> visual_sfm_model) {
+                       std::optional<Reconstruction> visual_sfm_model,
+                       MonoDepth320Cache* mono_depth_out) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
@@ -3055,6 +3122,23 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                     static_cast<uint32_t>(model.Registered()));
 
   std::vector<Json> rows(model.images.size());
+  if (mono_depth_out) {
+    mono_depth_out->depth_q.assign(model.images.size(), {});
+    for (size_t c = 0; c < 2 && c < model.cameras.size(); ++c) {
+      const Camera mcam = MapCamera(model.cameras[c], 320);
+      auto& mg = mono_depth_out->grids[c];
+      mg.width = mcam.width;
+      mg.height = mcam.height;
+      mg.crop_x = options.crop ? (*options.crop)[c].x : 0;
+      mg.crop_y = options.crop ? (*options.crop)[c].y : 0;
+      mg.scale_x = model.cameras[c].width > 0
+                       ? double(mcam.width) / double(model.cameras[c].width)
+                       : 1.0;
+      mg.scale_y = model.cameras[c].height > 0
+                       ? double(mcam.height) / double(model.cameras[c].height)
+                       : 1.0;
+    }
+  }
   auto geometry = std::make_unique<Models>(options.geometry_models);
   auto estimator = std::make_unique<MonocularEstimator>(*geometry);
   Json lenses = Json::array();
@@ -3089,6 +3173,10 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     if (written.oob_ignored_pixels > 0)
       ++oob_ignored_images;
     rows[written.id] = std::move(written.row);
+    if (mono_depth_out && !written.mono_depth_320.empty() &&
+        written.id < mono_depth_out->depth_q.size()) {
+      mono_depth_out->depth_q[written.id] = std::move(written.mono_depth_320);
+    }
     ++done;
     if (done % 16 == 0 || done == model.Registered())
       Log("Supervision: " + std::to_string(done) + "/" + std::to_string(model.Registered()) +
@@ -3309,6 +3397,12 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   *plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr, full_mask);
             }
             ApplySupervisionIgnoreMasksAndRequantize(ssi, oob_grid, indoor_sky_grid);
+            std::vector<uint16_t> mono_depth_320;
+            if (mono_depth_out && ssi.max_distance > ssi.min_distance && cid < 2) {
+              const auto& mg = mono_depth_out->grids[cid];
+              mono_depth_320 = BuildMonoDepth320Frame(*plan, ssi.metric_depth, full_mask, oob_grid,
+                                                      indoor_sky_grid, mg.width, mg.height);
+            }
             const auto valid = CountsOct16(ssi.depth_u16, ssi.normal_oct16);
             uint64_t depth_file_size = 0;
             uint64_t normal_file_size = 0;
@@ -3395,6 +3489,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             return WrittenSupervision{id,
                                       std::move(row),
                                       std::move(packed_chunk),
+                                      std::move(mono_depth_320),
                                       sky_promoted,
                                       oob_ignored,
                                       solid_keep,

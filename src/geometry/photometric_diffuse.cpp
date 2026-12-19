@@ -61,7 +61,8 @@ uint8_t LinToSrgbU8(float lin) {
 bool ProjectPointToDiffuseView(const Reconstruction& model, const ShutterMotion* motion,
                                const LoadedDiffuseGrid& grid, const LoadedDiffuseView& view,
                                const Eigen::Vector3d& world, double& out_u, double& out_v,
-                               double& out_dist, double& out_cos) {
+                               double& out_dist, double& out_cos, double* out_px = nullptr,
+                               double* out_py = nullptr) {
   const uint32_t cid = view.camera_id;
   const Camera& cam = model.cameras[cid];
   const Eigen::Vector3d v = view.rot * world + view.trans;
@@ -91,9 +92,33 @@ bool ProjectPointToDiffuseView(const Reconstruction& model, const ShutterMotion*
   if (out_u < 1.5 || out_u >= double(grid.width) - 2.5 || out_v < 1.5 ||
       out_v >= double(grid.height) - 2.5)
     return false;
+  if (out_px)
+    *out_px = px.x();
+  if (out_py)
+    *out_py = px.y();
   out_dist = dist;
   out_cos = std::max(0.05, cos_theta);
   return true;
+}
+
+uint16_t SampleMonoDepthQ(const MonoDepth320Cache& cache, uint32_t image_id, uint32_t camera_id,
+                          double px_x, double px_y) {
+  if (camera_id >= 2 || image_id >= cache.depth_q.size())
+    return 0u;
+  const auto& frame = cache.depth_q[image_id];
+  if (frame.empty())
+    return 0u;
+  const auto& mg = cache.grids[camera_id];
+  if (mg.width <= 0 || mg.height <= 0 ||
+      frame.size() != size_t(mg.width) * size_t(mg.height))
+    return 0u;
+  const double um = (px_x - double(mg.crop_x)) * mg.scale_x - 0.5;
+  const double vm = (px_y - double(mg.crop_y)) * mg.scale_y - 0.5;
+  const int mui = int(std::lround(um));
+  const int mvi = int(std::lround(vm));
+  if (mui < 0 || mui >= mg.width || mvi < 0 || mvi >= mg.height)
+    return 0u;
+  return frame[size_t(mvi) * size_t(mg.width) + size_t(mui)];
 }
 struct DiffuseContext {
   std::array<LoadedDiffuseGrid, 2> grids{};
@@ -241,7 +266,8 @@ DiffuseContext BuildDiffuseContext(const Reconstruction& model, const fs::path& 
 void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
                         const ShutterMotion* motion, uint8_t* verts, size_t count, int workers,
                         uint64_t& recolored_points, uint64_t& fallback_points,
-                        std::vector<uint32_t>& view_hist) {
+                        std::vector<uint32_t>& view_hist,
+                        const MonoDepth320Cache* mono_depth_cache = nullptr) {
   constexpr double kMaxDistM = 25.0;
   constexpr double kMaxDistSq = kMaxDistM * kMaxDistM;
   constexpr double kMinDirSepCos = 0.965;  // ~15 deg
@@ -351,28 +377,47 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
       const auto& v = ctx.views[k];
       const auto& grid = ctx.grids[v.camera_id];
       double u = 0.0, v_coord = 0.0, d_proj = 0.0, cos_theta = 0.0;
-      if (!ProjectPointToDiffuseView(model, motion, grid, v, X, u, v_coord, d_proj, cos_theta))
+      double px_x = 0.0, px_y = 0.0;
+      if (!ProjectPointToDiffuseView(model, motion, grid, v, X, u, v_coord, d_proj, cos_theta,
+                                     &px_x, &px_y))
         continue;
       const int ui = int(std::lround(u));
       const int vi = int(std::lround(v_coord));
       const size_t nidx = size_t(vi) * size_t(v.width) + size_t(ui);
       const float d_j = v.depth[nidx];
-      if (d_j <= 0.25f)
-        continue;
-      const double signed_err = d_proj - double(d_j);
-      float step_d = 0.0f;
-      if (ui > 0 && ui + 1 < v.width && vi > 0 && vi + 1 < v.height) {
-        const float dl = v.depth[nidx - 1], dr = v.depth[nidx + 1];
-        const float du = v.depth[nidx - size_t(v.width)], dd = v.depth[nidx + size_t(v.width)];
-        if (dl > 0.25f && dr > 0.25f && du > 0.25f && dd > 0.25f) {
-          const float local_step = std::max(0.5f * std::abs(dr - dl), 0.5f * std::abs(dd - du));
-          if (local_step <= 0.12f * d_j + 0.05f)
-            step_d = std::min(local_step, 0.04f);
+      bool depth_ok = false;
+      double signed_err = 0.0;
+      if (d_j > 0.25f) {
+        signed_err = d_proj - double(d_j);
+        float step_d = 0.0f;
+        if (ui > 0 && ui + 1 < v.width && vi > 0 && vi + 1 < v.height) {
+          const float dl = v.depth[nidx - 1], dr = v.depth[nidx + 1];
+          const float du = v.depth[nidx - size_t(v.width)], dd = v.depth[nidx + size_t(v.width)];
+          if (dl > 0.25f && dr > 0.25f && du > 0.25f && dd > 0.25f) {
+            const float local_step = std::max(0.5f * std::abs(dr - dl), 0.5f * std::abs(dd - du));
+            if (local_step <= 0.12f * d_j + 0.05f)
+              step_d = std::min(local_step, 0.04f);
+          }
+        }
+        const double occ_tol = std::max(0.05, 0.03 * d_proj) + 0.5 * double(step_d);
+        const double fg_tol = std::max(0.10, 0.05 * d_proj) + 0.5 * double(step_d);
+        depth_ok = (signed_err <= occ_tol && -signed_err <= fg_tol);
+      }
+      if (!depth_ok && mono_depth_cache) {
+        const uint16_t mq = SampleMonoDepthQ(*mono_depth_cache, v.image_id, v.camera_id, px_x, px_y);
+        if (mq > 0u && mq < MonoDepth320Cache::kDynamicIgnoreSentinel) {
+          const double d_mono = double(mq) * double(MonoDepth320Cache::kInvDepthScale);
+          if (d_mono > 0.25) {
+            const double mono_err = d_proj - d_mono;
+            const double mono_tol = std::max(0.10, 0.06 * d_proj);
+            if (std::abs(mono_err) <= mono_tol) {
+              signed_err = mono_err;
+              depth_ok = true;
+            }
+          }
         }
       }
-      const double occ_tol = std::max(0.05, 0.03 * d_proj) + 0.5 * double(step_d);
-      const double fg_tol = std::max(0.10, 0.05 * d_proj) + 0.5 * double(step_d);
-      if (signed_err > occ_tol || -signed_err > fg_tol)
+      if (!depth_ok)
         continue;
       const uint8_t w_u8 = v.weight[nidx];
       if (w_u8 < 64)
@@ -562,6 +607,45 @@ Json BuildRecolorSummary(uint64_t vertex_count, uint64_t recolored_points, uint6
           {"recolored_ratio", ratio},
           {"median_valid_views", median_valid_views}};
 }
+
+void WritePlyBufferAtomic(const fs::path& ply_path, const std::vector<uint8_t>& vertices_buf,
+                          uint64_t vertex_count) {
+  fs::create_directories(ply_path.parent_path());
+  auto pending = ply_path;
+  pending += ".recolor.pending";
+  {
+    const std::string header =
+        "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(vertex_count) +
+        "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty "
+        "float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar "
+        "blue\nend_header\n";
+    std::vector<char> io_buf(4ULL << 20);
+    std::ofstream out;
+    out.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+    out.open(pending, std::ios::binary);
+    if (!out)
+      throw std::runtime_error("Cannot create recolored PLY: " + pending.u8string());
+    out.write(header.data(), std::streamsize(header.size()));
+    if (!vertices_buf.empty())
+      out.write(reinterpret_cast<const char*>(vertices_buf.data()),
+                std::streamsize(vertices_buf.size()));
+    out.close();
+    if (!out)
+      throw std::runtime_error("Incomplete recolored PLY write");
+  }
+  PublishFile(pending, ply_path);
+}
+
+bool PointInsideRoiBox(const RoiCropBox& box, const Eigen::Vector3d& p) {
+  const Eigen::Vector3d center = 0.5 * (box.min + box.max);
+  const Eigen::Vector3d half = 0.5 * (box.max - box.min);
+  const double cy = std::cos(box.yaw_rad), sy = std::sin(box.yaw_rad);
+  const Eigen::Vector3d dp = p - center;
+  const double lx = dp.x() * cy + dp.y() * sy;
+  const double ly = -dp.x() * sy + dp.y() * cy;
+  const double lz = dp.z();
+  return std::abs(lx) <= half.x() && std::abs(ly) <= half.y() && std::abs(lz) <= half.z();
+}
 }  // namespace
 
 void WriteDiffuseViewsArchive(const fs::path& path, const std::array<PhotometricCamGrid, 2>& grids,
@@ -616,31 +700,319 @@ Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex
     RecolorVertexRange(ctx, model, motion, vertices_buf.data(), size_t(vertex_count), workers,
                        recolored_points, fallback_points, view_hist);
 
-  fs::create_directories(ply_path.parent_path());
-  auto pending = ply_path;
-  pending += ".recolor.pending";
-  {
-    const std::string header =
-        "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(vertex_count) +
-        "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty "
-        "float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar "
-        "blue\nend_header\n";
-    std::vector<char> io_buf(4ULL << 20);
-    std::ofstream out;
-    out.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
-    out.open(pending, std::ios::binary);
-    if (!out)
-      throw std::runtime_error("Cannot create recolored PLY: " + pending.u8string());
-    out.write(header.data(), std::streamsize(header.size()));
-    if (!vertices_buf.empty())
-      out.write(reinterpret_cast<const char*>(vertices_buf.data()),
-                std::streamsize(vertices_buf.size()));
-    out.close();
-    if (!out)
-      throw std::runtime_error("Incomplete recolored PLY write");
-  }
-  PublishFile(pending, ply_path);
+  WritePlyBufferAtomic(ply_path, vertices_buf, vertex_count);
   return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, view_hist);
+}
+
+Json CleanMergeAndRecolorPlyBuffer(std::vector<uint8_t>& vertices_buf, uint64_t& vertex_count,
+                                   const fs::path& ply_path, const Reconstruction& model,
+                                   const ShutterMotion* motion, const fs::path& diffuse_views_path,
+                                   const MonoDepth320Cache* mono_depth_cache,
+                                   const RoiCropBox* roi_box, int workers) {
+  if (vertices_buf.size() != size_t(vertex_count) * 27ULL)
+    throw std::runtime_error("Unexpected PLY buffer size in CleanMergeAndRecolorPlyBuffer");
+  const DiffuseContext ctx = BuildDiffuseContext(model, diffuse_views_path);
+
+  // 1) Gather reliable visual SfM points (reproj_err <= 2.5 px, track >= 2, within ROI or 50 m)
+  // and index them in a 0.32 m spatial hash so duplicate (< 6 cm) and drifted LAS shell
+  // (6..30 cm along ray, < 8 cm lateral) checks run in O(1) 3x3x3 lookups.
+  struct SfmEntry {
+    Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+    Eigen::Vector3d view_dir = Eigen::Vector3d::Zero();  // unit ray from camera -> SfM point
+    std::array<uint8_t, 3> rgb{128, 128, 128};
+  };
+  constexpr double kSfmCellM = 0.32;
+  const bool has_roi = roi_box && roi_box->valid;
+  std::vector<SfmEntry> sfm_points;
+  sfm_points.reserve(model.points.size());
+  std::unordered_map<ViewCellKey, std::vector<uint32_t>, ViewCellHash> sfm_grid;
+  sfm_grid.reserve(model.points.size() / 2 + 16);
+
+  for (const auto& pt : model.points) {
+    if (pt.track.size() < 2 || !std::isfinite(pt.error) || pt.error > 2.5 || !pt.xyz.allFinite())
+      continue;
+    if (has_roi && !PointInsideRoiBox(*roi_box, pt.xyz))
+      continue;
+    Eigen::Vector3d ray_sum = Eigen::Vector3d::Zero();
+    Eigen::Vector3d nearest_ray = Eigen::Vector3d::Zero();
+    double min_d2 = std::numeric_limits<double>::infinity();
+    size_t valid_obs = 0;
+    for (const auto& obs : pt.track) {
+      if (obs.image >= model.images.size() || !model.images[obs.image].registered)
+        continue;
+      const Eigen::Vector3d v = pt.xyz - model.images[obs.image].pose.Center();
+      const double d2 = v.squaredNorm();
+      if (!(d2 > 1e-6) || !std::isfinite(d2))
+        continue;
+      const Eigen::Vector3d dir = v / std::sqrt(d2);
+      ray_sum += dir;
+      if (d2 < min_d2) {
+        min_d2 = d2;
+        nearest_ray = dir;
+      }
+      ++valid_obs;
+    }
+    if (valid_obs < 2)
+      continue;
+    if (!has_roi && min_d2 > 50.0 * 50.0)
+      continue;
+    Eigen::Vector3d view_dir =
+        (ray_sum.squaredNorm() > 0.04) ? ray_sum.normalized() : nearest_ray;
+    const uint32_t sfm_idx = uint32_t(sfm_points.size());
+    sfm_points.push_back({pt.xyz, view_dir, pt.color});
+    const ViewCellKey key{int64_t(std::floor(pt.xyz.x() / kSfmCellM)),
+                          int64_t(std::floor(pt.xyz.y() / kSfmCellM)),
+                          int64_t(std::floor(pt.xyz.z() / kSfmCellM))};
+    sfm_grid[key].push_back(sfm_idx);
+  }
+
+  // 2) Parallel Rule 1 (multi-view MoGe-2 free-space & dynamic-mask carving) + Rule 2 (visual SfM
+  // duplicate & drifted-shell suppression) over all input LAS vertices.
+  enum LasStatus : uint8_t {
+    kKeep = 0,
+    kCarveFreeSpace = 1,
+    kCarveDynamic = 2,
+    kSuppressNearSfm = 3,
+  };
+  const uint64_t input_las_points = vertex_count;
+  std::vector<uint8_t> status(size_t(input_las_points), kKeep);
+
+  const bool do_carve = mono_depth_cache != nullptr && !mono_depth_cache->depth_q.empty();
+  const bool do_sfm_dedup = !sfm_points.empty();
+  if (input_las_points > 0 && (do_carve || do_sfm_dedup)) {
+    constexpr double kMaxDistM = 25.0;
+    constexpr double kMaxDistSq = kMaxDistM * kMaxDistM;
+    constexpr double kMinDirSepCos = 0.965;  // ~15 deg
+    constexpr size_t kMaxSelectedViews = 24;
+    constexpr size_t kNearestQuota = 8;
+
+    struct CandView {
+      double dist_sq = 0.0;
+      uint32_t k = 0;
+    };
+    struct CarveScratch {
+      std::vector<CandView> cands;
+      std::vector<uint32_t> selected;
+      std::vector<Eigen::Vector3d> selected_dirs;
+      std::vector<uint8_t> used;
+    };
+
+    const uint8_t* raw_verts = vertices_buf.data();
+    ParallelFor(size_t(input_las_points), workers, 256, [&](size_t idx) {
+      thread_local CarveScratch scratch;
+      float xyz[3]{};
+      std::memcpy(xyz, raw_verts + idx * 27, 12);
+      const Eigen::Vector3d X(xyz[0], xyz[1], xyz[2]);
+
+      if (do_carve) {
+        const int64_t gx = int64_t(std::floor(X.x() / DiffuseContext::kCellSizeM));
+        const int64_t gy = int64_t(std::floor(X.y() / DiffuseContext::kCellSizeM));
+        const int64_t gz = int64_t(std::floor(X.z() / DiffuseContext::kCellSizeM));
+
+        auto& cands = scratch.cands;
+        cands.clear();
+        for (int64_t dz = -1; dz <= 1; ++dz) {
+          for (int64_t dy = -1; dy <= 1; ++dy) {
+            for (int64_t dx = -1; dx <= 1; ++dx) {
+              const auto it = ctx.view_grid.find({gx + dx, gy + dy, gz + dz});
+              if (it == ctx.view_grid.end())
+                continue;
+              for (const uint32_t k : it->second) {
+                const Eigen::Vector3d diff = ctx.views[k].center - X;
+                const double d2 = diff.squaredNorm();
+                if (d2 > kMaxDistSq || d2 < 0.0625)
+                  continue;
+                if ((-diff).dot(ctx.views[k].fwd) <= 0.1 * std::sqrt(d2))
+                  continue;
+                cands.push_back({d2, k});
+              }
+            }
+          }
+        }
+        if (cands.size() >= 2) {
+          std::sort(cands.begin(), cands.end(), [](const CandView& a, const CandView& b) {
+            return a.dist_sq != b.dist_sq ? a.dist_sq < b.dist_sq : a.k < b.k;
+          });
+          auto& selected = scratch.selected;
+          auto& selected_dirs = scratch.selected_dirs;
+          auto& used = scratch.used;
+          selected.clear();
+          selected_dirs.clear();
+          used.assign(cands.size(), 0);
+
+          const size_t nearest_limit = std::min(kNearestQuota, cands.size());
+          for (size_t i = 0; i < nearest_limit; ++i) {
+            selected.push_back(cands[i].k);
+            selected_dirs.push_back((ctx.views[cands[i].k].center - X).normalized());
+            used[i] = 1;
+          }
+          for (size_t i = nearest_limit; i < cands.size() && selected.size() < kMaxSelectedViews;
+               ++i) {
+            const Eigen::Vector3d dir = (ctx.views[cands[i].k].center - X).normalized();
+            bool diverse = true;
+            for (const auto& sd : selected_dirs) {
+              if (dir.dot(sd) >= kMinDirSepCos) {
+                diverse = false;
+                break;
+              }
+            }
+            if (diverse) {
+              selected.push_back(cands[i].k);
+              selected_dirs.push_back(dir);
+              used[i] = 1;
+            }
+          }
+          for (size_t i = nearest_limit; i < cands.size() && selected.size() < kMaxSelectedViews;
+               ++i) {
+            if (!used[i])
+              selected.push_back(cands[i].k);
+          }
+
+          int n_carve = 0, n_support = 0, n_ignore = 0;
+          for (const uint32_t k : selected) {
+            const auto& v = ctx.views[k];
+            const auto& grid = ctx.grids[v.camera_id];
+            double u = 0.0, v_coord = 0.0, d_proj = 0.0, cos_theta = 0.0;
+            double px_x = 0.0, px_y = 0.0;
+            if (!ProjectPointToDiffuseView(model, motion, grid, v, X, u, v_coord, d_proj, cos_theta,
+                                           &px_x, &px_y))
+              continue;
+            const int ui = int(std::lround(u));
+            const int vi = int(std::lround(v_coord));
+            const size_t nidx = size_t(vi) * size_t(v.width) + size_t(ui);
+            const uint8_t w_u8 = v.weight[nidx];
+            const uint16_t mq =
+                SampleMonoDepthQ(*mono_depth_cache, v.image_id, v.camera_id, px_x, px_y);
+            if (mq == MonoDepth320Cache::kDynamicIgnoreSentinel) {
+              ++n_ignore;
+            } else if (mq > 0u && w_u8 >= 64) {
+              const double d_mono = double(mq) * double(MonoDepth320Cache::kInvDepthScale);
+              if (d_mono > 0.1) {
+                const double tol = std::max(0.15, 0.08 * d_mono);
+                if (d_proj < d_mono - tol)
+                  ++n_carve;
+                else if (std::abs(d_proj - d_mono) <= tol)
+                  ++n_support;
+              }
+            }
+          }
+          if (n_carve >= 3 && n_carve >= 2 * n_support) {
+            status[idx] = kCarveFreeSpace;
+            return;
+          }
+          if (n_support == 0 && n_ignore >= 2) {
+            status[idx] = kCarveDynamic;
+            return;
+          }
+        }
+      }
+
+      if (do_sfm_dedup) {
+        const int64_t sx = int64_t(std::floor(X.x() / kSfmCellM));
+        const int64_t sy = int64_t(std::floor(X.y() / kSfmCellM));
+        const int64_t sz = int64_t(std::floor(X.z() / kSfmCellM));
+        bool suppressed = false;
+        for (int64_t dz = -1; dz <= 1 && !suppressed; ++dz) {
+          for (int64_t dy = -1; dy <= 1 && !suppressed; ++dy) {
+            for (int64_t dx = -1; dx <= 1 && !suppressed; ++dx) {
+              const auto it = sfm_grid.find({sx + dx, sy + dy, sz + dz});
+              if (it == sfm_grid.end())
+                continue;
+              for (const uint32_t si : it->second) {
+                const auto& sfm = sfm_points[si];
+                const Eigen::Vector3d delta = X - sfm.xyz;
+                const double d2 = delta.squaredNorm();
+                if (d2 < 0.06 * 0.06) {
+                  suppressed = true;
+                  break;
+                }
+                if (d2 <= 0.315 * 0.315) {
+                  const double along = delta.dot(sfm.view_dir);
+                  if (std::abs(along) <= 0.30) {
+                    const double lat2 = d2 - along * along;
+                    if (lat2 < 0.08 * 0.08) {
+                      suppressed = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (suppressed)
+          status[idx] = kSuppressNearSfm;
+      }
+    });
+  }
+
+  // 3) Compact kept LAS points and append visual SfM points into vertices_buf.
+  uint64_t carved_freespace = 0;
+  uint64_t carved_dynamic = 0;
+  uint64_t suppressed_near_sfm = 0;
+  uint64_t kept_las = 0;
+  for (size_t i = 0; i < size_t(input_las_points); ++i) {
+    switch (status[i]) {
+      case kKeep:
+        if (kept_las != i)
+          std::memcpy(vertices_buf.data() + kept_las * 27ULL, vertices_buf.data() + i * 27ULL, 27);
+        ++kept_las;
+        break;
+      case kCarveFreeSpace:
+        ++carved_freespace;
+        break;
+      case kCarveDynamic:
+        ++carved_dynamic;
+        break;
+      case kSuppressNearSfm:
+        ++suppressed_near_sfm;
+        break;
+      default:
+        break;
+    }
+  }
+
+  const uint64_t merged_sfm = uint64_t(sfm_points.size());
+  const uint64_t final_points = kept_las + merged_sfm;
+  vertices_buf.resize(size_t(final_points) * 27ULL);
+  for (size_t i = 0; i < sfm_points.size(); ++i) {
+    uint8_t* dst = vertices_buf.data() + (kept_las + uint64_t(i)) * 27ULL;
+    const float coords[6] = {float(sfm_points[i].xyz.x()), float(sfm_points[i].xyz.y()),
+                             float(sfm_points[i].xyz.z()), 0.0f, 0.0f, 0.0f};
+    std::memcpy(dst, coords, 24);
+    dst[24] = sfm_points[i].rgb[0];
+    dst[25] = sfm_points[i].rgb[1];
+    dst[26] = sfm_points[i].rgb[2];
+  }
+  vertex_count = final_points;
+
+  // 4) Unified calibrated diffuse recoloring across all kept LAS + merged SfM points.
+  uint64_t recolored_points = 0;
+  uint64_t fallback_points = 0;
+  std::vector<uint32_t> view_hist(65, 0);
+  if (final_points > 0)
+    RecolorVertexRange(ctx, model, motion, vertices_buf.data(), size_t(final_points), workers,
+                       recolored_points, fallback_points, view_hist, mono_depth_cache);
+
+  WritePlyBufferAtomic(ply_path, vertices_buf, final_points);
+  Log("LAS PLY cleaning: input=" + std::to_string(input_las_points) +
+      ", carved_freespace=" + std::to_string(carved_freespace) +
+      ", carved_dynamic=" + std::to_string(carved_dynamic) +
+      ", suppressed_near_sfm=" + std::to_string(suppressed_near_sfm) +
+      ", kept_las=" + std::to_string(kept_las) +
+      ", merged_sfm=" + std::to_string(merged_sfm) +
+      ", final=" + std::to_string(final_points));
+  return {{"diffuse_recoloring",
+           BuildRecolorSummary(final_points, recolored_points, fallback_points, view_hist)},
+          {"las_visibility_cleaning",
+           {{"enabled", true},
+            {"input_las_points", input_las_points},
+            {"carved_freespace", carved_freespace},
+            {"carved_dynamic", carved_dynamic},
+            {"suppressed_near_sfm", suppressed_near_sfm},
+            {"kept_las_points", kept_las},
+            {"merged_sfm_points", merged_sfm},
+            {"final_points", final_points}}}};
 }
 
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,

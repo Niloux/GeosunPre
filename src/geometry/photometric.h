@@ -5,6 +5,7 @@
 #include <vector>
 
 namespace geosun {
+struct RoiCropBox;
 // Precomputed per-lens geometry on the coarse photometric calibration grid (PhotoGridSize).
 struct PhotometricCamGrid {
   Camera grid_cam;
@@ -76,6 +77,27 @@ struct DiffuseViewRecord {
 void WriteDiffuseViewsArchive(const fs::path& path, const std::array<PhotometricCamGrid, 2>& grids,
                               const std::vector<DiffuseViewRecord>& views);
 
+// Compact 320px per-camera anchored MoGe-2 depth cache (2 mm uint16 quantization) produced by
+// ExportSupervision and consumed immediately by CleanMergeAndRecolorPlyBuffer for multi-view
+// LAS ghost carving.
+struct MonoDepth320Grid {
+  int32_t width = 0;
+  int32_t height = 0;
+  int32_t crop_x = 0;
+  int32_t crop_y = 0;
+  double scale_x = 1.0;  // maps cropped source pixel -> mono grid pixel
+  double scale_y = 1.0;
+};
+
+struct MonoDepth320Cache {
+  static constexpr float kDepthScale = 500.0f;      // 2 mm per unit (1..65534 -> 0.002..131.068 m)
+  static constexpr float kInvDepthScale = 0.002f;
+  static constexpr uint16_t kDynamicIgnoreSentinel = 65535u;
+  std::array<MonoDepth320Grid, 2> grids{};
+  // Indexed by scene image_id (size = model.images.size()); empty if frame unanchored/unregistered.
+  std::vector<std::vector<uint16_t>> depth_q;
+};
+
 // Stream-recolors points3D.ply vertices in-place using calibrated multi-view trimmed-mean
 // [25%, 65%] diffuse sRGB from up to 24 directionally-stratified neighboring views.
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
@@ -86,4 +108,13 @@ Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex
                              const fs::path& ply_path, const Reconstruction& model,
                              const ShutterMotion* motion, const fs::path& diffuse_views_path,
                              int workers);
+// Carves dynamic/ghost LAS vertices against multi-view anchored MoGe-2 depths + dynamic masks,
+// merges high-precision visual SfM points while suppressing duplicate/drifted LAS shells,
+// recolors the merged cloud with calibrated diffuse sRGB, and publishes points3D.ply atomically.
+// Updates vertices_buf and vertex_count to the final merged point cloud.
+Json CleanMergeAndRecolorPlyBuffer(std::vector<uint8_t>& vertices_buf, uint64_t& vertex_count,
+                                   const fs::path& ply_path, const Reconstruction& model,
+                                   const ShutterMotion* motion, const fs::path& diffuse_views_path,
+                                   const MonoDepth320Cache* mono_depth_cache,
+                                   const RoiCropBox* roi_box, int workers);
 }  // namespace geosun
