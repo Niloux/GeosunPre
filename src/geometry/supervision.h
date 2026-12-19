@@ -73,6 +73,11 @@ bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_r
 // into [1311, 65535] after masking; zeros bounds when no valid depth pixels remain.
 void RequantizeDepthU16AfterMasking(const Image& metric_depth, Image& depth_u16,
                                     double& out_min_d, double& out_max_d);
+// Builds the supervision-grid LAS-confirmed solid mask (255 = solid surface, 0 = transition/unconfirmed),
+// bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces while rejecting
+// glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
+Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
+                        const Image& moge_invalid, double focal_px);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);

@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <thread>
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -42,7 +43,7 @@ constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
-constexpr int MogeSkyFusionVersion = 2;
+constexpr int MogeSkyFusionVersion = 3;
 constexpr double MogeSkyMinWorldRayZ = -0.02;
 constexpr int MogeSkyIgnoreMarginGridPx = 2;
 constexpr double FarHorizonMinWorldRayZ = -0.35;
@@ -1481,37 +1482,9 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
-  if (las_depth && !las_depth->Empty()) {
-    for (int y = 1; y + 1 < h; ++y) {
-      const float* row_prev = las_depth->Row<float>(y - 1);
-      const float* row_curr = las_depth->Row<float>(y);
-      const float* row_next = las_depth->Row<float>(y + 1);
-      uint8_t* dst_row = las_cont.Row<uint8_t>(y);
-      for (int x = 1; x + 1 < w; ++x) {
-        const float d = row_curr[x];
-        if (!(d > 0.f))
-          continue;
-        const float tol = std::max(0.15f * d, 0.25f);
-        const float* rows[3] = {row_prev, row_curr, row_next};
-        bool continuous = true;
-        for (int dy = 0; dy < 3 && continuous; ++dy) {
-          for (int dx = -1; dx <= 1; ++dx) {
-            if (dy == 1 && dx == 0)
-              continue;
-            const float dn = rows[dy][x + dx];
-            if (!(dn > 0.f) || std::abs(dn - d) > tol) {
-              continuous = false;
-              break;
-            }
-          }
-        }
-        if (continuous)
-          dst_row[x] = 255;
-      }
-    }
-  }
-  const Image las_eroded = Erode(las_cont, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+  const Image las_solid = BuildLasSolidGrid(
+      las_depth, metric_depth, moge_invalid,
+      0.5 * (lens.grid.params[0] + lens.grid.params[1]));
 
   const bool has_box = roi_box && roi_box->valid;
   const Eigen::Vector3d box_h =
@@ -1531,7 +1504,7 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
 
   Image solid_grid = Image::Create(w, h, 1, PixelType::U8, true);
   for (int y = 0; y < h; ++y) {
-    const uint8_t* las_row = las_eroded.Row<uint8_t>(y);
+    const uint8_t* las_row = las_solid.Row<uint8_t>(y);
     const float* raw_las_row = has_raw_las_map ? las_depth->Row<float>(y) : nullptr;
     const float* md_row = has_md_map ? metric_depth->Row<float>(y) : nullptr;
     const uint8_t* inv_row = moge_invalid.Row<uint8_t>(y);
@@ -1800,6 +1773,180 @@ void RequantizeDepthU16AfterMasking(const Image& metric_depth, Image& depth_u16,
     out_min_d = 0.0;
     out_max_d = 0.0;
   }
+}
+Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
+                        const Image& moge_invalid, double focal_px) {
+  const bool has_las = las_depth && !las_depth->Empty();
+  const bool has_md = metric_depth && !metric_depth->Empty();
+  const bool has_inv = !moge_invalid.Empty();
+  if (has_las && (las_depth->type != PixelType::F32 || las_depth->channels != 1))
+    throw std::runtime_error("BuildLasSolidGrid: las_depth must be 1-channel F32");
+  if (has_md && (metric_depth->type != PixelType::F32 || metric_depth->channels != 1))
+    throw std::runtime_error("BuildLasSolidGrid: metric_depth must be 1-channel F32");
+  if (has_inv && (moge_invalid.type != PixelType::U8 || moge_invalid.channels != 1))
+    throw std::runtime_error("BuildLasSolidGrid: moge_invalid must be 1-channel U8");
+
+  const int w = has_las ? las_depth->width : (has_md ? metric_depth->width : moge_invalid.width);
+  const int h = has_las ? las_depth->height : (has_md ? metric_depth->height : moge_invalid.height);
+  if (w <= 0 || h <= 0)
+    return Image();
+  if (has_md && (metric_depth->width != w || metric_depth->height != h))
+    throw std::runtime_error("BuildLasSolidGrid: metric_depth dimensions mismatch");
+  if (has_inv && (moge_invalid.width != w || moge_invalid.height != h))
+    throw std::runtime_error("BuildLasSolidGrid: moge_invalid dimensions mismatch");
+
+  Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
+  if (has_las) {
+    for (int y = 1; y + 1 < h; ++y) {
+      const float* row_prev = las_depth->Row<float>(y - 1);
+      const float* row_curr = las_depth->Row<float>(y);
+      const float* row_next = las_depth->Row<float>(y + 1);
+      uint8_t* dst_row = las_cont.Row<uint8_t>(y);
+      for (int x = 1; x + 1 < w; ++x) {
+        const float d = row_curr[x];
+        if (!(d > 0.f) || !std::isfinite(d))
+          continue;
+        const float tol = std::max(0.15f * d, 0.25f);
+        const float* rows[3] = {row_prev, row_curr, row_next};
+        bool continuous = true;
+        for (int dy = 0; dy < 3 && continuous; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 1 && dx == 0)
+              continue;
+            const float dn = rows[dy][x + dx];
+            if (!(dn > 0.f) || !std::isfinite(dn) || std::abs(dn - d) > tol) {
+              continuous = false;
+              break;
+            }
+          }
+        }
+        if (continuous)
+          dst_row[x] = 255;
+      }
+    }
+  }
+  Image solid = Erode(las_cont, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+
+  if (!has_las || !has_md)
+    return solid;
+
+  // 1) Aligned metric_depth smoothness in 3x3, then erode 3x3 to keep a 2-grid-pixel safety margin
+  //    from every foreground/background depth step, pole, wire, and foliage silhouette.
+  Image md_smooth = Image::Create(w, h, 1, PixelType::U8, true);
+  for (int y = 1; y + 1 < h; ++y) {
+    const float* md_prev = metric_depth->Row<float>(y - 1);
+    const float* md_curr = metric_depth->Row<float>(y);
+    const float* md_next = metric_depth->Row<float>(y + 1);
+    const uint8_t* inv_prev = has_inv ? moge_invalid.Row<uint8_t>(y - 1) : nullptr;
+    const uint8_t* inv_curr = has_inv ? moge_invalid.Row<uint8_t>(y) : nullptr;
+    const uint8_t* inv_next = has_inv ? moge_invalid.Row<uint8_t>(y + 1) : nullptr;
+    uint8_t* dst_row = md_smooth.Row<uint8_t>(y);
+    for (int x = 1; x + 1 < w; ++x) {
+      if (inv_curr && inv_curr[x])
+        continue;
+      const float d = md_curr[x];
+      if (!(d > 0.f) || !std::isfinite(d))
+        continue;
+      const float tol = std::max(0.08f * d, 0.10f);
+      const float* m_rows[3] = {md_prev, md_curr, md_next};
+      const uint8_t* i_rows[3] = {inv_prev, inv_curr, inv_next};
+      bool smooth = true;
+      for (int dy = 0; dy < 3 && smooth; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (dy == 1 && dx == 0)
+            continue;
+          if (i_rows[dy] && i_rows[dy][x + dx]) {
+            smooth = false;
+            break;
+          }
+          const float dn = m_rows[dy][x + dx];
+          if (!(dn > 0.f) || !std::isfinite(dn) || std::abs(dn - d) > tol) {
+            smooth = false;
+            break;
+          }
+        }
+      }
+      if (smooth)
+        dst_row[x] = 255;
+    }
+  }
+  const Image md_smooth_eroded =
+      Erode(md_smooth, 3, 3, MorphShape::Rect, BorderMode::Constant, 0.0);
+
+  // 2) Integral image of depth-consistent LAS hits (|las - md| <= max(0.12 * md, 0.15 m)).
+  //    Rejects missing-LAS glass panes, behind-glass laser bleed-through, and no-LAS far buildings.
+  const size_t sat_w = size_t(w + 1);
+  std::vector<int32_t> sat(size_t(h + 1) * sat_w, 0);
+  for (int y = 0; y < h; ++y) {
+    const float* las_row = las_depth->Row<float>(y);
+    const float* md_row = metric_depth->Row<float>(y);
+    const uint8_t* inv_row = has_inv ? moge_invalid.Row<uint8_t>(y) : nullptr;
+    const int32_t* prev_sat = sat.data() + size_t(y) * sat_w;
+    int32_t* curr_sat = sat.data() + size_t(y + 1) * sat_w;
+    int32_t row_sum = 0;
+    for (int x = 0; x < w; ++x) {
+      int32_t hit = 0;
+      if (!(inv_row && inv_row[x])) {
+        const float ld = las_row[x];
+        const float md = md_row[x];
+        if (ld > 0.f && md > 0.f && std::isfinite(ld) && std::isfinite(md) &&
+            std::abs(ld - md) <= std::max(0.12f * md, 0.15f)) {
+          hit = 1;
+        }
+      }
+      row_sum += hit;
+      curr_sat[size_t(x + 1)] = prev_sat[size_t(x + 1)] + row_sum;
+    }
+  }
+
+  auto box_sum = [&](int x0, int y0, int x1, int y1) -> int32_t {
+    const int cx0 = std::clamp(x0, 0, w);
+    const int cy0 = std::clamp(y0, 0, h);
+    const int cx1 = std::clamp(x1, 0, w);
+    const int cy1 = std::clamp(y1, 0, h);
+    if (cx1 <= cx0 || cy1 <= cy0)
+      return 0;
+    return sat[size_t(cy1) * sat_w + size_t(cx1)] - sat[size_t(cy0) * sat_w + size_t(cx1)] -
+           sat[size_t(cy1) * sat_w + size_t(cx0)] + sat[size_t(cy0) * sat_w + size_t(cx0)];
+  };
+
+  // 3) Distance-adaptive strictly-disjoint 4-quadrant LAS enclosure (physical radius 4.5 cm,
+  //    clamped to [2, 8] px): excludes center row y and column x so thin 1-2 px wires/poles and
+  //    wall-to-glass border pixels cannot double-count hits into opposite quadrants, while
+  //    area-scaled min_q blocks isolated dust hits on glass panes.
+  const double f_eff = (std::isfinite(focal_px) && focal_px > 0.0)
+                           ? focal_px
+                           : (0.3125 * double(std::max(w, h)));
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* sm_row = md_smooth_eroded.Row<uint8_t>(y);
+    const float* md_row = metric_depth->Row<float>(y);
+    uint8_t* dst_row = solid.Row<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      if (dst_row[x] != 0 || sm_row[x] == 0)
+        continue;
+      const double d = std::max(double(md_row[x]), 0.25);
+      const int r = int(std::lround(std::clamp(0.045 * f_eff / d, 2.0, 8.0)));
+      const int min_q = (r <= 3) ? 1 : std::max(2, (r * r) / 16);
+      const int q_nw = box_sum(x - r, y - r, x, y);
+      if (q_nw < min_q)
+        continue;
+      const int q_ne = box_sum(x + 1, y - r, x + r + 1, y);
+      if (q_ne < min_q)
+        continue;
+      const int q_sw = box_sum(x - r, y + 1, x, y + r + 1);
+      if (q_sw < min_q)
+        continue;
+      const int q_se = box_sum(x + 1, y + 1, x + r + 1, y + r + 1);
+      if (q_se < min_q)
+        continue;
+      const int tot = box_sum(x - r, y - r, x + r + 1, y + r + 1);
+      const int bw = std::min(w, x + r + 1) - std::max(0, x - r);
+      const int bh = std::min(h, y + r + 1) - std::max(0, y - r);
+      if (tot * 5 >= bw * bh)
+        dst_row[x] = 255;
+    }
+  }
+  return solid;
 }
 Camera MapCamera(const Camera& source, int max_size) {
   auto camera = source;
