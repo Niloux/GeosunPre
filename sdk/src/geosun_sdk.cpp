@@ -781,16 +781,60 @@ bool MoveFileRetry(const fs::path& src, const fs::path& dst, DWORD& out_err) noe
   return false;
 }
 
+std::string FormatExitCodeDetail(DWORD code) {
+  if (code < 0x80000000u)
+    return std::to_string(code);
+  char hex[16]{};
+  std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(code));
+  const char* hint = nullptr;
+  switch (code) {
+    case 0xC0000135u:
+      hint = "DLL not found";
+      break;
+    case 0xC000007Bu:
+      hint = "invalid image format";
+      break;
+    case 0xC0000005u:
+      hint = "access violation";
+      break;
+    case 0xC00000FDu:
+      hint = "stack overflow";
+      break;
+    case 0xC0000409u:
+      hint = "stack buffer overrun";
+      break;
+    default:
+      break;
+  }
+  std::string out = std::to_string(code) + " / " + hex;
+  if (hint)
+    out += std::string(" (") + hint + ")";
+  return out;
+}
+
+void RemoveTreeRetry(const fs::path& path) noexcept {
+  if (path.empty())
+    return;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    std::error_code ec;
+    if (!fs::exists(path, ec))
+      return;
+    fs::remove_all(path, ec);
+    if (!ec)
+      return;
+    Sleep(50);
+  }
+}
+
 void CleanupPreprocessScratch(const fs::path& pre_out, bool remove_pre_out) noexcept {
-  std::error_code ec;
   fs::path work_dir = pre_out;
   work_dir += ".work";
   fs::path pend_dir = pre_out;
   pend_dir += ".pending";
-  fs::remove_all(work_dir, ec);
-  fs::remove_all(pend_dir, ec);
+  RemoveTreeRetry(work_dir);
+  RemoveTreeRetry(pend_dir);
   if (remove_pre_out)
-    fs::remove_all(pre_out, ec);
+    RemoveTreeRetry(pre_out);
 }
 
 }  // namespace
@@ -1231,12 +1275,11 @@ struct GeosunSdkInstance {
       }
       if (pre_res.exit_code != 0) {
         CleanupPreprocessScratch(pre_out, true);
+        const std::string code_desc = FormatExitCodeDetail(pre_res.exit_code);
 #ifdef GEOSUN_DELIVERY_MODE
-        const std::string fallback_err =
-            "Preprocessing failed (code=" + std::to_string(pre_res.exit_code) + ")";
+        const std::string fallback_err = "Preprocessing failed (code=" + code_desc + ")";
 #else
-        const std::string fallback_err =
-            "geosunpre exited with code " + std::to_string(pre_res.exit_code);
+        const std::string fallback_err = "geosunpre exited with code " + code_desc;
 #endif
         const std::string msg =
             !last_pre_err.empty()
@@ -1451,22 +1494,21 @@ struct GeosunSdkInstance {
 
     if (train_res.cancelled || cancelled_event_seen ||
         cancel_requested.load(std::memory_order_acquire)) {
-      fs::remove_all(train_pending, ec);
+      RemoveTreeRetry(train_pending);
       finish_cancelled(last_train_stage, last_train_stage_name, "Training cancelled");
       return;
     }
 
     if (train_res.exit_code != 0) {
-      fs::remove_all(train_pending, ec);
+      RemoveTreeRetry(train_pending);
       const GeosunErrorCode err_code = (last_train_stage == GEOSUN_STAGE_TRAIN_EXPORTING)
                                            ? GEOSUN_ERR_EXPORT_FAILED
                                            : GEOSUN_ERR_TRAIN_FAILED;
+      const std::string code_desc = FormatExitCodeDetail(train_res.exit_code);
 #ifdef GEOSUN_DELIVERY_MODE
-      const std::string fallback_err =
-          "Training failed (code=" + std::to_string(train_res.exit_code) + ")";
+      const std::string fallback_err = "Training failed (code=" + code_desc + ")";
 #else
-      const std::string fallback_err =
-          "GeosunSplat exited with code " + std::to_string(train_res.exit_code);
+      const std::string fallback_err = "GeosunSplat exited with code " + code_desc;
 #endif
       const std::string msg =
           !last_train_err.empty()

@@ -789,7 +789,7 @@ bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>
   image.registered = true;
   for (size_t i = 0; i < xyz.size(); ++i) {
     const auto v = selected.Apply(model.points[identities[i]].xyz);
-    if (v.z() > 0 && (cam.Project(v) - image.pixels[features[i]]).norm() <= 6) {
+    if (v.z() > 1e-4 && (cam.Project(v) - image.pixels[features[i]]).norm() <= 6) {
       model.points[identities[i]].track.push_back({id, features[i]});
       image.points[features[i]] = identities[i];
     }
@@ -1538,6 +1538,10 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     if (!stalled && nav.empty() && to_navigation(true))
       continue;
     break;
+  }
+  if (resumed && m.Registered() == m.images.size()) {
+    filter();
+    completion.push_back(CompleteTracks(m, graph, points));
   }
   const Json guided_densify_report =
       GuidedDensifyTracks(work, m, pairs, adjacency, compaction, colors, graph);

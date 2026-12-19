@@ -576,6 +576,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
 
   // 2) Same-lens guided rolling-shutter epipolar-corridor matching on close neighbor pairs.
   std::set<std::pair<uint32_t, uint32_t>> corridor_pairs;
+  std::vector<std::pair<uint32_t, uint32_t>> search_pairs;
   for (const uint32_t u : cand_set) {
     for (const uint32_t v : local_set) {
       if (u == v || model.images[u].camera != model.images[v].camera)
@@ -607,9 +608,17 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
       }
       if (valid_raw >= 120 && cells.size() >= 16)
         continue;
+      search_pairs.push_back(p);
+    }
+  }
+  if (!search_pairs.empty()) {
+    std::vector<std::vector<RawEdge>> per_pair_edges(search_pairs.size());
+    ParallelFor(search_pairs.size(), std::max(1, workers), 1, [&](size_t idx) {
+      const auto p = search_pairs[idx];
       const auto& fd_a = features.at(p.first);
       const auto& fd_b = features.at(p.second);
-      const size_t na = model.images[p.first].pixels.size(), nb = model.images[p.second].pixels.size();
+      const size_t na = model.images[p.first].pixels.size(),
+                   nb = model.images[p.second].pixels.size();
       std::vector<uint32_t> stamp_b(nb, 0), stamp_a(na, 0);
       uint32_t cur_sb = 0, cur_sa = 0;
       std::vector<int64_t> fwd_best(na, -1);
@@ -626,6 +635,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
           fwd_cos[fa] = fc;
         }
       }
+      auto& out_edges = per_pair_edges[idx];
       for (uint32_t fa = 0; fa < uint32_t(na); ++fa) {
         if (fwd_best[fa] < 0)
           continue;
@@ -642,9 +652,12 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
           rit = rev_cache.emplace(fb, std::make_pair(back_fa, back_cos)).first;
         }
         if (rit->second.first == fa)
-          raw_edges.push_back({p.first, fa, p.second, fb, std::max(fwd_cos[fa], rit->second.second)});
+          out_edges.push_back(
+              {p.first, fa, p.second, fb, std::max(fwd_cos[fa], rit->second.second)});
       }
-    }
+    });
+    for (auto& bucket : per_pair_edges)
+      raw_edges.insert(raw_edges.end(), bucket.begin(), bucket.end());
   }
 
   // 3) Triangulate new multi-view tracks among unattached features.

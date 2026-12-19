@@ -311,11 +311,14 @@ std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work
       deficient.insert(missing.images.begin(), missing.images.end());
     }
     Log("Repair matching support for " + std::to_string(deficient.size()) + " images");
+    state.value["stages"]["matches"]["repair_in_progress"] = true;
+    state.Save();
     auto profile = ReadJson(profile_path);
     profile["repairs"].push_back(MakeMatches(scene, work, root, deficient));
     WriteJson(profile_path, profile);
     state.value["stages"]["matches"]["files"] =
         Inventory(work, {MatchesPath(work), work / "cache/pairs.json", profile_path});
+    state.value["stages"]["matches"].erase("repair_in_progress");
     state.Save();
   }
   WriteModel(work / "cache/visual.bin", model);
@@ -638,6 +641,16 @@ void Run(const Arguments& args) {
                                           {"stage_index", stage_idx},
                                           {"stage_count", total_stages}});
         const auto begin = Clock::now();
+        if ((stage == "matches" || stage == "sfm") && completed.contains("matches") &&
+            completed.at("matches").value("repair_in_progress", false)) {
+          Log("Recovering interrupted match repair archive");
+          (void)IndexMatchArchive(MatchesPath(work), true);
+          const auto profile_path = work / "cache/matches_profile.json";
+          completed["matches"]["files"] =
+              Inventory(work, {MatchesPath(work), work / "cache/pairs.json", profile_path});
+          completed["matches"].erase("repair_in_progress");
+          state.Save();
+        }
         if (completed.contains(stage)) {
           Verify(work, completed.at(stage).at("files"));
           if (stage == "export")

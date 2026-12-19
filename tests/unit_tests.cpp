@@ -4,6 +4,7 @@
 #include "core/image_ops.h"
 #include "core/runtime.h"
 #include "gpu/device.h"
+#include "gpu/inference.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
 #include "geometry/monocular.h"
@@ -3464,6 +3465,23 @@ void TestLasExportLasPlyHashReduceParity() {
   const auto b_reach = read_file_bytes(ply_reach);
   Require(b_seq == b_par && b_seq == b_reach,
           "Hash-reduced multi-worker / reach_cache PLY output is not byte-identical");
+
+  // Verify ExportLasPly honors custom cap_resolver below 100k without silent clamping.
+  const fs::path ply_low_cap = tmp / "low_cap.ply";
+  const Json rep_low_cap = ExportLasPly(
+      las_path, header, ply_low_cap, 0.25, &model,
+      [](uint64_t) -> uint64_t { return 250ULL; }, {}, nullptr, 2);
+  Require(rep_low_cap.at("points").get<uint64_t>() == 250ULL,
+          "ExportLasPly must honor custom cap_resolver below 100000");
+
+  // Verify ExportLasPly honors custom cap_resolver above MaxPlyPoints without clamping cap_limit.
+  const fs::path ply_hi_cap = tmp / "hi_cap.ply";
+  const Json rep_hi_cap = ExportLasPly(
+      las_path, header, ply_hi_cap, 0.25, &model,
+      [](uint64_t) -> uint64_t { return 5000000ULL; }, {}, nullptr, 2);
+  Require(rep_hi_cap.at("max_points").get<uint64_t>() == 5000000ULL,
+          "ExportLasPly must honor custom cap_resolver above MaxPlyPoints");
+
   fs::remove_all(tmp, ec);
 }
 
@@ -3592,6 +3610,62 @@ void TestFrontendRimSemanticAndTemporalFill() {
           "Unilateral neighbor must not fill empty rim_curr");
 }
 
+void TestKeypointDetectorBorderAndRuntimeParsing() {
+  // 1) KeypointDetector GPU RadixSort ordering (value desc, index asc) & border -INF subpixel.
+  constexpr int W = 8, H = 8;
+  std::vector<float> grid(size_t(W * H), -10.0f);
+  grid[0 * W + 0] = -2.0f;   // Border corner peak with negative logit (must NOT be pulled < 0.5)
+  grid[0 * W + 1] = -3.0f;   // In-bounds right neighbor
+  grid[1 * W + 0] = -3.0f;   // In-bounds bottom neighbor
+  grid[2 * W + 2] = 3.0f;    // Positive peak (#0, disjoint from 3x3 of (0,0) and ties)
+  grid[2 * W + 5] = -1.5f;   // Negative tie peak (#1, index 21)
+  grid[5 * W + 5] = -1.5f;   // Negative tie peak (#2, index 45)
+
+  const Tensor logits = Tensor::Float({1, 1, H, W}, grid.data(), grid.size());
+  const auto pts = DetectKeypoints(logits, W, H, 4);
+  Require(pts.size() == 4, "Expected 4 detected keypoints");
+  auto to_px = [&](const std::array<float, 3>& p) -> std::pair<double, double> {
+    return {(double(p[0]) + 1.0) * 0.5 * W, (double(p[1]) + 1.0) * 0.5 * H};
+  };
+  const auto [x0, y0] = to_px(pts[0]);
+  const auto [x1, y1] = to_px(pts[1]);
+  const auto [x2, y2] = to_px(pts[2]);
+  const auto [x3, y3] = to_px(pts[3]);
+  Require(std::abs(x0 - 2.5) < 0.1 && std::abs(y0 - 2.5) < 0.1,
+          "Top keypoint should be (2, 2)");
+  Require(std::abs(x1 - 5.5) < 0.1 && std::abs(y1 - 2.5) < 0.1,
+          "Tie-break must put smaller index (5, 2) before (5, 5)");
+  Require(std::abs(x2 - 5.5) < 0.1 && std::abs(y2 - 5.5) < 0.1,
+          "Third keypoint should be (5, 5)");
+  Require(x3 >= 0.5 && x3 < 1.0 && y3 >= 0.5 && y3 < 1.0,
+          "Border corner peak with negative logit must stay in-bounds [0.5, 1.0)");
+
+  // 2) ReadJson supports UTF-8 BOM.
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_unit_bom_runtime";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  const fs::path bom_json = tmp / "bom.json";
+  {
+    std::ofstream out(bom_json, std::ios::binary);
+    const char payload[] = "\xEF\xBB\xBF{\"k\": 42}";
+    out.write(payload, sizeof(payload) - 1);
+  }
+  const Json parsed = ReadJson(bom_json);
+  Require(parsed.at("k").get<int>() == 42, "ReadJson must strip UTF-8 BOM");
+  fs::remove_all(tmp, ec);
+
+  // 3) Arguments::Integer rejects > INT_MAX with std::invalid_argument.
+  Arguments args({"geosunpre", "run", "--ply-max-points", "99999999999"});
+  bool threw_invalid = false;
+  try {
+    (void)args.Integer("--ply-max-points", 100);
+  } catch (const std::invalid_argument&) {
+    threw_invalid = true;
+  }
+  Require(threw_invalid, "Arguments::Integer overflow must throw std::invalid_argument");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -3657,6 +3731,8 @@ int main() {
       {"Las_ExportLasPlyHashReduceParity", geosun::TestLasExportLasPlyHashReduceParity},
       {"StaticMasks_FusedDownsampleParity", geosun::TestStaticMasksFusedDownsampleParity},
       {"Frontend_RimSemanticAndTemporalFill", geosun::TestFrontendRimSemanticAndTemporalFill},
+      {"KeypointDetector_BorderAndRuntimeParsing",
+       geosun::TestKeypointDetectorBorderAndRuntimeParsing},
   };
   for (const auto& c : cases) {
     try {

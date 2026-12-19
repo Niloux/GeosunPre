@@ -1168,8 +1168,10 @@ bool ApplyRimTemporalFill(Image& transient, const Image& rim_curr, const Image& 
 Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, int workers) {
   const auto started = Clock::now();
   FrontendTiming timing;
-  std::vector<Exposure> pending;
-  for (const auto& record : scene.images) {
+  std::vector<uint8_t> need_write(scene.images.size(), 0);
+  size_t missing_count = 0;
+  for (size_t i = 0; i < scene.images.size(); ++i) {
+    const auto& record = scene.images[i];
     const auto path = MaskPath(work, record.id);
     const auto& camera = scene.cameras[record.camera];
     if (fs::exists(path)) {
@@ -1177,11 +1179,52 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
       if (h.at("width") != camera.width || h.at("height") != camera.height || h.at("mode") != "L")
         throw std::runtime_error("Invalid mask cache");
       ++timing.reused;
-    } else
-      pending.push_back(record);
+    } else {
+      need_write[i] = 1;
+      ++missing_count;
+    }
   }
-  if (pending.empty())
+  if (missing_count == 0)
     return timing.Report(started);
+
+  // When resuming after a partial run, include immediate same-camera chronological neighbors within
+  // kRimTemporalMaxDtS as read-only context frames so ApplyRimTemporalFill matches a full run.
+  std::vector<uint8_t> include_frame = need_write;
+  if (timing.reused > 0) {
+    std::array<std::vector<size_t>, 2> cam_order;
+    for (size_t i = 0; i < scene.images.size(); ++i)
+      cam_order[scene.images[i].camera].push_back(i);
+    for (int c = 0; c < 2; ++c) {
+      const auto& ord = cam_order[size_t(c)];
+      for (size_t pos = 0; pos < ord.size(); ++pos) {
+        const size_t idx = ord[pos];
+        if (!need_write[idx])
+          continue;
+        if (pos > 0) {
+          const size_t prev_idx = ord[pos - 1];
+          if (!include_frame[prev_idx] &&
+              ExposureDeltaSeconds(scene.images[idx], scene.images[prev_idx]) <= kRimTemporalMaxDtS)
+            include_frame[prev_idx] = 1;
+        }
+        if (pos + 1 < ord.size()) {
+          const size_t next_idx = ord[pos + 1];
+          if (!include_frame[next_idx] &&
+              ExposureDeltaSeconds(scene.images[next_idx], scene.images[idx]) <= kRimTemporalMaxDtS)
+            include_frame[next_idx] = 1;
+        }
+      }
+    }
+  }
+  std::vector<Exposure> pending;
+  std::vector<uint8_t> pending_write;
+  pending.reserve(missing_count + 8);
+  pending_write.reserve(missing_count + 8);
+  for (size_t i = 0; i < scene.images.size(); ++i) {
+    if (include_frame[i]) {
+      pending.push_back(scene.images[i]);
+      pending_write.push_back(need_write[i]);
+    }
+  }
   Models models(root);
   ImagePreprocessor pixels(models.Stream());
   // SAM3 decides the sky, people and the shadows next to them; the rest of the domain is static.
@@ -1230,10 +1273,12 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     Exposure record;
     GroundingResult coarse;
     GroundingCounts delta;
+    bool write_output = true;
   };
   struct BufferedMaskFrame {
     Exposure record;
     GroundingResult coarse;
+    bool write_output = true;
   };
   auto accum_counts = [&](const GroundingCounts& d) {
     counts.persons += d.persons;
@@ -1268,19 +1313,23 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     const double dt_next =
         next ? ExposureDeltaSeconds(next->record, curr.record) : -1.0;
     Image next_prev_rim = std::move(curr.coarse.rim_person);
-    if (ApplyRimTemporalFill(curr.coarse.transient, next_prev_rim, curr.coarse.sem_weak,
-                             has_prev[cam_id] ? &prev_rim[cam_id] : nullptr, dt_prev,
-                             next ? &next->coarse.rim_person : nullptr, dt_next,
-                             outer_bands[cam_id].View(), kTransientMarginRadius)) {
-      ++counts.rim_temporal_filled_frames;
+    if (curr.write_output) {
+      if (ApplyRimTemporalFill(curr.coarse.transient, next_prev_rim, curr.coarse.sem_weak,
+                               has_prev[cam_id] ? &prev_rim[cam_id] : nullptr, dt_prev,
+                               next ? &next->coarse.rim_person : nullptr, dt_next,
+                               outer_bands[cam_id].View(), kTransientMarginRadius)) {
+        ++counts.rim_temporal_filled_frames;
+      }
+      temp_fill_seconds += Seconds(fill_started);
     }
-    temp_fill_seconds += Seconds(fill_started);
     curr.coarse.sem_weak = {};
     curr.coarse.rim_person = {};
     prev_rim[cam_id] = std::move(next_prev_rim);
     prev_record[cam_id] = curr.record;
     has_prev[cam_id] = true;
 
+    if (!curr.write_output)
+      return;
     const auto path = MaskPath(work, curr.record.id);
     const Image* domain = &domains[cam_id];
     const Rect roi = rois[cam_id];
@@ -1298,8 +1347,9 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     auto& pq = pending_coarse[cid];
     auto task = pq.front().get();
     pq.pop_front();
-    accum_counts(task.delta);
-    queues[cid].push_back({task.record, std::move(task.coarse)});
+    if (task.write_output)
+      accum_counts(task.delta);
+    queues[cid].push_back({task.record, std::move(task.coarse), task.write_output});
     if (queues[cid].size() >= 2)
       flush_head(cid);
   };
@@ -1316,7 +1366,9 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     }
   };
 
-  for (const auto& record : pending) {
+  for (size_t pi = 0; pi < pending.size(); ++pi) {
+    const auto& record = pending[pi];
+    const bool write_output = pending_write[pi] != 0;
     auto phase = Clock::now();
     auto image = reader.Next();
     timing.wait += Seconds(phase);
@@ -1334,19 +1386,22 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     const ImageView rim_view = rim_zones[cam_id].View();
     const ImageView band_view = outer_bands[cam_id].View();
     auto ptask = std::make_shared<std::packaged_task<CoarseTaskResult()>>(
-        [record, outputs = std::move(outputs), dom_view, rim_view, band_view]() mutable {
+        [record, outputs = std::move(outputs), dom_view, rim_view, band_view,
+         write_output]() mutable {
           GroundingCounts delta{};
           GroundingResult res =
               GroundingMaskCoarse(outputs, dom_view, rim_view, band_view, delta);
-          return CoarseTaskResult{record, std::move(res), delta};
+          return CoarseTaskResult{record, std::move(res), delta, write_output};
         });
     pending_coarse[cam_id].push_back(ptask->get_future());
     submit_order.push_back(cam_id);
     coarse_pool.Submit([ptask]() { (*ptask)(); });
     drain_ready_coarse();
-    ++timing.computed;
-    if (record.id % 16 == 0)
-      Log("Masks " + std::to_string(record.id + 1) + "/" + std::to_string(scene.images.size()));
+    if (write_output) {
+      ++timing.computed;
+      if (record.id % 16 == 0)
+        Log("Masks " + std::to_string(record.id + 1) + "/" + std::to_string(scene.images.size()));
+    }
   }
   while (!submit_order.empty())
     materialize_one();
@@ -1425,6 +1480,11 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
   const std::array<std::array<int, 2>, 2> det_sizes{
       models.DetectorSize(rois[0].width, rois[0].height),
       models.DetectorSize(rois[1].width, rois[1].height)};
+  // Group by camera when L/R detector input shapes differ so TRT avoids per-frame shape reallocs.
+  if (det_sizes[0] != det_sizes[1]) {
+    std::stable_sort(pending.begin(), pending.end(),
+                     [](const Exposure& a, const Exposure& b) { return a.camera < b.camera; });
+  }
   ImageReader reader(pending, work, 0, rois, {}, det_sizes);
   WriterPool writer;
   for (const auto& record : pending) {

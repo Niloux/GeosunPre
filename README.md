@@ -89,10 +89,10 @@ models/
 预处理和训练作为整体 SDK 交付时，训练超参数基线固化为 `GeosunSplat` 默认值（实际迭代步数、`max_cap`、`cropbox` 与掩码/监督开关由运行时 `scene_policy` 读取交付中的 `scene.dat` 与本机显存自适应推导），不再随包携带 `trainer.json`。提交后在同级 `GeosunSplat` 仓库执行 `scripts\package-windows-trainer.cmd`，它记录当前 GeosunPre 提交；再组装 Windows x64 C++ SDK 发布包：
 
 ```powershell
-.\package.ps1 -SdkVersion 1.1.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
+.\package.ps1 -SdkVersion 2.0.0 -Preprocess packages/GeosunPre-版本-提交-ampere_plus -Trainer ..\GeosunSplat\build-delivery\GeosunSplat-Trainer-sm80-时间
 ```
 
-`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `1.1.0` 这类版本号，候选版用 `1.1.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-1.1.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
+`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `2.0.0` 这类版本号，候选版用 `2.0.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-2.0.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
 
 `package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/` 与 `sdk/README.md`。脚本核对文件哈希与提交（交付模式 `-Delivery` 额外审计脱敏目录并校验黑盒产物），验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
 
