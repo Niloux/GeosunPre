@@ -1313,6 +1313,49 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
     Require(bg_err < 0.12, "Dense background LAS should align accurately");
     Require(glass_d < 1.35, "Glass see-through LAS patch must not pull foreground depth to background");
   }
+
+  // 3) Disallowed mask-halo pixels still receive aligned metric_depth when need_moge_invalid=true
+  //    (needed by ComputeOutOfBoxGrid / FuseMogeSkyMask / BuildLasSolidGrid), while depth_u16 and
+  //    normal_rgb stay masked to zero.
+  {
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 1.0f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        np[0] = 0.0f;
+        np[1] = 0.0f;
+        np[2] = -1.0f;
+      }
+    Image halo_allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const bool in_halo = (x >= 40 && x < 56 && y >= 40 && y < 56);
+        halo_allowed.At<uint8_t>(y, x) = in_halo ? 0 : 255;
+        las_depth.At<float>(y, x) = in_halo ? 0.0f : 2.5f;
+      }
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, halo_allowed, nullptr, 1, &las_depth, nullptr, true);
+    const float halo_md = res.metric_depth.At<float>(48, 48);
+    Require(std::abs(halo_md - 2.5f) < 0.1f,
+            "Disallowed halo pixel must retain aligned metric_depth when need_moge_invalid=true");
+    Require(res.depth_u16.At<uint16_t>(48, 48) == 0,
+            "Disallowed halo pixel must remain zero in depth_u16");
+    const uint8_t* halo_rgb = &res.normal_rgb.At<uint8_t>(48, 48, 0);
+    Require(halo_rgb[0] == 0 && halo_rgb[1] == 0 && halo_rgb[2] == 0,
+            "Disallowed halo pixel must remain zero in normal_rgb");
+
+    const MogeSsiResult res_no_inv =
+        EncodeMogeSsiMaps(lens, {face}, halo_allowed, nullptr, 1, &las_depth, nullptr, false);
+    Require(res_no_inv.metric_depth.At<float>(48, 48) == 0.0f,
+            "Disallowed pixel should be skipped when need_moge_invalid=false");
+  }
 }
 
 void TestRecolorPlyDiffuseRejectsSkyCorner() {
@@ -3204,11 +3247,11 @@ void TestSupervisionGpuTiledMultiCameraParity() {
   DeviceBuffer d_packed(n_cams * img_px * sizeof(uint64_t));
   std::vector<float> init_nearest(n_cams * img_px, std::numeric_limits<float>::infinity());
   std::vector<uint64_t> init_packed(n_cams * img_px, ~0ull);
-  CopyH2D(d_pts.data, surfels.data(), d_pts.bytes);
-  CopyH2D(d_cams.data, cams.data(), d_cams.bytes);
-  CopyH2D(d_rays.data, host_rays.data(), d_rays.bytes);
-  CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
-  CopyH2D(d_packed.data, init_packed.data(), d_packed.bytes);
+  CopyH2DAsync(d_pts.data, surfels.data(), d_pts.bytes, stream.Handle());
+  CopyH2DAsync(d_cams.data, cams.data(), d_cams.bytes, stream.Handle());
+  CopyH2DAsync(d_rays.data, host_rays.data(), d_rays.bytes, stream.Handle());
+  CopyH2DAsync(d_nearest.data, init_nearest.data(), d_nearest.bytes, stream.Handle());
+  CopyH2DAsync(d_packed.data, init_packed.data(), d_packed.bytes, stream.Handle());
 
   ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
                  static_cast<const Projection*>(d_cams.data),
@@ -3232,8 +3275,8 @@ void TestSupervisionGpuTiledMultiCameraParity() {
   std::vector<float> one_d(img_px);
   std::vector<uint64_t> one_p(img_px);
   for (const size_t c : {size_t(0), size_t(15), size_t(31), size_t(32), size_t(36)}) {
-    CopyH2D(d_one_d.data, init_nearest.data(), d_one_d.bytes);
-    CopyH2D(d_one_p.data, init_packed.data(), d_one_p.bytes);
+    CopyH2DAsync(d_one_d.data, init_nearest.data(), d_one_d.bytes, stream.Handle());
+    CopyH2DAsync(d_one_p.data, init_packed.data(), d_one_p.bytes, stream.Handle());
     ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
                    static_cast<const Projection*>(d_cams.data) + c,
                    static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_one_d.data), w, h,
@@ -3258,8 +3301,8 @@ void TestSupervisionGpuTiledMultiCameraParity() {
   {
     std::vector<Projection> huge_cams = cams;
     huge_cams[0].max_q2 = 1e30f;
-    CopyH2D(d_cams.data, huge_cams.data(), d_cams.bytes);
-    CopyH2D(d_nearest.data, init_nearest.data(), d_nearest.bytes);
+    CopyH2DAsync(d_cams.data, huge_cams.data(), d_cams.bytes, stream.Handle());
+    CopyH2DAsync(d_nearest.data, init_nearest.data(), d_nearest.bytes, stream.Handle());
     ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), n_cams,
                    static_cast<const Projection*>(d_cams.data),
                    static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w,
