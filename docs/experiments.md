@@ -1142,23 +1142,24 @@
     4. `51a7b70`（源自 `34bd9f1`）：世界原点平移不变 `RigLink`、重锚后重关联真实 LAS 平面与卷帘迭代轨迹合并 `MergeShutterTracks`。
     5. `f270002`（源自 `0629104`）：`DetectFixedRigOccluders` 单位 Sobel `1/8` 尺度归一化与 SfM 停滞 `NavigationGate` 只读诊断日志。
 
-- **下游 `GeosunSplat` Stage 2 受控减法与暗房 GUI 迁回（`a42084520..79b658e77`，13 个提交）**：
-  - **规模变化（`v1.2.4..79b658e77`）**：`src/` 跟踪文件 **`628 -> 595`**（`-33`；其中 `src/training/` `263 -> 223`、`src/gui/` `36 -> 47`），`external/` **`258 -> 6`**（`-252`，移除 `external/nvImageCodec`），仓库总跟踪文件 **`975 -> 688`**（`-287`）；代码行变化 `src/` `615 files changed, +25,944 / -39,999`（净 **`-14,055`** 行），排除 `external/` 为 `642 files changed, +27,380 / -41,042`（净 **`-13,662`** 行），含 `external/` 全仓共 `895 files changed, +27,380 / -87,315`（净 **`-59,935`** 行）。
+- **下游 `GeosunSplat` Stage 2 受控减法与暗房 GUI 迁回（`a42084520..1624f507a`，14 个提交）**：
+  - **规模变化（`v1.2.4..1624f507a`）**：`src/` 跟踪文件 **`628 -> 595`**（`-33`；其中 `src/training/` `263 -> 223`、`src/gui/` `36 -> 47`），`external/` **`258 -> 6`**（`-252`，移除 `external/nvImageCodec`），仓库总跟踪文件 **`975 -> 688`**（`-287`）；代码行变化 `src/` `615 files changed, +25,977 / -40,001`（净 **`-14,024`** 行），排除 `external/` 为 `642 files changed, +27,413 / -41,044`（净 **`-13,631`** 行），含 `external/` 全仓共 `895 files changed, +27,413 / -87,317`（净 **`-59,904`** 行）。
   - **分阶段提交明细**：
     1. **M1a** `a486bed39`（`76 files, +293/-11,978`，删除 37 文件）：移除未用策略与死旁路（`mcmc`、`igs+`、`strategy_factory`、`blob_seeding`、`popspa`、`noise_infill`、`ppisp_controller`/`pool`/`file`、`normal_bilateral_grid`、`normal_auto_generate`、`capture_sessions`、`session_colors`、`perf_bench`、`splat_mesh_parallel`）。
     2. **M1b** `b79c444d6` + `269617d97`（`50 files, +462/-2,347`）：锁定 3DGUT 与 `SH0 + SB2` 训练/导出（删除 `adam_shN_joint.cu`、`!gut`、`sh_rest_reg`、`BackgroundMode::Modulation` 与废弃 CLI/JSON 开关），新增回归单测钉死 `CornerWedges` 与独立 SH-3 查看器兼容性。
-    3. **M2** `7c5053162` + `40c273c16`（`273 files, +2,009/-50,307`）：移除 `external/nvImageCodec`（253 个跟踪文件）与 `nvcodec_image_loader.{hpp,cpp}`，替换为原生 `CUDA::nvjpeg`（`NvJpegDecoder` + 事件池化防跨流 `nvjpegJpegState_t` 竞态 + `ScopedCudaDevice`）+ `libjpeg-turbo` + 无损 `LFZSIDE\x01` `zlib` 边车缓存，完整保留 `v1.2.4` Lanczos-2 缩放数学。
+    3. **M2** `7c5053162` + `40c273c16`（`273 files, +2,009/-50,307`）：移除 `external/nvImageCodec`（252 个跟踪文件）与 `nvcodec_image_loader.{hpp,cpp}`，替换为原生 `CUDA::nvjpeg`（`NvJpegDecoder` + 事件池化防跨流 `nvjpegJpegState_t` 竞态 + `ScopedCudaDevice`）+ `libjpeg-turbo` + 无损 `LFZSIDE\x01` `zlib` 边车缓存，完整保留 `v1.2.4` Lanczos-2 缩放数学。
     4. **M3** `aa8ee16aa`、`9750b00f4`、`a23891a42`、`b1c42d05a`（`583 files, +9,948/-18,286`）：升版 `2.0.0`、收敛为 Windows-only 构建并新增 `windows-delivery` 预设、清理零调用死代码（`nn/attention.cu`、`tensor_nn_ops`、`fused_adam_types.h`、`kernel_utils.cuh` 等，净 `-8,156` 行）、拍平 147 个 `src/*/include/` 头文件至 `src/`、552 文件命名空间统一迁移为 `geosun::splat::*`。
     5. **M4a** `b0178e0dc` + `c9e63fe2c`（`16 files, +3,180/-176`）：在 `LFKP` `.resume` 上补齐 `RunArtifacts` 持久化（`#ifndef GSPLAT_DELIVERY_MODE` 隔离）、线程安全 `AttachableFileSink`、只读 DXGI 与非阻塞 4 槽 CUDA-Event `PerfSnapshot`，以及 `TrainingSession` 生命周期/可取消手动评测控制。
     6. **M4b** `22519469b` + `79b658e77`（`48 files, +11,563/-4,296`，严格限于 `src/gui/`）：迁回三栏暗房 GUI 壳（`telemetry_dock`、`command_palette`、`confirm_modals`、`outliner_panel`、`start_train_modal`、`toast_overlay`，移除 `log_drawer`），`params_panel` 完整绑定真实 `v1.2.4` 训练参数、`ImageCompare` 复用 `flip.cuh` Magma 热力图、所有 D2H/分配/staging 上传严格移出 Trainer 锁、导出弹窗与 `SH0` 实际输出对齐、取消弹窗正确回滚 eval 策略；`src/gui/` 严格受 `GSPLAT_ENABLE_GUI` 门控（`CMakeLists.txt`、`src/app/CMakeLists.txt`、`src/app/main.cpp`）。
+    7. **终审修复** `1624f507a`（`6 files, +39/-8`）：修复 GUI 手动停止训练时 `user_stopped` 状态误判为 `Completed` 及与 `runAutoExports()` 的竞态（`stopTraining()`/`joinWorker()` 先置 `train_thread_.request_stop()` 再调 `trainer_->request_stop()`）；新增 `Trainer::flush_optimizer_lazy_steps()`（持独占 `model_access_mutex_` 并等待渲染读端完成），使周期性/终态/手动 Checkpoint 落盘前均 flush 延迟 Adam 步，并在 `saveCheckpoint()` 与 `title_bar` 菜单拦截运行中/未达暂停安全点时的保存；修正 `telemetry_dock` `EvalMode::Off` 文案准确提示需改选“仅最终评估”或在启动前开启评估。
   - **保留的 `v1.2.4` 核心不变量**：`corner_wedges`、`CalibrationCorrection`、`GrazingSurfelPrior`、独立 SH-3 `.ply`/`.sog`/`.resume` 查看与渲染、`LFKP` `.resume` 检查点与 `RunArtifacts`、`v1.2.4` `mrnf_defaults()` 默认路径零训练数学漂移。
 
 - **最终构建、测试与审计状态（2026-12-19 Task 9）**：
   - **`GeosunPre`（`f270002`）**：
     - Delivery（`tools/windows/build.ps1 -Delivery -Tests`）：增量 `ninja: no work to do`，0 新增警告，CTest **`2/2` PASS**（`geosunpre_unit_tests` `51/51` + `geosun_sdk_unit_tests` `1/1`）；`gs_pre.exe info` 输出 `Geosun 3DGS Runtime`（exit `1`，符合交付脱敏契约）。
     - Release（`tools/windows/build.ps1 -Tests`）：增量 `ninja: no work to do`，0 新增警告，`build\ninja\bin\geosunpre.exe info` 返回 `"version": "2.0.0"`、`"revision": "v1.2.4-7-gf270002"`；`geosun_sdk_unit_tests` `4/4` PASS，但既有 CUDA 流竞态测试 `SupervisionGpu_TiledMultiCameraParity` 在 Task 9 四次执行中出现 **`2/4` 偶发失败**（`got=inf, expected=5`，与 Task 2 记录一致，见下方待办）。
-  - **`GeosunSplat`（`79b658e77`）**：
-    - Clean `windows-release`（`scripts\build-windows-release.cmd`）：`21 s` 通过，**0 警告、0 光栅化内核重编**；`build-windows-release\GeosunSplat.exe --version` 输出洁净 `Geosun Splat v2.0.0-dev-13-g79b658e77 (79b658e77)`（无 `-dirty`），`--headless --help` 退出码 `0`。
+  - **`GeosunSplat`（`1624f507a`）**：
+    - Clean `windows-release`（`scripts\build-windows-release.cmd`）：`33 s` 通过，**0 警告、0 光栅化内核重编**；`build-windows-release\GeosunSplat.exe --version` 输出洁净 `Geosun Splat v2.0.0-dev-14-g1624f507a (1624f507a)`（无 `-dirty`），`--headless --help` 退出码 `0`。
     - 分里程碑历史验证：M1a `100/100` CTest + Release + Delivery；M1b `103/103` CTest + Release + Delivery；M2 `105/105` CTest + Release + Delivery；M3 `windows-release` / `windows-headless` / `windows-delivery` 通过（`build-tests` 于 `[257/263]` 按 Ruling U-1 取消）；M4a/M4b 增量 `windows-release` 0 警告通过。
   - **目录与 Git 洁净度**：双仓均无已跟踪脏文件，本地 `main`、`v2` 与 `archive/v2-cleanroom` / `v1.2.4` 标签完好，`origin/v2` 未改动；`input/`、`models/`、`work/`、`output/` 均未改动；既有未跟踪文件（`GeosunPre` 旧计划/规格草稿、`GeosunSplat` `.codegraph/`、`docs/`、`resources/weights/perceptual_vgg16_fp16.bin`）均原样保留。
 
