@@ -3666,6 +3666,46 @@ void TestKeypointDetectorBorderAndRuntimeParsing() {
   Require(threw_invalid, "Arguments::Integer overflow must throw std::invalid_argument");
 }
 
+void TestSupervisionRequantizeDepthAfterMasking() {
+  // 1) Partial masking: remove far OOB pixel (50 m) so retained [2 m, 10 m] spans [1311, 65535].
+  constexpr int N = 1101;
+  Image md = Image::Create(N, 1, 1, PixelType::F32, false);
+  Image dp = Image::Create(N, 1, 1, PixelType::U16, false);
+  for (int i = 0; i < 500; ++i) {
+    md.Data<float>()[i] = 2.0f;
+    dp.Data<uint16_t>()[i] = 2000;
+  }
+  for (int i = 500; i < 600; ++i) {
+    md.Data<float>()[i] = 6.0f;
+    dp.Data<uint16_t>()[i] = 10000;
+  }
+  for (int i = 600; i < 1100; ++i) {
+    md.Data<float>()[i] = 10.0f;
+    dp.Data<uint16_t>()[i] = 15000;
+  }
+  md.Data<float>()[1100] = 50.0f;
+  dp.Data<uint16_t>()[1100] = 0;  // masked by OOB / indoor sky
+  double min_d = 0.0, max_d = 0.0;
+  RequantizeDepthU16AfterMasking(md, dp, min_d, max_d);
+  RequireNearScalar(min_d, 2.0, 1e-6, "Requantized min_distance_m must match retained p0.1");
+  RequireNearScalar(max_d, 10.0, 1e-6, "Requantized max_distance_m must match retained p99.9");
+  Require(dp.Data<uint16_t>()[0] == 1311, "Retained min depth must map to 1311");
+  Require(dp.Data<uint16_t>()[550] == 33423,
+          "Retained mid depth must map to midpoint of [1311, 65535]");
+  Require(dp.Data<uint16_t>()[1099] == 65535, "Retained max depth must map to 65535");
+  Require(dp.Data<uint16_t>()[1100] == 0, "Masked depth pixel must stay 0");
+
+  // 2) Full masking: all depth pixels zeroed -> bounds become 0.0.
+  for (int i = 0; i < N; ++i)
+    dp.Data<uint16_t>()[i] = 0;
+  min_d = 2.0;
+  max_d = 10.0;
+  RequantizeDepthU16AfterMasking(md, dp, min_d, max_d);
+  Require(min_d == 0.0 && max_d == 0.0, "All-masked depth must zero min_distance_m/max_distance_m");
+  for (int i = 0; i < N; ++i)
+    Require(dp.Data<uint16_t>()[i] == 0, "All-masked depth pixels must stay 0");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -3733,6 +3773,8 @@ int main() {
       {"Frontend_RimSemanticAndTemporalFill", geosun::TestFrontendRimSemanticAndTemporalFill},
       {"KeypointDetector_BorderAndRuntimeParsing",
        geosun::TestKeypointDetectorBorderAndRuntimeParsing},
+      {"Supervision_RequantizeDepthAfterMasking",
+       geosun::TestSupervisionRequantizeDepthAfterMasking},
   };
   for (const auto& c : cases) {
     try {

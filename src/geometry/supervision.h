@@ -69,6 +69,10 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
                                   float raw_las_depth, bool moge_invalid, float metric_depth,
                                   const RoiCropBox* roi_box);
+// Recomputes [p0.1, p99.9] metric depth bounds and requantizes retained non-zero depth_u16 pixels
+// into [1311, 65535] after masking; zeros bounds when no valid depth pixels remain.
+void RequantizeDepthU16AfterMasking(const Image& metric_depth, Image& depth_u16,
+                                    double& out_min_d, double& out_max_d);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                         const SupervisionOptions& options, bool rolling = false);

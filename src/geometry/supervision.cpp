@@ -1764,6 +1764,43 @@ bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_r
   return IsDistantNoLasBelowHorizonLocal(c_loc, box_h, box_cy, box_sy, true, world_ray,
                                            raw_las_depth, moge_invalid, metric_depth);
 }
+void RequantizeDepthU16AfterMasking(const Image& metric_depth, Image& depth_u16,
+                                    double& out_min_d, double& out_max_d) {
+  uint16_t* dp_u16 = depth_u16.Data<uint16_t>();
+  const float* md = metric_depth.Data<float>();
+  const size_t grid_n = depth_u16.Pixels();
+  std::vector<double> kept_depths;
+  kept_depths.reserve(grid_n);
+  for (size_t k = 0; k < grid_n; ++k) {
+    if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.0f)
+      kept_depths.push_back(double(md[k]));
+  }
+  if (!kept_depths.empty()) {
+    auto q_at = [&](double q) -> double {
+      const size_t idx = std::min(
+          kept_depths.size() - 1,
+          size_t(std::floor(q * double(kept_depths.size() - 1))));
+      std::nth_element(kept_depths.begin(), kept_depths.begin() + ptrdiff_t(idx),
+                       kept_depths.end());
+      return kept_depths[idx];
+    };
+    const double min_d = std::max(0.05, q_at(0.001));
+    const double max_d = std::max(min_d + 1e-3, q_at(0.999));
+    const double denom = std::max(max_d - min_d, 1e-6);
+    out_min_d = min_d;
+    out_max_d = max_d;
+    for (size_t k = 0; k < grid_n; ++k) {
+      if (dp_u16[k] != 0 && std::isfinite(md[k]) && md[k] > 0.0f) {
+        const double clamped = std::clamp(double(md[k]), min_d, max_d);
+        const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
+        dp_u16[k] = uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
+      }
+    }
+  } else {
+    out_min_d = 0.0;
+    out_max_d = 0.0;
+  }
+}
 Camera MapCamera(const Camera& source, int max_size) {
   auto camera = source;
   const double scale = std::min(1., double(max_size) / std::max(source.width, source.height));
@@ -2698,6 +2735,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               indoor_sky_grid = BuildIndoorSkyIgnoreGrid(
                   *plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr, full_mask);
             }
+            bool zeroed_any_depth = false;
             const auto zero_supervision_where = [&](const Image& mask_grid) {
               if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
                 return;
@@ -2706,6 +2744,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               const size_t grid_n = mask_grid.Pixels();
               for (size_t k = 0; k < grid_n; ++k) {
                 if (mask_grid.bytes[k]) {
+                  if (dp_u16[k] != 0)
+                    zeroed_any_depth = true;
                   dp_u16[k] = 0;
                   np_u8[3 * k] = 0;
                   np_u8[3 * k + 1] = 0;
@@ -2715,6 +2755,12 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             };
             zero_supervision_where(oob_grid);
             zero_supervision_where(indoor_sky_grid);
+            if (zeroed_any_depth && !ssi.metric_depth.Empty()) {
+              RequantizeDepthU16AfterMasking(ssi.metric_depth, ssi.depth_u16,
+                                             ssi.min_distance, ssi.max_distance);
+              ssi.report["min_distance_m"] = ssi.min_distance;
+              ssi.report["max_distance_m"] = ssi.max_distance;
+            }
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
             WriteImage(dp, ssi.depth_u16, 1);
             WriteImage(np, ssi.normal_rgb, 1);
