@@ -1425,6 +1425,7 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
       decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
   std::vector<uint8_t> m_ok(pixels, 0);
   std::vector<float> log_m(pixels, 0.f);
+  std::vector<float> log_las(pixels, 0.f);
   std::vector<float> r_val(pixels, 0.f);
   std::vector<uint8_t> l_ok(pixels, 0);
   for (size_t i = 0; i < pixels; ++i) {
@@ -1433,7 +1434,8 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
       log_m[i] = std::log(float(merged[i]));
       if (las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f) {
         l_ok[i] = 1;
-        r_val[i] = std::log(las_clean_ptr[i]) - log_m[i];
+        log_las[i] = std::log(las_clean_ptr[i]);
+        r_val[i] = log_las[i] - log_m[i];
       }
     }
   }
@@ -1483,24 +1485,57 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
     }
   }
 
-  // 2) Four-axis opposite-ray bracketed geodesic envelopes along MoGe-continuous edges
-  // (L<->R, U<->D, TL<->BR, TR<->BL). Requiring BOTH opposite rays of an axis to reach a closer
-  // intact foreground rim mathematically prevents monotonic MoGe far-distance compression or
-  // one-sided foreground edges from poisoning solid far walls, while catching enclosed voids
-  // (including parallel back-wall hits) at any orientation.
+  // 2) Eight-direction geodesic envelopes along MoGe-continuous edges (L<->R, U<->D, TL<->BR,
+  // TR<->BL). Combining the 180-degree opposite-ray bracket with 4-of-8 compass wrap (and 3-of-8
+  // wrap for deep penetrations r > 0.28) catches open-rim holes touching object edges or FOV
+  // borders (e.g. glossy tabletop/desk rims) while kDepthStepBeta + directional wrap still guard
+  // smooth far-wall MoGe compression and one-sided moderate steps.
   constexpr float kDepthStepBeta = 0.35f;
   const float alpha_step = 0.25f / float(std::max(1, std::max(w, h)));
-  const int max_steps = std::max(48, std::max(w, h) / 8);
+  const int max_steps = std::max(64, std::max(w, h) / 3);
 
-  std::vector<float> r_env(pixels, kInf);
+  std::vector<float> r_bracket(pixels, kInf);
+  std::vector<std::array<float, 4>> r_top4(pixels, {kInf, kInf, kInf, kInf});
   std::vector<float> ray_pos(pixels, kInf);
   std::vector<float> ray_neg(pixels, kInf);
+  std::vector<float> last_r(pixels, 0.f);
+  std::vector<float> last_log_las(pixels, 0.f);
+  std::vector<int> gap_steps(pixels, 0);
   std::vector<int> step_cnt(pixels, 0);
+
+  auto push_ray = [&](const std::vector<float>& ray) {
+    for (size_t i = 0; i < pixels; ++i) {
+      const float v = ray[i];
+      auto& t = r_top4[i];
+      if (v >= t[3])
+        continue;
+      if (v < t[0]) {
+        t[3] = t[2];
+        t[2] = t[1];
+        t[1] = t[0];
+        t[0] = v;
+      } else if (v < t[1]) {
+        t[3] = t[2];
+        t[2] = t[1];
+        t[1] = v;
+      } else if (v < t[2]) {
+        t[3] = t[2];
+        t[2] = v;
+      } else {
+        t[3] = v;
+      }
+    }
+  };
 
   auto scan_ray = [&](int dy, int dx, std::vector<float>& out) {
     out = r_seed;
-    for (size_t i = 0; i < pixels; ++i)
-      step_cnt[i] = (r_seed[i] < 1e5f) ? 0 : max_steps;
+    for (size_t i = 0; i < pixels; ++i) {
+      const bool seeded = (r_seed[i] < 1e5f);
+      step_cnt[i] = seeded ? 0 : max_steps;
+      gap_steps[i] = seeded ? 0 : 100;
+      last_r[i] = seeded ? r_val[i] : 0.f;
+      last_log_las[i] = seeded ? log_las[i] : 0.f;
+    }
     const bool diag = (dy != 0 && dx != 0);
     const float tau_d = diag ? 0.055f : 0.04f;
     const float tau_n = diag ? 0.88f : 0.90f;
@@ -1527,9 +1562,28 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
         if (has_normal[p] && has_normal[q] && !(blended_normals[p].dot(blended_normals[q]) > tau_n))
           continue;
         const float cand = out[p] + a_dir + kDepthStepBeta * dlog;
-        if (cand < out[q]) {
+        if (!(cand < out[q]))
+          continue;
+        // If q lies on the same continuous LAS surface as p (within <= 3-px LiDAR gap and no
+        // sudden jump in raw LAS depth or r = log(d_las / d_moge)), advance the surface anchor
+        // instead of detaching a penetration envelope across smooth far-wall MoGe compression.
+        const bool las_cont =
+            l_ok[q] && (gap_steps[p] <= 3) &&
+            (std::abs(r_val[q] - last_r[p]) <= 0.07f) &&
+            (std::abs(log_las[q] - last_log_las[p]) <= 0.06f * float(gap_steps[p] + 1) + 0.04f);
+        if (las_cont) {
+          if (!(out[q] < 1e5f))
+            out[q] = std::max(r_val[q], -0.03f);
+          last_r[q] = r_val[q];
+          last_log_las[q] = log_las[q];
+          gap_steps[q] = 0;
+          step_cnt[q] = 0;
+        } else {
           out[q] = cand;
-          step_cnt[q] = (r_seed[q] < 1e5f) ? 0 : (step_cnt[p] + 1);
+          last_r[q] = last_r[p];
+          last_log_las[q] = last_log_las[p];
+          gap_steps[q] = gap_steps[p] + 1;
+          step_cnt[q] = step_cnt[p] + 1;
         }
       }
     }
@@ -1538,22 +1592,30 @@ size_t RejectLasHolePenetration(int w, int h, const uint8_t* allowed_ptr,
   constexpr std::array<std::pair<int, int>, 4> kAxes{{{0, 1}, {1, 0}, {1, 1}, {1, -1}}};
   for (const auto& [dy, dx] : kAxes) {
     scan_ray(dy, dx, ray_pos);
+    push_ray(ray_pos);
     scan_ray(-dy, -dx, ray_neg);
+    push_ray(ray_neg);
     for (size_t i = 0; i < pixels; ++i) {
       const float bracket = std::max(ray_pos[i], ray_neg[i]);
-      if (bracket < r_env[i])
-        r_env[i] = bracket;
+      if (bracket < r_bracket[i])
+        r_bracket[i] = bracket;
     }
   }
 
   // 3) Zero out confidence for penetrating background hits strictly deeper than both MoGe and the
-  // bracketed foreground rim envelope.
+  // foreground rim envelope (enclosed opposite-ray bracket, 4-of-8 compass wrap, or 3-of-8 wrap
+  // for deep >1.32x penetrations touching an object edge or FOV border).
   size_t rejected = 0;
   for (size_t i = 0; i < pixels; ++i) {
-    if (!l_ok[i] || !(r_env[i] < 1e5f))
+    if (!l_ok[i])
       continue;
+    const float rv = r_val[i];
     const float thr = std::max(0.09f, 0.06f / std::max(float(merged[i]), 0.5f));
-    if (r_val[i] > thr && (r_val[i] - r_env[i]) > thr) {
+    const float env_wrap = std::min(r_bracket[i], r_top4[i][3]);
+    const bool rej_wrap = (env_wrap < 1e5f) && (rv > thr) && ((rv - env_wrap) > thr);
+    const float r3 = r_top4[i][2];
+    const bool rej_open_deep = (r3 < 1e5f) && (rv > 0.28f) && ((rv - r3) > 0.20f);
+    if (rej_wrap || rej_open_deep) {
       las_conf[i] = 0.f;
       ++rejected;
     }
@@ -1567,11 +1629,14 @@ struct DriftSuppressionResult {
 };
 
 // Detects spatially coherent local LAS drift relative to reliable camera-frame visual SfM anchors
-// in the (x, y, log d_moge) 3D bilateral space, smoothly attenuating conflicting LAS weights while
-// leaving zero-drift regions and glass/outdoor depth jumps untouched.
+// in the (x, y, log d_moge) 3D bilateral space, then propagates confirmed drift along coplanar
+// MoGe+normal-continuous surfaces (stopping at room corners, depth jumps, and verified zero-drift
+// anchors) so textureless blank sections of a drifted wall are also suppressed.
 DriftSuppressionResult SuppressDriftedLas(int w, int h, const uint8_t* allowed_ptr,
                                           const std::vector<double>& merged,
                                           const std::vector<double>& merged_weight,
+                                          const std::vector<uint8_t>& has_normal,
+                                          const std::vector<Eigen::Vector3f>& blended_normals,
                                           const float* las_clean_ptr,
                                           const std::vector<SfmDepthAnchor>* sfm_anchors,
                                           std::vector<float>& las_conf) {
@@ -1720,6 +1785,14 @@ DriftSuppressionResult SuppressDriftedLas(int w, int h, const uint8_t* allowed_p
   BlurGrid3D(g_abs, gy, gx, gz, 1);
   BlurGrid3D(g_cnt, gy, gx, gz, 1);
 
+  std::vector<float> local_sup(pixels, 0.f);
+  std::vector<uint8_t> clean_barrier(pixels, 0);
+  std::vector<int> bfs_queue;
+  std::vector<int> bfs_dist(pixels, -1);
+  std::vector<float> bfs_sup(pixels, 0.f);
+  std::vector<Eigen::Vector3f> bfs_seed_n(pixels, Eigen::Vector3f::Zero());
+  std::vector<uint8_t> bfs_has_seed_n(pixels, 0);
+
   for (int y = 0; y < h; ++y) {
     const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
     const int iy = int(fy);
@@ -1757,14 +1830,110 @@ DriftSuppressionResult SuppressDriftedLas(int w, int h, const uint8_t* allowed_p
       const double d_err = std::abs(std::exp(mu_s) - 1.0) * d_m;
       const double t_lo = std::max(0.04, 0.025 * d_m);
       const double t_hi = std::max(0.08, 0.05 * d_m);
+      if (s_ct >= 2.0 && d_err <= 0.5 * t_lo) {
+        clean_barrier[i] = 1;
+        continue;
+      }
       const float sup = SmoothRamp(float(s_ct), 0.75f, 2.0f) *
                         SmoothRamp(float(coh), 0.72f, 0.88f) *
                         SmoothRamp(float(d_err), float(t_lo), float(t_hi));
       if (sup > 0.f) {
-        las_conf[i] *= (1.0f - sup);
-        if (sup >= 0.5f)
-          ++out.drift_suppressed_pixels;
+        local_sup[i] = sup;
+        if (sup >= 0.70f) {
+          bfs_dist[i] = 0;
+          bfs_sup[i] = sup;
+          if (has_normal.size() == pixels && has_normal[i]) {
+            bfs_seed_n[i] = blended_normals[i];
+            bfs_has_seed_n[i] = 1;
+          }
+          bfs_queue.push_back(int(i));
+        }
       }
+    }
+  }
+
+  // Propagate confirmed local drift across coplanar MoGe+normal-continuous wall sheets so
+  // textureless blank walls connected to drifted textured regions (e.g. signage) are suppressed,
+  // while hard-stopping at depth discontinuities, 90-degree corners (>25.8 deg cumulative turn),
+  // and SfM-verified zero-drift zones.
+  if (!bfs_queue.empty()) {
+    const int max_dist = std::max(96, std::max(w, h) / 2);
+    const bool have_normals = (has_normal.size() == pixels && blended_normals.size() == pixels);
+    std::vector<float> log_las(pixels, 0.f);
+    for (size_t i = 0; i < pixels; ++i)
+      if (las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f)
+        log_las[i] = std::log(las_clean_ptr[i]);
+
+    constexpr std::array<std::pair<int, int>, 8> kNbrs{
+        {{0, 1}, {0, -1}, {1, 0}, {-1, 0}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}}};
+    size_t head = 0;
+    while (head < bfs_queue.size()) {
+      const size_t p = size_t(bfs_queue[head++]);
+      const int dp = bfs_dist[p];
+      if (dp >= max_dist)
+        continue;
+      const int py = int(p / size_t(w));
+      const int px = int(p % size_t(w));
+      const double lm_p = log_merged[p];
+      const bool has_las_p = (las_clean_ptr[p] > 0.05f && las_conf[p] > 0.f);
+      const float ll_p = log_las[p];
+      const bool has_np = have_normals && has_normal[p] != 0;
+      const bool has_sn = bfs_has_seed_n[p] != 0;
+      for (const auto& [dy, dx] : kNbrs) {
+        const int qy = py + dy;
+        const int qx = px + dx;
+        if (qy < 0 || qy >= h || qx < 0 || qx >= w)
+          continue;
+        const size_t q = size_t(qy) * size_t(w) + size_t(qx);
+        if (bfs_dist[q] >= 0 || !m_ok[q] || clean_barrier[q])
+          continue;
+        const bool diag = (dy != 0 && dx != 0);
+        const double tau_m = diag ? 0.045 : 0.035;
+        if (!(std::abs(log_merged[q] - lm_p) < tau_m))
+          continue;
+        const bool has_las_q = (las_clean_ptr[q] > 0.05f && las_conf[q] > 0.f);
+        if (has_las_p && has_las_q) {
+          const float tau_l = diag ? 0.060f : 0.045f;
+          if (!(std::abs(log_las[q] - ll_p) < tau_l))
+            continue;
+        }
+        if (have_normals && has_normal[q]) {
+          const Eigen::Vector3f& nq = blended_normals[q];
+          if (has_np && !(blended_normals[p].dot(nq) > 0.96f))
+            continue;
+          if (has_sn && !(bfs_seed_n[p].dot(nq) > 0.90f))
+            continue;
+        }
+        bfs_dist[q] = dp + 1;
+        bfs_sup[q] = bfs_sup[p];
+        if (has_sn) {
+          bfs_seed_n[q] = bfs_seed_n[p];
+          bfs_has_seed_n[q] = 1;
+        } else if (have_normals && has_normal[q]) {
+          bfs_seed_n[q] = blended_normals[q];
+          bfs_has_seed_n[q] = 1;
+        }
+        bfs_queue.push_back(int(q));
+      }
+    }
+
+    const float taper_lo = 0.85f * float(max_dist);
+    const float taper_hi = float(max_dist);
+    for (size_t i = 0; i < pixels; ++i) {
+      if (bfs_dist[i] >= 0) {
+        const float prop = 1.0f - SmoothRamp(float(bfs_dist[i]), taper_lo, taper_hi);
+        if (prop > local_sup[i])
+          local_sup[i] = prop;
+      }
+    }
+  }
+
+  for (size_t i = 0; i < pixels; ++i) {
+    const float sup = local_sup[i];
+    if (sup > 0.f && las_clean_ptr[i] > 0.05f && las_conf[i] > 0.f) {
+      las_conf[i] *= (1.0f - sup);
+      if (sup >= 0.5f)
+        ++out.drift_suppressed_pixels;
     }
   }
   return out;
@@ -2143,7 +2312,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       w, h, allowed_ptr, merged, merged_weight, has_normal, blended_normals, las_clean_ptr,
       decoded_las_n, decoded_las_n_valid, las_conf);
   const DriftSuppressionResult drift = SuppressDriftedLas(
-      w, h, allowed_ptr, merged, merged_weight, las_clean_ptr, sfm_anchors, las_conf);
+      w, h, allowed_ptr, merged, merged_weight, has_normal, blended_normals, las_clean_ptr,
+      sfm_anchors, las_conf);
   if (initial_las_conf_pixels > 0 &&
       (las_penetration_rejected_pixels + drift.drift_suppressed_pixels) * 100 >=
           initial_las_conf_pixels) {

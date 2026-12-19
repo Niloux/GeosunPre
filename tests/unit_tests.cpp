@@ -1792,6 +1792,42 @@ void TestMonocularGeodesicPenetrationRejectsHoleGuardsWiresAndCompression() {
     Require(res.observed_depth.At<float>(110, 110) == 0.0f && res.depth_u16.At<uint16_t>(110, 110) == 0u,
             "Rejected hole behind long upstream wall must be zeroed from sparse observed_depth");
   }
+
+  // 7) Open-rim corner penetration touching two image borders (zero opposite-ray pairs exist,
+  // e.g. glossy tabletop/desk rim penetrating 1.8x to parallel floor) must be rejected, while
+  // a one-sided moderate (+20%) step across a straight vertical edge keeps zero false rejections.
+  {
+    const FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = (x < 30 && y < 30) ? 3.60f : 2.00f;
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const size_t rej =
+        res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>();
+    Require(rej >= 700,
+            "Open-rim corner penetration touching borders must be rejected via directional rim wrap");
+    Require(res.observed_depth.At<float>(8, 8) == 0.0f && res.depth_u16.At<uint16_t>(8, 8) == 0u,
+            "Corner penetration pixels must be zeroed from sparse observed_depth");
+    Require(std::abs(double(res.observed_depth.At<float>(60, 60)) - 2.0) < 0.005,
+            "Intact foreground away from open-rim corner hole must preserve raw LAS depth");
+  }
+  {
+    const FaceEstimate face = make_flat_face(2.0f, {0.f, 0.f, -1.f});
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(96 * 96, code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = (x < 48) ? 2.00f : 2.38f;
+
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    Require(res.report.at("las_alignment").at("las_penetration_rejected_pixels").get<size_t>() == 0,
+            "One-sided moderate (+19%) straight edge must have zero false penetration rejections");
+  }
 }
 
 void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
@@ -1863,10 +1899,12 @@ void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
     // Direct SfM pixel (y=44, x=18) -> exact visual 2.00 m in observed_depth.
     Require(std::abs(double(res.observed_depth.At<float>(44, 18)) - 2.00) < 0.01,
             "Direct SfM pixel on drift-suppressed wall must emit exact visual 2.00 m observed_depth");
-    // Drifted blank pixel (48, 22) inside drift-suppressed zone with no SfM anchor -> 0 (no wrong LAS),
+    // Drifted blank pixel (48, 22) and far coplanar blank pixel (48, 42) -> 0 (no wrong LAS),
     // while dense normal_oct16 stays valid.
     Require(res.observed_depth.At<float>(48, 22) == 0.0f && res.depth_u16.At<uint16_t>(48, 22) == 0u,
             "Drift-suppressed wall pixel without SfM anchor must drop wrong LAS (observed_depth == 0)");
+    Require(res.observed_depth.At<float>(48, 42) == 0.0f && res.depth_u16.At<uint16_t>(48, 42) == 0u,
+            "Far coplanar blank pixel on drifted left wall must also drop wrong LAS via geodesic flood");
     Require(res.normal_oct16.At<uint16_t>(48, 22) != 0u,
             "Drift-suppressed wall pixel must still emit valid decoupled normal_oct16");
     Require(std::abs(double(res.observed_depth.At<float>(48, 72)) - 3.50) < 0.005,
@@ -2001,6 +2039,58 @@ void TestMonocularSfmDriftArbitrationFixesDriftedWallGuardsGlassAndZeroDrift() {
             "Single stray SfM outlier must not trigger LAS drift suppression");
     Require(std::abs(double(res.observed_depth.At<float>(48, 48)) - 2.00) < 0.005,
             "Single stray SfM outlier must not override healthy 2.00 m LAS observed_depth");
+  }
+
+  // 6) Coplanar geodesic drift propagation reaches textureless blank wall far from SfM anchors
+  // (x in [12..32] anchored -> blank x=95 suppressed), yet hard-stops at a 90-deg corner (x >= 112)
+  // even when the perpendicular side wall sits at the exact same 2.0 m depth.
+  {
+    Camera g160;
+    g160.label = "R";
+    g160.width = 160;
+    g160.height = 160;
+    g160.params = {200.0, 200.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens160 = PlanMonocularLens(g160, g160, 64, FaceHalfDegrees);
+    Image allow160 = Image::Create(160, 160, 1, PixelType::U8, false);
+    std::memset(allow160.Data<uint8_t>(), 255, allow160.ByteSize());
+
+    const uint32_t code_side = encode_oct({-1.f, 0.f, 0.f});
+    FaceEstimate face;
+    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    face.metric_scale = 1.0;
+    face.valid = 64 * 64;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        face.distance.At<float>(y, x) = 2.00f;
+        float* np = &face.normal.At<float>(y, x, 0);
+        // 64x64 face (55 deg half-FOV) projects central ~22 deg onto 160x160: x_f >= 36 -> x >= ~112.
+        const bool is_side = (x >= 36);
+        np[0] = is_side ? -1.f : 0.f;
+        np[1] = 0.f;
+        np[2] = is_side ? 0.f : -1.f;
+      }
+
+    Image las_depth = Image::Create(160, 160, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes160(160 * 160, code_front);
+    for (int y = 0; y < 160; ++y)
+      for (int x = 0; x < 160; ++x) {
+        const bool is_side = (x >= 112);
+        las_depth.At<float>(y, x) = is_side ? 2.00f : 2.15f;
+        las_codes160[size_t(y) * 160 + size_t(x)] = is_side ? code_side : code_front;
+      }
+
+    std::vector<SfmDepthAnchor> sfm;
+    for (int y = 24; y <= 136; y += 10)
+      for (int x = 12; x <= 32; x += 6)
+        sfm.push_back({uint32_t(y * 160 + x), 2.00f, 1.0f, 1});
+
+    const MogeSsiResult res = EncodeMogeSsiMaps(lens160, {face}, allow160, nullptr, 1, &las_depth,
+                                                &las_codes160, true, true, &sfm);
+    Require(res.observed_depth.At<float>(80, 90) == 0.0f && res.depth_u16.At<uint16_t>(80, 90) == 0u,
+            "Coplanar blank wall far from SfM anchors must be suppressed by geodesic drift flood");
+    Require(std::abs(double(res.observed_depth.At<float>(80, 145)) - 2.00) < 0.005,
+            "Perpendicular 90-deg side wall at same depth must remain untouched by drift flood");
   }
 }
 
