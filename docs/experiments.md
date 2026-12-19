@@ -1125,27 +1125,46 @@
   - **2D 指标轻微回吐的原因**：全局 `opacity_reg = 0.005`（`2.5×`）叠加全局 `opacity_decay` 与高频 `retire_lowest_reach`（累计淘汰 `446k–482k`），把 `op >= 0.80` 实体占比拉低了 `10–15 pt`、边缘/首帧（`uid=0`）`Hole<95%` 略升，同时 `means_lr` 收回约一半（`~3.5e-4`）导致高频细节 `LPIPS` 略软。
   - **未验证项**：① 室外场景（`小场景` / `电力` / `树林`）暂未运行；② 新产物 [work/厦门室内-v5mono/output-v124fix/厦门室内.ply](../work/厦门室内-v5mono/output-v124fix/厦门室内.ply) 与 [work/展厅-v5mono/output-v124fix/展厅.ply](../work/展厅-v5mono/output-v124fix/展厅.ply) 待用户在 GUI 3D 视口与原 `output/*.ply` 并排目检，确认平面平整度与干净度达标后，再决定是否回调 `opacity_reg` / `retire_lowest_reach` 以追回 2D 锐度或继续推进上游 `GeosunPre` 修正。
 
-## 35. 归档旧 v2 洁净室分支并转向 v1.2.4 受控减法基线（2026-12-19）
+---
 
-- **归档原因**：§24–§34 共 11 轮实验及 `v124fix` 补丁后，旧 `v2`（现已于双仓旧 `v2` 末端打本地注解标签 `archive/v2-cleanroom` 存档：`GeosunPre` `9403c79`、`GeosunSplat` `20aa080cc`）在 2D 清晰度/纹理细节、3D 几何平整度/干净度及新视角稳定性上仍全面落后于 `v1.2.4`。根因在于同步跨出了两步过大重构：① 在无严格法律去 GPL-3.0 商业闭源硬约束下对 `GeosunSplat` 进行了从零洁净室重写，丢失了 `v1.2.4` 经过实景打磨的训练内核与默认机制（`CalibrationCorrection`、`GrazingSurfelPrior`、`behind_surface`/`free_space`、`blur-tolerant SSIM`、解耦外观链、完整 `MRNF` 调度等）；② 上游 `GeosunPre` 连续三轮推翻监督与点云初始化方案（`las_sfm_coupled_bilateral_v3` → Route B `v4` → `v5mono`），导致上下游同时漂移、缺乏严格等价对照门禁。
-- **决策定案（转向 `v1.2.4` 受控减法基线）**：
-  - 双仓本地 `v2` 均已重置至 `v1.2.4`（`main`：`GeosunPre` `4334576`、`GeosunSplat` `a42084520`），不推送远端 `origin/v2`，并同步将新 `v2` 分支 `PROJECT_VERSION` 置为 `2.0.0`（`main` 保持 `1.2.4`）。
-  - **零训练数学漂移**：本轮聚焦工程独立与架构瘦身，不修改 `GeosunSplat v1.2.4` `mrnf_defaults()` 默认路径上的任何损失公式、正则项、优化器步进、采样顺序或默认超参；不自动跑多场景长训扫参，画质与 3D 效果验收由用户人工肉眼把关。
-  - **上游 `GeosunPre`**：保持 `SceneBundle v2` 散文件交付契约，仅从 `archive/v2-cleanroom` 精准回迁 5 项已验证无副作用的物理/工程修复（`445bea3`、`f8b1351`、`6741390`、`34bd9f1`、`0629104`，剥离 `supervision.pack` / `normal_oct16` 耦合及交付边界收紧）。
-  - **下游 `GeosunSplat`**：按 M1–M4 分阶段实施受控减法——裁剪未用策略与死旁路（含训练/导出路径 `sh_degree > 0` 收敛为 `SH0 + SB 2 瓣`，保留查看器 SH-3 只读兼容）、以轻量原生 `nvJPEG` 替换 `external/nvImageCodec`、收敛为 Windows-only 目录结构、迁回旧 `v2` 的三栏暗房 GUI。
-- **设计与执行计划**：
-  - 设计文档：[docs/superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md](superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md)
-  - 执行计划：[docs/superpowers/plans/2026-12-19-v124-controlled-subtraction.md](superpowers/plans/2026-12-19-v124-controlled-subtraction.md)
-- **验收状态**：待 Task 9 完成全量构建、CTest 与 Delivery 冒烟验收后回填。
+## 35. 归档旧 v2 洁净室分支并完成 v1.2.4 受控减法基线收口（2026-12-19）
 
+- **归档原因与基线重置（Stage 0）**：
+  - §24–§34 共 11 轮实验及 `v124fix` 补丁后，旧 `v2`（已在双仓打本地注解标签 `archive/v2-cleanroom` 存档：`GeosunPre` `9403c79` / 标签对象 `059b051`、`GeosunSplat` `20aa080cc` / 标签对象 `3687354`）在 2D 清晰度/纹理细节、3D 几何平整度/干净度及新视角稳定性上仍全面落后于 `v1.2.4`。根因在于同时进行了 `GeosunSplat` 洁净室重写（丢失 `CalibrationCorrection`、`GrazingSurfelPrior`、`behind_surface`/`free_space`、blur-tolerant SSIM、解耦外观链与完整 `MRNF` 调度）及 `GeosunPre` 三轮上游方案切换。
+  - 双仓本地 `v2` 已重置回 `v1.2.4`（`main`：`GeosunPre` `4334576`、`GeosunSplat` `a42084520`），远端 `origin/v2` 保持原位未推送（`GeosunPre` `940640c`、`GeosunSplat` `d865d43d2`），双仓 `v2` 的 `PROJECT_VERSION` 均升为 `2.0.0`（`main` 保持 `1.2.4`）。`GeosunPre` 已通过 `e9dc27a`（恢复 §24–§34 并建立 §35）与 `af11992`（保留 `main` 的 SDK `1.2.4` 堆损坏修复记录为 `§23.5`）留存全部历史实验记录。
+  - 设计文档：[docs/superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md](superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md)；执行计划：[docs/superpowers/plans/2026-12-19-v124-controlled-subtraction.md](superpowers/plans/2026-12-19-v124-controlled-subtraction.md)。
 
+- **上游 `GeosunPre` Stage 1 回迁（`af11992..f270002`，5 个已验证提交，`29 files changed, +2238 / -340`，`src/` `71 -> 71`）**：
+  - 保持 `SceneBundle v2`（`kVersion = 2u`）散文件 PNG 交付契约与 `v1.2.4` SDK 边界，零 `supervision.pack` / `normal_oct16` 耦合：
+    1. `619c5b6`（源自 `445bea3`）：P0–P2 审查修复、`PROJECT_VERSION 2.0.0`、CUDA `-Xcompiler=/utf-8`、CUB GPU Top-K、大小写不敏感匹配、`cap_resolver` 与 SDK 错误码详情格式化（剥离 `supervision.pack` 与 SDK 边界收紧）。
+    2. `6e2350b`（源自 `f8b1351`）：OOB 与室内天空掩码清零后重算 `depth_u16` 与 `min/max_distance_m`（`RequantizeDepthU16AfterMasking`，剥离 `normal_oct16`）。
+    3. `d2d3d54`（源自 `6741390`）：`MogeSkyFusionVersion = 3` / `BuildLasSolidGrid` 四象限包围近景实心墙面桥接。
+    4. `51a7b70`（源自 `34bd9f1`）：世界原点平移不变 `RigLink`、重锚后重关联真实 LAS 平面与卷帘迭代轨迹合并 `MergeShutterTracks`。
+    5. `f270002`（源自 `0629104`）：`DetectFixedRigOccluders` 单位 Sobel `1/8` 尺度归一化与 SfM 停滞 `NavigationGate` 只读诊断日志。
 
+- **下游 `GeosunSplat` Stage 2 受控减法与暗房 GUI 迁回（`a42084520..79b658e77`，13 个提交）**：
+  - **规模变化（`v1.2.4..79b658e77`）**：`src/` 跟踪文件 **`628 -> 595`**（`-33`；其中 `src/training/` `263 -> 223`、`src/gui/` `36 -> 47`），`external/` **`258 -> 6`**（`-252`，移除 `external/nvImageCodec`），仓库总跟踪文件 **`975 -> 688`**（`-287`）；代码行变化 `src/` `615 files changed, +25,944 / -39,999`（净 **`-14,055`** 行），排除 `external/` 为 `642 files changed, +27,380 / -41,042`（净 **`-13,662`** 行），含 `external/` 全仓共 `895 files changed, +27,380 / -87,315`（净 **`-59,935`** 行）。
+  - **分阶段提交明细**：
+    1. **M1a** `a486bed39`（`76 files, +293/-11,978`，删除 37 文件）：移除未用策略与死旁路（`mcmc`、`igs+`、`strategy_factory`、`blob_seeding`、`popspa`、`noise_infill`、`ppisp_controller`/`pool`/`file`、`normal_bilateral_grid`、`normal_auto_generate`、`capture_sessions`、`session_colors`、`perf_bench`、`splat_mesh_parallel`）。
+    2. **M1b** `b79c444d6` + `269617d97`（`50 files, +462/-2,347`）：锁定 3DGUT 与 `SH0 + SB2` 训练/导出（删除 `adam_shN_joint.cu`、`!gut`、`sh_rest_reg`、`BackgroundMode::Modulation` 与废弃 CLI/JSON 开关），新增回归单测钉死 `CornerWedges` 与独立 SH-3 查看器兼容性。
+    3. **M2** `7c5053162` + `40c273c16`（`273 files, +2,009/-50,307`）：移除 `external/nvImageCodec`（253 个跟踪文件）与 `nvcodec_image_loader.{hpp,cpp}`，替换为原生 `CUDA::nvjpeg`（`NvJpegDecoder` + 事件池化防跨流 `nvjpegJpegState_t` 竞态 + `ScopedCudaDevice`）+ `libjpeg-turbo` + 无损 `LFZSIDE\x01` `zlib` 边车缓存，完整保留 `v1.2.4` Lanczos-2 缩放数学。
+    4. **M3** `aa8ee16aa`、`9750b00f4`、`a23891a42`、`b1c42d05a`（`583 files, +9,948/-18,286`）：升版 `2.0.0`、收敛为 Windows-only 构建并新增 `windows-delivery` 预设、清理零调用死代码（`nn/attention.cu`、`tensor_nn_ops`、`fused_adam_types.h`、`kernel_utils.cuh` 等，净 `-8,156` 行）、拍平 147 个 `src/*/include/` 头文件至 `src/`、552 文件命名空间统一迁移为 `geosun::splat::*`。
+    5. **M4a** `b0178e0dc` + `c9e63fe2c`（`16 files, +3,180/-176`）：在 `LFKP` `.resume` 上补齐 `RunArtifacts` 持久化（`#ifndef GSPLAT_DELIVERY_MODE` 隔离）、线程安全 `AttachableFileSink`、只读 DXGI 与非阻塞 4 槽 CUDA-Event `PerfSnapshot`，以及 `TrainingSession` 生命周期/可取消手动评测控制。
+    6. **M4b** `22519469b` + `79b658e77`（`48 files, +11,563/-4,296`，严格限于 `src/gui/`）：迁回三栏暗房 GUI 壳（`telemetry_dock`、`command_palette`、`confirm_modals`、`outliner_panel`、`start_train_modal`、`toast_overlay`，移除 `log_drawer`），`params_panel` 完整绑定真实 `v1.2.4` 训练参数、`ImageCompare` 复用 `flip.cuh` Magma 热力图、所有 D2H/分配/staging 上传严格移出 Trainer 锁、导出弹窗与 `SH0` 实际输出对齐、取消弹窗正确回滚 eval 策略；`src/gui/` 严格受 `GSPLAT_ENABLE_GUI` 门控（`CMakeLists.txt`、`src/app/CMakeLists.txt`、`src/app/main.cpp`）。
+  - **保留的 `v1.2.4` 核心不变量**：`corner_wedges`、`CalibrationCorrection`、`GrazingSurfelPrior`、独立 SH-3 `.ply`/`.sog`/`.resume` 查看与渲染、`LFKP` `.resume` 检查点与 `RunArtifacts`、`v1.2.4` `mrnf_defaults()` 默认路径零训练数学漂移。
 
+- **最终构建、测试与审计状态（2026-12-19 Task 9）**：
+  - **`GeosunPre`（`f270002`）**：
+    - Delivery（`tools/windows/build.ps1 -Delivery -Tests`）：增量 `ninja: no work to do`，0 新增警告，CTest **`2/2` PASS**（`geosunpre_unit_tests` `51/51` + `geosun_sdk_unit_tests` `1/1`）；`gs_pre.exe info` 输出 `Geosun 3DGS Runtime`（exit `1`，符合交付脱敏契约）。
+    - Release（`tools/windows/build.ps1 -Tests`）：增量 `ninja: no work to do`，0 新增警告，`build\ninja\bin\geosunpre.exe info` 返回 `"version": "2.0.0"`、`"revision": "v1.2.4-7-gf270002"`；`geosun_sdk_unit_tests` `4/4` PASS，但既有 CUDA 流竞态测试 `SupervisionGpu_TiledMultiCameraParity` 在 Task 9 四次执行中出现 **`2/4` 偶发失败**（`got=inf, expected=5`，与 Task 2 记录一致，见下方待办）。
+  - **`GeosunSplat`（`79b658e77`）**：
+    - Clean `windows-release`（`scripts\build-windows-release.cmd`）：`21 s` 通过，**0 警告、0 光栅化内核重编**；`build-windows-release\GeosunSplat.exe --version` 输出洁净 `Geosun Splat v2.0.0-dev-13-g79b658e77 (79b658e77)`（无 `-dirty`），`--headless --help` 退出码 `0`。
+    - 分里程碑历史验证：M1a `100/100` CTest + Release + Delivery；M1b `103/103` CTest + Release + Delivery；M2 `105/105` CTest + Release + Delivery；M3 `windows-release` / `windows-headless` / `windows-delivery` 通过（`build-tests` 于 `[257/263]` 按 Ruling U-1 取消）；M4a/M4b 增量 `windows-release` 0 警告通过。
+  - **目录与 Git 洁净度**：双仓均无已跟踪脏文件，本地 `main`、`v2` 与 `archive/v2-cleanroom` / `v1.2.4` 标签完好，`origin/v2` 未改动；`input/`、`models/`、`work/`、`output/` 均未改动；既有未跟踪文件（`GeosunPre` 旧计划/规格草稿、`GeosunSplat` `.codegraph/`、`docs/`、`resources/weights/perceptual_vgg16_fp16.bin`）均原样保留。
 
-
-
-
-
-
-
-
+- **显式延期与待办项**：
+  1. **Ruling U-1（用户编译耗时指令）**：M3 之后 `GeosunSplat` 的 `build-tests` CTest 与最终 `windows-headless` / `windows-delivery` 重建已按用户指令延期，待光栅化编译耗时与预设精简专项完成后统一补跑。
+  2. **实景画质与 3D 效果人工验收**：`小场景` / `室内` / `展厅` / `厦门室内` 的实景训练与肉眼检查待用户执行。
+  3. **桌面交互式 GUI 手工冒烟**：三栏暗房界面、D3D11 只增不减纹理缩放、FLIP Magma 热力图、训练期 `telemetry_dock` 曲线、`start_train_modal` 及独立 SH-3 查看待用户实操核验。
+  4. **既有单测偶发竞态**：`GeosunPre` `tests/unit_tests.cpp` 的 `SupervisionGpu_TiledMultiCameraParity` 存在 `CopyH2D`（stream 0）与非阻塞流缺少同步的偶发竞态，本轮范围外暂未改动，建议后续单独修复。
+  5. **次要非阻塞清理项**：Task 4–8 审查记录的轻微后续优化项汇总于 `.superpowers/sdd/v124-subtraction/progress.md`。
