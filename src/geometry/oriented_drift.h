@@ -49,6 +49,15 @@ struct OrientedDriftGrid {
   Json report;
 };
 
+// Intersects a pre-cleanup model with delivery-registered images, optionally converts rolling-
+// shutter reference pixels back to original photo coordinates, and shifts camera/pixel coordinates
+// into crop windows without throwing on out-of-window rim features (skipped by BuildOrientedDriftGrid).
+Reconstruction PrepareDriftModelForExport(const Reconstruction& raw_drift,
+                                          const Reconstruction& selected,
+                                          const ShutterMotion* uncropped_motion,
+                                          const std::array<CropWindow, 2>* windows,
+                                          int workers = 8);
+
 // Detects locally drifted oriented surfaces (1.5 m voxels x 6 dominant world normal bins) by
 // comparing geometrically-gated SfM 3D points (typically from the pre-cleanup model) against
 // cleaned projected LAS depths & normals in las_proj.bin, and emits visual SfM seeds on those
@@ -58,12 +67,12 @@ OrientedDriftGrid BuildOrientedDriftGrid(
     const fs::path& masks_dir, const SupervisionOptions& options,
     const SupervisionLasProjections& las_proj, const ShutterMotion* motion = nullptr);
 
-// Stage 1 (pre-MoGe LAS) drift mask (U8 1ch, 255 = drifted, dilated 5x5). Pixels lacking LAS
-// normals fall back to IsDriftedFacing against drifted bins facing the camera.
+// Stage 1 (pre-MoGe LAS) drift mask (U8 1ch, 255 = drifted; dilated 5x5 when dilate=true). Pixels
+// lacking LAS normals fall back to IsDriftedFacing against drifted bins facing the camera.
 Image BuildPreMogeDriftGrid(const MonocularLens& lens, const Pose& pose,
                             const Eigen::Vector3d* omega, int axis, const Image* las_depth,
                             const std::vector<uint32_t>* las_normal_codes,
-                            const OrientedDriftGrid& drift);
+                            const OrientedDriftGrid& drift, bool dilate = true);
 
 // Stage 2 (post-MoGe dense metric_depth + BGR-ordered OpenCV normal_rgb) drift mask (U8 1ch,
 // 255 = drifted) covering no-LAS gaps and grazing surfaces.

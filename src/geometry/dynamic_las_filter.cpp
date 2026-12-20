@@ -1,5 +1,6 @@
 #include "geometry/dynamic_las_filter.h"
 #include "core/image_ops.h"
+#include "geometry/supervision.h"
 #include "gpu/supervision_kernels.h"
 #include <algorithm>
 #include <atomic>
@@ -78,7 +79,7 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
     if (fs::is_regular_file(rig_path)) {
       const Image rig_full = ReadImage(rig_path, ImageReadMode::Gray);
       if (!rig_full.Empty())
-        rig_down[c] = Resize(rig_full, gw, gh, ResizeMode::Nearest);
+        rig_down[c] = DownsampleMaskAnyOr(rig_full, gw, gh);
     }
   }
 
@@ -173,11 +174,12 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
 
 void DynamicLasFilter::DetectClockMode(const LasHeader& header,
                                        const std::vector<LasPoint>& chunk) {
-  clock_checked_ = true;
-  stats_.synced_gps_time = false;
-  stats_.clock_mode = "none";
-  if (frames_.empty() || (header.format != 1 && header.format != 3))
+  if (frames_.empty() || (header.format != 1 && header.format != 3 && header.format < 6)) {
+    clock_checked_ = true;
+    stats_.synced_gps_time = false;
+    stats_.clock_mode = "none";
     return;
+  }
 
   struct ModeRange {
     const char* name;
@@ -202,7 +204,7 @@ void DynamicLasFilter::DetectClockMode(const LasHeader& header,
       {"full_gps", f_lo - kClockSpanPaddingSec, f_hi + kClockSpanPaddingSec, 0},
   }};
 
-  const size_t max_samples = std::min<size_t>(chunk.size(), 50000);
+  const size_t max_samples = std::min<size_t>(chunk.size(), 4096);
   const size_t stride = std::max<size_t>(1, chunk.size() / std::max<size_t>(1, max_samples));
   size_t finite_count = 0;
   for (size_t i = 0; i < chunk.size(); i += stride) {
@@ -223,11 +225,14 @@ void DynamicLasFilter::DetectClockMode(const LasHeader& header,
       best_idx = k;
   const double overlap = double(modes[best_idx].hits) / double(finite_count);
   if (overlap < kMinClockOverlapFraction) {
-    Log("Dynamic LAS filter: GPS timestamps do not overlap exposures (best overlap=" +
-        std::to_string(100.0 * overlap) + "%); sync-mask culling disabled");
+    // Do not latch failure on lead-in chunks before exposures begin; keep probing later chunks
+    // cheaply while skipping sync-mask culling on this non-overlapping chunk.
+    stats_.synced_gps_time = false;
+    stats_.clock_mode = "unsynced";
     return;
   }
 
+  clock_checked_ = true;
   stats_.synced_gps_time = true;
   stats_.clock_mode = modes[best_idx].name;
   for (auto& fe : frames_) {

@@ -282,10 +282,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (options.enabled && !drift_model_path.empty()) {
     const auto raw_drift = ReadModel(drift_model_path);
     if (raw_drift.images.size() == selected.images.size()) {
-      const auto orig_drift =
-          rolling ? OriginalPhotoObservations(raw_drift, uncropped_motion, 8) : raw_drift;
-      pre_cleanup_model =
-          windows ? CropModel(orig_drift, *windows, rolling ? &motion : nullptr) : orig_drift;
+      pre_cleanup_model = PrepareDriftModelForExport(
+          raw_drift, selected, rolling ? &uncropped_motion : nullptr,
+          windows ? &(*windows) : nullptr, 8);
+    } else {
+      drift_source_name = report.value("selected_model", std::string("aligned"));
     }
   }
   timed("model");
@@ -362,8 +363,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       const auto& to = report.at("shutter").at("imu_attitude").at("time_offset");
       if (to.is_number())
         imu_time_offset = to.get<double>();
-      else if (to.is_object())
-        imu_time_offset = to.value("offset_s", 0.0);
+      else if (to.is_object() && to.contains("offset_s") && to.at("offset_s").is_number())
+        imu_time_offset = to.at("offset_s").get<double>();
     }
     dynamic_las_filter =
         std::make_unique<DynamicLasFilter>(scene, selected, masks, imu_time_offset);

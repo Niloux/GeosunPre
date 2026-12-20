@@ -4758,6 +4758,65 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
             "Unsynced LAS must keep non-near points and still drop near-camera points");
   }
 
+  // Lead-in chunk before exposures (0% overlap) followed by synced chunk must NOT permanently
+  // disable sync-mask culling; also verify full_gps, unsynced format=3 (<10%), and rotated frame.
+  {
+    DynamicLasFilter filter(scene, model, tmp, 0.0);
+    std::vector<LasPoint> lead_in = {
+        make_pt(h, {0.0, 0.0, 2.0}, 10.0),
+        make_pt(h, {1.0, 0.0, 2.0}, 12.0),
+    };
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h, lead_in, drop, 2);
+    Require(!filter.Stats().synced_gps_time && drop[0] == 0 && drop[1] == 0,
+            "Non-overlapping lead-in chunk must skip sync-mask without dropping static points");
+
+    std::vector<LasPoint> synced = {
+        make_pt(h, {0.0, 0.0, 2.0}, 101.1),
+        make_pt(h, {1.0, 0.0, 2.0}, 101.1),
+    };
+    filter.FilterChunk(h, synced, drop, 2);
+    const auto st = filter.Stats();
+    Require(st.synced_gps_time && st.clock_mode == "week_seconds",
+            "DynamicLasFilter must recover and lock week_seconds on later overlapping chunk");
+    Require(drop[0] == 1 && drop[1] == 0,
+            "Dynamic point in post-lead-in chunk must be culled once clock locks");
+  }
+  {
+    // full_gps + rotated header.frame (90 deg Z rotation: file (0,-1,2) -> world (1,0,2)).
+    LasHeader h_rot = h;
+    h_rot.converted = true;
+    h_rot.frame.rotation = Eigen::Quaterniond(Eigen::AngleAxisd(Pi / 2.0, Eigen::Vector3d::UnitZ()));
+    h_rot.frame.translation = Eigen::Vector3d::Zero();
+    h_rot.frame.scale = 1.0;
+    const double full_t = double(kWeek) * 604800.0 + 101.1;
+    std::vector<LasPoint> full_chunk = {
+        make_pt(h_rot, {0.0, 0.0, 2.0}, full_t),   // world (0, 0, 2) -> dynamic
+        make_pt(h_rot, {0.0, -1.0, 2.0}, full_t),  // world (1, 0, 2) -> static
+    };
+    DynamicLasFilter filter(scene, model, tmp, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h_rot, full_chunk, drop, 2);
+    const auto st = filter.Stats();
+    Require(st.synced_gps_time && st.clock_mode == "full_gps",
+            "DynamicLasFilter must auto-detect full_gps clock");
+    Require(drop[0] == 1 && drop[1] == 0,
+            "Rotated converted LAS frame dynamic point must be culled and static point kept");
+  }
+  {
+    // format=3 with unsynced timestamps (<10% overlap) must stay disabled and keep static points.
+    std::vector<LasPoint> bad_time_chunk;
+    for (int k = 0; k < 20; ++k)
+      bad_time_chunk.push_back(make_pt(h, {0.0, 0.0, 2.0}, 50000.0 + double(k)));
+    DynamicLasFilter filter(scene, model, tmp, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h, bad_time_chunk, drop, 2);
+    Require(!filter.Stats().synced_gps_time,
+            "Unsynced format=3 timestamps (<10% overlap) must disable sync-mask rule");
+    for (uint8_t d : drop)
+      Require(d == 0, "Unsynced format=3 points outside near-camera sphere must not be dropped");
+  }
+
   fs::remove_all(tmp, ec);
 }
 
@@ -5181,6 +5240,14 @@ void TestOrientedDriftGridAndTwoStageMask() {
       {{0.55, -2.75, 0.65}, {0.85, -2.75, 0.65}, {0.55, -2.75, 0.85}, {0.85, -2.75, 0.85}},
       {{0.55, 0.75, 0.65}, {0.85, 0.75, 0.65}, {0.55, 0.75, 0.85}, {0.85, 0.75, 0.85}},
       {50, 180, 220}, false);
+  // 5) Adjacent clean voxel (0, 0, 1) on the SAME +X normal bin (z in [1.5, 3.0)):
+  //    3 clean points (err=0) + 1 opposite-sign outlier (LAS x=0.75, SfM x=0.68 -> err=+0.07 m,
+  //    opposite sign to voxel (0,0,0)'s -0.14 m). Must NOT inherit neighbor drift!
+  add_surface_group(
+      0,
+      {{0.75, 0.60, 1.55}, {0.75, 0.85, 1.55}, {0.75, 0.60, 1.65}, {0.68, 0.85, 1.65}},
+      {{0.75, 0.60, 1.55}, {0.75, 0.85, 1.55}, {0.75, 0.60, 1.65}, {0.75, 0.85, 1.65}},
+      {150, 150, 150}, false);
 
   TempDirGuard tmp("oriented_drift");
   SupervisionLasProjections las_proj;
@@ -5214,6 +5281,9 @@ void TestOrientedDriftGridAndTwoStageMask() {
           "Orthogonal floor (+Z) in same voxel must NOT be marked drifted");
   Require(!drift.IsDrifted({0.75, 0.75, 0.75}, {0.0, 1.0, 0.0}),
           "Glass see-through (+Y, +3.50 m > 0.35 m) must NOT be marked drifted");
+  Require(!drift.IsDrifted({0.75, 0.75, 1.60}, {1.0, 0.0, 0.0}),
+          "Adjacent clean voxel (0,0,1) with single opposite-sign outlier must NOT inherit neighbor "
+          "drift via 3x3x3 aggregation");
   Require(drift.IsDriftedFacing({0.75, 0.75, 0.75}, {1.0, 0.0, 0.0}),
           "IsDriftedFacing must match +X drifted bin for camera looking from +X");
   Require(!drift.IsDriftedFacing({0.75, 0.75, 0.75}, {-1.0, 0.0, 0.0}),
@@ -5261,6 +5331,25 @@ void TestOrientedDriftGridAndTwoStageMask() {
   RequantizeDepthU16AfterMasking(metric_d, all_zero_u16, min_d, max_d);
   Require(min_d == 0.0 && max_d == 0.0,
           "Fully drift-masked frame must requantize to min_d=0, max_d=0");
+
+  // Safe pre-cleanup drift model cropping: must not throw when drift_model has unregistered-in-
+  // delivery frames or out-of-crop-window rim features.
+  {
+    Reconstruction rim_drift = drift_model;
+    rim_drift.images[0].pixels.push_back(Eigen::Vector2d(2.0, 2.0));
+    rim_drift.images[0].points.push_back(UINT64_MAX);
+    std::array<CropWindow, 2> wins = {CropWindow{16, 16, 96, 96}, CropWindow{16, 16, 96, 96}};
+    const Reconstruction prepared =
+        PrepareDriftModelForExport(rim_drift, delivery, nullptr, &wins, 2);
+    Require(!prepared.images[16].registered && prepared.images[16].pixels.empty(),
+            "PrepareDriftModelForExport must clear frames not registered in delivery model");
+    Require(prepared.cameras[0].width == 96 && prepared.cameras[0].height == 96,
+            "PrepareDriftModelForExport must update camera crop dimensions");
+    RequireNearScalar(prepared.cameras[0].params[2], cam.params[2] - 16.0, 1e-9,
+                      "PrepareDriftModelForExport must shift principal point cx");
+    RequireNearScalar(prepared.images[0].pixels.back().x(), -14.0, 1e-9,
+                      "PrepareDriftModelForExport must shift out-of-window pixels without throwing");
+  }
 }
 
 void TestLasPlyAppendsDriftedSfmSeeds() {

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <numeric>
+#include <thread>
 #include <unordered_map>
 
 namespace geosun {
@@ -135,6 +136,39 @@ bool OrientedDriftGrid::IsDriftedFacing(const Eigen::Vector3d& world_xyz,
   return false;
 }
 
+Reconstruction PrepareDriftModelForExport(const Reconstruction& raw_drift,
+                                          const Reconstruction& selected,
+                                          const ShutterMotion* uncropped_motion,
+                                          const std::array<CropWindow, 2>* windows, int workers) {
+  Reconstruction prepared = raw_drift;
+  const size_t n_sel = selected.images.size();
+  for (size_t id = 0; id < prepared.images.size(); ++id) {
+    if (id >= n_sel || !selected.images[id].registered) {
+      prepared.images[id].registered = false;
+      prepared.images[id].pixels.clear();
+      prepared.images[id].points.clear();
+    }
+  }
+  if (uncropped_motion)
+    prepared = OriginalPhotoObservations(prepared, *uncropped_motion, std::max(1, workers));
+  if (windows) {
+    for (int c = 0; c < 2; ++c) {
+      prepared.cameras[size_t(c)].width = (*windows)[size_t(c)].width;
+      prepared.cameras[size_t(c)].height = (*windows)[size_t(c)].height;
+      prepared.cameras[size_t(c)].params[2] -= (*windows)[size_t(c)].x;
+      prepared.cameras[size_t(c)].params[3] -= (*windows)[size_t(c)].y;
+    }
+    for (auto& img : prepared.images) {
+      if (!img.registered)
+        continue;
+      const Eigen::Vector2d offset((*windows)[img.camera].x, (*windows)[img.camera].y);
+      for (auto& px : img.pixels)
+        px -= offset;
+    }
+  }
+  return prepared;
+}
+
 OrientedDriftGrid BuildOrientedDriftGrid(
     const Scene& scene, const Reconstruction& drift_model, const Reconstruction& delivery_model,
     const fs::path& masks_dir, const SupervisionOptions& options,
@@ -238,6 +272,12 @@ OrientedDriftGrid BuildOrientedDriftGrid(
     return las_proj.records[a].offset < las_proj.records[b].offset;
   });
 
+  struct ExtractedObs {
+    OrientedDriftGrid::VoxelKey voxel;
+    int bin = 0;
+    double err = 0.0;
+    uint64_t pid = 0;
+  };
   struct BucketSample {
     double err = 0.0;
     uint64_t pid = 0;
@@ -253,38 +293,34 @@ OrientedDriftGrid BuildOrientedDriftGrid(
   uint64_t glass_or_large_jump_skipped = 0;
 
   if (!scan_order.empty() && !las_proj.las_proj_path.empty()) {
-    std::vector<char> io_buf(4ULL << 20);
-    std::ifstream las_in;
-    las_in.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
-    las_in.open(las_proj.las_proj_path, std::ios::binary);
-    if (!las_in)
-      throw std::runtime_error("Cannot read LAS projection cache for oriented drift grid");
+    const std::array<Camera, 2> grid_cams = {
+        MapCamera(delivery_model.cameras[0], options.max_size),
+        MapCamera(delivery_model.cameras[1], options.max_size)};
+    std::vector<std::vector<ExtractedObs>> per_scan_obs(scan_order.size());
+    std::vector<uint64_t> per_scan_skipped(scan_order.size(), 0);
+    const int n_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
 
-    std::vector<uint8_t> packed_buf;
-    std::vector<float> las_depth;
-    std::vector<uint32_t> las_normals;
-
-    std::array<Camera, 2> grid_cams = {MapCamera(delivery_model.cameras[0], options.max_size),
-                                       MapCamera(delivery_model.cameras[1], options.max_size)};
-
-    for (const uint32_t id : scan_order) {
+    ParallelFor(scan_order.size(), n_workers, 4, [&](size_t sidx) {
+      const uint32_t id = scan_order[sidx];
       const auto& rec = las_proj.records[id];
       const uint32_t cid = delivery_model.images[id].camera;
       const Camera& src_cam = delivery_model.cameras[cid];
       const Camera& grid_cam = grid_cams[cid];
       if (rec.width != grid_cam.width || rec.height != grid_cam.height)
-        continue;
+        return;
       const int gw = rec.width, gh = rec.height;
       const size_t n_px = size_t(gw) * size_t(gh);
 
-      las_in.clear();
+      std::ifstream las_in(las_proj.las_proj_path, std::ios::binary);
+      if (!las_in)
+        throw std::runtime_error("Cannot read LAS projection cache for oriented drift grid");
       las_in.seekg(std::streamoff(rec.offset), std::ios::beg);
-      packed_buf.resize(size_t(rec.bytes));
+      std::vector<uint8_t> packed_buf(size_t(rec.bytes));
       if (rec.bytes > 0 && !las_in.read(reinterpret_cast<char*>(packed_buf.data()),
                                         std::streamsize(rec.bytes)))
         throw std::runtime_error("Truncated LAS projection cache in oriented drift grid");
-      las_depth.assign(n_px, 0.f);
-      las_normals.assign(n_px, 0u);
+      std::vector<float> las_depth(n_px, 0.f);
+      std::vector<uint32_t> las_normals(n_px, 0u);
       UnpackLasProjectionRecord(packed_buf.data(), size_t(rec.bytes), n_px, las_depth.data(),
                                 las_normals.data());
 
@@ -301,6 +337,10 @@ OrientedDriftGrid BuildOrientedDriftGrid(
       const Eigen::Matrix3d r_wc = cam_rot_cw[id].transpose();
       const Eigen::Vector3d& cam_center = cam_centers[id];
       const bool rolling = motion != nullptr && id < motion->rotation.size();
+
+      auto& local_out = per_scan_obs[sidx];
+      local_out.reserve(per_image_obs[id].size());
+      uint64_t local_skipped = 0;
 
       for (const auto& obs : per_image_obs[id]) {
         const Eigen::Vector2d& px = drift_model.images[id].pixels[obs.feature];
@@ -335,7 +375,7 @@ OrientedDriftGrid BuildOrientedDriftGrid(
         if (!std::isfinite(err))
           continue;
         if (std::abs(err) > OrientedDriftGrid::kMaxAbsErrM) {
-          ++glass_or_large_jump_skipped;
+          ++local_skipped;
           continue;
         }
 
@@ -351,8 +391,16 @@ OrientedDriftGrid BuildOrientedDriftGrid(
         const Eigen::Vector3d x_las = cam_center + r_wc * p_ref;
         const OrientedDriftGrid::VoxelKey vk = OrientedDriftGrid::VoxelOf(x_las);
 
-        buckets[{vk, bin}].push_back({err, obs.pid});
-        point_samples[obs.pid].push_back({err, vk, bin});
+        local_out.push_back({vk, bin, err, obs.pid});
+      }
+      per_scan_skipped[sidx] = local_skipped;
+    });
+
+    for (size_t sidx = 0; sidx < scan_order.size(); ++sidx) {
+      glass_or_large_jump_skipped += per_scan_skipped[sidx];
+      for (const auto& item : per_scan_obs[sidx]) {
+        buckets[{item.voxel, item.bin}].push_back({item.err, item.pid});
+        point_samples[item.pid].push_back({item.err, item.voxel, item.bin});
         ++valid_las_obs;
       }
     }
@@ -366,21 +414,6 @@ OrientedDriftGrid BuildOrientedDriftGrid(
   std::unordered_map<uint64_t, std::vector<double>> own_pt_errs;
 
   for (const auto& [bkey, own_samples] : buckets) {
-    // Require >= 1 distinct 3D point inside the own bucket whose own-bucket median |err| >= 4.5 cm
-    // so drift cannot bleed into clean or unobserved empty voxels.
-    own_pt_errs.clear();
-    for (const auto& s : own_samples)
-      own_pt_errs[s.pid].push_back(s.err);
-    bool own_has_drifted_point = false;
-    for (auto& [pid, pe] : own_pt_errs) {
-      if (std::abs(QuantileInPlace(pe, 0.5)) >= OrientedDriftGrid::kMinMedianAbsErrM) {
-        own_has_drifted_point = true;
-        break;
-      }
-    }
-    if (!own_has_drifted_point)
-      continue;
-
     errs.clear();
     abs_errs.clear();
     pids.clear();
@@ -407,11 +440,30 @@ OrientedDriftGrid BuildOrientedDriftGrid(
       continue;
     const double med_err = QuantileInPlace(errs, 0.5);
     const double p75_abs = QuantileInPlace(abs_errs, 0.75);
-    if (std::abs(med_err) >= OrientedDriftGrid::kMinMedianAbsErrM &&
-        p75_abs >= OrientedDriftGrid::kMinP75AbsErrM) {
-      out.drifted_voxels[bkey.voxel] |= uint8_t(1u << bkey.bin);
-      drifted_bin_median[bkey] = med_err;
+    if (std::abs(med_err) < OrientedDriftGrid::kMinMedianAbsErrM ||
+        p75_abs < OrientedDriftGrid::kMinP75AbsErrM)
+      continue;
+
+    // Require >= 1 distinct 3D point inside the own bucket whose own-bucket median agrees in sign
+    // with the 3x3x3 neighborhood median and reaches >= 4.5 cm, preventing clean adjacent voxels
+    // with opposite-sign noise from inheriting neighbor drift.
+    own_pt_errs.clear();
+    for (const auto& s : own_samples)
+      own_pt_errs[s.pid].push_back(s.err);
+    bool own_has_same_sign_drifted_point = false;
+    for (auto& [pid, pe] : own_pt_errs) {
+      const double own_med = QuantileInPlace(pe, 0.5);
+      if (std::abs(own_med) >= OrientedDriftGrid::kMinMedianAbsErrM &&
+          (own_med * med_err) > 0.0) {
+        own_has_same_sign_drifted_point = true;
+        break;
+      }
     }
+    if (!own_has_same_sign_drifted_point)
+      continue;
+
+    out.drifted_voxels[bkey.voxel] |= uint8_t(1u << bkey.bin);
+    drifted_bin_median[bkey] = med_err;
   }
 
   // 4) Emit high-confidence visual SfM seeds lying on drifted oriented surfaces (deterministic order).
@@ -468,7 +520,7 @@ OrientedDriftGrid BuildOrientedDriftGrid(
 Image BuildPreMogeDriftGrid(const MonocularLens& lens, const Pose& pose,
                             const Eigen::Vector3d* omega, int axis, const Image* las_depth,
                             const std::vector<uint32_t>* las_normal_codes,
-                            const OrientedDriftGrid& drift) {
+                            const OrientedDriftGrid& drift, bool dilate) {
   if (drift.Empty() || !las_depth || las_depth->Empty())
     return {};
   const int w = lens.grid.width, h = lens.grid.height;
@@ -534,7 +586,7 @@ Image BuildPreMogeDriftGrid(const MonocularLens& lens, const Pose& pose,
   }
   if (!any_hit)
     return {};
-  return Dilate(raw, 5, 5, MorphShape::Rect, BorderMode::Constant, 0.0);
+  return dilate ? Dilate(raw, 5, 5, MorphShape::Rect, BorderMode::Constant, 0.0) : raw;
 }
 
 Image BuildPostMogeDriftGrid(const MonocularLens& lens, const Pose& pose,

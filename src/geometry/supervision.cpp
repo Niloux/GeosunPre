@@ -2925,12 +2925,16 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
-            Image pre_drift;
+            Image pre_drift_raw;
+            Image pre_drift_dilated;
             if (drift_grid && !drift_grid->Empty() && las_ptr) {
-              pre_drift = BuildPreMogeDriftGrid(*plan, pose, omega_ptr, axis, las_ptr,
-                                                las_norm_ptr, *drift_grid);
+              pre_drift_raw = BuildPreMogeDriftGrid(*plan, pose, omega_ptr, axis, las_ptr,
+                                                    las_norm_ptr, *drift_grid, false);
+              if (!pre_drift_raw.Empty())
+                pre_drift_dilated =
+                    Dilate(pre_drift_raw, 5, 5, MorphShape::Rect, BorderMode::Constant, 0.0);
             }
-            const Image* pre_drift_ptr = pre_drift.Empty() ? nullptr : &pre_drift;
+            const Image* pre_drift_ptr = pre_drift_dilated.Empty() ? nullptr : &pre_drift_dilated;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
                                          las_norm_ptr, write_mask, pre_drift_ptr);
             Image final_drift;
@@ -2939,13 +2943,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               const Image post_drift = BuildPostMogeDriftGrid(
                   *plan, pose, omega_ptr, axis, ssi.metric_depth, ssi.normal_rgb, allowed,
                   *drift_grid);
-              const bool has_pre = !pre_drift.Empty() && CountNonZero(pre_drift) > 0;
+              const bool has_pre = !pre_drift_raw.Empty() && CountNonZero(pre_drift_raw) > 0;
               const bool has_post = !post_drift.Empty() && CountNonZero(post_drift) > 0;
               if (has_pre || has_post) {
                 Image union_drift = Image::Create(w, h, 1, PixelType::U8, true);
                 const size_t grid_n = union_drift.Pixels();
                 for (size_t k = 0; k < grid_n; ++k) {
-                  if ((has_pre && pre_drift.bytes[k]) || (has_post && post_drift.bytes[k]))
+                  if ((has_pre && pre_drift_raw.bytes[k]) || (has_post && post_drift.bytes[k]))
                     union_drift.bytes[k] = 255;
                 }
                 final_drift =
