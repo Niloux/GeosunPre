@@ -82,8 +82,10 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
                        const ShutterMotion* motion, const fs::path& diffuse_views_path,
                        int workers);
 // Recolors an in-memory 27-byte/vertex PLY payload in-place and publishes points3D.ply once.
+// When recolor_prefix_count < vertex_count, only the leading recolor_prefix_count vertices are
+// recolored while trailing vertices (e.g. drifted SfM seeds) keep their original RGB.
 Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex_count,
                              const fs::path& ply_path, const Reconstruction& model,
                              const ShutterMotion* motion, const fs::path& diffuse_views_path,
-                             int workers);
+                             int workers, uint64_t recolor_prefix_count = UINT64_MAX);
 }  // namespace geosun

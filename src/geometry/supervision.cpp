@@ -1,5 +1,6 @@
 #include "geometry/supervision.h"
 #include "geometry/dynamic_las_filter.h"
+#include "geometry/oriented_drift.h"
 #include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
 #include "gpu/inference.h"
@@ -1619,6 +1620,7 @@ struct WrittenSupervision {
   uint64_t solid_keep_pixels = 0;
   uint64_t transition_keep_pixels = 0;
   uint64_t sky_total_pixels = 0;
+  uint64_t drift_zeroed_pixels = 0;
 };
 
 class SupervisionWritePool {
@@ -2232,8 +2234,13 @@ void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& packa
         "; prepare it with run.ps1 prepare-models or pass --supervision-models");
 #endif
 }
+Image BuildSupervisionAllowedMask(const Scene& scene, const fs::path& masks, uint32_t image,
+                                  const Camera& camera, const SupervisionOptions& options) {
+  return BuildStaticAndAllowedMasks(scene, masks, image, camera, options).allowed;
+}
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
-                        const SupervisionOptions& options, bool rolling) {
+                        const SupervisionOptions& options, bool rolling,
+                        const fs::path& drift_model_path) {
   if (!options.enabled)
     return nullptr;
   Json masks = Json::object(), static_masks = Json::object();
@@ -2259,7 +2266,10 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"exclusion_masks", masks},
                   {"rolling_shutter", rolling},
                   {"dynamic_las_filter_version", 1},
+                  {"oriented_drift_version", 1},
                   {"geometry", GeometryIdentity(options.geometry_models)}};
+  if (!drift_model_path.empty() && fs::is_regular_file(drift_model_path))
+    request["drift_source_model"] = FileMetadata(drift_model_path);
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};
   if (options.fuse_moge_sky) {
@@ -2665,9 +2675,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
-                       SupervisionLasProjections* precomputed_las) {
+                       SupervisionLasProjections* precomputed_las,
+                       const OrientedDriftGrid* drift_grid, const fs::path& drift_model_path) {
   const auto started = Clock::now();
-  const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
+  const auto request =
+      SupervisionRequest(scene, model, masks_dir, options, motion != nullptr, drift_model_path);
 
   std::optional<SupervisionLasProjections> owned_las;
   SupervisionLasProjections* las_proj = precomputed_las;
@@ -2699,6 +2711,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
   uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
+  uint64_t drift_masked_pixels = 0, drift_masked_images = 0;
   size_t done = 0;
   const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 4, 4, 16);
   const size_t max_pending_writes = std::max<size_t>(16, size_t(write_workers) * 2);
@@ -2712,10 +2725,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     solid_keep_pixels += written.solid_keep_pixels;
     transition_keep_pixels += written.transition_keep_pixels;
     sky_total_pixels += written.sky_total_pixels;
+    drift_masked_pixels += written.drift_zeroed_pixels;
     if (written.sky_promoted_pixels > 0)
       ++sky_promoted_images;
     if (written.oob_ignored_pixels > 0)
       ++oob_ignored_images;
+    if (written.drift_zeroed_pixels > 0)
+      ++drift_masked_images;
     rows[written.id] = std::move(written.row);
     ++done;
     if (done % 16 == 0 || done == model.Registered())
@@ -2909,8 +2925,37 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
-            auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis,
-                                         las_ptr, las_norm_ptr, write_mask);
+            Image pre_drift;
+            if (drift_grid && !drift_grid->Empty() && las_ptr) {
+              pre_drift = BuildPreMogeDriftGrid(*plan, pose, omega_ptr, axis, las_ptr,
+                                                las_norm_ptr, *drift_grid);
+            }
+            const Image* pre_drift_ptr = pre_drift.Empty() ? nullptr : &pre_drift;
+            auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
+                                         las_norm_ptr, write_mask, pre_drift_ptr);
+            Image final_drift;
+            uint64_t drift_zeroed_pixels = 0;
+            if (drift_grid && !drift_grid->Empty()) {
+              const Image post_drift = BuildPostMogeDriftGrid(
+                  *plan, pose, omega_ptr, axis, ssi.metric_depth, ssi.normal_rgb, allowed,
+                  *drift_grid);
+              const bool has_pre = !pre_drift.Empty() && CountNonZero(pre_drift) > 0;
+              const bool has_post = !post_drift.Empty() && CountNonZero(post_drift) > 0;
+              if (has_pre || has_post) {
+                Image union_drift = Image::Create(w, h, 1, PixelType::U8, true);
+                const size_t grid_n = union_drift.Pixels();
+                for (size_t k = 0; k < grid_n; ++k) {
+                  if ((has_pre && pre_drift.bytes[k]) || (has_post && post_drift.bytes[k]))
+                    union_drift.bytes[k] = 255;
+                }
+                final_drift =
+                    Dilate(union_drift, 5, 5, MorphShape::Rect, BorderMode::Constant, 0.0);
+                const uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
+                for (size_t k = 0; k < grid_n; ++k)
+                  if (final_drift.bytes[k] && dp_u16[k] != 0)
+                    ++drift_zeroed_pixels;
+              }
+            }
             Image oob_grid;
             const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;
@@ -2946,6 +2991,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                 }
               }
             };
+            zero_supervision_where(final_drift);
             zero_supervision_where(oob_grid);
             zero_supervision_where(indoor_sky_grid);
             if (zeroed_any_depth && !ssi.metric_depth.Empty()) {
@@ -2967,6 +3013,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                         {"depth_pixels", valid.first},
                         {"normal_pixels", valid.second},
                         {"monocular", std::move(ssi.report)}};
+            if (drift_grid)
+              row["oriented_drift_zeroed_pixels"] = drift_zeroed_pixels;
             uint64_t sky_promoted = 0, oob_ignored = 0, solid_keep = 0, transition_keep = 0,
                      sky_total = 0;
             if (fuse_sky) {
@@ -2998,8 +3046,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               WriteImage(dst_mask, full_mask, 1);
               row["out_of_box_ignored_pixels"] = oob_ignored;
             }
-            return WrittenSupervision{id, std::move(row), sky_promoted, oob_ignored, solid_keep,
-                                      transition_keep, sky_total};
+            return WrittenSupervision{id,         std::move(row), sky_promoted,
+                                      oob_ignored, solid_keep,    transition_keep,
+                                      sky_total,  drift_zeroed_pixels};
           },
           consume_written);
       write_wait_seconds += Seconds(waiting);
@@ -3025,7 +3074,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   for (const auto& row : rows)
     if (!row.is_null())
       images.push_back(row);
-  if (request != SupervisionRequest(scene, model, masks_dir, options, motion != nullptr))
+  if (request !=
+      SupervisionRequest(scene, model, masks_dir, options, motion != nullptr, drift_model_path))
     throw std::runtime_error("Static or geometry exclusion masks changed during supervision export");
   Json summary = {{"request", request},
                   {"source", SupervisionSource},
@@ -3088,6 +3138,12 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         {"total_pixels", sky_total_pixels},
         {"ignored_ratio",
          sky_total_pixels ? double(oob_ignored_pixels) / double(sky_total_pixels) : 0.0}};
+  }
+  if (drift_grid) {
+    Json drift_summary = drift_grid->report.is_object() ? drift_grid->report : Json::object();
+    drift_summary["masked_images"] = drift_masked_images;
+    drift_summary["masked_depth_pixels"] = drift_masked_pixels;
+    summary["oriented_drift"] = std::move(drift_summary);
   }
   return summary;
 }

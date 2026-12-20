@@ -9,6 +9,7 @@
 #include "geometry/dynamic_las_filter.h"
 #include "geometry/model.h"
 #include "geometry/monocular.h"
+#include "geometry/oriented_drift.h"
 #include "geometry/photometric.h"
 #include "geometry/solvers.h"
 #include "geometry/static_masks_internal.h"
@@ -5050,6 +5051,333 @@ void TestMonocularCrossFaceScaleAndNormalGatedBilateral() {
   }
 }
 
+void TestOrientedDriftGridAndTwoStageMask() {
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+
+  Camera cam;
+  cam.label = "L";
+  cam.width = 128;
+  cam.height = 128;
+  cam.params = {120.0, 120.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+
+  Scene scene;
+  Reconstruction delivery;
+  delivery.cameras = {cam, cam};
+  // 16 registered cameras (4 per surface group) + 1 extra image registered only in drift_model.
+  constexpr uint32_t kNumImages = 17;
+  scene.images.resize(kNumImages);
+  delivery.images.resize(kNumImages);
+
+  auto set_cam = [&](uint32_t id, const Eigen::Matrix3d& r_cw, const Eigen::Vector3d& center,
+                     bool reg) {
+    scene.images[id].id = id;
+    scene.images[id].camera = 0;
+    scene.images[id].name = "cam_" + std::to_string(id) + ".jpg";
+    delivery.images[id].camera = 0;
+    delivery.images[id].registered = reg;
+    const Eigen::Quaterniond q(r_cw);
+    delivery.images[id].pose.Set(q, -(q * center));
+  };
+
+  Eigen::Matrix3d r_front, r_back, r_floor, r_glass;
+  r_front << 0, 1, 0, 0, 0, -1, -1, 0, 0;   // +Z_cam = -X_world (sees +X front wall)
+  r_back << 0, -1, 0, 0, 0, -1, 1, 0, 0;    // +Z_cam = +X_world (sees -X back wall)
+  r_floor << 1, 0, 0, 0, -1, 0, 0, 0, -1;   // +Z_cam = -Z_world (sees +Z floor)
+  r_glass << -1, 0, 0, 0, 0, -1, 0, -1, 0;  // +Z_cam = -Y_world (sees +Y glass)
+
+  const std::array<double, 4> offsets{0.15, 0.55, 0.95, 1.35};
+  for (uint32_t k = 0; k < 4; ++k) {
+    set_cam(k, r_front, {3.0, offsets[k], 0.75}, true);
+    set_cam(4 + k, r_back, {-1.5, offsets[k], 0.75}, true);
+    set_cam(8 + k, r_floor, {offsets[k], 0.75, 3.0}, true);
+    set_cam(12 + k, r_glass, {offsets[k], 3.0, 0.75}, true);
+  }
+  // Image 16 is unregistered in delivery_model, registered in drift_model.
+  set_cam(16, r_front, {3.0, 0.75, 1.20}, false);
+
+  Reconstruction drift_model = delivery;
+  drift_model.images[16].registered = true;
+
+  // Per-image LAS depth & normal buffers (128x128).
+  const size_t n_px = size_t(cam.width * cam.height);
+  std::vector<std::vector<uint16_t>> las_d_mm(kNumImages, std::vector<uint16_t>(n_px, 0));
+  std::vector<std::vector<uint32_t>> las_norm(kNumImages, std::vector<uint32_t>(n_px, 0));
+  const uint32_t code_front_cam = encode_oct({0.0f, 0.0f, -1.0f});
+
+  auto add_surface_group = [&](uint32_t cam_base, const std::vector<Eigen::Vector3d>& sfm_pts,
+                               const std::vector<Eigen::Vector3d>& las_pts,
+                               const std::array<uint8_t, 3>& rgb, bool add_extra_cam16) {
+    for (size_t p = 0; p < sfm_pts.size(); ++p) {
+      const uint64_t pid = drift_model.points.size();
+      ModelPoint mp;
+      mp.xyz = sfm_pts[p];
+      mp.color = rgb;
+      mp.error = 0.5;
+      for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t id = cam_base + k;
+        const Eigen::Vector3d v_sfm = drift_model.images[id].pose.Apply(sfm_pts[p]);
+        const Eigen::Vector2d px = cam.Project(v_sfm);
+        const uint32_t feat = uint32_t(drift_model.images[id].pixels.size());
+        drift_model.images[id].pixels.push_back(px);
+        drift_model.images[id].points.push_back(pid);
+        mp.track.push_back({id, feat});
+
+        const int ix = int(std::floor(px.x()));
+        const int iy = int(std::floor(px.y()));
+        Require(ix >= 0 && ix < cam.width && iy >= 0 && iy < cam.height,
+                "Synthetic drift point projected out of frame");
+        // Write LAS hit at the exact observation ray with distance to las_pts[p].
+        const Eigen::Vector3d v_las = drift_model.images[id].pose.Apply(las_pts[p]);
+        const uint16_t d_mm = uint16_t(std::lround(v_las.norm() * 1000.0));
+        las_d_mm[id][size_t(iy * cam.width + ix)] = d_mm;
+        las_norm[id][size_t(iy * cam.width + ix)] = code_front_cam;
+      }
+      if (add_extra_cam16) {
+        const Eigen::Vector3d v16 = drift_model.images[16].pose.Apply(sfm_pts[p]);
+        const uint32_t feat16 = uint32_t(drift_model.images[16].pixels.size());
+        drift_model.images[16].pixels.push_back(cam.Project(v16));
+        drift_model.images[16].points.push_back(pid);
+        mp.track.push_back({16, feat16});
+      }
+      drift_model.points.push_back(std::move(mp));
+    }
+  };
+
+  // All 4 surface groups share the exact same 1.5 m voxel (0, 0, 0).
+  // 1) Front wall (+X): LAS at x=0.75, SfM at x=0.89 -> d_sfm - d_las = -0.14 m (drifted!)
+  add_surface_group(
+      0,
+      {{0.89, 0.55, 0.65}, {0.89, 0.85, 0.65}, {0.89, 0.55, 0.85}, {0.89, 0.85, 0.85}},
+      {{0.75, 0.55, 0.65}, {0.75, 0.85, 0.65}, {0.75, 0.55, 0.85}, {0.75, 0.85, 0.85}},
+      {200, 100, 50}, true);
+  // 2) Back wall (-X): LAS at x=0.75, SfM at x=0.74 -> |err| = 0.01 m (clean!)
+  add_surface_group(
+      4,
+      {{0.74, 0.55, 0.65}, {0.74, 0.85, 0.65}, {0.74, 0.55, 0.85}, {0.74, 0.85, 0.85}},
+      {{0.75, 0.55, 0.65}, {0.75, 0.85, 0.65}, {0.75, 0.55, 0.85}, {0.75, 0.85, 0.85}},
+      {80, 80, 80}, false);
+  // 3) Floor (+Z): LAS at z=0.75, SfM at z=0.75 -> err = 0.00 m (clean!)
+  add_surface_group(
+      8,
+      {{0.55, 0.65, 0.75}, {0.85, 0.65, 0.75}, {0.55, 0.85, 0.75}, {0.85, 0.85, 0.75}},
+      {{0.55, 0.65, 0.75}, {0.85, 0.65, 0.75}, {0.55, 0.85, 0.75}, {0.85, 0.85, 0.75}},
+      {120, 120, 120}, false);
+  // 4) Glass (+Y): LAS at y=0.75, SfM seen through glass at y=-2.75 -> +3.50 m > 0.35 m (ignored!)
+  add_surface_group(
+      12,
+      {{0.55, -2.75, 0.65}, {0.85, -2.75, 0.65}, {0.55, -2.75, 0.85}, {0.85, -2.75, 0.85}},
+      {{0.55, 0.75, 0.65}, {0.85, 0.75, 0.65}, {0.55, 0.75, 0.85}, {0.85, 0.75, 0.85}},
+      {50, 180, 220}, false);
+
+  TempDirGuard tmp("oriented_drift");
+  SupervisionLasProjections las_proj;
+  las_proj.scratch_dir = tmp.path / "scratch";
+  las_proj.las_proj_path = las_proj.scratch_dir / "las_proj.bin";
+  las_proj.records.resize(kNumImages);
+  fs::create_directories(las_proj.scratch_dir);
+  {
+    std::ofstream out(las_proj.las_proj_path, std::ios::binary);
+    uint64_t offset = 0;
+    std::vector<uint8_t> packed;
+    for (uint32_t id = 0; id < 16; ++id) {
+      PackLasProjectionRecord(las_d_mm[id].data(), las_norm[id].data(), n_px, packed);
+      out.write(reinterpret_cast<const char*>(packed.data()), std::streamsize(packed.size()));
+      las_proj.records[id] = {offset, uint64_t(packed.size()), cam.width, cam.height, true};
+      offset += uint64_t(packed.size());
+    }
+  }
+
+  SupervisionOptions opts;
+  opts.max_size = 128;
+  const OrientedDriftGrid drift =
+      BuildOrientedDriftGrid(scene, drift_model, delivery, {}, opts, las_proj, nullptr);
+
+  Require(!drift.Empty(), "Front wall (+X) drift must be detected");
+  Require(drift.IsDrifted({0.75, 0.75, 0.75}, {1.0, 0.0, 0.0}),
+          "Front wall (+X) normal bin must be marked drifted");
+  Require(!drift.IsDrifted({0.75, 0.75, 0.75}, {-1.0, 0.0, 0.0}),
+          "Opposite back wall (-X) in same voxel must NOT be marked drifted");
+  Require(!drift.IsDrifted({0.75, 0.75, 0.75}, {0.0, 0.0, 1.0}),
+          "Orthogonal floor (+Z) in same voxel must NOT be marked drifted");
+  Require(!drift.IsDrifted({0.75, 0.75, 0.75}, {0.0, 1.0, 0.0}),
+          "Glass see-through (+Y, +3.50 m > 0.35 m) must NOT be marked drifted");
+  Require(drift.IsDriftedFacing({0.75, 0.75, 0.75}, {1.0, 0.0, 0.0}),
+          "IsDriftedFacing must match +X drifted bin for camera looking from +X");
+  Require(!drift.IsDriftedFacing({0.75, 0.75, 0.75}, {-1.0, 0.0, 0.0}),
+          "IsDriftedFacing must NOT match +X drifted bin for camera looking from -X");
+  Require(drift.seeds.size() == 4,
+          "Expected exactly 4 drifted front-wall SfM seeds, got " +
+              std::to_string(drift.seeds.size()));
+  for (const auto& s : drift.seeds) {
+    RequireNearScalar(s.xyz.x(), 0.89, 1e-4, "Drifted SfM seed X mismatch");
+    Require(s.rgb[0] == 200 && s.rgb[1] == 100 && s.rgb[2] == 50,
+            "Drifted SfM seed RGB must preserve SfM color");
+  }
+
+  // Stage 1 (pre-MoGe LAS with missing normal -> IsDriftedFacing) & Stage 2 (post-MoGe dense gap).
+  const MonocularLens lens = PlanMonocularLens(cam, cam, 64, FaceHalfDegrees);
+  const Pose& cam0_pose = delivery.images[0].pose;  // center = (3.0, 0.15, 0.75), looks along -X
+  Image las_d = Image::Create(128, 128, 1, PixelType::F32, true);
+  std::vector<uint32_t> no_normals(n_px, 0u);
+  // Center ray (64, 64) hits (3.0 - 2.25, 0.15, 0.75) = (0.75, 0.15, 0.75) inside voxel (0,0,0).
+  las_d.At<float>(64, 64) = 2.25f;
+  const Image pre_drift =
+      BuildPreMogeDriftGrid(lens, cam0_pose, nullptr, 1, &las_d, &no_normals, drift);
+  Require(!pre_drift.Empty() && pre_drift.At<uint8_t>(64, 64) == 255,
+          "Stage 1 BuildPreMogeDriftGrid must mask missing-normal pixel facing drifted +X bin");
+
+  // Stage 2: gap pixel (64, 70) with NO LAS hit, but MoGe metric_depth = 2.25 m and normal_rgb =
+  // (0, 0, -1) in camera frame (BGR bytes: B=0, G=128, R=128) -> n_world = (+1, 0, 0).
+  Image metric_d = Image::Create(128, 128, 1, PixelType::F32, true);
+  Image normal_rgb = Image::Create(128, 128, 3, PixelType::U8, true);
+  Image allowed = Image::Create(128, 128, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+  metric_d.At<float>(70, 64) = 2.25f;
+  uint8_t* nrgb = &normal_rgb.At<uint8_t>(70, 64, 0);
+  nrgb[0] = 0;    // n_cam.z = -1
+  nrgb[1] = 128;  // n_cam.y = 0
+  nrgb[2] = 128;  // n_cam.x = 0
+  const Image post_drift =
+      BuildPostMogeDriftGrid(lens, cam0_pose, nullptr, 1, metric_d, normal_rgb, allowed, drift);
+  Require(!post_drift.Empty() && post_drift.At<uint8_t>(70, 64) == 255,
+          "Stage 2 BuildPostMogeDriftGrid must mask MoGe-filled gap on drifted +X surface");
+
+  // All-zero single-frame requantize edge case must yield min_d == 0, max_d == 0 without error.
+  Image all_zero_u16 = Image::Create(128, 128, 1, PixelType::U16, true);
+  double min_d = 1.0, max_d = 5.0;
+  RequantizeDepthU16AfterMasking(metric_d, all_zero_u16, min_d, max_d);
+  Require(min_d == 0.0 && max_d == 0.0,
+          "Fully drift-masked frame must requantize to min_d=0, max_d=0");
+}
+
+void TestLasPlyAppendsDriftedSfmSeeds() {
+  TempDirGuard tmp("las_ply_drifted_seeds");
+  const Eigen::Vector3d origin(10.0, -5.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& world) -> std::array<int32_t, 3> {
+    return {static_cast<int32_t>(std::llround((world.x() - origin.x()) / scale.x())),
+            static_cast<int32_t>(std::llround((world.y() - origin.y()) / scale.y())),
+            static_cast<int32_t>(std::llround((world.z() - origin.z()) / scale.z()))};
+  };
+
+  std::vector<LasPoint> records;
+  for (int i = 0; i < 600; ++i) {
+    LasPoint p{};
+    const double wx = -0.8 + 0.08 * (i % 20);
+    const double wy = -0.6 + 0.08 * ((i / 20) % 15);
+    const double wz = 4.8 + 0.2 * (i % 3);
+    p.raw = to_raw({wx, wy, wz});
+    p.classification = 2;
+    p.rgb = {10000, 20000, 30000};
+    records.push_back(p);
+  }
+  const fs::path las_path = tmp.path / "scene.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const LasHeader header = ReadLasHeader(las_path);
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  model.images.resize(4);
+  const std::array<double, 4> x_offsets{-0.15, -0.05, 0.05, 0.15};
+  for (uint32_t i = 0; i < 4; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(x_offsets[i], 0.0, 0.0));
+  }
+
+  const std::vector<DriftedSfmSeed> seeds = {
+      {Eigen::Vector3f(0.0f, 0.0f, 5.0f), {211, 42, 17}},
+      {Eigen::Vector3f(0.1f, 0.0f, 5.0f), {19, 222, 88}},
+      {Eigen::Vector3f(-0.1f, 0.1f, 5.0f), {77, 13, 240}},
+      {Eigen::Vector3f(0.0f, -0.1f, 5.0f), {250, 200, 10}},
+      {Eigen::Vector3f(0.05f, 0.05f, 5.0f), {5, 111, 199}},
+  };
+
+  // Direct disk export with seeds.
+  const fs::path ply_direct = tmp.path / "direct.ply";
+  const Json rep_direct = ExportLasPly(las_path, header, ply_direct, 0.25, &model, {}, {}, nullptr,
+                                       2, nullptr, &seeds);
+  const uint64_t las_pts = rep_direct.at("las_points").get<uint64_t>();
+  const uint64_t total_pts = rep_direct.at("points").get<uint64_t>();
+  Require(rep_direct.at("drifted_sfm_seed_points").get<uint64_t>() == 5,
+          "drifted_sfm_seed_points report mismatch");
+  Require(total_pts == las_pts + 5, "points must equal las_points + drifted_sfm_seed_points");
+  VerifyInitializationPly(ply_direct, total_pts);
+
+  // In-memory export + prefix-only diffuse recolor preserving trailing 5 seed RGBs.
+  std::vector<uint8_t> mem_buf;
+  const fs::path ply_unused = tmp.path / "mem_unused.ply";
+  const Json rep_mem = ExportLasPly(las_path, header, ply_unused, 0.25, &model, {}, {}, nullptr, 2,
+                                    &mem_buf, &seeds);
+  Require(rep_mem.at("points").get<uint64_t>() == total_pts, "In-memory total points mismatch");
+  Require(mem_buf.size() == size_t(total_pts) * 27u, "In-memory vertex buffer size mismatch");
+  for (size_t k = 0; k < seeds.size(); ++k) {
+    const uint8_t* v = mem_buf.data() + size_t(las_pts + k) * 27u;
+    float xyz[3];
+    std::memcpy(xyz, v, sizeof(xyz));
+    RequireNearScalar(xyz[0], seeds[k].xyz.x(), 1e-5, "Seed X mismatch in vertex buffer");
+    RequireNearScalar(xyz[1], seeds[k].xyz.y(), 1e-5, "Seed Y mismatch in vertex buffer");
+    RequireNearScalar(xyz[2], seeds[k].xyz.z(), 1e-5, "Seed Z mismatch in vertex buffer");
+    Require(v[24] == seeds[k].rgb[0] && v[25] == seeds[k].rgb[1] && v[26] == seeds[k].rgb[2],
+            "Seed RGB mismatch in vertex buffer");
+  }
+
+  std::array<PhotometricCamGrid, 2> grids{};
+  for (int c = 0; c < 2; ++c) {
+    grids[c].width = 32;
+    grids[c].height = 32;
+    grids[c].scale_x = double(grids[c].width) / double(model.cameras[c].width);
+    grids[c].scale_y = double(grids[c].height) / double(model.cameras[c].height);
+  }
+  std::vector<DiffuseViewRecord> views;
+  for (uint32_t i = 0; i < 4; ++i) {
+    DiffuseViewRecord rec;
+    rec.image_id = i;
+    rec.camera_id = 0;
+    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
+    rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
+    for (int y = 0; y < 32; ++y)
+      for (int x = 0; x < 32; ++x) {
+        rec.depth.At<float>(y, x) = 5.0f;
+        rec.diffuse_weight.At<uint8_t>(y, x) = 255;
+        uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
+        rgb[0] = 35;
+        rgb[1] = 175;
+        rgb[2] = 65;
+      }
+    views.push_back(std::move(rec));
+  }
+  const fs::path views_path = tmp.path / "diffuse_views.bin";
+  WriteDiffuseViewsArchive(views_path, grids, views);
+
+  const fs::path ply_recolored = tmp.path / "recolored.ply";
+  const Json rec = RecolorPlyDiffuseBuffer(mem_buf, total_pts, ply_recolored, model, nullptr,
+                                           views_path, 2, las_pts);
+  Require(rec.at("recolored_points").get<uint64_t>() > 0,
+          "Prefix LAS vertices must still be diffuse-recolored");
+  VerifyInitializationPly(ply_recolored, total_pts);
+  for (size_t k = 0; k < seeds.size(); ++k) {
+    const uint8_t* v = mem_buf.data() + size_t(las_pts + k) * 27u;
+    Require(v[24] == seeds[k].rgb[0] && v[25] == seeds[k].rgb[1] && v[26] == seeds[k].rgb[2],
+            "RecolorPlyDiffuseBuffer must preserve trailing drifted SfM seed RGBs");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -5137,6 +5465,10 @@ int main() {
        geosun::TestSupervisionGpuSurfelPlaneSnap},
       {"Monocular_CrossFaceScaleRejectAndNormalGatedBilateral",
        geosun::TestMonocularCrossFaceScaleAndNormalGatedBilateral},
+      {"OrientedDrift_NormalBinsGlassGuardAndTwoStageMask",
+       geosun::TestOrientedDriftGridAndTwoStageMask},
+      {"LasPly_AppendsDriftedSfmSeedsAndUpdatesCount",
+       geosun::TestLasPlyAppendsDriftedSfmSeeds},
   };
   for (const auto& c : cases) {
     try {

@@ -9,6 +9,7 @@ namespace geosun {
 struct LasReachData;
 struct RoiCropBox;
 class DynamicLasFilter;
+struct OrientedDriftGrid;
 struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
@@ -80,9 +81,14 @@ void RequantizeDepthU16AfterMasking(const Image& metric_depth, Image& depth_u16,
 // glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
                         const Image& moge_invalid, double focal_px);
+// Resamples static + optional exclusion masks onto the supervision grid and dilates invalid bands
+// identically to ExportSupervision, returning the U8 allowed mask (255 = allowed, 0 = excluded).
+Image BuildSupervisionAllowedMask(const Scene& scene, const fs::path& masks, uint32_t image,
+                                  const Camera& camera, const SupervisionOptions& options);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
-                        const SupervisionOptions& options, bool rolling = false);
+                        const SupervisionOptions& options, bool rolling = false,
+                        const fs::path& drift_model_path = {});
 struct SupervisionLasProjections {
   struct Record {
     uint64_t offset = 0;
@@ -152,7 +158,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const ShutterMotion* motion = nullptr,
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
-                       SupervisionLasProjections* precomputed_las = nullptr);
+                       SupervisionLasProjections* precomputed_las = nullptr,
+                       const OrientedDriftGrid* drift_grid = nullptr,
+                       const fs::path& drift_model_path = {});
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

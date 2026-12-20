@@ -76,11 +76,17 @@ void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
 std::vector<Eigen::Vector3d> SampleLas(const fs::path& path, const LasHeader& header,
                                        Json& metadata, size_t maximum = 1500000,
                                        const fs::path& cache_path = {});
+struct DriftedSfmSeed {
+  Eigen::Vector3f xyz = Eigen::Vector3f::Zero();
+  std::array<uint8_t, 3> rgb{127, 127, 127};
+};
 Json ExportLasPly(const fs::path& las, const LasHeader& header, const fs::path& output,
                   double voxel = .05, const Reconstruction* model = nullptr,
                   const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {},
                   const std::function<void(const RoiCropBox&)>& on_roi_ready = {},
                   const LasReachData* reach_cache = nullptr, int workers = 0,
-                  std::vector<uint8_t>* out_vertices_buf = nullptr);
+                  std::vector<uint8_t>* out_vertices_buf = nullptr,
+                  const std::vector<DriftedSfmSeed>* extra_seeds = nullptr,
+                  const std::function<std::vector<DriftedSfmSeed>()>& seeds_provider = {});
 void VerifyInitializationPly(const fs::path& path, uint64_t points);
 }  // namespace geosun
