@@ -68,20 +68,24 @@ class MonocularEstimator {
                                      int axis = 1, bool rolling = false);
 };
 struct MogeSsiResult {
-  Image depth_u16;     // PixelType::U16, 1ch: 0 invalid; [min_d, max_d] -> [0.02, 1.0]*65535
-  Image normal_rgb;    // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
-  Image moge_invalid;  // PixelType::U8, 1ch on supervision grid: 255 where w_sum == 0
-  Image metric_depth;  // PixelType::F32, 1ch on supervision grid: LAS-aligned metric depth (m)
+  Image depth_u16;          // PixelType::U16, 1ch: 0 invalid/hole; verified LAS [min_d, max_d] -> [1311, 65535]
+  Image normal_rgb;         // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
+  Image moge_invalid;       // PixelType::U8, 1ch on supervision grid: 255 where w_sum == 0
+  Image metric_depth;       // PixelType::F32, 1ch: internal coarse 1-scalar MoGe depth (OOB/sky/normal gating only)
+  Image verified_las_depth; // PixelType::F32, 1ch: sparse verified raw LAS ray distance (m), 0 in holes/rejected
   double min_distance = 0.0;
   double max_distance = 0.0;
   std::vector<double> face_scales;
   Json report;
 };
-// Aligns each MoGe-2 face to cleaned LAS metric ray distances (falling back to overlap median
-// ratios where LAS support is sparse), applies an edge-preserving 3D bilateral grid log-residual
-// refinement anchored to LAS, blends ray distance and camera-facing unit normals onto the
-// supervision grid (rotating fused normals back to each readout-line camera frame when omega is
-// nonzero), masks by allowed, and encodes SSI 16-bit depth + 8-bit OpenCV camera normal maps.
+// Suppresses background penetration behind connected foreground LAS surfaces while preventing
+// isolated single-pixel shallow stray returns from eroding surrounding background walls.
+Image CleanLasDepth(ImageView las_depth, ImageView allowed);
+// Computes coarse 1-scalar-per-face MoGe depth for internal OOB/sky/hole/ghost checks, verifies
+// raw cleaned LAS ray distances per pixel without interpolation or bilateral filling (zeroing
+// holes, normal conflicts, back-wall penetrations, foreground ghosts, and low-support frames),
+// fuses planar LAS normals strictly on verified LAS pixels, and independently encodes dense
+// OpenCV camera-frame normals for all allowed foreground pixels.
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
                                 ImageView allowed,
@@ -89,6 +93,5 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 int axis,
                                 const Image* las_depth = nullptr,
                                 const std::vector<uint32_t>* las_normal_codes = nullptr,
-                                bool need_moge_invalid = true,
-                                const Image* las_ignore_mask = nullptr);
+                                bool need_moge_invalid = true);
 }  // namespace geosun

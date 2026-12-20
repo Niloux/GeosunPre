@@ -605,16 +605,15 @@ void WriteDiffuseViewsArchive(const fs::path& path, const std::array<Photometric
 Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex_count,
                              const fs::path& ply_path, const Reconstruction& model,
                              const ShutterMotion* motion, const fs::path& diffuse_views_path,
-                             int workers, uint64_t recolor_prefix_count) {
+                             int workers) {
   if (vertices_buf.size() != size_t(vertex_count) * 27ULL)
     throw std::runtime_error("Unexpected PLY buffer size in RecolorPlyDiffuseBuffer");
   const DiffuseContext ctx = BuildDiffuseContext(model, diffuse_views_path);
   uint64_t recolored_points = 0;
   uint64_t fallback_points = 0;
   std::vector<uint32_t> view_hist(65, 0);
-  const uint64_t recolor_count = std::min(vertex_count, recolor_prefix_count);
-  if (recolor_count > 0)
-    RecolorVertexRange(ctx, model, motion, vertices_buf.data(), size_t(recolor_count), workers,
+  if (vertex_count > 0)
+    RecolorVertexRange(ctx, model, motion, vertices_buf.data(), size_t(vertex_count), workers,
                        recolored_points, fallback_points, view_hist);
 
   fs::create_directories(ply_path.parent_path());
@@ -642,12 +641,7 @@ Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex
   }
   VerifyInitializationPly(pending, vertex_count);
   PublishFile(pending, ply_path);
-  Json summary = BuildRecolorSummary(recolor_count, recolored_points, fallback_points, view_hist);
-  if (recolor_count < vertex_count) {
-    summary["preserved_seed_points"] = vertex_count - recolor_count;
-    summary["total_ply_points"] = vertex_count;
-  }
-  return summary;
+  return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, view_hist);
 }
 
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,

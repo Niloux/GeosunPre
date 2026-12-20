@@ -889,9 +889,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                   const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver,
                   const std::function<void(const RoiCropBox&)>& on_roi_ready,
                   const LasReachData* reach_cache, int workers,
-                  std::vector<uint8_t>* out_vertices_buf,
-                  const std::vector<DriftedSfmSeed>* extra_seeds,
-                  const std::function<std::vector<DriftedSfmSeed>()>& seeds_provider) {
+                  std::vector<uint8_t>* out_vertices_buf) {
   if (!std::isfinite(voxel) || voxel <= 0 || fs::absolute(las) == fs::absolute(output))
     throw std::runtime_error("Invalid PLY voxel size or output");
   if (!out_vertices_buf && fs::exists(output))
@@ -1909,50 +1907,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         " culled), roi=" + std::to_string(roi_s) + "s");
   }
 
-  std::vector<DriftedSfmSeed> provided_seeds;
-  const std::vector<DriftedSfmSeed>* raw_seeds = extra_seeds;
-  if (!raw_seeds && seeds_provider) {
-    provided_seeds = seeds_provider();
-    raw_seeds = &provided_seeds;
-  }
-  std::vector<DriftedSfmSeed> valid_seeds;
-  if (raw_seeds && !raw_seeds->empty()) {
-    valid_seeds.reserve(raw_seeds->size());
-    for (const auto& s : *raw_seeds) {
-      if (s.xyz.allFinite())
-        valid_seeds.push_back(s);
-    }
-  }
-  const uint64_t seed_count = uint64_t(valid_seeds.size());
-  total_vertices = las_vertices + seed_count;
-  if (seed_count > 0) {
-    if (target_buf) {
-      const size_t base_off = target_buf->size();
-      target_buf->resize(base_off + size_t(seed_count) * 27ULL);
-      uint8_t* dst = target_buf->data() + base_off;
-      for (size_t k = 0; k < valid_seeds.size(); ++k) {
-        const auto& s = valid_seeds[k];
-        std::array<uint8_t, 27> vertex{};
-        const float xyz[3] = {s.xyz.x(), s.xyz.y(), s.xyz.z()};
-        std::memcpy(vertex.data(), xyz, sizeof(xyz));
-        vertex[24] = s.rgb[0];
-        vertex[25] = s.rgb[1];
-        vertex[26] = s.rgb[2];
-        std::memcpy(dst + k * 27ULL, vertex.data(), 27ULL);
-        for (int j = 0; j < 3; ++j) {
-          minimum[j] = std::min(minimum[j], double(xyz[j]));
-          maximum[j] = std::max(maximum[j], double(xyz[j]));
-        }
-      }
-    } else {
-      for (const auto& s : valid_seeds) {
-        for (int j = 0; j < 3; ++j) {
-          minimum[j] = std::min(minimum[j], double(s.xyz[j]));
-          maximum[j] = std::max(maximum[j], double(s.xyz[j]));
-        }
-      }
-    }
-  }
+  total_vertices = las_vertices;
 
   uint64_t ply_size_bytes = 0;
   if (!out_vertices_buf) {
@@ -1971,15 +1926,6 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       } else {
         std::ifstream data(payload, std::ios::binary);
         final << data.rdbuf();
-        for (const auto& s : valid_seeds) {
-          std::array<uint8_t, 27> vertex{};
-          const float xyz[3] = {s.xyz.x(), s.xyz.y(), s.xyz.z()};
-          std::memcpy(vertex.data(), xyz, sizeof(xyz));
-          vertex[24] = s.rgb[0];
-          vertex[25] = s.rgb[1];
-          vertex[26] = s.rgb[2];
-          final.write(reinterpret_cast<const char*>(vertex.data()), vertex.size());
-        }
       }
       final.close();
       if (!final)
@@ -2000,9 +1946,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                  {"accepted_records", accepted},
                  {"excluded_withheld_or_noise", rejected},
                  {"points", vertices},
-                 {"las_points", las_vertices},
                  {"stray_points_culled", stray_points_culled},
-                 {"drifted_sfm_seed_points", seed_count},
                  {"voxel_size_m", voxel},
                  {"sampling",
                   model ? ("registered camera frustums (<=50 m), distance-tiered voxels "

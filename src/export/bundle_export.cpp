@@ -6,7 +6,6 @@
 #include "io/scene.h"
 #include "io/scene_bundle.h"
 #include "geometry/dynamic_las_filter.h"
-#include "geometry/oriented_drift.h"
 #include "geometry/photometric.h"
 #include "geometry/static_masks.h"
 #include <algorithm>
@@ -110,8 +109,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::future<std::shared_ptr<const LasReachData>> reach_future = reach_promise.get_future();
   std::promise<std::optional<RoiCropBox>> roi_promise;
   std::shared_future<std::optional<RoiCropBox>> roi_future = roi_promise.get_future().share();
-  std::promise<std::vector<DriftedSfmSeed>> seeds_promise;
-  std::future<std::vector<DriftedSfmSeed>> seeds_future = seeds_promise.get_future();
   // PrepareSupervisionLasProjections filters dynamic LAS points with finalized static masks
   // and hands off clean reach points to ExportLasPly in a single LAS read.
   Json static_request = nullptr;
@@ -232,24 +229,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                              {"max_points", ply_max_points},
                              {"adaptive_near_voxel", true},
                              {"importance_subsampling", true}};
-  // When cleanup removed SfM points > 10 cm from LAS, load the pre-cleanup model (identical
-  // camera poses/intrinsics) for oriented local surface drift detection & SfM seed recovery.
-  fs::path drift_model_path;
-  std::string drift_source_name = report.value("selected_model", std::string("aligned"));
-  if (report.contains("cleanup") && report.at("cleanup").is_object() &&
-      report.at("cleanup").value("used", false)) {
-    const std::string src_name = report.at("cleanup").value("source_model", std::string());
-    if (src_name == "aligned" || src_name == "shutter") {
-      const fs::path candidate = work / "cache" / (src_name + ".bin");
-      if (fs::is_regular_file(candidate)) {
-        drift_model_path = candidate;
-        drift_source_name = src_name;
-      }
-    }
-  }
   if (options.enabled)
-    request["supervision"] =
-        SupervisionRequest(scene, selected, masks, options, rolling, drift_model_path);
+    request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
   timed("request");
   if (fs::exists(output)) {
 #ifdef GEOSUN_DELIVERY_MODE
@@ -278,17 +259,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     motion = CropMotion(motion, original, *windows);
   const auto model = windows ? CropModel(original, *windows, rolling ? &motion : nullptr) : original;
   WriteColmap(pending / "sparse/0", scene, model);
-  std::optional<Reconstruction> pre_cleanup_model;
-  if (options.enabled && !drift_model_path.empty()) {
-    const auto raw_drift = ReadModel(drift_model_path);
-    if (raw_drift.images.size() == selected.images.size()) {
-      pre_cleanup_model = PrepareDriftModelForExport(
-          raw_drift, selected, rolling ? &uncropped_motion : nullptr,
-          windows ? &(*windows) : nullptr, 8);
-    } else {
-      drift_source_name = report.value("selected_model", std::string("aligned"));
-    }
-  }
   timed("model");
   const bool supervision_writes_masks =
       options.enabled && (options.fuse_moge_sky || options.ignore_out_of_box);
@@ -323,19 +293,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     }
     ~RoiPromiseGuard() { Fulfill(std::nullopt); }
   };
-  struct SeedsPromiseGuard {
-    std::promise<std::vector<DriftedSfmSeed>>& promise;
-    bool fulfilled = false;
-    void Fulfill(std::vector<DriftedSfmSeed> value) {
-      if (!fulfilled) {
-        fulfilled = true;
-        promise.set_value(std::move(value));
-      }
-    }
-    ~SeedsPromiseGuard() { Fulfill({}); }
-  };
-  // Declare initialization_job before seeds_guard and las_proj_job so las_proj_job (reach_promise)
-  // and seeds_guard (seeds_promise) unwind and unblock initialization_job before it joins.
+  // Declare initialization_job before las_proj_job so las_proj_job (reach_promise) unwinds and
+  // unblocks initialization_job before it joins.
   std::future<Json> initialization_job;
   struct JoinInitialization {
     std::future<Json>& job;
@@ -344,7 +303,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_initialization{initialization_job};
-  SeedsPromiseGuard seeds_guard{seeds_promise};
   std::unique_ptr<DynamicLasFilter> dynamic_las_filter;
   std::future<SupervisionLasProjections> las_proj_job;
   struct JoinLasProj {
@@ -372,8 +330,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const bool need_reach_from_proj = include_ply;
   if (!options.enabled || !include_ply)
     reach_promise.set_value(nullptr);
-  if (!options.enabled)
-    seeds_guard.Fulfill({});
   if (options.enabled)
     las_proj_job = std::async(std::launch::async, [&] {
       struct ReachPromiseGuard {
@@ -405,17 +361,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         init = ExportLasPly(
             scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
             cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
-            reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr, nullptr,
-            [&]() { return seeds_future.get(); });
+            reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr);
       }
       roi_guard.Fulfill(std::nullopt);
       if (run_recolor) {
         const uint64_t total_ply_pts = init.at("points").get<uint64_t>();
-        const uint64_t las_only_pts = init.value("las_points", total_ply_pts);
         const Json diffuse_ply = RecolorPlyDiffuseBuffer(
             ply_vertices_buf, total_ply_pts, pending / "sparse/0/points3D.ply", selected,
-            rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers,
-            las_only_pts);
+            rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
         init["color"] = "calibrated_multi_view_diffuse_srgb";
         init["diffuse_recoloring"] = diffuse_ply;
         init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
@@ -510,20 +463,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
     dynamic_las_filter.reset();
-    const Reconstruction& drift_model_ref = pre_cleanup_model ? *pre_cleanup_model : model;
-    OrientedDriftGrid drift_grid =
-        BuildOrientedDriftGrid(scene, drift_model_ref, model, masks, options, *precomputed_las,
-                               rolling ? &motion : nullptr);
-    pre_cleanup_model.reset();
-    drift_grid.report["source_model"] = drift_source_name;
-    Log("Oriented drift grid (" + drift_source_name + "): " +
-        std::to_string(drift_grid.report.value("drifted_oriented_voxels", size_t(0))) +
-        " drifted oriented voxels, " + std::to_string(drift_grid.seeds.size()) + " SfM seeds");
-    seeds_guard.Fulfill(drift_grid.seeds);
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
-        [roi_future]() { return roi_future.get(); }, &*precomputed_las, &drift_grid,
-        drift_model_path);
+        [roi_future]() { return roi_future.get(); }, &*precomputed_las);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
     if (!precomputed_las->dynamic_las_filter.is_null())
@@ -572,9 +514,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     for (const auto& row : supervision.at("images")) {
       const uint32_t idx = row.at("image_index").get<uint32_t>();
       const auto& mono = row.at("monocular");
-      depth_ranges.emplace(idx, std::make_pair(
-                                    static_cast<float>(mono.at("min_distance_m").get<double>()),
-                                    static_cast<float>(mono.at("max_distance_m").get<double>())));
+      const double min_d = mono.at("min_distance_m").get<double>();
+      const double max_d = mono.at("max_distance_m").get<double>();
+      if (std::isfinite(min_d) && std::isfinite(max_d) && min_d > 0.0 && max_d > min_d) {
+        depth_ranges.emplace(idx, std::make_pair(static_cast<float>(min_d),
+                                                 static_cast<float>(max_d)));
+      }
     }
   }
   if (photometric_calibrated)

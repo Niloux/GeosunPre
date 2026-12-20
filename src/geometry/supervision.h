@@ -9,7 +9,6 @@ namespace geosun {
 struct LasReachData;
 struct RoiCropBox;
 class DynamicLasFilter;
-struct OrientedDriftGrid;
 struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
@@ -72,10 +71,12 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
                                   float raw_las_depth, bool moge_invalid, float metric_depth,
                                   const RoiCropBox* roi_box);
-// Recomputes [p0.1, p99.9] metric depth bounds and requantizes retained non-zero depth_u16 pixels
-// into [1311, 65535] after masking; zeros bounds when no valid depth pixels remain.
-void RequantizeDepthU16AfterMasking(const Image& metric_depth, Image& depth_u16,
-                                    double& out_min_d, double& out_max_d);
+// Recomputes [p0.1, p99.9] verified LAS depth bounds and requantizes retained non-zero depth_u16
+// pixels into [1311, 65535] after masking; zeros entire depth_u16 and bounds when fewer than
+// min_valid_pixels remain.
+void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u16,
+                                    double& out_min_d, double& out_max_d,
+                                    size_t min_valid_pixels = 256);
 // Builds the supervision-grid LAS-confirmed solid mask (255 = solid surface, 0 = transition/unconfirmed),
 // bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces while rejecting
 // glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
@@ -87,8 +88,7 @@ Image BuildSupervisionAllowedMask(const Scene& scene, const fs::path& masks, uin
                                   const Camera& camera, const SupervisionOptions& options);
 // masks is the directory of the selected model's static masks, named by image index.
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks,
-                        const SupervisionOptions& options, bool rolling = false,
-                        const fs::path& drift_model_path = {});
+                        const SupervisionOptions& options, bool rolling = false);
 struct SupervisionLasProjections {
   struct Record {
     uint64_t offset = 0;
@@ -151,16 +151,14 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     LasSurfelCache* surfel_cache = nullptr, bool save_rgb = false,
     std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
     DynamicLasFilter* dynamic_filter = nullptr);
-// Exports pure MoGe-2 SSI depth and OpenCV camera-frame normal maps. With motion, faces are
-// rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
+// Exports sparse verified LAS depth and decoupled OpenCV camera-frame normal maps. With motion,
+// faces are rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion = nullptr,
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
-                       SupervisionLasProjections* precomputed_las = nullptr,
-                       const OrientedDriftGrid* drift_grid = nullptr,
-                       const fs::path& drift_model_path = {});
+                       SupervisionLasProjections* precomputed_las = nullptr);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

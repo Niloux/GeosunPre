@@ -524,419 +524,52 @@ struct FacePixelSample {
   float distance = 0.f;
   float weight = 0.f;
 };
-constexpr size_t MinimumFaceLasSamples = 256;
+constexpr size_t MinimumFaceLasSamples = 32;
 constexpr float MinimumFaceFitWeight = 0.1f;
-constexpr size_t MinimumBilateralLasSamples = 256;
-constexpr double BilateralPosLogGate = 0.45;
-constexpr double BilateralNegLogGate = 0.85;
-constexpr float BilateralNegGateMinConf = 0.50f;
-constexpr float BilateralNegGateMinNormalCos = 0.70f;
-constexpr float MissingLasNormalWeight = 0.35f;
 constexpr double FaceScaleMin = 0.35;
 constexpr double FaceScaleMax = 3.0;
-constexpr double FaceFitMaxRelErr = 0.30;
-constexpr double CrossFaceScaleMinRatio = 0.40;
-constexpr double CrossFaceScaleMaxRatio = 2.50;
-constexpr double BilateralCauchyScalePass0 = 0.25;
-constexpr double BilateralCauchyScalePass1 = 0.18;
-constexpr double BilateralSigmaR = 0.25;
-constexpr double BilateralDamping = 2.0;
-constexpr double BilateralMaxPosLogShift = 0.45;
-constexpr double BilateralMaxNegLogShift = 0.85;
+constexpr double CrossFaceScaleMinRatio = 0.45;
+constexpr double CrossFaceScaleMaxRatio = 2.20;
+constexpr float LasNormalAgreeMinCos = 0.50f;
+constexpr float LasVerifyMinLogRatio = -0.55f;
+constexpr float LasVerifyMaxLogRatio = 0.45f;
+constexpr size_t MinFrameVerifiedLasPixels = 256;
+constexpr double MinFrameVerifiedLasRatio = 0.25;
 
-Image CleanLasDepth(ImageView las_depth, ImageView allowed, const Image* las_ignore_mask) {
-  if (las_depth.Empty())
-    return {};
-  if (las_depth.type != PixelType::F32 || las_depth.channels != 1 ||
-      las_depth.width != allowed.width || las_depth.height != allowed.height)
-    throw std::runtime_error("LAS depth map differs from the supervision grid");
-  const int h = las_depth.height, w = las_depth.width;
-  const uint8_t* ignore_ptr =
-      (las_ignore_mask && !las_ignore_mask->Empty()) ? las_ignore_mask->Data<uint8_t>() : nullptr;
-  Image las_inf = Image::Create(w, h, 1, PixelType::F32, false);
-  for (int y = 0; y < h; ++y) {
-    const float* src = las_depth.Row<float>(y);
-    const uint8_t* allow = allowed.Row<uint8_t>(y);
-    const uint8_t* ign = ignore_ptr ? (ignore_ptr + size_t(y) * size_t(w)) : nullptr;
-    float* dst = las_inf.Row<float>(y);
-    for (int x = 0; x < w; ++x) {
-      const float d = src[x];
-      const bool ignored = ign && ign[x] != 0;
-      dst[x] = (!ignored && allow[x] && std::isfinite(d) && d >= 0.20f && d <= 60.0f) ? d : 1e9f;
-    }
-  }
-  const Image las_min = Erode(las_inf, 5, 5, MorphShape::Rect, BorderMode::Replicate, 1e9);
-  Image las_clean = Image::Create(w, h, 1, PixelType::F32, true);
-  for (int y = 0; y < h; ++y) {
-    const float* src = las_inf.Row<float>(y);
-    const float* mmin = las_min.Row<float>(y);
-    float* dst = las_clean.Row<float>(y);
-    for (int x = 0; x < w; ++x) {
-      const float d = src[x];
-      if (d < 1e8f && d <= mmin[x] * 1.06f + 0.02f)
-        dst[x] = d;
-    }
-  }
-  return las_clean;
-}
-
-struct LasPair {
-  double d_face = 0.0;
-  double d_las = 0.0;
-  double conf = 1.0;
-};
-
-void FitFaceToLas(const std::vector<FacePixelSample>& list, const uint8_t* allowed_ptr,
-                  const float* las_clean_ptr, const float* las_conf_ptr, double& out_a,
-                  double& out_b, double& out_scale, bool& out_aligned) {
-  out_a = 1.0;
-  out_b = 0.0;
+void FitFaceScaleToLas(const std::vector<FacePixelSample>& list, const uint8_t* allowed_ptr,
+                       const float* las_clean_ptr, bool have_las_normals,
+                       const std::vector<Eigen::Vector3f>& decoded_las_n,
+                       const std::vector<uint8_t>& decoded_las_n_valid,
+                       const std::vector<uint8_t>& has_normal,
+                       const std::vector<Eigen::Vector3f>& blended_normals, double& out_scale,
+                       bool& out_aligned) {
   out_scale = 1.0;
   out_aligned = false;
   if (!las_clean_ptr)
     return;
 
-  std::vector<LasPair> pairs;
-  pairs.reserve(list.size() / 4);
-  size_t high_conf_pairs = 0;
+  std::vector<double> ratios;
+  ratios.reserve(list.size() / 4);
   for (const auto& item : list) {
     if (!allowed_ptr[item.pixel] || item.weight < MinimumFaceFitWeight ||
         !(item.distance > 0.05f) || !std::isfinite(item.distance))
       continue;
     const float d_las = las_clean_ptr[item.pixel];
-    if (d_las > 0.f) {
-      const double conf = las_conf_ptr ? double(las_conf_ptr[item.pixel]) : 1.0;
-      if (conf <= 0.0)
-        continue;
-      if (conf >= 0.25)
-        ++high_conf_pairs;
-      pairs.push_back({double(item.distance), double(d_las), conf});
-    }
+    if (!(d_las > 0.f))
+      continue;
+    if (have_las_normals && decoded_las_n_valid[item.pixel] && has_normal[item.pixel] &&
+        decoded_las_n[item.pixel].dot(blended_normals[item.pixel]) < LasNormalAgreeMinCos)
+      continue;
+    ratios.push_back(double(d_las) / double(item.distance));
   }
-  if (pairs.size() < MinimumFaceLasSamples)
+  if (ratios.size() < MinimumFaceLasSamples)
     return;
 
-  const bool filter_init = high_conf_pairs >= MinimumFaceLasSamples;
-  std::vector<double> buf;
-  buf.reserve(pairs.size());
-  for (const auto& p : pairs) {
-    if (!filter_init || p.conf >= 0.25)
-      buf.push_back(p.d_las / p.d_face);
-  }
-  const double a_init = QuantileInPlace(buf, 0.5);
-  if (!std::isfinite(a_init) || a_init < FaceScaleMin || a_init > FaceScaleMax)
-    return;
-
-  std::vector<LasPair> inliers;
-  inliers.reserve(pairs.size());
-  size_t high_conf_inliers = 0;
-  for (const auto& p : pairs) {
-    const double r = p.d_las / p.d_face;
-    if (r >= 0.35 * a_init && r <= 2.8 * a_init) {
-      if (p.conf >= 0.25)
-        ++high_conf_inliers;
-      inliers.push_back(p);
-    }
-  }
-  if (inliers.size() < MinimumFaceLasSamples)
-    return;
-
-  const bool filter_scale = high_conf_inliers >= MinimumFaceLasSamples;
-  std::vector<double> ratios;
-  ratios.reserve(inliers.size());
-  for (const auto& p : inliers) {
-    if (!filter_scale || p.conf >= 0.25)
-      ratios.push_back(p.d_las / p.d_face);
-  }
   const double a_scale = QuantileInPlace(ratios, 0.5);
   if (!std::isfinite(a_scale) || a_scale < FaceScaleMin || a_scale > FaceScaleMax)
     return;
-
-  std::vector<double> errs(inliers.size()), las_vals(inliers.size()), df_vals(inliers.size());
-  for (size_t k = 0; k < inliers.size(); ++k) {
-    errs[k] = std::abs(a_scale * inliers[k].d_face - inliers[k].d_las) / inliers[k].d_las;
-    las_vals[k] = inliers[k].d_las;
-    df_vals[k] = inliers[k].d_face;
-  }
-  const double rel_scale = QuantileInPlace(errs, 0.5);
-  if (!std::isfinite(rel_scale))
-    return;
-
-  double best_a = a_scale;
-  double best_b = 0.0;
-  double best_rel = rel_scale;
-
-  const auto las_qs = QuantilesInPlace<3>(las_vals, {0.10, 0.50, 0.90});
-  const double las_p10 = las_qs[0];
-  const double las_p50 = las_qs[1];
-  const double las_p90 = las_qs[2];
-  const double df_p01 = QuantileInPlace(df_vals, 0.01);
-  if (las_p90 / std::max(las_p10, 0.1) >= 1.25 && las_p90 - las_p10 >= 0.40) {
-    double a = a_scale, b = 0.0;
-    std::vector<double> rel_err(inliers.size());
-    bool affine_valid = true;
-    for (int iter = 0; iter < 8; ++iter) {
-      for (size_t k = 0; k < inliers.size(); ++k)
-        rel_err[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
-      const double scale = std::max(0.04, 2.0 * QuantileInPlace(rel_err, 0.5));
-      const double inv_scale = 1.0 / scale;
-      double sxx = 0.0, sx1 = 0.0, s11 = 0.0, sxy = 0.0, sy = 0.0;
-      for (size_t k = 0; k < inliers.size(); ++k) {
-        const double inv_y = 1.0 / inliers[k].d_las;
-        const double u =
-            std::abs(a * inliers[k].d_face + b - inliers[k].d_las) * inv_y * inv_scale;
-        const double w = inliers[k].conf / (1.0 + u * u);
-        const double xn = inliers[k].d_face * inv_y;
-        sxx += w * xn * xn;
-        sx1 += w * xn * inv_y;
-        s11 += w * inv_y * inv_y;
-        sxy += w * xn;
-        sy += w * inv_y;
-      }
-      const double det = sxx * s11 - sx1 * sx1;
-      if (!(det > 1e-12)) {
-        affine_valid = false;
-        break;
-      }
-      a = (sxy * s11 - sy * sx1) / det;
-      b = (sxx * sy - sx1 * sxy) / det;
-    }
-
-    if (affine_valid) {
-      for (size_t k = 0; k < inliers.size(); ++k)
-        errs[k] = std::abs(a * inliers[k].d_face + b - inliers[k].d_las) / inliers[k].d_las;
-      const double rel_affine = QuantileInPlace(errs, 0.5);
-      if (std::isfinite(a) && std::isfinite(b) && std::isfinite(rel_affine) &&
-          a > 0.25 * a_scale && a < 2.5 * a_scale &&
-          std::abs(b) <= std::min(2.0, 0.85 * las_p50) && (a * df_p01 + b) > 0.05 &&
-          rel_affine < 0.98 * rel_scale) {
-        best_a = a;
-        best_b = b;
-        best_rel = rel_affine;
-      }
-    }
-  }
-
-  if (!std::isfinite(best_rel) || !(best_rel <= FaceFitMaxRelErr))
-    return;
-  out_a = best_a;
-  out_b = best_b;
   out_scale = a_scale;
   out_aligned = true;
-}
-
-void BlurGrid3D(std::vector<double>& grid, int gy, int gx, int gz, int passes) {
-  std::vector<double> tmp(grid.size());
-  const size_t stride_y = size_t(gx) * size_t(gz);
-  const size_t stride_x = size_t(gz);
-  for (int pass = 0; pass < passes; ++pass) {
-    for (int y = 0; y < gy; ++y) {
-      const int y0 = std::max(0, y - 1), y2 = std::min(gy - 1, y + 1);
-      for (int x = 0; x < gx; ++x)
-        for (int z = 0; z < gz; ++z) {
-          const size_t off = size_t(x) * stride_x + size_t(z);
-          tmp[size_t(y) * stride_y + off] = 0.25 * grid[size_t(y0) * stride_y + off] +
-                                            0.50 * grid[size_t(y) * stride_y + off] +
-                                            0.25 * grid[size_t(y2) * stride_y + off];
-        }
-    }
-    for (int y = 0; y < gy; ++y)
-      for (int x = 0; x < gx; ++x) {
-        const int x0 = std::max(0, x - 1), x2 = std::min(gx - 1, x + 1);
-        const size_t row = size_t(y) * stride_y;
-        for (int z = 0; z < gz; ++z)
-          grid[row + size_t(x) * stride_x + size_t(z)] =
-              0.25 * tmp[row + size_t(x0) * stride_x + size_t(z)] +
-              0.50 * tmp[row + size_t(x) * stride_x + size_t(z)] +
-              0.25 * tmp[row + size_t(x2) * stride_x + size_t(z)];
-      }
-    for (int y = 0; y < gy; ++y)
-      for (int x = 0; x < gx; ++x) {
-        const size_t base = size_t(y) * stride_y + size_t(x) * stride_x;
-        for (int z = 0; z < gz; ++z) {
-          const int z0 = std::max(0, z - 1), z2 = std::min(gz - 1, z + 1);
-          tmp[base + size_t(z)] = 0.25 * grid[base + size_t(z0)] +
-                                  0.50 * grid[base + size_t(z)] +
-                                  0.25 * grid[base + size_t(z2)];
-        }
-      }
-    grid.swap(tmp);
-  }
-}
-
-struct BilateralStats {
-  size_t las_valid_pixels = 0;
-  size_t las_inlier_pixels = 0;
-  bool bilateral_applied = false;
-  double las_median_abs_err_m = 0.0;
-};
-
-BilateralStats ApplyBilateralLasRefinement(int w, int h, const uint8_t* allowed_ptr,
-                                           const float* las_clean_ptr, const float* las_conf_ptr,
-                                           const uint8_t* las_normal_agreed_ptr,
-                                           const std::vector<double>& merged_weight,
-                                           std::vector<double>& merged) {
-  BilateralStats stats;
-  if (!las_clean_ptr)
-    return stats;
-
-  const size_t pixels = size_t(w) * size_t(h);
-  const double sigma_s = std::max(16.0, double(std::max(w, h)) / 32.0);
-  const int gy = int(std::ceil(double(h) / sigma_s)) + 2;
-  const int gx = int(std::ceil(double(w) / sigma_s)) + 2;
-
-  struct PassConfig {
-    double neg_gate;
-    double cauchy_scale;
-    double max_neg_shift;
-    double max_pos_shift;
-  };
-  const std::array<PassConfig, 2> passes{{
-      {BilateralNegLogGate, BilateralCauchyScalePass0, BilateralMaxNegLogShift,
-       BilateralMaxPosLogShift},
-      {BilateralPosLogGate, BilateralCauchyScalePass1, BilateralMaxPosLogShift,
-       BilateralMaxPosLogShift},
-  }};
-
-  std::vector<double> log_merged(pixels, 0.0);
-  std::vector<double> log_las(pixels, 0.0);
-  std::vector<uint8_t> base_ok(pixels, 0);
-  std::vector<uint8_t> las_has_val(pixels, 0);
-  for (size_t i = 0; i < pixels; ++i) {
-    if (allowed_ptr[i] && merged_weight[i] > 0.0 && std::isfinite(merged[i]) &&
-        merged[i] > 0.05) {
-      base_ok[i] = 1;
-      log_merged[i] = std::log(merged[i]);
-      if (las_clean_ptr[i] > 0.f && (!las_conf_ptr || las_conf_ptr[i] > 0.f)) {
-        las_has_val[i] = 1;
-        log_las[i] = std::log(double(las_clean_ptr[i]));
-      }
-    }
-  }
-
-  std::vector<double> valid_log_d;
-  std::vector<size_t> las_pixels;
-  std::vector<size_t> last_inliers;
-  for (const auto& pass : passes) {
-    valid_log_d.clear();
-    las_pixels.clear();
-    valid_log_d.reserve(pixels);
-    for (size_t i = 0; i < pixels; ++i) {
-      if (!base_ok[i])
-        continue;
-      valid_log_d.push_back(log_merged[i]);
-      if (las_has_val[i])
-        las_pixels.push_back(i);
-    }
-    stats.las_valid_pixels = las_pixels.size();
-    if (las_pixels.size() < MinimumBilateralLasSamples ||
-        valid_log_d.size() < MinimumBilateralLasSamples)
-      break;
-
-    const auto ld_qs = QuantilesInPlace<2>(valid_log_d, {0.005, 0.995});
-    const double ld_min = ld_qs[0];
-    const double ld_max = std::max(ld_min + 0.25, ld_qs[1]);
-    const int gz = std::clamp(int(std::ceil((ld_max - ld_min) / BilateralSigmaR)) + 3, 4, 48);
-    const double sigma_r = (ld_max - ld_min) / double(std::max(1, gz - 3));
-    const size_t stride_y = size_t(gx) * size_t(gz);
-    const size_t stride_x = size_t(gz);
-
-    std::vector<double> grid_num(size_t(gy) * stride_y, 0.0);
-    std::vector<double> grid_den(size_t(gy) * stride_y, 0.0);
-    std::vector<size_t> inlier_pixels;
-    inlier_pixels.reserve(las_pixels.size());
-
-    for (const size_t i : las_pixels) {
-      const double lm = log_merged[i];
-      const double r = log_las[i] - lm;
-      const double c_pix = las_conf_ptr ? double(las_conf_ptr[i]) : 1.0;
-      const bool allow_wide_neg = c_pix >= double(BilateralNegGateMinConf) &&
-                                  (!las_normal_agreed_ptr || las_normal_agreed_ptr[i] != 0);
-      const double neg_gate = allow_wide_neg ? pass.neg_gate : BilateralPosLogGate;
-      if (r > BilateralPosLogGate || r < -neg_gate)
-        continue;
-      inlier_pixels.push_back(i);
-      const double u = r / pass.cauchy_scale;
-      const double w_pix = c_pix / (1.0 + u * u);
-      const int y = int(i / size_t(w)), x = int(i % size_t(w));
-      const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-      const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-      const double fz = std::clamp((lm - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-      const int iy = int(fy), ix = int(fx), iz = int(fz);
-      const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-      const double wy[2] = {1.0 - dy, dy};
-      const double wx[2] = {1.0 - dx, dx};
-      const double wz[2] = {1.0 - dz, dz};
-      for (int oy = 0; oy < 2; ++oy)
-        for (int ox = 0; ox < 2; ++ox) {
-          const size_t base =
-              size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-          const double wxy = w_pix * wy[oy] * wx[ox];
-          for (int oz = 0; oz < 2; ++oz) {
-            const double ww = wxy * wz[oz];
-            grid_num[base + size_t(oz)] += ww * r;
-            grid_den[base + size_t(oz)] += ww;
-          }
-        }
-    }
-    stats.las_inlier_pixels = inlier_pixels.size();
-
-    if (inlier_pixels.size() >= MinimumBilateralLasSamples) {
-      BlurGrid3D(grid_num, gy, gx, gz, 2);
-      BlurGrid3D(grid_den, gy, gx, gz, 2);
-      for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-          const size_t i = size_t(y) * size_t(w) + size_t(x);
-          if (!base_ok[i])
-            continue;
-          const double fy = std::clamp(double(y) / sigma_s, 0.0, double(gy) - 1.001);
-          const double fx = std::clamp(double(x) / sigma_s, 0.0, double(gx) - 1.001);
-          const double fz =
-              std::clamp((log_merged[i] - ld_min) / sigma_r, 0.0, double(gz) - 1.001);
-          const int iy = int(fy), ix = int(fx), iz = int(fz);
-          const double dy = fy - iy, dx = fx - ix, dz = fz - iz;
-          const double wy[2] = {1.0 - dy, dy};
-          const double wx[2] = {1.0 - dx, dx};
-          const double wz[2] = {1.0 - dz, dz};
-          double s_num = 0.0, s_den = 0.0;
-          for (int oy = 0; oy < 2; ++oy)
-            for (int ox = 0; ox < 2; ++ox) {
-              const size_t base =
-                  size_t(iy + oy) * stride_y + size_t(ix + ox) * stride_x + size_t(iz);
-              const double wxy = wy[oy] * wx[ox];
-              for (int oz = 0; oz < 2; ++oz) {
-                const double ww = wxy * wz[oz];
-                s_num += ww * grid_num[base + size_t(oz)];
-                s_den += ww * grid_den[base + size_t(oz)];
-              }
-            }
-          const double s =
-              s_den > 1e-6
-                  ? std::clamp(s_num / (s_den + BilateralDamping), -pass.max_neg_shift,
-                               pass.max_pos_shift)
-                  : 0.0;
-          log_merged[i] += s;
-        }
-      stats.bilateral_applied = true;
-    }
-    last_inliers = std::move(inlier_pixels);
-  }
-
-  if (stats.bilateral_applied) {
-    for (size_t i = 0; i < pixels; ++i)
-      if (base_ok[i])
-        merged[i] = std::exp(log_merged[i]);
-  }
-
-  if (!last_inliers.empty()) {
-    std::vector<double> abs_errs(last_inliers.size());
-    for (size_t k = 0; k < last_inliers.size(); ++k) {
-      const size_t i = last_inliers[k];
-      abs_errs[k] = std::abs(merged[i] - double(las_clean_ptr[i]));
-    }
-    stats.las_median_abs_err_m = QuantileInPlace(abs_errs, 0.5);
-  }
-  return stats;
 }
 
 Eigen::Vector3f DecodeOctahedralNormal(uint32_t code) {
@@ -963,75 +596,6 @@ Eigen::Vector3f DecodeOctahedralNormal(uint32_t code) {
 float SmoothRamp(float v, float lo, float hi) {
   const float t = std::clamp((v - lo) / (hi - lo), 0.f, 1.f);
   return t * t * (3.f - 2.f * t);
-}
-
-struct LasDepthConfidence {
-  std::vector<float> conf;
-  std::vector<uint8_t> normal_agreed;
-};
-
-// Per-pixel geometric confidence for LAS depth alignment: attenuates isolated thin-structure
-// stray hits, non-planar missing-normal returns, grazing surfaces, and see-through glass/specular
-// mismatches against MoGe normals.
-LasDepthConfidence ComputeLasDepthConfidence(int w, int h, const Image& rays,
-                                             const uint8_t* allowed_ptr, const float* las_clean_ptr,
-                                             const std::vector<Eigen::Vector3f>& decoded_las_n,
-                                             const std::vector<uint8_t>& decoded_las_n_valid,
-                                             const std::vector<uint8_t>& has_normal,
-                                             const std::vector<Eigen::Vector3f>& blended_normals) {
-  LasDepthConfidence out;
-  const size_t pixels = size_t(w) * size_t(h);
-  if (!las_clean_ptr)
-    return out;
-  const float* rays_ptr = rays.Data<float>();
-  const bool have_las_normals =
-      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
-  out.conf.assign(pixels, 0.f);
-  if (have_las_normals)
-    out.normal_agreed.assign(pixels, 0);
-  for (int y = 0; y < h; ++y) {
-    const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
-    for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * size_t(w) + size_t(x);
-      const float d_i = las_clean_ptr[i];
-      if (!allowed_ptr[i] || !(d_i > 0.f))
-        continue;
-      int n_coh = 0;
-      const float tol = 0.08f * d_i + 0.05f;
-      const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
-      for (int yy = y0; yy <= y1; ++yy) {
-        const size_t row = size_t(yy) * size_t(w);
-        for (int xx = x0; xx <= x1; ++xx) {
-          const size_t q = row + size_t(xx);
-          if (q == i)
-            continue;
-          const float d_q = las_clean_ptr[q];
-          if (d_q > 0.f && std::abs(d_q - d_i) <= tol)
-            ++n_coh;
-        }
-      }
-      const float w_coh = 0.15f + 0.85f * SmoothRamp(float(n_coh), 1.0f, 4.0f);
-      float w_inc = 1.0f, w_norm = 1.0f;
-      if (have_las_normals) {
-        if (decoded_las_n_valid[i]) {
-          const Eigen::Vector3f& n_las = decoded_las_n[i];
-          const float* rp = rays_ptr + 3 * i;
-          const float cos_inc = -(n_las[0] * rp[0] + n_las[1] * rp[1] + n_las[2] * rp[2]);
-          w_inc = 0.25f + 0.75f * SmoothRamp(cos_inc, 0.10f, 0.35f);
-          if (has_normal[i]) {
-            const float cos_ang = n_las.dot(blended_normals[i]);
-            w_norm = 0.15f + 0.85f * SmoothRamp(cos_ang, 0.50f, 0.866f);
-            if (cos_ang >= BilateralNegGateMinNormalCos)
-              out.normal_agreed[i] = 1;
-          }
-        } else {
-          w_norm = MissingLasNormalWeight;
-        }
-      }
-      out.conf[i] = std::clamp(w_coh * w_inc * w_norm, 0.05f, 1.0f);
-    }
-  }
-  return out;
 }
 
 struct NormalFusionStats {
@@ -1195,6 +759,70 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
 }
 }  // namespace
 
+Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
+  if (las_depth.Empty())
+    return {};
+  if (las_depth.type != PixelType::F32 || las_depth.channels != 1 ||
+      las_depth.width != allowed.width || las_depth.height != allowed.height)
+    throw std::runtime_error("LAS depth map differs from the supervision grid");
+  const int h = las_depth.height, w = las_depth.width;
+  Image las_valid = Image::Create(w, h, 1, PixelType::F32, true);
+  for (int y = 0; y < h; ++y) {
+    const float* src = las_depth.Row<float>(y);
+    const uint8_t* allow = allowed.Row<uint8_t>(y);
+    float* dst = las_valid.Row<float>(y);
+    for (int x = 0; x < w; ++x) {
+      const float d = src[x];
+      if (allow[x] && std::isfinite(d) && d >= 0.20f && d <= 60.0f)
+        dst[x] = d;
+    }
+  }
+  // Connected-foreground gating: only pixels with >= 2 depth-coherent 3x3 neighbors may seed
+  // the 5x5 minimum erosion, so a single shallow stray return cannot erase 25 wall pixels behind it.
+  Image las_fg_inf = Image::Create(w, h, 1, PixelType::F32, false);
+  const float* v_ptr = las_valid.Data<float>();
+  for (int y = 0; y < h; ++y) {
+    const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
+    float* dst = las_fg_inf.Row<float>(y);
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * size_t(w) + size_t(x);
+      const float d_i = v_ptr[i];
+      if (!(d_i > 0.f)) {
+        dst[x] = 1e9f;
+        continue;
+      }
+      int n_coh = 0;
+      const float tol = 0.08f * d_i + 0.05f;
+      const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
+      for (int yy = y0; yy <= y1 && n_coh < 2; ++yy) {
+        const size_t row = size_t(yy) * size_t(w);
+        for (int xx = x0; xx <= x1 && n_coh < 2; ++xx) {
+          const size_t q = row + size_t(xx);
+          if (q == i)
+            continue;
+          const float d_q = v_ptr[q];
+          if (d_q > 0.f && std::abs(d_q - d_i) <= tol)
+            ++n_coh;
+        }
+      }
+      dst[x] = (n_coh >= 2) ? d_i : 1e9f;
+    }
+  }
+  const Image las_min = Erode(las_fg_inf, 5, 5, MorphShape::Rect, BorderMode::Replicate, 1e9);
+  Image las_clean = Image::Create(w, h, 1, PixelType::F32, true);
+  for (int y = 0; y < h; ++y) {
+    const float* src = las_valid.Row<float>(y);
+    const float* mmin = las_min.Row<float>(y);
+    float* dst = las_clean.Row<float>(y);
+    for (int x = 0; x < w; ++x) {
+      const float d = src[x];
+      if (d > 0.f && d <= mmin[x] * 1.06f + 0.02f)
+        dst[x] = d;
+    }
+  }
+  return las_clean;
+}
+
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
                                 ImageView allowed,
@@ -1202,16 +830,11 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 int axis,
                                 const Image* las_depth,
                                 const std::vector<uint32_t>* las_normal_codes,
-                                bool need_moge_invalid,
-                                const Image* las_ignore_mask) {
+                                bool need_moge_invalid) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
       allowed.channels != 1 || allowed.width != w || allowed.height != h)
     throw std::runtime_error("Static mask or face count differs from the lens plan");
-  if (las_ignore_mask && !las_ignore_mask->Empty() &&
-      (las_ignore_mask->type != PixelType::U8 || las_ignore_mask->channels != 1 ||
-       las_ignore_mask->width != w || las_ignore_mask->height != h))
-    throw std::runtime_error("LAS ignore mask differs from the supervision grid");
 
   const size_t face_count = faces.size();
   for (size_t f = 0; f < face_count; ++f) {
@@ -1225,9 +848,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   }
 
   const uint8_t* allowed_ptr = allowed.TypedData<uint8_t>();
-  const Image las_clean = las_depth && !las_depth->Empty()
-                              ? CleanLasDepth(*las_depth, allowed, las_ignore_mask)
-                              : Image{};
+  const Image las_clean =
+      las_depth && !las_depth->Empty() ? CleanLasDepth(*las_depth, allowed) : Image{};
   const float* las_clean_ptr = las_clean.Empty() ? nullptr : las_clean.Data<float>();
   const size_t pixels = size_t(w) * h;
   const bool rolling = omega && !omega->isZero();
@@ -1365,24 +987,18 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     }
   }
 
-  const LasDepthConfidence las_conf_data = ComputeLasDepthConfidence(
-      w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n, decoded_las_n_valid, has_normal,
-      blended_normals);
-  const float* las_conf_ptr = las_conf_data.conf.empty() ? nullptr : las_conf_data.conf.data();
-  const uint8_t* las_normal_agreed_ptr =
-      las_conf_data.normal_agreed.empty() ? nullptr : las_conf_data.normal_agreed.data();
+  const bool have_las_normals =
+      decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
 
-  // Align each face to cleaned LAS metric ray distance when supported, then reject cross-face
-  // scale outliers and merge remaining faces via overlapping median scale ratios.
-  std::vector<double> face_a(face_count, 1.0);
-  std::vector<double> face_b(face_count, 0.0);
+  // Coarse 1-scalar-per-face MoGe alignment for internal OOB/sky masks and LAS hole/ghost checks
+  // (never exported into depth_u16).
   std::vector<double> face_scale(face_count, 1.0);
   std::vector<uint8_t> face_las_aligned(face_count, 0);
   size_t las_aligned_faces = 0;
   for (size_t f = 0; f < face_count; ++f) {
     bool aligned = false;
-    FitFaceToLas(face_samples[f], allowed_ptr, las_clean_ptr, las_conf_ptr, face_a[f], face_b[f],
-                 face_scale[f], aligned);
+    FitFaceScaleToLas(face_samples[f], allowed_ptr, las_clean_ptr, have_las_normals, decoded_las_n,
+                      decoded_las_n_valid, has_normal, blended_normals, face_scale[f], aligned);
     if (aligned) {
       face_las_aligned[f] = 1;
       ++las_aligned_faces;
@@ -1402,8 +1018,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         if (face_scale[f] < CrossFaceScaleMinRatio * med_a ||
             face_scale[f] > CrossFaceScaleMaxRatio * med_a) {
           face_las_aligned[f] = 0;
-          face_a[f] = 1.0;
-          face_b[f] = 0.0;
           face_scale[f] = 1.0;
           --las_aligned_faces;
         }
@@ -1413,13 +1027,12 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
 
   std::vector<double> merged(pixels, 0.0);
   std::vector<double> merged_weight(pixels, 0.0);
-  auto merge_face = [&](size_t f, bool use_shift) {
-    const double a = face_a[f], b = face_b[f];
+  auto merge_face = [&](size_t f) {
+    const double a = face_scale[f];
     for (const auto& item : face_samples[f]) {
       if (!(item.distance > 0.f) || !std::isfinite(item.distance) || !(item.weight > 0.f))
         continue;
-      const double d = use_shift ? std::max(0.05, a * double(item.distance) + b)
-                                 : a * double(item.distance);
+      const double d = a * double(item.distance);
       const double total = merged_weight[item.pixel] + double(item.weight);
       merged[item.pixel] =
           (merged[item.pixel] * merged_weight[item.pixel] + d * double(item.weight)) / total;
@@ -1429,7 +1042,7 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
 
   for (size_t f = 0; f < face_count; ++f)
     if (face_las_aligned[f])
-      merge_face(f, true);
+      merge_face(f);
 
   std::vector<float> ratios;
   for (size_t f = 0; f < face_count; ++f) {
@@ -1453,26 +1066,51 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     if (ratios.size() >= MinimumScaleOverlapSamples) {
       const auto mid = ratios.begin() + ptrdiff_t(ratios.size() / 2);
       std::nth_element(ratios.begin(), mid, ratios.end());
-      face_a[f] = double(*mid);
+      face_scale[f] = double(*mid);
     }
-    merge_face(f, false);
+    merge_face(f);
   }
 
-  const BilateralStats bilateral =
-      ApplyBilateralLasRefinement(w, h, allowed_ptr, las_clean_ptr, las_conf_ptr,
-                                  las_normal_agreed_ptr, merged_weight, merged);
+  // Pixel-wise verification of raw cleaned LAS depths (zero interpolation, zero bilateral fill).
+  size_t candidate_las_pixels = 0;
+  size_t verified_pixels = 0;
+  Image verified_las = Image::Create(w, h, 1, PixelType::F32, true);
+  if (las_clean_ptr) {
+    float* ver_ptr = verified_las.Data<float>();
+    for (size_t i = 0; i < pixels; ++i) {
+      if (!allowed_ptr[i])
+        continue;
+      const float d_las = las_clean_ptr[i];
+      if (!(d_las >= 0.20f && d_las <= 60.0f) || !std::isfinite(d_las))
+        continue;
+      ++candidate_las_pixels;
+      if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
+          decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
+        continue;
+      if (las_aligned_faces >= 1 && merged_weight[i] > 0.0 && std::isfinite(merged[i]) &&
+          merged[i] > 0.05) {
+        const float log_r = std::log(d_las / float(merged[i]));
+        if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+          continue;
+      }
+      ver_ptr[i] = d_las;
+      ++verified_pixels;
+    }
+  }
+  const double verified_ratio =
+      candidate_las_pixels > 0 ? double(verified_pixels) / double(candidate_las_pixels) : 0.0;
+  const bool frame_depth_valid =
+      las_aligned_faces >= 1 && verified_pixels >= MinFrameVerifiedLasPixels &&
+      verified_ratio >= MinFrameVerifiedLasRatio;
+  if (!frame_depth_valid) {
+    std::memset(verified_las.Data<float>(), 0, verified_las.ByteSize());
+    verified_pixels = 0;
+  }
+
+  const float* verified_las_ptr = frame_depth_valid ? verified_las.Data<float>() : nullptr;
   const NormalFusionStats normal_fusion =
-      FuseLasNormals(w, h, lens.rays, allowed_ptr, las_clean_ptr, decoded_las_n,
+      FuseLasNormals(w, h, lens.rays, allowed_ptr, verified_las_ptr, decoded_las_n,
                      decoded_las_n_valid, merged, merged_weight, has_normal, blended_normals);
-
-  std::vector<double> valid_depths;
-  valid_depths.reserve(pixels);
-  for (size_t i = 0; i < pixels; ++i) {
-    if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-        !(merged[i] > 0.0))
-      continue;
-    valid_depths.push_back(merged[i]);
-  }
 
   MogeSsiResult out;
   out.depth_u16 = Image::Create(w, h, 1, PixelType::U16, true);
@@ -1487,57 +1125,72 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         md_row[x] = float(merged[i]);
     }
   }
-  out.face_scales = face_a;
+  out.verified_las_depth = std::move(verified_las);
+  out.face_scales = face_scale;
 
-  if (!valid_depths.empty()) {
-    const auto d_qs = QuantilesInPlace<2>(valid_depths, {0.001, 0.999});
-    const double min_d = std::max(0.05, d_qs[0]);
-    const double max_d = std::max(min_d + 1e-3, d_qs[1]);
-    out.min_distance = min_d;
-    out.max_distance = max_d;
-    const double denom = std::max(max_d - min_d, 1e-6);
-    const auto encode_norm = [](double v) -> uint8_t {
-      return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
-    };
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        const size_t i = size_t(y) * w + x;
-        if (!allowed_ptr[i] || !(merged_weight[i] > 0.0) || !std::isfinite(merged[i]) ||
-            !(merged[i] > 0.0))
-          continue;
-        const double clamped = std::clamp(merged[i], min_d, max_d);
-        const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
-        out.depth_u16.At<uint16_t>(y, x) =
-            uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
-        if (has_normal[i]) {
-          const auto& n = blended_normals[i];
-          uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
-          rgb[0] = encode_norm(n[2]);
-          rgb[1] = encode_norm(n[1]);
-          rgb[2] = encode_norm(n[0]);
+  if (frame_depth_valid) {
+    const float* vptr = out.verified_las_depth.Data<float>();
+    std::vector<double> valid_depths;
+    valid_depths.reserve(verified_pixels);
+    for (size_t i = 0; i < pixels; ++i) {
+      if (vptr[i] > 0.f && std::isfinite(vptr[i]))
+        valid_depths.push_back(double(vptr[i]));
+    }
+    if (valid_depths.size() >= MinFrameVerifiedLasPixels) {
+      const auto d_qs = QuantilesInPlace<2>(valid_depths, {0.001, 0.999});
+      const double min_d = std::max(0.05, d_qs[0]);
+      const double max_d = std::max(min_d + 1e-3, d_qs[1]);
+      out.min_distance = min_d;
+      out.max_distance = max_d;
+      const double denom = std::max(max_d - min_d, 1e-6);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          const size_t i = size_t(y) * w + x;
+          const float dv = vptr[i];
+          if (!(dv > 0.f) || !std::isfinite(dv))
+            continue;
+          const double clamped = std::clamp(double(dv), min_d, max_d);
+          const double normalized = 0.02 + 0.98 * ((clamped - min_d) / denom);
+          out.depth_u16.At<uint16_t>(y, x) =
+              uint16_t(std::clamp(std::lround(normalized * 65535.0), 1311L, 65535L));
         }
-      }
+    }
   }
+
+  // Encode dense OpenCV camera-frame normals independently of sparse LAS depth availability.
+  const auto encode_norm = [](double v) -> uint8_t {
+    return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
+  };
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const size_t i = size_t(y) * w + x;
+      if (!allowed_ptr[i] || !has_normal[i])
+        continue;
+      const auto& n = blended_normals[i];
+      uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
+      rgb[0] = encode_norm(n[2]);
+      rgb[1] = encode_norm(n[1]);
+      rgb[2] = encode_norm(n[0]);
+    }
 
   Json face_rows = Json::array();
   for (size_t f = 0; f < face_count; ++f) {
     face_rows.push_back({{"valid_pixels", faces[f].valid},
                          {"shift", faces[f].shift},
                          {"metric_scale", faces[f].metric_scale},
-                         {"aligned_scale", face_a[f]},
-                         {"aligned_shift", face_b[f]},
+                         {"aligned_scale", face_scale[f]},
                          {"las_aligned", face_las_aligned[f] != 0}});
   }
   out.report = {{"min_distance_m", out.min_distance},
                 {"max_distance_m", out.max_distance},
-                {"face_scales", face_a},
+                {"face_scales", face_scale},
                 {"faces", std::move(face_rows)},
                 {"las_alignment",
-                 {{"las_valid_pixels", bilateral.las_valid_pixels},
-                  {"las_inlier_pixels", bilateral.las_inlier_pixels},
+                 {{"candidate_las_pixels", candidate_las_pixels},
+                  {"verified_las_pixels", verified_pixels},
+                  {"verified_ratio", verified_ratio},
                   {"las_aligned_faces", las_aligned_faces},
-                  {"bilateral_applied", bilateral.bilateral_applied},
-                  {"las_median_abs_err_m", bilateral.las_median_abs_err_m}}},
+                  {"frame_depth_valid", frame_depth_valid}}},
                 {"las_normal_fusion",
                  {{"las_normal_pixels", normal_fusion.las_normal_pixels},
                   {"fused_pixels", normal_fusion.fused_pixels},
