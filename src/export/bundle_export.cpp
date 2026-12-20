@@ -357,8 +357,13 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     double imu_time_offset = 0.0;
     if (report.contains("shutter") && report.at("shutter").is_object() &&
         report.at("shutter").contains("imu_attitude") &&
-        report.at("shutter").at("imu_attitude").is_object()) {
-      imu_time_offset = report.at("shutter").at("imu_attitude").value("time_offset", 0.0);
+        report.at("shutter").at("imu_attitude").is_object() &&
+        report.at("shutter").at("imu_attitude").contains("time_offset")) {
+      const auto& to = report.at("shutter").at("imu_attitude").at("time_offset");
+      if (to.is_number())
+        imu_time_offset = to.get<double>();
+      else if (to.is_object())
+        imu_time_offset = to.value("offset_s", 0.0);
     }
     dynamic_las_filter =
         std::make_unique<DynamicLasFilter>(scene, selected, masks, imu_time_offset);
