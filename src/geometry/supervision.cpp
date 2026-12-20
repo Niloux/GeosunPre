@@ -2959,6 +2959,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                              ssi.min_distance, ssi.max_distance);
               ssi.report["min_distance_m"] = ssi.min_distance;
               ssi.report["max_distance_m"] = ssi.max_distance;
+              if (ssi.min_distance == 0.0 && ssi.max_distance == 0.0 &&
+                  ssi.report.contains("las_alignment") && ssi.report["las_alignment"].is_object()) {
+                ssi.report["las_alignment"]["frame_depth_valid"] = false;
+                ssi.report["las_alignment"]["verified_las_pixels"] = 0;
+              }
             }
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
             WriteImage(dp, ssi.depth_u16, 1);
