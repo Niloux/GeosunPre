@@ -1,4 +1,5 @@
 #include "geometry/supervision.h"
+#include "geometry/dynamic_las_filter.h"
 #include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
 #include "gpu/inference.h"
@@ -184,7 +185,8 @@ class LasPointCache {
   std::shared_ptr<const LasReachData> ReachData() const { return reach_data_; }
   LasPointCache(const fs::path& las, const LasHeader& header, const fs::path& output, int cache_mb,
                 const Reconstruction* model = nullptr, bool save_rgb = false,
-                std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr) {
+                std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
+                DynamicLasFilter* dynamic_filter = nullptr) {
     struct ReachPromiseNotifier {
       std::promise<std::shared_ptr<const LasReachData>>* promise = nullptr;
       bool fulfilled = false;
@@ -265,26 +267,59 @@ class LasPointCache {
       }
       std::vector<Vec3i> kept;
       std::vector<std::array<uint16_t, 3>> kept_rgb;
+      std::vector<LasPoint> in_reach_candidates;
+      std::vector<uint8_t> dynamic_drop;
       ScanLas(las, header, [&](uint64_t, const std::vector<LasPoint>& chunk) {
         kept.clear();
         if (write_rgb)
           kept_rgb.clear();
-        for (const auto& point : chunk) {
-          if (!KeepLasPoint(point)) {
-            ++excluded_count;
-            continue;
+        if (dynamic_filter) {
+          in_reach_candidates.clear();
+          in_reach_candidates.reserve(chunk.size());
+          for (const auto& point : chunk) {
+            if (!KeepLasPoint(point)) {
+              ++excluded_count;
+              continue;
+            }
+            if (reach_bounds && !Contains(*reach_bounds, point.raw)) {
+              ++out_of_reach_count;
+              continue;
+            }
+            in_reach_candidates.push_back(point);
           }
-          if (reach_bounds && !Contains(*reach_bounds, point.raw)) {
-            ++out_of_reach_count;
-            continue;
+          dynamic_filter->FilterChunk(header, in_reach_candidates, dynamic_drop);
+          for (size_t idx = 0; idx < in_reach_candidates.size(); ++idx) {
+            if (dynamic_drop[idx]) {
+              ++excluded_count;
+              continue;
+            }
+            const auto& point = in_reach_candidates[idx];
+            kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
+            min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
+                                 std::min(min_kept_raw.y, point.raw[1]),
+                                 std::min(min_kept_raw.z, point.raw[2])};
+            if (write_rgb)
+              kept_rgb.push_back(point.rgb);
+            ++histogram[bin(point.raw[axis])];
           }
-          kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
-          min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
-                               std::min(min_kept_raw.y, point.raw[1]),
-                               std::min(min_kept_raw.z, point.raw[2])};
-          if (write_rgb)
-            kept_rgb.push_back(point.rgb);
-          ++histogram[bin(point.raw[axis])];
+        } else {
+          for (const auto& point : chunk) {
+            if (!KeepLasPoint(point)) {
+              ++excluded_count;
+              continue;
+            }
+            if (reach_bounds && !Contains(*reach_bounds, point.raw)) {
+              ++out_of_reach_count;
+              continue;
+            }
+            kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
+            min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
+                                 std::min(min_kept_raw.y, point.raw[1]),
+                                 std::min(min_kept_raw.z, point.raw[2])};
+            if (write_rgb)
+              kept_rgb.push_back(point.rgb);
+            ++histogram[bin(point.raw[axis])];
+          }
         }
         packed.write(reinterpret_cast<const char*>(kept.data()),
                      std::streamsize(kept.size() * sizeof(Vec3i)));
@@ -2223,6 +2258,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"static_masks", static_masks},
                   {"exclusion_masks", masks},
                   {"rolling_shutter", rolling},
+                  {"dynamic_las_filter_version", 1},
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};
@@ -2326,9 +2362,10 @@ struct LasSurfelCache::Implementation : LasPointCache {
 };
 LasSurfelCache::LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
                                int cache_mb, const Reconstruction* model, bool save_rgb,
-                               std::promise<std::shared_ptr<const LasReachData>>* reach_promise)
+                               std::promise<std::shared_ptr<const LasReachData>>* reach_promise,
+                               DynamicLasFilter* dynamic_filter)
     : impl_(std::make_unique<Implementation>(las, header, scratch, cache_mb, model, save_rgb,
-                                             reach_promise)) {}
+                                             reach_promise, dynamic_filter)) {}
 LasSurfelCache::~LasSurfelCache() = default;
 void LasSurfelCache::Finish() { impl_->Finish(); }
 std::shared_ptr<const LasReachData> LasSurfelCache::ReachData() const {
@@ -2554,7 +2591,8 @@ void ProjectLasDepthsAndNormals(
 SupervisionLasProjections PrepareSupervisionLasProjections(
     const Scene& scene, const Reconstruction& model, const fs::path& output,
     const SupervisionOptions& options, const ShutterMotion* motion, LasSurfelCache* surfel_cache,
-    bool save_rgb, std::promise<std::shared_ptr<const LasReachData>>* reach_promise) {
+    bool save_rgb, std::promise<std::shared_ptr<const LasReachData>>* reach_promise,
+    DynamicLasFilter* dynamic_filter) {
   SupervisionLasProjections proj;
   proj.scratch_dir = output / ".las_scratch";
   proj.las_proj_path = proj.scratch_dir / "las_proj.bin";
@@ -2571,7 +2609,7 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
       handed_to_cache = true;
       owned_cache = std::make_unique<LasSurfelCache>(scene.las, header, proj.scratch_dir,
                                                      options.cache_mb, &model, save_rgb,
-                                                     reach_promise);
+                                                     reach_promise, dynamic_filter);
       active_cache = owned_cache.get();
     }
   } catch (...) {
@@ -2608,6 +2646,14 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
   if (!out)
     throw std::runtime_error("Incomplete temporary LAS projection cache write");
   proj.seconds = Seconds(las_started);
+  if (dynamic_filter) {
+    const auto st = dynamic_filter->Stats();
+    proj.dynamic_las_filter = st.ToJson();
+    Log("Dynamic LAS filter (" + st.clock_mode + "): culled " +
+        std::to_string(st.culled_near_camera) + " near-cam + " +
+        std::to_string(st.culled_sync_mask) + " sync-mask / " + std::to_string(st.total_tested) +
+        " points");
+  }
   // Release LAS GPU buffers and temporary files before TensorRT loads the geometry engine.
   active_cache->Finish();
   owned_cache.reset();

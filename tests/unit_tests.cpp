@@ -6,6 +6,7 @@
 #include "gpu/device.h"
 #include "gpu/inference.h"
 #include "geometry/camera.h"
+#include "geometry/dynamic_las_filter.h"
 #include "geometry/model.h"
 #include "geometry/monocular.h"
 #include "geometry/photometric.h"
@@ -4616,6 +4617,149 @@ void TestStaticMasksJudgeSpanShareAndRestoreDilation() {
           "restore_dilation rule must be adaptive_scale_ceil");
 }
 
+void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
+  const fs::path tmp = fs::temp_directory_path() / "geosunpre_test_dynamic_las_filter";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  Camera cam0;
+  cam0.label = "L";
+  cam0.width = 256;
+  cam0.height = 256;
+  cam0.params = {100.0, 100.0, 128.0, 128.0, 0.0, 0.0, 0.0, 0.0};
+  Camera cam1 = cam0;
+  cam1.label = "R";
+
+  Scene scene;
+  Reconstruction model;
+  model.cameras = {cam0, cam1};
+  constexpr int kWeek = 2447;
+  const std::array<double, 4> times{100.0, 101.0, 102.0, 103.0};
+  scene.images.resize(4);
+  model.images.resize(4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].week = kWeek;
+    scene.images[i].seconds = times[i];
+    scene.images[i].name = "L/2447-" + std::to_string(int(times[i])) + "-000_" + std::to_string(i) + "-L.JPG";
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    // Camera sits at (0, 0, 0) looking along +Z (R = I, t = 0).
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+  }
+
+  // Write valid circular domain masks (r <= 115 px); on frame 1 (t=101), put dynamic person box at center [112..144).
+  // Put fixed rig mask on top rim [112..144, 20..40) on all frames.
+  Image rig_mask = Image::Create(256, 256, 1, PixelType::U8, true);
+  for (int y = 20; y < 40; ++y)
+    for (int x = 112; x < 144; ++x)
+      rig_mask.At<uint8_t>(y, x) = 255;
+  WriteImage(tmp / "rig_mask_0.png", rig_mask, 1);
+
+  for (uint32_t i = 0; i < 4; ++i) {
+    Image m = Image::Create(256, 256, 1, PixelType::U8, true);
+    for (int y = 0; y < 256; ++y) {
+      for (int x = 0; x < 256; ++x) {
+        const double r = std::hypot(x - 128.0, y - 128.0);
+        if (r <= 115.0)
+          m.At<uint8_t>(y, x) = 255;
+        if (rig_mask.At<uint8_t>(y, x))
+          m.At<uint8_t>(y, x) = 0;
+      }
+    }
+    if (i == 1) {
+      for (int y = 112; y < 144; ++y)
+        for (int x = 112; x < 144; ++x)
+          m.At<uint8_t>(y, x) = 0;
+    }
+    WriteImage(tmp / (std::to_string(i) + ".png"), m, 1);
+  }
+
+  // Helper to build a LasPoint in file coords (accounting for header.frame if converted).
+  auto make_pt = [](const LasHeader& h, const Eigen::Vector3d& world, double gps_t) {
+    Eigen::Vector3d file_xyz = world;
+    if (h.converted)
+      file_xyz = h.frame.rotation.conjugate() * ((world - h.frame.translation) / h.frame.scale);
+    LasPoint p;
+    for (int j = 0; j < 3; ++j)
+      p.raw[j] = int32_t(std::llround((file_xyz[j] - h.origin[j]) / h.scale[j]));
+    p.gps_time = gps_t;
+    return p;
+  };
+
+  LasHeader h;
+  h.format = 3;
+  h.scale = Eigen::Vector3d(0.001, 0.001, 0.001);
+  h.origin = Eigen::Vector3d::Zero();
+  h.converted = true;
+  h.frame.scale = 1.0;
+  h.frame.rotation = Eigen::Quaterniond::Identity();
+  h.frame.translation = Eigen::Vector3d(100.0, -50.0, 20.0);
+
+  // Points at t=101.1 (sync window catches frame 1 at t=101.0):
+  // [0] dynamic center (0, 0, 2.0) -> projects to (128, 128), inside frame 1 dynamic box -> DROP
+  // [1] static right (1.0, 0, 2.0) -> projects to ~(174, 128), mask=255 -> KEEP
+  // [2] rig direction (0, -2.5, 1.5) -> projects to y~30 inside rig_mask_0 -> unobservable -> KEEP
+  // [3] near-camera (0.15, 0, 0.15) -> dist=0.21m < 0.30m even though mask=255 -> DROP
+  std::vector<LasPoint> chunk = {
+      make_pt(h, {0.0, 0.0, 2.0}, 101.1),
+      make_pt(h, {1.0, 0.0, 2.0}, 101.1),
+      make_pt(h, {0.0, -2.5, 1.5}, 101.1),
+      make_pt(h, {0.15, 0.0, 0.15}, 101.1),
+  };
+
+  {
+    DynamicLasFilter filter(scene, model, tmp, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h, chunk, drop, 2);
+    const auto st = filter.Stats();
+    Require(st.enabled && st.synced_gps_time && st.clock_mode == "week_seconds",
+            "DynamicLasFilter must detect week_seconds clock");
+    Require(drop.size() == 4 && drop[0] == 1 && drop[1] == 0 && drop[2] == 0 && drop[3] == 1,
+            "DynamicLasFilter must drop sync-dynamic & near-cam while keeping static & rig-occluded");
+    Require(st.culled_sync_mask == 1 && st.culled_near_camera == 1,
+            "DynamicLasFilter cull counters must match");
+  }
+
+  // Adjusted Standard GPS time (week*604800 + seconds - 1e9).
+  {
+    const double adj_t = double(kWeek) * 604800.0 + 101.1 - 1e9;
+    std::vector<LasPoint> adj_chunk = {
+        make_pt(h, {0.0, 0.0, 2.0}, adj_t),
+        make_pt(h, {1.0, 0.0, 2.0}, adj_t),
+    };
+    DynamicLasFilter filter(scene, model, tmp, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h, adj_chunk, drop, 2);
+    const auto st = filter.Stats();
+    Require(st.synced_gps_time && st.clock_mode == "adjusted_gps",
+            "DynamicLasFilter must auto-detect adjusted_gps clock");
+    Require(drop[0] == 1 && drop[1] == 0, "Adjusted GPS dynamic point must be culled");
+  }
+
+  // Unsynced clock / format=2 without gps_time: must gracefully disable sync-mask rule while keeping near-cam.
+  {
+    LasHeader h_no_time = h;
+    h_no_time.format = 2;
+    std::vector<LasPoint> nosync_chunk = {
+        make_pt(h_no_time, {0.0, 0.0, 2.0}, 0.0),
+        make_pt(h_no_time, {0.15, 0.0, 0.15}, 0.0),
+    };
+    DynamicLasFilter filter(scene, model, tmp, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h_no_time, nosync_chunk, drop, 2);
+    const auto st = filter.Stats();
+    Require(!st.synced_gps_time && st.clock_mode == "none",
+            "Format-2 LAS without gps_time must disable sync-mask rule");
+    Require(drop[0] == 0 && drop[1] == 1,
+            "Unsynced LAS must keep non-near points and still drop near-camera points");
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -4697,6 +4841,8 @@ int main() {
        geosun::TestSfmStallDiagnosticsNavigationGate},
       {"StaticMasks_JudgeSpanShareAndRestoreDilation",
        geosun::TestStaticMasksJudgeSpanShareAndRestoreDilation},
+      {"DynamicLasFilter_SyncMaskNearCamAndClockFallback",
+       geosun::TestDynamicLasFilterSyncMaskNearCamAndClockFallback},
   };
   for (const auto& c : cases) {
     try {

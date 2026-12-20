@@ -5,6 +5,7 @@
 #include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
+#include "geometry/dynamic_las_filter.h"
 #include "geometry/photometric.h"
 #include "geometry/static_masks.h"
 #include <algorithm>
@@ -42,13 +43,10 @@ void ApplyRoiCropBoxToBundle(const Json& init, SceneBundle& bundle) {
 }
 
 // Masks with the people that are persistent in the scene made static again (see StaticMasks),
-// cached in the work directory beside the masks they come from. When keep_cache is non-null and
-// a fresh cache had to be built, transfers ownership to keep_cache for supervision projection.
+// cached in the work directory beside the masks they come from.
 fs::path BuildStaticMasks(const Scene& scene, const Reconstruction& selected,
                           const ShutterMotion* motion, const fs::path& work, const Json& report,
-                          int cache_mb, std::unique_ptr<LasSurfelCache>* keep_cache = nullptr,
-                          bool save_rgb = false,
-                          std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr) {
+                          int cache_mb) {
   const auto source = work / "cache/masks", target = work / "cache/static_masks";
   Json inputs = Json::object();
   for (const auto& image : scene.images)
@@ -70,16 +68,13 @@ fs::path BuildStaticMasks(const Scene& scene, const Reconstruction& selected,
   ArchiveInterrupted(pending);
   fs::create_directories(pending);
   const auto header = ReadSceneLas(scene);
-  auto surfel_cache = std::make_unique<LasSurfelCache>(
-      scene.las, header, work / "cache", cache_mb, &selected, save_rgb, reach_promise);
+  auto surfel_cache =
+      std::make_unique<LasSurfelCache>(scene.las, header, work / "cache", cache_mb, &selected);
   const auto result =
       StaticMasks(scene, selected, motion, header, *surfel_cache,
                   [&](uint32_t id) { return source / (std::to_string(id) + ".png"); },
                   [&](uint32_t id) { return pending / (std::to_string(id) + ".png"); });
-  if (keep_cache)
-    *keep_cache = std::move(surfel_cache);
-  else
-    surfel_cache->Finish();
+  surfel_cache->Finish();
   WriteJson(pending / "static_masks.json", {{"request", request}, {"result", result}});
   RemoveAll(target);
   PublishDirectory(pending, target);
@@ -110,14 +105,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   // A cropped delivery keeps each lens's valid domain: photos are cut losslessly on the JPEG MCU
   // grid and the readout motion is rescaled to the cropped readout axis.
   auto options = supervision_options;
-  std::unique_ptr<LasSurfelCache> surfel_cache;
   std::promise<std::shared_ptr<const LasReachData>> reach_promise;
   std::future<std::shared_ptr<const LasReachData>> reach_future = reach_promise.get_future();
   std::promise<std::optional<RoiCropBox>> roi_promise;
   std::shared_future<std::optional<RoiCropBox>> roi_future = roi_promise.get_future().share();
-  // Static masks use the LAS nearest-depth surfel projection; keep the cache to also project
-  // supervision LAS depths before MoGe-2 loads on the GPU, and hand off kept reach points to
-  // ExportLasPly so the LAS file is read once on disk.
+  // PrepareSupervisionLasProjections filters dynamic LAS points with finalized static masks
+  // and hands off clean reach points to ExportLasPly in a single LAS read.
   Json static_request = nullptr;
   Json static_summary;
   struct CalibratedPhoto {
@@ -136,8 +129,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::unordered_map<uint32_t, double> blur_weights;
   if (options.enabled && options.static_masks) {
     masks = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
-                             options.cache_mb, &surfel_cache, include_ply,
-                             include_ply ? &reach_promise : nullptr);
+                             options.cache_mb);
     static_request = {{"rules", StaticMaskRules()},
                       {"file", FileMetadata(masks / "static_masks.json")}};
     static_summary = ReadJson(masks / "static_masks.json").at("result");
@@ -311,6 +303,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_initialization{initialization_job};
+  std::unique_ptr<DynamicLasFilter> dynamic_las_filter;
   std::future<SupervisionLasProjections> las_proj_job;
   struct JoinLasProj {
     std::future<SupervisionLasProjections>& job;
@@ -319,7 +312,17 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_las_proj{las_proj_job};
-  const bool need_reach_from_proj = include_ply && !surfel_cache;
+  if (options.enabled && options.static_masks) {
+    double imu_time_offset = 0.0;
+    if (report.contains("shutter") && report.at("shutter").is_object() &&
+        report.at("shutter").contains("imu_attitude") &&
+        report.at("shutter").at("imu_attitude").is_object()) {
+      imu_time_offset = report.at("shutter").at("imu_attitude").value("time_offset", 0.0);
+    }
+    dynamic_las_filter =
+        std::make_unique<DynamicLasFilter>(scene, selected, masks, imu_time_offset);
+  }
+  const bool need_reach_from_proj = include_ply;
   if (!options.enabled || !include_ply)
     reach_promise.set_value(nullptr);
   if (options.enabled)
@@ -337,8 +340,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         }
       } reach_guard{reach_promise, need_reach_from_proj};
       auto res = PrepareSupervisionLasProjections(
-          scene, model, pending, options, rolling ? &motion : nullptr, surfel_cache.get(),
-          need_reach_from_proj, need_reach_from_proj ? &reach_promise : nullptr);
+          scene, model, pending, options, rolling ? &motion : nullptr, nullptr,
+          need_reach_from_proj, need_reach_from_proj ? &reach_promise : nullptr,
+          dynamic_las_filter.get());
       reach_guard.active = false;
       return res;
     });
@@ -452,17 +456,18 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::optional<SupervisionLasProjections> precomputed_las;
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
-    surfel_cache.reset();
+    dynamic_las_filter.reset();
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
         [roi_future]() { return roi_future.get(); }, &*precomputed_las);
     supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
+    if (!precomputed_las->dynamic_las_filter.is_null())
+      supervision["dynamic_las_filter"] = precomputed_las->dynamic_las_filter;
 #ifndef GEOSUN_DELIVERY_MODE
     WriteJson(pending / "supervision.json", supervision);
 #endif
   }
-  surfel_cache.reset();
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   precomputed_las.reset();
   if (supervision_writes_masks) {

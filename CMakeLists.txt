@@ -95,6 +95,7 @@ target_link_libraries(geosunpre_io PUBLIC geosunpre_model)
 # Layer 3: frontend, SfM, alignment, monocular/photometric/static-masks/supervision, export.
 add_library(geosunpre_stages STATIC
   src/frontend/frontend.cpp
+  src/geometry/dynamic_las_filter.cpp
   src/geometry/monocular.cpp
   src/geometry/photometric.cpp src/geometry/photometric_tracks.cpp
   src/geometry/photometric_solver.cpp src/geometry/photometric_diffuse.cpp

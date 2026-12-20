@@ -8,6 +8,7 @@
 namespace geosun {
 struct LasReachData;
 struct RoiCropBox;
+class DynamicLasFilter;
 struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
@@ -32,7 +33,8 @@ class LasSurfelCache {
 
   LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
                  int cache_mb, const Reconstruction* model = nullptr, bool save_rgb = false,
-                 std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr);
+                 std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
+                 DynamicLasFilter* dynamic_filter = nullptr);
   ~LasSurfelCache();
   LasSurfelCache(const LasSurfelCache&) = delete;
   LasSurfelCache& operator=(const LasSurfelCache&) = delete;
@@ -91,6 +93,7 @@ struct SupervisionLasProjections {
   fs::path scratch_dir, las_proj_path;
   std::vector<Record> records;
   double seconds = 0.0;
+  Json dynamic_las_filter = nullptr;
 
   SupervisionLasProjections() = default;
   SupervisionLasProjections(const SupervisionLasProjections&) = delete;
@@ -99,7 +102,8 @@ struct SupervisionLasProjections {
       : scratch_dir(std::move(other.scratch_dir)),
         las_proj_path(std::move(other.las_proj_path)),
         records(std::move(other.records)),
-        seconds(other.seconds) {
+        seconds(other.seconds),
+        dynamic_las_filter(std::move(other.dynamic_las_filter)) {
     other.scratch_dir.clear();
     other.las_proj_path.clear();
   }
@@ -110,6 +114,7 @@ struct SupervisionLasProjections {
       las_proj_path = std::move(other.las_proj_path);
       records = std::move(other.records);
       seconds = other.seconds;
+      dynamic_las_filter = std::move(other.dynamic_las_filter);
       other.scratch_dir.clear();
       other.las_proj_path.clear();
     }
@@ -138,7 +143,8 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     const Scene& scene, const Reconstruction& model, const fs::path& output,
     const SupervisionOptions& options, const ShutterMotion* motion = nullptr,
     LasSurfelCache* surfel_cache = nullptr, bool save_rgb = false,
-    std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr);
+    std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
+    DynamicLasFilter* dynamic_filter = nullptr);
 // Exports pure MoGe-2 SSI depth and OpenCV camera-frame normal maps. With motion, faces are
 // rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,
