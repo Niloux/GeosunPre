@@ -138,6 +138,8 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
   if (i >= count)
     return;
   const auto point = points[i];
+  if (point.radius < 0.f)
+    return;
   const auto raw = point.raw;
   if ((long long)raw.x < s_min_raw[0] || (long long)raw.x > s_max_raw[0] ||
       (long long)raw.y < s_min_raw[1] || (long long)raw.y > s_max_raw[1] ||
@@ -442,6 +444,7 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsi
   rms[dst] = -1;
   const float spacing = spacings[s];
   if (found < MinNeighbours) {
+    out.radius = -1.f;
     surfels[dst] = out;
     return;
   }
@@ -511,8 +514,13 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsi
       around[k] = spacings[nearest[j]];
     }
   const float surface = around[others / 2];
+  if (spacing > StraySpacing * surface) {
+    out.radius = -1.f;
+    surfels[dst] = out;
+    return;
+  }
   if (inliers >= MinNeighbours && inliers >= .6 * total && sigma <= PlaneRms &&
-      values[1] >= .05 * values[2] && offset <= PlaneBand && spacing <= StraySpacing * surface) {
+      values[1] >= .05 * values[2] && offset <= PlaneBand) {
     // Project planar surfels along their fitted normal onto the local trimmed-PCA plane so
     // per-point range noise does not bias close-range atomicMin projection shallow.
     if (fabs(double(scale.x)) > 1e-12)

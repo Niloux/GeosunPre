@@ -4885,10 +4885,10 @@ void TestSupervisionGpuSurfelPlaneSnap() {
   DeviceBuffer d_rays(host_rays.size() * sizeof(Vec3f));
   DeviceBuffer d_packed(size_t(w * h) * sizeof(uint64_t));
   std::vector<uint64_t> init_packed(size_t(w * h), ~0ull);
-  CopyH2D(d_pts.data, surfels.data(), d_pts.bytes);
-  CopyH2D(d_cam.data, &proj, d_cam.bytes);
-  CopyH2D(d_rays.data, host_rays.data(), d_rays.bytes);
-  CopyH2D(d_packed.data, init_packed.data(), d_packed.bytes);
+  CopyH2DAsync(d_pts.data, surfels.data(), d_pts.bytes, stream.Handle());
+  CopyH2DAsync(d_cam.data, &proj, d_cam.bytes, stream.Handle());
+  CopyH2DAsync(d_rays.data, host_rays.data(), d_rays.bytes, stream.Handle());
+  CopyH2DAsync(d_packed.data, init_packed.data(), d_packed.bytes, stream.Handle());
 
   ProjectNearestWithNormals(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
                             static_cast<const Projection*>(d_cam.data),
@@ -5467,6 +5467,216 @@ void TestLasPlyAppendsDriftedSfmSeeds() {
   }
 }
 
+void TestSurfelStrayPointsSkipProjection() {
+  using namespace supervision_gpu;
+  ComputeStream stream;
+  const Vec3i origin{-10000, -10000, 0};
+  const Vec3f scale{0.0001f, 0.0001f, 0.0001f};
+  auto to_raw = [&](double x, double y, double z) -> Vec3i {
+    return Vec3i{int(std::llround(x / scale.x)), int(std::llround(y / scale.y)),
+                 int(std::llround(z / scale.z))};
+  };
+
+  std::vector<Vec3i> pts;
+  // 1) Dense planar wall at z = 5.0 m (spacing = 8 mm -> surface spacing ~18 mm).
+  for (int iy = -18; iy <= 18; ++iy) {
+    for (int ix = -18; ix <= 18; ++ix) {
+      pts.push_back(to_raw(ix * 0.008, iy * 0.008, 5.0));
+    }
+  }
+  // 2) Dense non-planar 1D wire/pole at (0.35, 0.0, 5.0): >= 16 close neighbors, 1D linear
+  //    (values[1] < 0.05 * values[2]) so it keeps normal == 0, radius == 0.f and MUST still project.
+  for (int k = -12; k <= 12; ++k) {
+    pts.push_back(to_raw(0.35, k * 0.004, 5.0));
+  }
+  // 3) Isolated stray floating point at z = 1.5 m directly on center ray (found == 1 < MinNeighbours).
+  const Vec3i isolated_stray = to_raw(0.0, 0.0, 1.5);
+  pts.push_back(isolated_stray);
+  // 4) Near-wall stray return hanging 4.5 cm ahead of the dense wall (found == 16, spacing > 2*surface).
+  const Vec3i near_stray = to_raw(0.04, 0.0, 4.955);
+  pts.push_back(near_stray);
+
+  SurfelStats stats;
+  const std::vector<Surfel> surfels =
+      SlabSurfels(pts, pts.size(), origin, scale, stream.Handle(), stats);
+
+  bool saw_isolated = false;
+  bool saw_near_stray = false;
+  int nonplanar_zero_radius = 0;
+  for (const auto& s : surfels) {
+    if (s.raw.x == isolated_stray.x && s.raw.y == isolated_stray.y && s.raw.z == isolated_stray.z) {
+      saw_isolated = true;
+      Require(s.radius < 0.f,
+              "Isolated stray point (found < MinNeighbours) must have radius < 0.f, got " +
+                  std::to_string(s.radius));
+    } else if (s.raw.x == near_stray.x && s.raw.y == near_stray.y && s.raw.z == near_stray.z) {
+      saw_near_stray = true;
+      Require(s.radius < 0.f,
+              "Near-wall stray point (spacing > StraySpacing*surface) must have radius < 0.f, got " +
+                  std::to_string(s.radius));
+    } else if (s.raw.x >= 3200 && s.normal == 0u && s.radius == 0.f) {
+      ++nonplanar_zero_radius;
+    }
+  }
+  Require(saw_isolated && saw_near_stray, "Both stray points must appear in SlabSurfels output");
+  Require(nonplanar_zero_radius >= 20,
+          "Dense non-planar cluster must retain normal==0 and radius==0.f, got " +
+              std::to_string(nonplanar_zero_radius));
+
+  const int w = 128, h = 128;
+  Camera cam;
+  cam.width = w;
+  cam.height = h;
+  cam.params = {360.0, 360.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+  std::vector<Vec3f> host_rays(size_t(w * h));
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const Eigen::Vector3d ray = cam.Ray(Eigen::Vector2d(double(x) + 0.5, double(y) + 0.5));
+      host_rays[size_t(y * w + x)] = Vec3f{float(ray.x()), float(ray.y()), float(ray.z())};
+    }
+  }
+
+  Projection proj{};
+  proj.rotation[0] = 1.f;
+  proj.rotation[4] = 1.f;
+  proj.rotation[8] = 1.f;
+  for (int k = 0; k < 8; ++k)
+    proj.params[k] = float(cam.params[k]);
+  proj.scales[0] = scale.x;
+  proj.scales[1] = scale.y;
+  proj.scales[2] = scale.z;
+  proj.max_q2 = float(MaxDepth * MaxDepth);
+
+  DeviceBuffer d_pts(surfels.size() * sizeof(Surfel));
+  DeviceBuffer d_cam(sizeof(Projection));
+  DeviceBuffer d_rays(host_rays.size() * sizeof(Vec3f));
+  DeviceBuffer d_packed(size_t(w * h) * sizeof(uint64_t));
+  std::vector<uint64_t> init_packed(size_t(w * h), ~0ull);
+  CopyH2DAsync(d_pts.data, surfels.data(), d_pts.bytes, stream.Handle());
+  CopyH2DAsync(d_cam.data, &proj, d_cam.bytes, stream.Handle());
+  CopyH2DAsync(d_rays.data, host_rays.data(), d_rays.bytes, stream.Handle());
+  CopyH2DAsync(d_packed.data, init_packed.data(), d_packed.bytes, stream.Handle());
+
+  ProjectNearestWithNormals(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                            static_cast<const Projection*>(d_cam.data),
+                            static_cast<const Vec3f*>(d_rays.data),
+                            static_cast<uint64_t*>(d_packed.data), w, h, stream.Handle());
+  stream.Synchronize();
+
+  std::vector<uint64_t> out_p(size_t(w * h));
+  CopyD2HAsync(out_p.data(), d_packed.data, d_packed.bytes, stream.Handle());
+  stream.Synchronize();
+
+  auto unpack_depth = [&](int x, int y) -> float {
+    const uint64_t pk = out_p[size_t(y * w + x)];
+    if (pk == ~0ull)
+      return 0.f;
+    const uint32_t bits = static_cast<uint32_t>(pk >> 32);
+    float d = 0.f;
+    std::memcpy(&d, &bits, sizeof(float));
+    return d;
+  };
+  // Center pixel (64, 64) must read wall depth ~5.0 m, NOT 1.5 m isolated stray point.
+  const float center_d = unpack_depth(64, 64);
+  RequireNearScalar(center_d, 5.0, 0.02,
+                    "Center pixel must see 5.0 m wall instead of 1.5 m isolated stray point");
+  // Near-wall stray projection pixel (u = 360 * atan2(0.04, 4.955) + 64 ~= 66.9 -> x=66, y=64)
+  // must read wall depth ~5.0 m, NOT 4.955 m.
+  const float near_d = unpack_depth(66, 64);
+  Require(near_d > 4.985f && near_d < 5.02f,
+          "Near-wall stray pixel must read 5.0 m wall, got " + std::to_string(near_d));
+  // Dense non-planar cluster at x=0.35, z=5.0 -> u = 360 * atan2(0.35, 5.0) + 64 ~= 89.2 -> x=89, y=64.
+  int cluster_hits = 0;
+  for (int y = 62; y <= 66; ++y)
+    for (int x = 87; x <= 91; ++x)
+      if (unpack_depth(x, y) > 4.9f && unpack_depth(x, y) < 5.1f)
+        ++cluster_hits;
+  Require(cluster_hits >= 1, "Dense non-planar cluster (radius==0.f) must still project into depth");
+}
+
+void TestExportLasPlyCullsIsolatedStrayPoints() {
+  TempDirGuard tmp("las_ply_stray_cull");
+  const Eigen::Vector3d origin(10.0, -5.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& world) -> std::array<int32_t, 3> {
+    return {static_cast<int32_t>(std::llround((world.x() - origin.x()) / scale.x())),
+            static_cast<int32_t>(std::llround((world.y() - origin.y()) / scale.y())),
+            static_cast<int32_t>(std::llround((world.z() - origin.z()) / scale.z()))};
+  };
+
+  std::vector<LasPoint> records;
+  // Dense wall at z = 5.0 m: 12x12 points spaced 8 cm apart.
+  for (int iy = 0; iy < 12; ++iy) {
+    for (int ix = 0; ix < 12; ++ix) {
+      LasPoint p{};
+      p.raw = to_raw({-0.44 + 0.08 * ix, -0.44 + 0.08 * iy, 5.0});
+      p.classification = 2;
+      p.rgb = {20000, 30000, 40000};
+      records.push_back(p);
+    }
+  }
+  // 1 isolated floating stray point at z = 2.0 m.
+  {
+    LasPoint p{};
+    p.raw = to_raw({0.0, 0.0, 2.0});
+    p.classification = 2;
+    p.rgb = {60000, 1000, 1000};
+    records.push_back(p);
+  }
+  // 2 floating dust points 2 cm apart at z = 2.5 m.
+  for (double dx : {0.0, 0.02}) {
+    LasPoint p{};
+    p.raw = to_raw({0.5 + dx, 0.5, 2.5});
+    p.classification = 2;
+    p.rgb = {1000, 60000, 1000};
+    records.push_back(p);
+  }
+
+  const fs::path las_path = tmp.path / "scene.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const LasHeader header = ReadLasHeader(las_path);
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  model.images.resize(2);
+  for (uint32_t i = 0; i < 2; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(),
+                             Eigen::Vector3d(i == 0 ? -0.1 : 0.1, 0.0, 0.0));
+  }
+
+  std::vector<uint8_t> mem_buf;
+  const fs::path ply_mem = tmp.path / "mem.ply";
+  const Json rep_mem =
+      ExportLasPly(las_path, header, ply_mem, 0.25, &model, {}, {}, nullptr, 2, &mem_buf);
+  Require(rep_mem.contains("stray_points_culled"),
+          "ExportLasPly report must include stray_points_culled");
+  const uint64_t culled = rep_mem.at("stray_points_culled").get<uint64_t>();
+  Require(culled >= 2, "Expected at least 2 culled stray vertices, got " + std::to_string(culled));
+  const uint64_t n_pts = rep_mem.at("points").get<uint64_t>();
+  Require(n_pts >= 60 && mem_buf.size() == size_t(n_pts) * 27u,
+          "Wall vertices must be preserved after stray culling, got " + std::to_string(n_pts));
+  for (uint64_t k = 0; k < n_pts; ++k) {
+    float xyz[3];
+    std::memcpy(xyz, mem_buf.data() + size_t(k) * 27u, sizeof(xyz));
+    Require(xyz[2] > 4.5f,
+            "All stray floating points (z=2.0/2.5) must be culled, found z=" +
+                std::to_string(xyz[2]));
+  }
+  Require(rep_mem.at("bounds_min").at(2).get<double>() > 4.9,
+          "bounds_min must be recomputed after stray culling");
+
+  const fs::path ply_disk = tmp.path / "disk.ply";
+  const Json rep_disk =
+      ExportLasPly(las_path, header, ply_disk, 0.25, &model, {}, {}, nullptr, 2, nullptr);
+  Require(rep_disk.at("points") == rep_mem.at("points") &&
+              rep_disk.at("stray_points_culled") == rep_mem.at("stray_points_culled"),
+          "Disk ExportLasPly must match in-memory stray culling results");
+  VerifyInitializationPly(ply_disk, rep_disk.at("points").get<uint64_t>());
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -5558,6 +5768,10 @@ int main() {
        geosun::TestOrientedDriftGridAndTwoStageMask},
       {"LasPly_AppendsDriftedSfmSeedsAndUpdatesCount",
        geosun::TestLasPlyAppendsDriftedSfmSeeds},
+      {"SupervisionGpu_SurfelStrayPointsSkipProjection",
+       geosun::TestSurfelStrayPointsSkipProjection},
+      {"LasPly_CullsIsolatedStrayPoints",
+       geosun::TestExportLasPlyCullsIsolatedStrayPoints},
   };
   for (const auto& c : cases) {
     try {

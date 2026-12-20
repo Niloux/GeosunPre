@@ -52,9 +52,177 @@ struct ScoredVertex {
   uint8_t vertex[27];
   uint8_t level;
   uint16_t score_q;
-  uint16_t pad;
+  uint16_t flags_raw_count;  // bit 0: is_corridor; bits 1..15: saturated raw voxel point count
 };
 static_assert(sizeof(ScoredVertex) == 32);
+
+struct StrayCellEntry {
+  int32_t cx, cy, cz;
+  uint32_t count;  // 0 = empty slot
+};
+
+class StrayCellGrid {
+ public:
+  explicit StrayCellGrid(size_t initial_pow2 = 1024) {
+    size_t cap = 1024;
+    while (cap < initial_pow2)
+      cap <<= 1;
+    table_.assign(cap, StrayCellEntry{0, 0, 0, 0});
+    mask_ = cap - 1;
+  }
+
+  void Increment(int32_t cx, int32_t cy, int32_t cz) {
+    if ((used_ + 1) * 2 >= table_.size())
+      Rehash(table_.size() * 2);
+    size_t slot = Hash(cx, cy, cz) & mask_;
+    for (;;) {
+      auto& e = table_[slot];
+      if (e.count == 0) {
+        e = StrayCellEntry{cx, cy, cz, 1u};
+        ++used_;
+        return;
+      }
+      if (e.cx == cx && e.cy == cy && e.cz == cz) {
+        ++e.count;
+        return;
+      }
+      slot = (slot + 1) & mask_;
+    }
+  }
+
+  uint32_t Count(int32_t cx, int32_t cy, int32_t cz) const {
+    size_t slot = Hash(cx, cy, cz) & mask_;
+    for (;;) {
+      const auto& e = table_[slot];
+      if (e.count == 0)
+        return 0u;
+      if (e.cx == cx && e.cy == cy && e.cz == cz)
+        return e.count;
+      slot = (slot + 1) & mask_;
+    }
+  }
+
+ private:
+  static uint64_t Hash(int32_t cx, int32_t cy, int32_t cz) {
+    uint64_t h = uint64_t(uint32_t(cx)) * 0x9E3779B185EBCA87ULL;
+    h ^= uint64_t(uint32_t(cy)) * 0xC2B2AE3D27D4EB4FULL;
+    h ^= uint64_t(uint32_t(cz)) * 0x165667B19E3779F9ULL;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    return h;
+  }
+
+  void Rehash(size_t new_cap) {
+    std::vector<StrayCellEntry> next(new_cap, StrayCellEntry{0, 0, 0, 0});
+    const size_t next_mask = new_cap - 1;
+    for (const auto& e : table_) {
+      if (e.count == 0)
+        continue;
+      size_t slot = Hash(e.cx, e.cy, e.cz) & next_mask;
+      while (next[slot].count != 0)
+        slot = (slot + 1) & next_mask;
+      next[slot] = e;
+    }
+    table_ = std::move(next);
+    mask_ = next_mask;
+  }
+
+  std::vector<StrayCellEntry> table_;
+  size_t mask_ = 0;
+  size_t used_ = 0;
+};
+
+// Removes isolated floating vertices (raw_count <= 2 and < 3 other vertices in 3x3x3 cell
+// neighborhood at h = max(0.25, 2.0 * cell_size)) in-place while preserving vertex order.
+uint64_t CullIsolatedPlyVertices(std::vector<uint8_t>& buf, std::vector<uint8_t>& meta,
+                                 double effective_near_voxel, double voxel) {
+  const size_t n = meta.size();
+  if (n == 0)
+    return 0;
+  std::array<double, 4> level_h{};
+  for (int lvl = 0; lvl < 4; ++lvl) {
+    const double cell = (lvl == 0) ? effective_near_voxel : voxel * double(1ULL << lvl);
+    level_h[size_t(lvl)] = std::max(0.25, 2.0 * cell);
+  }
+  std::vector<double> active_scales;
+  active_scales.reserve(4);
+  std::array<int, 4> level_to_scale{-1, -1, -1, -1};
+  std::array<bool, 4> level_has_candidate{};
+  for (size_t i = 0; i < n; ++i) {
+    if ((meta[i] & 0x08u) != 0)
+      level_has_candidate[meta[i] & 0x03u] = true;
+  }
+  for (int lvl = 0; lvl < 4; ++lvl) {
+    if (!level_has_candidate[size_t(lvl)])
+      continue;
+    int idx = -1;
+    for (size_t s = 0; s < active_scales.size(); ++s) {
+      if (std::abs(active_scales[s] - level_h[size_t(lvl)]) <= 1e-9) {
+        idx = int(s);
+        break;
+      }
+    }
+    if (idx < 0) {
+      idx = int(active_scales.size());
+      active_scales.push_back(level_h[size_t(lvl)]);
+    }
+    level_to_scale[size_t(lvl)] = idx;
+  }
+  if (active_scales.empty())
+    return 0;
+
+  std::vector<uint8_t> keep(n, 1u);
+  const uint8_t* src = buf.data();
+  for (size_t s = 0; s < active_scales.size(); ++s) {
+    const double inv_h = 1.0 / active_scales[s];
+    StrayCellGrid grid(std::max<size_t>(1024, std::min<size_t>(n / 4, 1ULL << 20)));
+    for (size_t i = 0; i < n; ++i) {
+      float xyz[3];
+      std::memcpy(xyz, src + i * 27ULL, sizeof(xyz));
+      grid.Increment(int32_t(std::floor(double(xyz[0]) * inv_h)),
+                     int32_t(std::floor(double(xyz[1]) * inv_h)),
+                     int32_t(std::floor(double(xyz[2]) * inv_h)));
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if ((meta[i] & 0x08u) == 0)
+        continue;
+      if (level_to_scale[meta[i] & 0x03u] != int(s))
+        continue;
+      float xyz[3];
+      std::memcpy(xyz, src + i * 27ULL, sizeof(xyz));
+      const int32_t cx = int32_t(std::floor(double(xyz[0]) * inv_h));
+      const int32_t cy = int32_t(std::floor(double(xyz[1]) * inv_h));
+      const int32_t cz = int32_t(std::floor(double(xyz[2]) * inv_h));
+      uint32_t total_in_nbhd = 0;
+      for (int32_t dz = -1; dz <= 1; ++dz)
+        for (int32_t dy = -1; dy <= 1; ++dy)
+          for (int32_t dx = -1; dx <= 1; ++dx)
+            total_in_nbhd += grid.Count(cx + dx, cy + dy, cz + dz);
+      // Subtract self (1); require >= 3 other vertices in 3x3x3 neighborhood.
+      if (total_in_nbhd < 4u)
+        keep[i] = 0u;
+    }
+  }
+
+  size_t out_n = 0;
+  uint8_t* dst = buf.data();
+  for (size_t i = 0; i < n; ++i) {
+    if (!keep[i])
+      continue;
+    if (out_n != i) {
+      std::memcpy(dst + out_n * 27ULL, dst + i * 27ULL, 27ULL);
+      meta[out_n] = meta[i];
+    }
+    ++out_n;
+  }
+  const uint64_t culled = uint64_t(n - out_n);
+  if (culled > 0) {
+    buf.resize(out_n * 27ULL);
+    meta.resize(out_n);
+  }
+  return culled;
+}
 void Add(Aggregate& a, const Aggregate& b) {
   a.count += b.count;
   for (int j = 0; j < 3; ++j) {
@@ -1350,7 +1518,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       sv.level = lvl;
       sv.score_q =
           ComputeImportanceScoreQ(v, lvl, is_corridor, cell_size, z_scale, rgb, color_scale);
-      sv.pad = is_corridor ? 1 : 0;
+      const uint16_t raw_cnt = uint16_t(std::min<uint64_t>(v.count, 32767ULL));
+      sv.flags_raw_count = uint16_t((raw_cnt << 1) | (is_corridor ? 1u : 0u));
       return sv;
     };
     const int merge_workers = std::clamp(n_workers, 1, 4);
@@ -1538,7 +1707,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                    ? fine_voxel_vertices
                    : (use_corridor_fine ? corridor_voxel_vertices : ref_voxel_vertices))
             : ref_voxel_vertices;
-  const uint64_t las_vertices =
+  uint64_t las_vertices =
       (model && selected_total > las_cap) ? las_cap : selected_total;
   const double effective_near_voxel = (use_fine_all || use_corridor_fine) ? 0.5 * voxel : voxel;
   const char* subsampling_mode = "all";
@@ -1552,17 +1721,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     else
       subsampling_mode = (selected_total > las_cap) ? "importance_tiered" : "all";
   }
+  uint64_t stray_points_culled = 0;
   uint64_t total_vertices = las_vertices;
   std::vector<Eigen::Vector3d> roi_samples;
-  uint64_t roi_emitted = 0;
-  const uint64_t roi_stride = std::max<uint64_t>(1ULL, total_vertices / 250000ULL);
-  if (model)
-    roi_samples.reserve(size_t(std::min<uint64_t>(total_vertices, 255000ULL)));
-  auto record_roi_sample = [&](double x, double y, double z) {
-    if (model && (roi_emitted % roi_stride == 0))
-      roi_samples.emplace_back(x, y, z);
-    ++roi_emitted;
-  };
   std::array<uint64_t, 4> tier_points{};
   uint64_t corridor_points = 0;
   std::vector<uint8_t> local_ply_buf;
@@ -1574,6 +1735,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   size_t emit_byte_offset = 0;
 
   double subsample_s = 0.0;
+  double stray_cull_s = 0.0;
   if (model) {
     const auto subsample_started = std::chrono::steady_clock::now();
     minimum = Eigen::Vector3d::Constant(INFINITY);
@@ -1634,6 +1796,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     }
     std::array<uint64_t, 1024> acc{};
     uint64_t emitted = 0;
+    std::vector<uint8_t> emitted_meta(size_t(las_vertices), 0u);
     std::vector<StreamKind> stream_order;
     if (use_fine_all)
       stream_order = {StreamKind::FineCorridor, StreamKind::FineMid, StreamKind::CoarseRest};
@@ -1653,18 +1816,12 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             continue;
           acc[b] -= selected_hist[b];
         }
-        float xyz[3];
-        std::memcpy(xyz, sv.vertex, sizeof(xyz));
-        for (int j = 0; j < 3; ++j) {
-          minimum[j] = std::min(minimum[j], double(xyz[j]));
-          maximum[j] = std::max(maximum[j], double(xyz[j]));
-        }
-        record_roi_sample(double(xyz[0]), double(xyz[1]), double(xyz[2]));
         std::memcpy(dst + emit_byte_offset, sv.vertex, 27);
         emit_byte_offset += 27;
-        ++tier_points[std::min<uint8_t>(sv.level, 3)];
-        if (sv.pad)
-          ++corridor_points;
+        const uint8_t lvl = std::min<uint8_t>(sv.level, 3u);
+        const uint8_t is_corr = uint8_t(sv.flags_raw_count & 1u);
+        const uint8_t low_cnt = uint8_t(((sv.flags_raw_count >> 1) <= 2u) ? 1u : 0u);
+        emitted_meta[size_t(emitted)] = uint8_t(lvl | (is_corr << 2) | (low_cnt << 3));
         ++emitted;
       }
     };
@@ -1702,6 +1859,32 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       throw std::runtime_error("Unexpected PLY subsample count");
     subsample_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - subsample_started).count();
+
+    const auto stray_started = std::chrono::steady_clock::now();
+    stray_points_culled =
+        CullIsolatedPlyVertices(*target_buf, emitted_meta, effective_near_voxel, voxel);
+    las_vertices = uint64_t(emitted_meta.size());
+    total_vertices = las_vertices;
+    stray_cull_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - stray_started).count();
+
+    const uint64_t roi_stride = std::max<uint64_t>(1ULL, las_vertices / 250000ULL);
+    roi_samples.reserve(size_t(std::min<uint64_t>(las_vertices, 255000ULL)));
+    const uint8_t* kept_src = target_buf->data();
+    for (uint64_t k = 0; k < las_vertices; ++k) {
+      float xyz[3];
+      std::memcpy(xyz, kept_src + size_t(k) * 27ULL, sizeof(xyz));
+      for (int j = 0; j < 3; ++j) {
+        minimum[j] = std::min(minimum[j], double(xyz[j]));
+        maximum[j] = std::max(maximum[j], double(xyz[j]));
+      }
+      if (k % roi_stride == 0)
+        roi_samples.emplace_back(double(xyz[0]), double(xyz[1]), double(xyz[2]));
+      const uint8_t m = emitted_meta[size_t(k)];
+      ++tier_points[m & 0x03u];
+      if ((m & 0x04u) != 0)
+        ++corridor_points;
+    }
   }
 
   RoiCropBox roi_box;
@@ -1717,10 +1900,13 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     (void)bucket_write_s;
     (void)merge_s;
     (void)subsample_s;
+    (void)stray_cull_s;
     (void)roi_s;
     Log("LAS PLY timing: scan=" + std::to_string(scan_s) + "s (bucket_write=" +
         std::to_string(bucket_write_s) + "s), merge=" + std::to_string(merge_s) +
-        "s, subsample=" + std::to_string(subsample_s) + "s, roi=" + std::to_string(roi_s) + "s");
+        "s, subsample=" + std::to_string(subsample_s) + "s, stray_cull=" +
+        std::to_string(stray_cull_s) + "s (" + std::to_string(stray_points_culled) +
+        " culled), roi=" + std::to_string(roi_s) + "s");
   }
 
   std::vector<DriftedSfmSeed> provided_seeds;
@@ -1815,6 +2001,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                  {"excluded_withheld_or_noise", rejected},
                  {"points", vertices},
                  {"las_points", las_vertices},
+                 {"stray_points_culled", stray_points_culled},
                  {"drifted_sfm_seed_points", seed_count},
                  {"voxel_size_m", voxel},
                  {"sampling",

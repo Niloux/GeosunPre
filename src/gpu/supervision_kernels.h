@@ -15,7 +15,8 @@ constexpr float NormalCell = .03f, NormalRadius = .03f, PlaneBand = .02f, PlaneR
 // Footprints reach at most this many map pixels from the projected centre.
 constexpr int MaxSplat = 3;
 // raw holds the LAS integer coordinates; normal is the world-frame code (0: none) and radius
-// the tangent footprint disk radius in metres (0: centre pixel only).
+// the tangent footprint disk radius in metres (0: centre pixel only; < 0: isolated stray point
+// skipped during projection).
 struct Surfel {
   Vec3i raw;
   unsigned normal;
