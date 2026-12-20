@@ -4570,6 +4570,52 @@ void TestSfmStallDiagnosticsNavigationGate() {
           "Non-finite navigation position must not trigger NavigationGate rejection");
 }
 
+void TestStaticMasksJudgeSpanShareAndRestoreDilation() {
+  using namespace static_masks_internal;
+  // 1) Resident pedestrian (ratio 0.246, span 120s out of 400s) must stay dynamic.
+  Require(ClassifyStaticCandidate(167, 41, 120.0, 400.0, 3.0) == "dynamic",
+          "25% flagged pedestrian must remain dynamic");
+  // 2) High ratio (0.70) but only present during 25% of total observation time must stay dynamic.
+  Require(ClassifyStaticCandidate(100, 70, 50.0, 200.0, 3.0) == "dynamic",
+          "Short-span-share candidate must remain dynamic");
+  // 3) True static poster/statue (>=65% ratio, >=40s span, >=60% time share, >=1.5m spread) -> static.
+  Require(ClassifyStaticCandidate(100, 75, 180.0, 240.0, 3.0) == "static",
+          "Persistent full-span static object must be classified static");
+  // 4) Too few viewpoints -> few_views.
+  Require(ClassifyStaticCandidate(6, 6, 180.0, 200.0, 3.0) == "few_views",
+          "Candidate seen from fewer than MinSeen cells must be few_views");
+
+  // 5) AdaptiveRestoreDilateRadius covers worst-case nearest floor-upsample shift on 4000x3000 -> 1024x768.
+  const int r = AdaptiveRestoreDilateRadius(4000, 3000, 1024, 768);
+  Require(r == 4, "4000x3000 / 1024x768 adaptive restore dilation radius must be 4 (9x9 rect)");
+  // Reproduce the exact top-left 1px rim bug: full-res transient rectangle starting at (1, 1).
+  constexpr int kW = 400, kH = 300, kGw = 102, kGh = 77;
+  Image mask = Image::Create(kW, kH, 1, PixelType::U8, false);
+  std::fill(mask.bytes.begin(), mask.bytes.end(), uint8_t(255));
+  Image dom = mask;
+  for (int y = 41; y < 120; ++y)
+    for (int x = 41; x < 120; ++x)
+      mask.At<uint8_t>(y, x) = 0;
+  const Image down = SampleMaskPredicateNearest(mask, &dom, 0, true, kGw, kGh);
+  Image up = Resize(down, kW, kH, ResizeMode::Nearest);
+  const int rad = AdaptiveRestoreDilateRadius(kW, kH, kGw, kGh);
+  up = Dilate(up, 2 * rad + 1, 2 * rad + 1, MorphShape::Rect);
+  size_t leftover = 0;
+  for (size_t i = 0; i < mask.bytes.size(); ++i)
+    if (mask.bytes[i] == 0 && up.bytes[i] == 0)
+      ++leftover;
+  Require(leftover == 0, "Adaptive restore dilation must cover every top-left transient pixel");
+
+  // 6) Rules export updated thresholds for cache invalidation.
+  const Json rules = StaticMaskRules();
+  RequireNearScalar(rules.at("flagged_share_minimum").get<double>(), 0.65, 1e-9,
+                    "flagged_share_minimum must be 0.65");
+  RequireNearScalar(rules.at("span_share_minimum").get<double>(), 0.60, 1e-9,
+                    "span_share_minimum must be 0.60");
+  Require(rules.at("restore_dilation").get<std::string>() == "adaptive_scale_ceil",
+          "restore_dilation rule must be adaptive_scale_ceil");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -4649,6 +4695,8 @@ int main() {
        geosun::TestStaticMasksRigOccluderUnitSobelScale},
       {"Sfm_StallDiagnosticsNavigationGate",
        geosun::TestSfmStallDiagnosticsNavigationGate},
+      {"StaticMasks_JudgeSpanShareAndRestoreDilation",
+       geosun::TestStaticMasksJudgeSpanShareAndRestoreDilation},
   };
   for (const auto& c : cases) {
     try {

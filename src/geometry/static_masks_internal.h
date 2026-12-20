@@ -16,8 +16,9 @@ inline constexpr int MapSize = 1024;
 inline constexpr int MinArea = 16;
 inline constexpr int MinSamples = 12;
 inline constexpr int ThumbScale = 6;
-inline constexpr double MinRatio = .2;
+inline constexpr double MinRatio = .65;
 inline constexpr double MinSpan = 40;
+inline constexpr double MinSpanShare = .60;
 inline constexpr int MinSeen = 8;
 inline constexpr double MaxRange = 12;
 inline constexpr double ValidShare = .8;
@@ -70,6 +71,7 @@ struct Candidate {
   Eigen::Vector3d place = Eigen::Vector3d::Zero();
   size_t seen = 0, flagged = 0;
   double span = 0;
+  double total_seen_span = 0;
   std::string reason;
 };
 
@@ -256,6 +258,9 @@ Image SampleMaskPredicateNearest(ImageView mask, const Image* optional_domain, u
                                  bool match_equal, int dst_w, int dst_h);
 Image DownsampleMaskPredicateArea(ImageView mask, const Image* optional_domain, uint8_t target_val,
                                   bool match_equal, int dst_w, int dst_h);
+std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_span,
+                                    double total_seen_span, double flagged_spread_m);
+int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h);
 
 void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                     const Image& depth_1024);

@@ -110,6 +110,25 @@ Image SampleMaskPredicateNearest(ImageView mask, const Image* optional_domain, u
   return out;
 }
 
+std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_span,
+                                    double total_seen_span, double flagged_spread_m) {
+  if (seen < size_t(MinSeen))
+    return "few_views";
+  const double ratio = double(flagged) / double(seen);
+  const bool span_share_ok =
+      !(total_seen_span > 0.0) || (flagged_span / total_seen_span >= MinSpanShare);
+  if (ratio >= MinRatio && flagged_span >= MinSpan && span_share_ok &&
+      flagged_spread_m >= JudgeMinFlaggedSpreadM)
+    return "static";
+  return "dynamic";
+}
+
+int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h) {
+  const double sx = grid_w > 0 ? double(full_w) / double(grid_w) : 1.0;
+  const double sy = grid_h > 0 ? double(full_h) / double(grid_h) : 1.0;
+  return std::max(2, int(std::ceil(std::max(sx, sy))));
+}
+
 Image DownsampleMaskPredicateArea(ImageView mask, const Image* optional_domain, uint8_t target_val,
                                   bool match_equal, int dst_w, int dst_h) {
   if (mask.Empty() || mask.channels != 1 || mask.type != PixelType::U8 || dst_w <= 0 || dst_h <= 0)
@@ -445,6 +464,8 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
   struct CellStat {
     int total = 0;
     int flagged = 0;
+    double seen_min_t = 1e30;
+    double seen_max_t = -1e30;
     double min_t = 1e30;
     double max_t = -1e30;
     Eigen::Vector3d flagged_pos_sum = Eigen::Vector3d::Zero();
@@ -489,6 +510,8 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
                                                    int(std::floor(cam_pos.z() / JudgeCellSizeM))};
           auto& stat = cells[cell_key];
           ++stat.total;
+          stat.seen_min_t = std::min(stat.seen_min_t, context.seconds[b]);
+          stat.seen_max_t = std::max(stat.seen_max_t, context.seconds[b]);
           if (flagged) {
             ++stat.flagged;
             stat.min_t = std::min(stat.min_t, context.seconds[b]);
@@ -499,9 +522,12 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
       }
   c.seen = cells.size();
   double first = context.seconds[c.image], last = first;
+  double seen_first = first, seen_last = first;
   Eigen::Vector3d bb_min(1e30, 1e30, 1e30), bb_max(-1e30, -1e30, -1e30);
   for (const auto& [key, stat] : cells) {
     (void)key;
+    seen_first = std::min(seen_first, stat.seen_min_t);
+    seen_last = std::max(seen_last, stat.seen_max_t);
     if (stat.flagged > 0 && 2 * stat.flagged >= stat.total) {
       ++c.flagged;
       first = std::min(first, stat.min_t);
@@ -513,13 +539,8 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
   }
   const double flagged_spread_m = c.flagged >= 2 ? (bb_max - bb_min).norm() : 0.0;
   c.span = last - first;
-  if (c.seen < size_t(MinSeen))
-    c.reason = "few_views";
-  else if (double(c.flagged) / double(c.seen) >= MinRatio && c.span >= MinSpan &&
-           flagged_spread_m >= JudgeMinFlaggedSpreadM)
-    c.reason = "static";
-  else
-    c.reason = "dynamic";
+  c.total_seen_span = std::max(0.0, seen_last - seen_first);
+  c.reason = ClassifyStaticCandidate(c.seen, c.flagged, c.span, c.total_seen_span, flagged_spread_m);
 }
 
 struct Pass3CpuTimingUs {
@@ -565,7 +586,9 @@ ApplyCounts Apply(Context& context, const std::array<Image, 2>& rig_full_masks, 
     }
     if (CountNonZero(restored)) {
       Image region = Resize(restored, camera.width, camera.height, ResizeMode::Nearest);
-      region = Dilate(region, 5, 5, MorphShape::Rect);
+      const int restore_r = AdaptiveRestoreDilateRadius(camera.width, camera.height, grid.x, grid.y);
+      const int restore_k = 2 * restore_r + 1;
+      region = Dilate(region, restore_k, restore_k, MorphShape::Rect);
       const Image& dom = context.domains[model.images[id].camera];
       uint64_t unmasked = 0;
       const size_t n = mask.bytes.size();
@@ -677,6 +700,8 @@ ApplyCounts Apply(Context& context, const std::array<Image, 2>& rig_full_masks, 
 Json StaticMaskRules() {
   return {{"flagged_share_minimum", MinRatio},
           {"span_seconds_minimum", MinSpan},
+          {"span_share_minimum", MinSpanShare},
+          {"restore_dilation", "adaptive_scale_ceil"},
           {"views_seeing_minimum", MinSeen},
           {"max_range_m", MaxRange},
           {"shadow_reach", ShadowReach},
@@ -851,6 +876,11 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
       const Image rig_up = Resize(context.rig_masks[c], model.cameras[c].width,
                                   model.cameras[c].height, ResizeMode::Linear);
       rig_full_masks[c] = AndU8(GeU8(rig_up, 128), context.full_domains[c]);
+      if (!written.empty() && CountNonZero(rig_full_masks[c]) > 0) {
+        WriteImage(context.destination(written.front()).parent_path() /
+                       ("rig_mask_" + std::to_string(c) + ".png"),
+                   rig_full_masks[c], 1);
+      }
     }
   }
   const auto map_camera = [&](uint32_t id) { return MapCamera(model.cameras[model.images[id].camera], MapSize); };
@@ -928,6 +958,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
         row["flagged"] = c.flagged;
         row["ratio"] = double(c.flagged) / double(c.seen);
         row["span_seconds"] = c.span;
+        row["total_seen_span_seconds"] = c.total_seen_span;
       }
       rows.push_back(std::move(row));
     }
