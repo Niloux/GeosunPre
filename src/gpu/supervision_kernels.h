@@ -11,9 +11,9 @@ constexpr double MaxTheta = 1.396263401595464;
 // footprint; the tangent plane is a trimmed PCA over a ball of at least NormalRadius.
 constexpr int Neighbours = 16, MinNeighbours = 10, NormalRings = 2;
 constexpr float NormalCell = .03f, NormalRadius = .03f, PlaneBand = .02f, PlaneRms = .01f,
-                FootprintScale = 2.f, MaxFootprint = .05f, StraySpacing = 2.f;
+                FootprintScale = 2.f, MaxFootprint = .03f, StraySpacing = 2.f;
 // Footprints reach at most this many map pixels from the projected centre.
-constexpr int MaxSplat = 8;
+constexpr int MaxSplat = 3;
 // raw holds the LAS integer coordinates; normal is the world-frame code (0: none) and radius
 // the tangent footprint disk radius in metres (0: centre pixel only).
 struct Surfel {

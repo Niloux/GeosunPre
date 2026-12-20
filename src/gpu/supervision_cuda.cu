@@ -424,7 +424,7 @@ __global__ void MarkOwn(const unsigned* order, int count, unsigned own, unsigned
 // own) produce surfels, emitted compactly in cell order via compact_idx.
 __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsigned* compact_idx,
                                 const float* spacings, int count, int own, const int3* raw,
-                                Surfel* surfels, float* rms) {
+                                float3 scale, Surfel* surfels, float* rms) {
   const int s = blockIdx.x * blockDim.x + threadIdx.x;
   if (s >= count)
     return;
@@ -497,7 +497,8 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsi
     band = pass ? PlaneBand : fmaxf(PlaneBand, 2.5f * sqrtf(float(fmax(values[0], 0.))));
   }
   const double sigma = sqrt(fmax(values[0], 0.)),
-               offset = fabs(centre.x * normal.x + centre.y * normal.y + centre.z * normal.z);
+               proj_n = centre.x * normal.x + centre.y * normal.y + centre.z * normal.z,
+               offset = fabs(proj_n);
   // A stray return ahead of a surface finds its neighbours far away on that surface, whose
   // own points are close together: compare with the median spacing of the neighbours.
   float around[Neighbours];
@@ -512,6 +513,14 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsi
   const float surface = around[others / 2];
   if (inliers >= MinNeighbours && inliers >= .6 * total && sigma <= PlaneRms &&
       values[1] >= .05 * values[2] && offset <= PlaneBand && spacing <= StraySpacing * surface) {
+    // Project planar surfels along their fitted normal onto the local trimmed-PCA plane so
+    // per-point range noise does not bias close-range atomicMin projection shallow.
+    if (fabs(double(scale.x)) > 1e-12)
+      out.raw.x += int(llround(proj_n * normal.x / double(scale.x)));
+    if (fabs(double(scale.y)) > 1e-12)
+      out.raw.y += int(llround(proj_n * normal.y / double(scale.y)));
+    if (fabs(double(scale.z)) > 1e-12)
+      out.raw.z += int(llround(proj_n * normal.z / double(scale.z)));
     // Only points with all K neighbours inside the reach get a footprint: a sparse
     // neighbourhood gives no spacing. Others, and points without a plane, stay single
     // projected pixels, so stray returns are dropped before culling.
@@ -652,8 +661,8 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   });
   EstimateSurfels<<<(count + 127) / 128, 128, 0, stream>>>(
       grid, o_out, compact_idx, static_cast<const float*>(spacing.data), count, int(own),
-      static_cast<const int3*>(raw.data), static_cast<Surfel*>(surfels.data),
-      static_cast<float*>(rms.data));
+      static_cast<const int3*>(raw.data), make_float3(scale.x, scale.y, scale.z),
+      static_cast<Surfel*>(surfels.data), static_cast<float*>(rms.data));
   CudaCheck(cudaGetLastError());
   std::vector<Surfel> result(own);
   std::vector<float> sigma(own);

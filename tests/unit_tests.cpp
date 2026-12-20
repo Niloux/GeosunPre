@@ -4760,6 +4760,296 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
   fs::remove_all(tmp, ec);
 }
 
+void TestSupervisionGpuSurfelPlaneSnap() {
+  using namespace supervision_gpu;
+  Require(MaxFootprint <= 0.031f && MaxSplat <= 3,
+          "Surfel footprint constants must be tightened to MaxFootprint<=0.03 and MaxSplat<=3");
+
+  ComputeStream stream;
+  // Slab origin must be <= min point raw coordinates so CellOf(p) stays non-negative.
+  const Vec3i origin{-10000, -10000, 0};
+  const Vec3f scale{0.0001f, 0.0001f, 0.0001f};  // 0.1 mm resolution
+  std::vector<Vec3i> pts;
+  pts.reserve(40 * 40);
+  // 40x40 planar grid at z = 0.60 m (spacing = 8 mm) with deterministic zero-mean +/-15 mm
+  // normal range noise (uniform std = 8.66 mm <= PlaneRms 10 mm).
+  uint32_t rng = 0x12345678u;
+  auto next_unit = [&]() -> double {
+    rng = rng * 1664525u + 1013904223u;
+    return (double(rng >> 8) / double(1u << 24)) * 2.0 - 1.0;  // [-1, 1]
+  };
+  for (int iy = 0; iy < 40; ++iy) {
+    for (int ix = 0; ix < 40; ++ix) {
+      const double x = (double(ix) - 19.5) * 0.008;
+      const double y = (double(iy) - 19.5) * 0.008;
+      const double z = 0.60 + 0.015 * next_unit();
+      pts.push_back(Vec3i{int(std::llround(x / scale.x)), int(std::llround(y / scale.y)),
+                          int(std::llround(z / scale.z))});
+    }
+  }
+
+  SurfelStats stats;
+  const std::vector<Surfel> surfels =
+      SlabSurfels(pts, pts.size(), origin, scale, stream.Handle(), stats);
+  Require(stats.normals > 900, "Majority of noisy planar points should form valid planar surfels");
+
+  const int w = 128, h = 128;
+  Camera cam;
+  cam.width = w;
+  cam.height = h;
+  cam.params = {360.0, 360.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+  std::vector<Vec3f> host_rays(size_t(w * h));
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const Eigen::Vector3d ray = cam.Ray(Eigen::Vector2d(double(x) + 0.5, double(y) + 0.5));
+      host_rays[size_t(y * w + x)] = Vec3f{float(ray.x()), float(ray.y()), float(ray.z())};
+    }
+  }
+
+  Projection proj{};
+  proj.rotation[0] = 1.f;
+  proj.rotation[4] = 1.f;
+  proj.rotation[8] = 1.f;
+  for (int k = 0; k < 8; ++k)
+    proj.params[k] = float(cam.params[k]);
+  proj.scales[0] = scale.x;
+  proj.scales[1] = scale.y;
+  proj.scales[2] = scale.z;
+  proj.ref_raw[0] = 0;
+  proj.ref_raw[1] = 0;
+  proj.ref_raw[2] = 0;
+  proj.max_q2 = float(MaxDepth * MaxDepth);
+
+  DeviceBuffer d_pts(surfels.size() * sizeof(Surfel));
+  DeviceBuffer d_cam(sizeof(Projection));
+  DeviceBuffer d_rays(host_rays.size() * sizeof(Vec3f));
+  DeviceBuffer d_packed(size_t(w * h) * sizeof(uint64_t));
+  std::vector<uint64_t> init_packed(size_t(w * h), ~0ull);
+  CopyH2D(d_pts.data, surfels.data(), d_pts.bytes);
+  CopyH2D(d_cam.data, &proj, d_cam.bytes);
+  CopyH2D(d_rays.data, host_rays.data(), d_rays.bytes);
+  CopyH2D(d_packed.data, init_packed.data(), d_packed.bytes);
+
+  ProjectNearestWithNormals(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                            static_cast<const Projection*>(d_cam.data),
+                            static_cast<const Vec3f*>(d_rays.data),
+                            static_cast<uint64_t*>(d_packed.data), w, h, stream.Handle());
+  stream.Synchronize();
+
+  std::vector<uint64_t> out_p(size_t(w * h));
+  CopyD2HAsync(out_p.data(), d_packed.data, d_packed.bytes, stream.Handle());
+  stream.Synchronize();
+
+  // Compare projected ray distance against true plane ray distance (0.60 / ray.z) in center patch.
+  std::vector<double> errs;
+  for (int y = 44; y < 84; ++y) {
+    for (int x = 44; x < 84; ++x) {
+      const uint64_t pk = out_p[size_t(y * w + x)];
+      if (pk == ~0ull)
+        continue;
+      const uint32_t bits = static_cast<uint32_t>(pk >> 32);
+      float d = 0.f;
+      std::memcpy(&d, &bits, sizeof(float));
+      const float rz = host_rays[size_t(y * w + x)].z;
+      const double true_d = 0.60 / double(rz);
+      errs.push_back(double(d) - true_d);
+    }
+  }
+  Require(errs.size() > 800, "Center patch should be densely covered by projected surfels");
+  std::sort(errs.begin(), errs.end());
+  const double med_err = errs[errs.size() / 2];
+  Require(std::abs(med_err) < 0.005,
+          "PCA-snapped planar surfels must eliminate close-range shallow bias (< 5 mm), got " +
+              std::to_string(med_err));
+}
+
+void TestMonocularCrossFaceScaleAndNormalGatedBilateral() {
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+
+  // Case A: Multi-face fisheye lens — collapsed face (a=0.10) AND cross-face outlier (a=0.38 vs
+  // med_a=1.0) must both be rejected from LAS alignment and fall back to overlap ratio ~1.0.
+  {
+    Camera wide;
+    wide.label = "L";
+    wide.width = 160;
+    wide.height = 160;
+    wide.params = {52.0, 52.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens = PlanMonocularLens(wide, wide, 64, FaceHalfDegrees);
+    Require(lens.faces.size() >= 5, "Wide test fisheye lens should plan >= 5 faces");
+
+    Image allowed = Image::Create(160, 160, 1, PixelType::U8, false);
+    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+    std::vector<FaceEstimate> faces(lens.faces.size());
+    for (size_t f = 0; f < faces.size(); ++f) {
+      faces[f].distance = Image::Create(64, 64, 1, PixelType::F32, false);
+      faces[f].normal = Image::Create(64, 64, 3, PixelType::F32, false);
+      faces[f].metric_scale = 1.0;
+      faces[f].valid = 64 * 64;
+      const Eigen::Vector3f n_cam = -(lens.faces[f].rotation.transpose().col(2).cast<float>());
+      for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) {
+          faces[f].distance.At<float>(y, x) = 2.0f;
+          float* np = &faces[f].normal.At<float>(y, x, 0);
+          np[0] = n_cam.x();
+          np[1] = n_cam.y();
+          np[2] = n_cam.z();
+        }
+    }
+
+    auto test_corrupted_face = [&](float corrupt_las_d, const std::string& label) {
+      Image las_depth = Image::Create(160, 160, 1, PixelType::F32, false);
+      std::vector<uint32_t> las_codes(size_t(160 * 160), 0u);
+      for (int y = 0; y < 160; ++y) {
+        for (int x = 0; x < 160; ++x) {
+          const size_t i = size_t(y * 160 + x);
+          const bool primary_face1 = lens.counts[i] > 0 && lens.samples[i][0].face == 1;
+          las_depth.At<float>(y, x) = primary_face1 ? corrupt_las_d : 2.0f;
+          const float* rp = &lens.rays.At<float>(y, x, 0);
+          if (rp[0] != 0.f || rp[1] != 0.f || rp[2] != 0.f)
+            las_codes[i] = encode_oct({-rp[0], -rp[1], -rp[2]});
+        }
+      }
+      const MogeSsiResult res =
+          EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &las_depth, &las_codes);
+      Require(!res.report.at("faces").at(1).at("las_aligned").get<bool>(),
+              label + ": corrupted Face 1 must not stay las_aligned");
+      Require(std::abs(res.face_scales[1] - 1.0) < 0.10,
+              label + ": Face 1 must fall back to overlap scale ~1.0, got " +
+                  std::to_string(res.face_scales[1]));
+      // Spot-check a primary Face 1 pixel depth stayed close to 2.0 m (not dragged to corrupt_las_d).
+      for (int y = 0; y < 160; ++y) {
+        for (int x = 0; x < 160; ++x) {
+          const size_t i = size_t(y * 160 + x);
+          if (lens.counts[i] == 1 && lens.samples[i][0].face == 1) {
+            const float md = res.metric_depth.At<float>(y, x);
+            Require(md > 1.2f, label + ": Face 1 exclusive depth collapsed to " + std::to_string(md));
+            return;
+          }
+        }
+      }
+    };
+
+    // A1: severe scale collapse a = 0.20 / 2.0 = 0.10 < 0.35.
+    test_corrupted_face(0.20f, "Collapse(a=0.10)");
+    // A2: cross-face scale outlier a = 0.76 / 2.0 = 0.38 (within [0.35, 3.0], but < 0.40 * med_a).
+    test_corrupted_face(0.76f, "CrossFaceOutlier(a=0.38)");
+  }
+
+  // Single-face narrow lens for Case B (normal-gated bilateral) & Case C (las_ignore_mask) &
+  // Case A3 (high rel_scale rejection).
+  Camera grid;
+  grid.label = "R";
+  grid.width = 96;
+  grid.height = 96;
+  grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+  FaceEstimate flat_face;
+  flat_face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+  flat_face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+  flat_face.metric_scale = 1.0;
+  flat_face.valid = 64 * 64;
+  for (int y = 0; y < 64; ++y)
+    for (int x = 0; x < 64; ++x) {
+      flat_face.distance.At<float>(y, x) = 2.0f;
+      float* np = &flat_face.normal.At<float>(y, x, 0);
+      np[0] = 0.0f;
+      np[1] = 0.0f;
+      np[2] = -1.0f;
+    }
+
+  const uint32_t code_front = encode_oct({0.0f, 0.0f, -1.0f});
+  const uint32_t code_ortho = encode_oct({1.0f, 0.0f, 0.0f});
+
+  // Case A3: High median relative residual (3-band inconsistent LAS against flat MoGe ->
+  // median rel_scale ~ 0.47 > 0.30) must reject LAS alignment.
+  {
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x)
+        las_depth.At<float>(y, x) = (x < 32) ? 1.0f : (x < 64 ? 1.9f : 3.6f);
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {flat_face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    Require(!res.report.at("faces").at(0).at("las_aligned").get<bool>(),
+            "High-residual inconsistent face (rel_scale > 0.30) must reject LAS alignment");
+  }
+
+  // Case B1: Missing LAS normal ghost patch (d=0.95 m -> log_r = -0.744) must NOT unlock 0.85 gate.
+  {
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const bool ghost = (x >= 38 && x < 58 && y >= 38 && y < 58);
+        las_depth.At<float>(y, x) = ghost ? 0.95f : 2.0f;
+        if (ghost)
+          las_codes[size_t(y * 96 + x)] = 0u;
+      }
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {flat_face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const float center_d = res.metric_depth.At<float>(48, 48);
+    Require(center_d >= 1.80f,
+            "Missing-normal LAS ghost must not dig bilateral pit (got " + std::to_string(center_d) +
+                ")");
+  }
+
+  // Case B2: Orthogonal-normal LAS ghost patch (d=0.95 m) must NOT unlock 0.85 gate.
+  {
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const bool ghost = (x >= 38 && x < 58 && y >= 38 && y < 58);
+        las_depth.At<float>(y, x) = ghost ? 0.95f : 2.0f;
+        if (ghost)
+          las_codes[size_t(y * 96 + x)] = code_ortho;
+      }
+    const MogeSsiResult res =
+        EncodeMogeSsiMaps(lens, {flat_face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const float center_d = res.metric_depth.At<float>(48, 48);
+    Require(center_d >= 1.80f,
+            "Conflicting-normal LAS ghost must not dig bilateral pit (got " +
+                std::to_string(center_d) + ")");
+  }
+
+  // Case C: las_ignore_mask skips LAS depth and normal anchors on masked pixels.
+  {
+    Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
+    Image ignore_mask = Image::Create(96, 96, 1, PixelType::U8, true);
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 96; ++x) {
+        const bool drifted = (x >= 36 && x < 60 && y >= 36 && y < 60);
+        las_depth.At<float>(y, x) = drifted ? 1.45f : 2.0f;
+        if (drifted)
+          ignore_mask.At<uint8_t>(y, x) = 255;
+      }
+    const MogeSsiResult res = EncodeMogeSsiMaps(lens, {flat_face}, allowed, nullptr, 1, &las_depth,
+                                                &las_codes, true, &ignore_mask);
+    const float center_d = res.metric_depth.At<float>(48, 48);
+    Require(center_d >= 1.95f,
+            "las_ignore_mask must prevent drifted LAS patch from shifting bilateral depth (got " +
+                std::to_string(center_d) + ")");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -4843,6 +5133,10 @@ int main() {
        geosun::TestStaticMasksJudgeSpanShareAndRestoreDilation},
       {"DynamicLasFilter_SyncMaskNearCamAndClockFallback",
        geosun::TestDynamicLasFilterSyncMaskNearCamAndClockFallback},
+      {"SupervisionGpu_SurfelPlaneSnapReducesShallowBias",
+       geosun::TestSupervisionGpuSurfelPlaneSnap},
+      {"Monocular_CrossFaceScaleRejectAndNormalGatedBilateral",
+       geosun::TestMonocularCrossFaceScaleAndNormalGatedBilateral},
   };
   for (const auto& c : cases) {
     try {

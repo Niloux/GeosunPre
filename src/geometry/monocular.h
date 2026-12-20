@@ -89,5 +89,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 int axis,
                                 const Image* las_depth = nullptr,
                                 const std::vector<uint32_t>* las_normal_codes = nullptr,
-                                bool need_moge_invalid = true);
+                                bool need_moge_invalid = true,
+                                const Image* las_ignore_mask = nullptr);
 }  // namespace geosun
