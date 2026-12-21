@@ -1317,3 +1317,32 @@
 - **目视与未验证项**：
   - `470R` 红框渲染与深度误差图确认：Pass 2 彻底清除了基线中的红柱旁/拱门悬浮雾幕、木格栅灰翳以及 Pass 1 暴露的远墙双层/蓝灰檐团；红框内剩余极少量深色误差集中在游廊地面原 LAS 脚下盲区与远端人群/人物衣袖掩膜漏检等**上游 `GeosunPre` 问题**（本轮未改 `GeosunPre` 代码）。
   - 终版 10k 成果保留于 [work/古建筑原始数据-splatfix2-10k](../work/古建筑原始数据-splatfix2-10k)（含 `.ply`/`.sog`）；**未验证项**：53k 全周期完整训练、`展厅`/`厦门室内`/`小场景` 多场景回归，以及 `windows-delivery`（`gs_train.exe`）打包构建。
+
+---
+
+## 41. 上游 `ExportLasPly` 覆盖优先多分辨率采样与去 Z 轴水平面偏置修复（2026-12-21）
+
+- **问题根因与排查取舍**（围绕 `古建筑原始数据` `470R` 排查上游隐患）：
+  1. **明确排除两项非根因改动**：① `residual_ev`（`[-0.88, +5.17 EV]`，`5.22 EV = 37.3×` 线性照度差）绝不可直接注入下游 `PPISP` 全局曝光——导出 `.ply`/`.sog` 为 LDR `[0, 1]` 且剥离外观模型，`PPISP` 零均值归一化后强吃 5.2 EV 会将室内墙面压黑至 `~0.16` 并将室外日光面裁白至 `1.0`；现有“源头 `safe_bounded` 有界匀光 + 窄 `PPISP` + 局部 `BilateralGrid`”天然提供稳定局域色调映射。② 地平线以上梁柱/屋檐边 `192 (Transition Keep)` 仅占 `470R` 远离天空像素的 `2.23%`，保留完整 100% 光度权重，其 `5×5`/`3×3` 腐蚀与四象限包围是保护玻璃/树叶/细线不被封死的有意安全权衡，不放宽。
+  2. **确认两处叠加的 `ExportLasPly` 算法缺陷**（[src/io/las.cpp](../src/io/las.cpp)）：
+     - **细化破坏粗覆盖不变式**：原 `corridor_near_fine_importance` 在 `ref_voxel_vertices >= las_cap` 时仍将 `≤5 m` 走廊拆为 `2.5 cm` 子体素（`古建筑原始数据` 从 `2.57M` 膨胀至 `8.16M` 再抽稀到 `2.50M`），`adaptive_near_fine_importance` 在 `ref < las_cap < fine` 时也将全部 `2.5 cm` 子体素混抽，不保证每个 `5 cm` 父体素留点；导致 `古建筑原始数据` 全场 `5 cm` 覆盖率跌至 `60.3%`（`470R` 走廊地面 `36.3%`、下墙 `40.7%` 出现空洞），`展厅` `5 cm` 覆盖率仅 `87.44%`。
+     - **`ComputeImportanceScoreQ` Z 轴朝向偏置**：原 `geom_boost` 仅用体素内世界 Z 跨度 `dz_world`，令水平地面/天花板天然得 `0`、竖直立柱/白墙得 `1.0`（`470R` 上墙/立柱 `2.5 cm` 存活率 `33.6%` vs 地面 `23.0%`，高出 `1.46×`），且单点稀疏体素恒拿最低分。
+- **核心修复（[src/io/las.cpp](../src/io/las.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)、[tests/unit_tests.cpp](../tests/unit_tests.cpp)、[docs/output.md](output.md)）**：
+  1. **覆盖优先两层流（`CoarseL0 / CoarseRest / FinePrimary / FineExtra`）**：`ref_voxel_vertices < las_cap` 时，10 m 内每个 `5 cm` 父体素固定保底输出 1 个最高原始点数（同票取最小 sub）的 `2.5 cm` 主代表点（`FinePrimary`）并 100% 保留 `CoarseRest`，仅对剩余 `k - 1` 个细化子体素（`FineExtra`）按富余预算 `las_cap - ref_voxel_vertices` 执行确定性分层抽稀（`adaptive_near_fine_coverage`）；`ref_voxel_vertices >= las_cap` 时保持 `5 cm` 基准体素直接抽稀（`importance_tiered`），不再拆细打洞。
+  2. **去 Z 轴偏置与 `Aggregate` 瘦身**：移除 `dz_world` 与 `min_raw/max_raw`/`z_scale`（`sizeof(Aggregate)` `96 B → 72 B`，`-25%` 扫描/桶归并内存与磁盘吞吐），保留 5 档距相机权重 `[1.10, 1.00, 0.80, 0.55, 0.30]` 与朝向无关的轻度亮度极差增益 `1 + 0.35 * color_boost`；`request["ply_filter"]` 新增 `"coverage_first": true`。
+  3. **编译与单测**：`tools/windows/build.ps1 -Tests` 与 `tools/windows/build.ps1 -Delivery` 均零新增 `/W4` 警告通过，`CTest` **`2/2`（100%）**，新增 `LasPly_CoverageFirstAndOrientationInvariance` 覆盖三种预算档位、100% 父体素保底、水平/竖直等权存活与单/多线程逐比特一致。
+- **双实景对比验证（均通过 `CheckBundle` `passed: true`，产物保留本地）**：
+
+| 场景与对比目录 | 模式 / `near_voxel` | 导出点数 / 基准 `5 cm` 总数 | 全场唯一 `5 cm` 体素覆盖 | 分区 `5 cm` 覆盖率（旧 → 新） | `stray_culled` | `ExportLasPly` 耗时 |
+| --- | :---: | :---: | :---: | --- | :---: | :---: |
+| **`古建筑原始数据`** 基线 ([output/古建筑原始数据](../output/古建筑原始数据)) | `corridor_near_fine_importance` / `2.5 cm` | `2,498,572` / `2,571,971` | `1,552,110` (`60.3%`) | `470R` 地面 `63.7%` · 下墙 `59.3%` · 上墙 `68.0%` · 檐顶 `66.6%` | `1,428` | — |
+| **`古建筑原始数据` 修复** ([work/古建筑原始数据-plycov](../work/古建筑原始数据-plycov)，完整含监督) | `importance_tiered` / `5.0 cm` | `2,499,223` / `2,571,971` | **`2,498,089` (`97.1%`, `+60.9%`)** | `470R` 地面 **`97.0%`** · 下墙 **`89.5%`** · 上墙 **`96.6%`** · 檐顶 **`97.6%`** | **`777`** | `3.82 s` (`50M` 点) |
+| **`展厅`** 基线 ([output/展厅](../output/展厅)) | `adaptive_near_fine_importance` / `2.5 cm` | `1,970,592` / `875,868` | `765,830` (`87.44%`) | 地面 `121,709` · 墙 `494,299` · 顶 `120,343` | `111` | — |
+| **`展厅` 修复** ([work/展厅-plycov](../work/展厅-plycov)，`--no-las-supervision`) | `adaptive_near_fine_coverage` / `2.5 cm` | `1,983,379` / `881,509` | **`881,103` (`99.95%`)** | 地面 **`137,295 (+12.8%)`** · 墙 **`570,453 (+15.4%)`** · 顶 **`136,904 (+13.8%)`** | **`16`** | `5.51 s` (`31.6M` 点) |
+
+- **联合 10k 实景复核与 `GeosunSplat` `loss_saturation_threshold` 回撤修正（2026-12-22）**：
+  1. **白墙/灯具副作用审计与回撤**：四场景前景 `keep` 像素实测显示，§40 开启的 `loss_saturation_threshold = 0.98`（`max >= 0.98 && luma >= 0.92` + 单侧 `0.15×`）会误命中大量非裁顶受光白墙与灯具（`展厅` 均值 `4.05%` / 峰值 `10.12%`、`厦门室内` `4.12%` / `12.18%`、`古建筑 00376-L` `16.67%` 而三通道 `>=0.98` 为 `0.00%`），且 `pred_max`/`pred_luma` 判定会导致偏黄渲染 `(1.00, 0.98, 0.45)` 权重归零卡死。已在 `GeosunSplat` 将 `mrnf_defaults().loss_saturation_threshold` 撤回默认 **`0.0f`**，并把 `apply_saturation_mask_kernel` 修正为仅在**双边全三通道 `min(r,g,b) >= threshold`** 时置 `0`（单侧保持 `1.0×` 满权重），`windows-release` 零警告、CTest `152/154 PASS`（17/17 核心单测全过）。
+  2. **双仓联合 10,000 轮实景验证**（输入 [work/古建筑原始数据-plycov](../work/古建筑原始数据-plycov)，输出留存于 [work/古建筑原始数据-plycov-10k](../work/古建筑原始数据-plycov-10k)，`--iter 10000 --max-cap 7700000 --seed 42`，RTX 5070 Ti）：
+     - 耗时 **`276.1 s`（`36.2 it/s`）**，训练相机 EMA loss `p50 / p95` 由 Pass 2 `0.2672 / 0.3793` 进一步改善至 **`0.2669 / 0.3785`**；
+     - 统一以 `97.1%` 覆盖的新 LAS PLY 为真值基准：同旧裁剪盒内全场景 off-LAS（`>20 cm, op>0.03`）为 `4,392`（`0.058%`，与 Pass 2 `4,157 / 0.055%` 持平，证实关闭 `loss_saturation_threshold` 无漂浮回退），而 **`470-R` 相机 `10 m` 内亭廊 off-LAS 漂浮点由 Pass 2 的 `50` 进一步锐降至 `13`（`-74.0%`）**，`aspect p50 / p95 / max = 29.3 / 40.0 / 40.0`。
+- **未验证项**：尚未跑 53k 完整周期、`展厅`/`厦门室内`/`小场景` 多场景回归，以及 `GeosunSplat` `windows-delivery`（`gs_train.exe`）打包构建。

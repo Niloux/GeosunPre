@@ -44,10 +44,9 @@ struct Aggregate {
   uint64_t key, count;
   int64_t xyz[3];
   uint64_t rgb[3];
-  int32_t min_raw[3], max_raw[3];
   uint16_t min_lum, max_lum, corridor, pad1;
 };
-static_assert(sizeof(Aggregate) == 96);
+static_assert(sizeof(Aggregate) == 72);
 struct ScoredVertex {
   uint8_t vertex[27];
   uint8_t level;
@@ -228,8 +227,6 @@ void Add(Aggregate& a, const Aggregate& b) {
   for (int j = 0; j < 3; ++j) {
     a.xyz[j] += b.xyz[j];
     a.rgb[j] += b.rgb[j];
-    a.min_raw[j] = std::min(a.min_raw[j], b.min_raw[j]);
-    a.max_raw[j] = std::max(a.max_raw[j], b.max_raw[j]);
   }
   a.min_lum = std::min(a.min_lum, b.min_lum);
   a.max_lum = std::max(a.max_lum, b.max_lum);
@@ -257,24 +254,20 @@ unsigned Bucket(uint64_t key) {
   key ^= key >> 33;
   return unsigned(key & (kPlyBuckets - 1));
 }
-uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, bool is_corridor,
-                                 double cell_size, const double z_scale[3], bool has_rgb,
+uint16_t ComputeImportanceScoreQ(const Aggregate& v, uint8_t level, bool is_corridor, bool has_rgb,
                                  double color_scale) {
   constexpr double kTierWeights[5] = {1.10, 1.00, 0.80, 0.55, 0.30};
   const size_t tier_idx =
       level == 0 ? (is_corridor ? 0u : 1u) : std::min<size_t>(size_t(level) + 1u, 4u);
   const double tier_w = kTierWeights[tier_idx];
-  double dz_world = 0.0;
-  for (int j = 0; j < 3; ++j)
-    dz_world += z_scale[j] * double(int64_t(v.max_raw[j]) - int64_t(v.min_raw[j]));
-  const double geom_boost = std::clamp(dz_world / std::max(1e-4, 0.65 * cell_size), 0.0, 1.0);
   const double color_boost =
       has_rgb ? std::clamp((double(v.max_lum - v.min_lum) * color_scale / 255.0 - 0.05) / 0.30,
                            0.0, 1.0)
               : 0.0;
-  const double detail = 1.0 + 0.85 * geom_boost + 0.65 * color_boost;
+  const double detail = 1.0 + 0.35 * color_boost;
+  constexpr double kMaxScore = 1.10 * 1.35;
   const double score = tier_w * detail;
-  return uint16_t(std::clamp(std::lround(score / 2.75 * 65535.0), 1L, 65535L));
+  return uint16_t(std::clamp(std::lround(score / kMaxScore * 65535.0), 1L, 65535L));
 }
 std::string Header(uint64_t count) {
   return "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(count) +
@@ -1279,7 +1272,6 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         for (int j = 0; j < 3; ++j) {
           a.xyz[j] = p.raw[j];
           a.rgb[j] = p.rgb[j];
-          a.min_raw[j] = a.max_raw[j] = p.raw[j];
           sr.rgb_max = std::max<uint64_t>(sr.rgb_max, p.rgb[j]);
         }
         table.InsertOrAdd(a);
@@ -1466,16 +1458,10 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     throw std::runtime_error("No usable LAS records for initialization");
   const bool rgb = h.format == 2 || h.format == 3;
   const double color_scale = rgb && rgb_max > 255 ? 255. / 65535. : 1.;
-  double z_scale[3]{0.0, 0.0, h.scale[2]};
-  if (h.converted) {
-    const Eigen::Matrix3d r_frame = h.frame.rotation.toRotationMatrix();
-    for (int j = 0; j < 3; ++j)
-      z_scale[j] = std::abs(r_frame(2, j)) * h.frame.scale * h.scale[j];
-  }
   Eigen::Vector3d minimum = Eigen::Vector3d::Constant(INFINITY),
                   maximum = Eigen::Vector3d::Constant(-INFINITY);
   const auto payload = workspace / "vertices.bin";
-  enum class StreamKind { FineCorridor = 0, FineMid = 1, CoarseMid = 2, CoarseRest = 3 };
+  enum class StreamKind { CoarseL0 = 0, CoarseRest = 1, FinePrimary = 2, FineExtra = 3 };
   struct BucketStream {
     std::vector<ScoredVertex> mem;
     fs::path disk_path;
@@ -1484,23 +1470,23 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   struct BucketResult {
     std::array<BucketStream, 4> streams;
     uint64_t counts[4]{};
-    uint64_t coarse_l0 = 0;
-    std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
+    uint64_t fine_l0 = 0;
+    uint64_t fine_corridor = 0;
+    std::array<uint64_t, 1024> coarse_hist{}, fine_extra_hist{};
   };
   std::vector<BucketResult> bucket_results(kPlyBuckets);
   std::atomic<uint64_t> mem_scored_total{0};
   constexpr uint64_t kMaxInMemScoredVertices = 64000000ULL;
-  uint64_t fine_corridor_count = 0, fine_mid_count = 0, coarse_mid_count = 0,
-           coarse_l0_count = 0, coarse_rest_count = 0;
-  std::array<uint64_t, 1024> fine_all_hist{}, corridor_hist{};
+  uint64_t coarse_l0_count = 0, coarse_rest_count = 0, fine_primary_count = 0,
+           fine_extra_count = 0, fine_l0_count = 0, fine_corridor_count = 0;
+  std::array<uint64_t, 1024> coarse_hist{}, fine_extra_hist{};
   double merge_s = 0.0;
   if (model) {
     const auto merge_started = std::chrono::steady_clock::now();
     std::atomic<uint64_t> coarse_l0_seen{0};
-    const uint64_t fine_mid_limit =
+    const uint64_t fine_budget_limit =
         (model && cap_resolver) ? std::max<uint64_t>(1ULL, cap_resolver(1ULL << 40)) : MaxPlyPoints;
-    auto make_scored = [&](const Aggregate& v, uint8_t lvl, bool is_corridor,
-                           double cell_size) -> ScoredVertex {
+    auto make_scored = [&](const Aggregate& v, uint8_t lvl, bool is_corridor) -> ScoredVertex {
       ScoredVertex sv{};
       Eigen::Vector3d mean;
       for (int j = 0; j < 3; ++j)
@@ -1514,8 +1500,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             uint8_t(std::clamp(std::nearbyint(double(v.rgb[j]) / v.count * color_scale), 0., 255.));
       }
       sv.level = lvl;
-      sv.score_q =
-          ComputeImportanceScoreQ(v, lvl, is_corridor, cell_size, z_scale, rgb, color_scale);
+      sv.score_q = ComputeImportanceScoreQ(v, lvl, is_corridor, rgb, color_scale);
       const uint16_t raw_cnt = uint16_t(std::min<uint64_t>(v.count, 32767ULL));
       sv.flags_raw_count = uint16_t((raw_cnt << 1) | (is_corridor ? 1u : 0u));
       return sv;
@@ -1543,7 +1528,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         }
         if (force_spill && !st.spilled) {
           st.spilled = true;
-          static constexpr const char* kSuffix[4] = {"fc", "fm", "cm", "cr"};
+          static constexpr const char* kSuffix[4] = {"cl", "cr", "fp", "fe"};
           st.disk_path =
               workspace / ("b-" + Number(unsigned(i)) + "-" + kSuffix[k] + ".bin");
           spill_io[k].resize(1ULL << 20);
@@ -1583,30 +1568,31 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         if (!has_parent)
           return;
         const bool is_corridor = parent_agg.corridor != 0;
-        if (is_corridor) {
-          for (const auto& child : parent_children) {
-            const auto sv = make_scored(child, 0, true, 0.5 * voxel);
-            emit_sv(size_t(StreamKind::FineCorridor), sv);
-            const size_t bin = sv.score_q >> 6;
-            ++br.fine_all_hist[bin];
-            ++br.corridor_hist[bin];
+        br.fine_l0 += parent_children.size();
+        if (is_corridor)
+          br.fine_corridor += parent_children.size();
+
+        const auto sv_coarse = make_scored(parent_agg, 0, is_corridor);
+        emit_sv(size_t(StreamKind::CoarseL0), sv_coarse);
+        ++br.coarse_hist[sv_coarse.score_q >> 6];
+
+        if (coarse_l0_seen.load(std::memory_order_relaxed) < fine_budget_limit) {
+          size_t primary_idx = 0;
+          for (size_t c = 1; c < parent_children.size(); ++c) {
+            if (parent_children[c].count > parent_children[primary_idx].count)
+              primary_idx = c;
           }
-        } else {
-          if (coarse_l0_seen.load(std::memory_order_relaxed) < fine_mid_limit) {
-            for (const auto& child : parent_children) {
-              const auto sv = make_scored(child, 0, false, 0.5 * voxel);
-              emit_sv(size_t(StreamKind::FineMid), sv);
-              ++br.fine_all_hist[sv.score_q >> 6];
-            }
-          } else {
-            br.counts[size_t(StreamKind::FineMid)] += parent_children.size();
+          emit_sv(size_t(StreamKind::FinePrimary),
+                  make_scored(parent_children[primary_idx], 0, is_corridor));
+          for (size_t c = 0; c < parent_children.size(); ++c) {
+            if (c == primary_idx)
+              continue;
+            const auto sv_extra = make_scored(parent_children[c], 0, is_corridor);
+            emit_sv(size_t(StreamKind::FineExtra), sv_extra);
+            ++br.fine_extra_hist[sv_extra.score_q >> 6];
           }
-          const auto sv_coarse = make_scored(parent_agg, 0, false, voxel);
-          emit_sv(size_t(StreamKind::CoarseMid), sv_coarse);
-          ++br.corridor_hist[sv_coarse.score_q >> 6];
         }
-        ++br.coarse_l0;
-        if ((br.coarse_l0 & 1023ULL) == 0)
+        if ((br.counts[size_t(StreamKind::CoarseL0)] & 1023ULL) == 0)
           coarse_l0_seen.fetch_add(1024, std::memory_order_relaxed);
         parent_children.clear();
         has_parent = false;
@@ -1626,12 +1612,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           parent_children.push_back(v);
         } else {
           flush_parent();
-          const double cell_size = voxel * double(1ULL << lvl);
-          const auto sv = make_scored(v, lvl, false, cell_size);
+          const auto sv = make_scored(v, lvl, false);
           emit_sv(size_t(StreamKind::CoarseRest), sv);
-          const size_t bin = sv.score_q >> 6;
-          ++br.fine_all_hist[bin];
-          ++br.corridor_hist[bin];
+          ++br.coarse_hist[sv.score_q >> 6];
         }
       });
       flush_parent();
@@ -1645,14 +1628,15 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       }
     });
     for (const auto& br : bucket_results) {
-      fine_corridor_count += br.counts[size_t(StreamKind::FineCorridor)];
-      fine_mid_count += br.counts[size_t(StreamKind::FineMid)];
-      coarse_mid_count += br.counts[size_t(StreamKind::CoarseMid)];
+      coarse_l0_count += br.counts[size_t(StreamKind::CoarseL0)];
       coarse_rest_count += br.counts[size_t(StreamKind::CoarseRest)];
-      coarse_l0_count += br.coarse_l0;
+      fine_primary_count += br.counts[size_t(StreamKind::FinePrimary)];
+      fine_extra_count += br.counts[size_t(StreamKind::FineExtra)];
+      fine_l0_count += br.fine_l0;
+      fine_corridor_count += br.fine_corridor;
       for (size_t b = 0; b < 1024; ++b) {
-        fine_all_hist[b] += br.fine_all_hist[b];
-        corridor_hist[b] += br.corridor_hist[b];
+        coarse_hist[b] += br.coarse_hist[b];
+        fine_extra_hist[b] += br.fine_extra_hist[b];
       }
     }
     vertices = coarse_l0_count + coarse_rest_count;
@@ -1689,41 +1673,46 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   if (source != FileMetadata(las))
     throw std::runtime_error("LAS changed during initialization");
   const uint64_t ref_voxel_vertices = vertices;
-  const uint64_t fine_voxel_vertices = fine_corridor_count + fine_mid_count + coarse_rest_count;
-  const uint64_t corridor_voxel_vertices =
-      fine_corridor_count + coarse_mid_count + coarse_rest_count;
+  const uint64_t fine_voxel_vertices = fine_l0_count + coarse_rest_count;
   uint64_t effective_max_points = MaxPlyPoints;
   if (model && cap_resolver) {
     const uint64_t resolved_cap = cap_resolver(ref_voxel_vertices);
     effective_max_points = std::max<uint64_t>(1ULL, resolved_cap);
   }
   const uint64_t las_cap = effective_max_points;
-  const bool use_fine_all = model && (ref_voxel_vertices < las_cap);
-  const bool use_corridor_fine = model && !use_fine_all && (fine_corridor_count > 0);
+  const bool fine_streams_complete =
+      (fine_primary_count == coarse_l0_count) &&
+      (fine_primary_count + fine_extra_count == fine_l0_count);
+  const bool use_fine_all = model && (ref_voxel_vertices < las_cap) && fine_streams_complete;
   const uint64_t selected_total =
-      model ? (use_fine_all
-                   ? fine_voxel_vertices
-                   : (use_corridor_fine ? corridor_voxel_vertices : ref_voxel_vertices))
-            : ref_voxel_vertices;
+      model ? (use_fine_all ? fine_voxel_vertices : ref_voxel_vertices) : ref_voxel_vertices;
   uint64_t las_vertices =
       (model && selected_total > las_cap) ? las_cap : selected_total;
-  const double effective_near_voxel = (use_fine_all || use_corridor_fine) ? 0.5 * voxel : voxel;
+  const double effective_near_voxel = use_fine_all ? 0.5 * voxel : voxel;
   const char* subsampling_mode = "all";
   if (model) {
     if (use_fine_all)
       subsampling_mode =
-          (selected_total > las_cap) ? "adaptive_near_fine_importance" : "adaptive_near_fine";
-    else if (use_corridor_fine)
-      subsampling_mode =
-          (selected_total > las_cap) ? "corridor_near_fine_importance" : "corridor_near_fine";
+          (fine_voxel_vertices > las_cap) ? "adaptive_near_fine_coverage" : "adaptive_near_fine";
     else
-      subsampling_mode = (selected_total > las_cap) ? "importance_tiered" : "all";
+      subsampling_mode = (ref_voxel_vertices > las_cap) ? "importance_tiered" : "all";
   }
   uint64_t stray_points_culled = 0;
   uint64_t total_vertices = las_vertices;
   std::vector<Eigen::Vector3d> roi_samples;
   std::array<uint64_t, 4> tier_points{};
   uint64_t corridor_points = 0;
+  if (model) {
+    // Release unused stream buffers before allocating the output vertex buffer.
+    for (auto& br : bucket_results) {
+      if (use_fine_all) {
+        std::vector<ScoredVertex>().swap(br.streams[size_t(StreamKind::CoarseL0)].mem);
+      } else {
+        std::vector<ScoredVertex>().swap(br.streams[size_t(StreamKind::FinePrimary)].mem);
+        std::vector<ScoredVertex>().swap(br.streams[size_t(StreamKind::FineExtra)].mem);
+      }
+    }
+  }
   std::vector<uint8_t> local_ply_buf;
   std::vector<uint8_t>* target_buf = out_vertices_buf;
   if (model && !target_buf)
@@ -1738,10 +1727,11 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     const auto subsample_started = std::chrono::steady_clock::now();
     minimum = Eigen::Vector3d::Constant(INFINITY);
     maximum = Eigen::Vector3d::Constant(-INFINITY);
-    const auto& selected_hist = use_fine_all ? fine_all_hist : corridor_hist;
-    const bool subsample = selected_total > las_cap;
-    std::array<uint64_t, 1024> target{};
-    if (subsample && las_cap > 0) {
+    auto compute_bin_targets = [](const std::array<uint64_t, 1024>& hist,
+                                  uint64_t cap) -> std::array<uint64_t, 1024> {
+      std::array<uint64_t, 1024> target{};
+      if (cap == 0)
+        return target;
       std::array<double, 1024> weight{};
       for (size_t b = 0; b < 1024; ++b)
         weight[b] = std::max(0.08, (double(b) + 0.5) / 1024.0);
@@ -1750,9 +1740,9 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         const double mid = 0.5 * (lo + hi);
         double est = 0.0;
         for (size_t b = 0; b < 1024; ++b)
-          if (selected_hist[b] > 0)
-            est += double(selected_hist[b]) * std::min(1.0, mid * weight[b]);
-        if (est < double(las_cap))
+          if (hist[b] > 0)
+            est += double(hist[b]) * std::min(1.0, mid * weight[b]);
+        if (est < double(cap))
           lo = mid;
         else
           hi = mid;
@@ -1762,95 +1752,111 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       frac.reserve(1024);
       uint64_t assigned = 0;
       for (size_t b = 0; b < 1024; ++b) {
-        if (selected_hist[b] == 0)
+        if (hist[b] == 0)
           continue;
-        const double exact = double(selected_hist[b]) * std::min(1.0, alpha * weight[b]);
-        const uint64_t base = std::min(selected_hist[b], uint64_t(std::floor(exact)));
+        const double exact = double(hist[b]) * std::min(1.0, alpha * weight[b]);
+        const uint64_t base = std::min(hist[b], uint64_t(std::floor(exact)));
         target[b] = base;
         assigned += base;
-        if (base < selected_hist[b])
+        if (base < hist[b])
           frac.emplace_back(exact - double(base), b);
       }
       std::sort(frac.begin(), frac.end(),
                 [](const auto& a, const auto& b) { return a.first > b.first; });
-      for (size_t k = 0; k < frac.size() && assigned < las_cap; ++k) {
+      for (size_t k = 0; k < frac.size() && assigned < cap; ++k) {
         const size_t b = frac[k].second;
-        if (target[b] < selected_hist[b]) {
+        if (target[b] < hist[b]) {
           ++target[b];
           ++assigned;
         }
       }
-      for (size_t b = 0; b < 1024 && assigned < las_cap; ++b) {
-        const uint64_t add = std::min(selected_hist[b] - target[b], las_cap - assigned);
+      for (size_t b = 0; b < 1024 && assigned < cap; ++b) {
+        const uint64_t add = std::min(hist[b] - target[b], cap - assigned);
         target[b] += add;
         assigned += add;
       }
-      for (size_t b = 1024; b > 0 && assigned > las_cap; --b) {
+      for (size_t b = 1024; b > 0 && assigned > cap; --b) {
         const size_t idx = b - 1;
-        const uint64_t sub_cnt = std::min(target[idx], assigned - las_cap);
+        const uint64_t sub_cnt = std::min(target[idx], assigned - cap);
         target[idx] -= sub_cnt;
         assigned -= sub_cnt;
       }
+      return target;
+    };
+
+    const bool subsample_fine_extra = use_fine_all && (fine_voxel_vertices > las_cap);
+    const bool subsample_coarse = !use_fine_all && (ref_voxel_vertices > las_cap);
+    std::array<uint64_t, 1024> target{};
+    const std::array<uint64_t, 1024>* active_hist = nullptr;
+    if (subsample_fine_extra) {
+      active_hist = &fine_extra_hist;
+      target = compute_bin_targets(fine_extra_hist, las_cap - ref_voxel_vertices);
+    } else if (subsample_coarse) {
+      active_hist = &coarse_hist;
+      target = compute_bin_targets(coarse_hist, las_cap);
     }
     std::array<uint64_t, 1024> acc{};
     uint64_t emitted = 0;
     std::vector<uint8_t> emitted_meta(size_t(las_vertices), 0u);
-    std::vector<StreamKind> stream_order;
-    if (use_fine_all)
-      stream_order = {StreamKind::FineCorridor, StreamKind::FineMid, StreamKind::CoarseRest};
-    else if (use_corridor_fine)
-      stream_order = {StreamKind::FineCorridor, StreamKind::CoarseMid, StreamKind::CoarseRest};
-    else
-      stream_order = {StreamKind::CoarseMid, StreamKind::CoarseRest};
+    std::vector<ScoredVertex> spill_read_buf(131072);
 
-    auto consume_sv_slice = [&](const ScoredVertex* data, size_t n) {
+    auto emit_stream = [&](StreamKind kind, bool apply_subsample) {
+      const size_t sk = size_t(kind);
       uint8_t* dst = target_buf->data();
-      for (size_t k = 0; k < n; ++k) {
-        const auto& sv = data[k];
-        if (subsample) {
-          const size_t b = sv.score_q >> 6;
-          acc[b] += target[b];
-          if (acc[b] < selected_hist[b])
-            continue;
-          acc[b] -= selected_hist[b];
+      auto consume_slice = [&](const ScoredVertex* data, size_t n) {
+        for (size_t k = 0; k < n; ++k) {
+          const auto& sv = data[k];
+          if (apply_subsample) {
+            const size_t b = sv.score_q >> 6;
+            acc[b] += target[b];
+            if (acc[b] < (*active_hist)[b])
+              continue;
+            acc[b] -= (*active_hist)[b];
+          }
+          std::memcpy(dst + emit_byte_offset, sv.vertex, 27);
+          emit_byte_offset += 27;
+          const uint8_t lvl = std::min<uint8_t>(sv.level, 3u);
+          const uint8_t is_corr = uint8_t(sv.flags_raw_count & 1u);
+          const uint8_t low_cnt = uint8_t(((sv.flags_raw_count >> 1) <= 2u) ? 1u : 0u);
+          emitted_meta[size_t(emitted)] = uint8_t(lvl | (is_corr << 2) | (low_cnt << 3));
+          ++emitted;
         }
-        std::memcpy(dst + emit_byte_offset, sv.vertex, 27);
-        emit_byte_offset += 27;
-        const uint8_t lvl = std::min<uint8_t>(sv.level, 3u);
-        const uint8_t is_corr = uint8_t(sv.flags_raw_count & 1u);
-        const uint8_t low_cnt = uint8_t(((sv.flags_raw_count >> 1) <= 2u) ? 1u : 0u);
-        emitted_meta[size_t(emitted)] = uint8_t(lvl | (is_corr << 2) | (low_cnt << 3));
-        ++emitted;
+      };
+      for (size_t i = 0; i < kPlyBuckets; ++i) {
+        auto& st = bucket_results[i].streams[sk];
+        if (!st.spilled) {
+          if (!st.mem.empty()) {
+            consume_slice(st.mem.data(), st.mem.size());
+            std::vector<ScoredVertex>().swap(st.mem);
+          }
+        } else {
+          const uint64_t bytes = fs::file_size(st.disk_path);
+          if (bytes % sizeof(ScoredVertex) != 0)
+            throw std::runtime_error("Truncated scored PLY vertex cache");
+          uint64_t remaining = bytes / sizeof(ScoredVertex);
+          std::ifstream in(st.disk_path, std::ios::binary);
+          while (remaining > 0) {
+            const size_t chunk_n = size_t(std::min<uint64_t>(remaining, spill_read_buf.size()));
+            if (!in.read(reinterpret_cast<char*>(spill_read_buf.data()),
+                         std::streamsize(chunk_n * sizeof(ScoredVertex))))
+              throw std::runtime_error("Cannot read scored PLY vertex cache");
+            remaining -= chunk_n;
+            consume_slice(spill_read_buf.data(), chunk_n);
+          }
+        }
       }
     };
 
     if (las_vertices > 0) {
-      std::vector<ScoredVertex> spill_read_buf(131072);
-      for (const StreamKind kind : stream_order) {
-        const size_t sk = size_t(kind);
-        for (size_t i = 0; i < kPlyBuckets; ++i) {
-          auto& st = bucket_results[i].streams[sk];
-          if (!st.spilled) {
-            if (!st.mem.empty()) {
-              consume_sv_slice(st.mem.data(), st.mem.size());
-              std::vector<ScoredVertex>().swap(st.mem);
-            }
-          } else {
-            const uint64_t bytes = fs::file_size(st.disk_path);
-            if (bytes % sizeof(ScoredVertex) != 0)
-              throw std::runtime_error("Truncated scored PLY vertex cache");
-            uint64_t remaining = bytes / sizeof(ScoredVertex);
-            std::ifstream in(st.disk_path, std::ios::binary);
-            while (remaining > 0) {
-              const size_t chunk_n = size_t(std::min<uint64_t>(remaining, spill_read_buf.size()));
-              if (!in.read(reinterpret_cast<char*>(spill_read_buf.data()),
-                           std::streamsize(chunk_n * sizeof(ScoredVertex))))
-                throw std::runtime_error("Cannot read scored PLY vertex cache");
-              remaining -= chunk_n;
-              consume_sv_slice(spill_read_buf.data(), chunk_n);
-            }
-          }
-        }
+      if (use_fine_all) {
+        // Coverage-first hierarchy: every 5 cm parent & far voxel is guaranteed its primary
+        // representative before surplus budget refines near voxels to 0.5x.
+        emit_stream(StreamKind::FinePrimary, false);
+        emit_stream(StreamKind::FineExtra, subsample_fine_extra);
+        emit_stream(StreamKind::CoarseRest, false);
+      } else {
+        emit_stream(StreamKind::CoarseL0, subsample_coarse);
+        emit_stream(StreamKind::CoarseRest, subsample_coarse);
       }
     }
     if (emitted != las_vertices || emit_byte_offset != target_buf->size())
@@ -1949,8 +1955,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                  {"stray_points_culled", stray_points_culled},
                  {"voxel_size_m", voxel},
                  {"sampling",
-                  model ? ("registered camera frustums (<=50 m), distance-tiered voxels "
-                           "(adaptive near 0.5x/1x, 2x/4x/8x at 10/20/40/50 m), capped at " +
+                  model ? ("registered camera frustums (<=50 m), coverage-first distance-tiered "
+                           "voxels (adaptive near 0.5x/1x, 2x/4x/8x at 10/20/40/50 m), capped at " +
                            std::to_string(effective_max_points))
                         : "all non-withheld, non-class-7 LAS records; one centroid per voxel"},
                  {"color", "voxel mean of LAS RGB; auto-detect 8/16-bit range; gray if absent"},

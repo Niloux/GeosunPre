@@ -5895,6 +5895,154 @@ void TestLasDriftWarpHalfSpaceSeparationAndGates() {
           "Acceptance gate must reject warp when nav drifted but LAS already matches SfM");
 }
 
+void TestExportLasPlyCoverageFirstAndOrientationInvariance() {
+  TempDirGuard tmp("las_ply_coverage_first");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& w) -> std::array<int32_t, 3> {
+    return {int32_t(std::llround((w.x() - origin.x()) / scale.x())),
+            int32_t(std::llround((w.y() - origin.y()) / scale.y())),
+            int32_t(std::llround((w.z() - origin.z()) / scale.z()))};
+  };
+
+  // Build two disjoint <=5 m corridor slabs of 10x10 parent (0.20 m) voxels = 400 fine (0.10 m)
+  // voxels each: a horizontal Z=3.0 m slab (dz_world = 0) and a vertical X=1.6 m slab (dz_world > 0).
+  auto build_las = [&](const fs::path& path, bool textured_wall) {
+    std::vector<LasPoint> records;
+    records.reserve(2400);
+    // Horizontal slab: x in [-1.0, 1.0), y in [-1.0, 1.0), z = 3.0 m (10x10 parents, 20x20 fine).
+    for (int fy = 0; fy < 20; ++fy) {
+      for (int fx = 0; fx < 20; ++fx) {
+        const double cx = -1.0 + (fx + 0.5) * 0.10;
+        const double cy = -1.0 + (fy + 0.5) * 0.10;
+        for (int s = 0; s < 3; ++s) {
+          LasPoint p{};
+          p.raw = to_raw(Eigen::Vector3d(cx + 0.01 * (s - 1), cy + 0.01 * (s - 1), 3.0));
+          p.classification = 2;
+          p.rgb = {32000, 32000, 32000};
+          records.push_back(p);
+        }
+      }
+    }
+    // Vertical slab: x = 1.6 m, y in [-1.0, 1.0), z in [1.6, 3.6) (10x10 parents, 20x20 fine).
+    for (int fz = 0; fz < 20; ++fz) {
+      for (int fy = 0; fy < 20; ++fy) {
+        const double cy = -1.0 + (fy + 0.5) * 0.10;
+        const double cz = 1.6 + (fz + 0.5) * 0.10;
+        for (int s = 0; s < 3; ++s) {
+          LasPoint p{};
+          p.raw = to_raw(Eigen::Vector3d(1.6, cy + 0.01 * (s - 1), cz + 0.03 * (s - 1)));
+          p.classification = 2;
+          if (textured_wall) {
+            const uint16_t v = (s == 0) ? 4000 : ((s == 1) ? 32000 : 60000);
+            p.rgb = {v, v, v};
+          } else {
+            p.rgb = {32000, 32000, 32000};
+          }
+          records.push_back(p);
+        }
+      }
+    }
+    WriteSyntheticLas12Format2(path, origin, scale, records);
+  };
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  model.images.resize(1);
+  model.images[0].camera = 0;
+  model.images[0].registered = true;
+  model.images[0].pose = Pose{};
+
+  auto count_parent_cells = [](const std::vector<uint8_t>& buf, size_t& horiz_parents,
+                               size_t& vert_parents, size_t& horiz_pts, size_t& vert_pts) {
+    std::set<std::array<int, 3>> hp, vp;
+    horiz_pts = vert_pts = 0;
+    const size_t n = buf.size() / 27u;
+    for (size_t i = 0; i < n; ++i) {
+      float xyz[3];
+      std::memcpy(xyz, buf.data() + i * 27u, sizeof(xyz));
+      const std::array<int, 3> cell{int(std::floor(xyz[0] / 0.20f)),
+                                    int(std::floor(xyz[1] / 0.20f)),
+                                    int(std::floor(xyz[2] / 0.20f))};
+      if (xyz[0] < 1.2f) {
+        hp.insert(cell);
+        ++horiz_pts;
+      } else {
+        vp.insert(cell);
+        ++vert_pts;
+      }
+    }
+    horiz_parents = hp.size();
+    vert_parents = vp.size();
+  };
+
+  // 1. Coverage-first refinement (ref=200 < cap=350 < fine=800) with high-contrast vertical wall
+  //    vs flat horizontal floor: every 0.20 m parent on BOTH slabs must be 100% covered.
+  const fs::path las_textured = tmp.path / "textured.las";
+  build_las(las_textured, true);
+  const LasHeader hdr_tex = ReadLasHeader(las_textured);
+  std::vector<uint8_t> buf_seq, buf_par;
+  const Json rep_cov_seq = ExportLasPly(
+      las_textured, hdr_tex, tmp.path / "cov_seq.ply", 0.20, &model,
+      [](uint64_t) -> uint64_t { return 350ULL; }, {}, nullptr, 1, &buf_seq);
+  const Json rep_cov_par = ExportLasPly(
+      las_textured, hdr_tex, tmp.path / "cov_par.ply", 0.20, &model,
+      [](uint64_t) -> uint64_t { return 350ULL; }, {}, nullptr, 4, &buf_par);
+  Require(rep_cov_seq.at("voxel_points_before_cap").get<uint64_t>() == 200ULL &&
+              rep_cov_seq.at("fine_voxel_points").get<uint64_t>() == 800ULL,
+          "Unexpected base/fine voxel counts in coverage-first fixture");
+  Require(rep_cov_seq.at("points").get<uint64_t>() == 350ULL &&
+              rep_cov_seq.at("subsampling_mode").get<std::string>() ==
+                  "adaptive_near_fine_coverage" &&
+              std::abs(rep_cov_seq.at("near_voxel_size_m").get<double>() - 0.10) < 1e-9,
+          "Expected adaptive_near_fine_coverage mode at 0.10 m near voxel");
+  Require(buf_seq == buf_par, "Coverage-first fine sampling must be bit-identical across workers");
+  size_t hp = 0, vp = 0, hpts = 0, vpts = 0;
+  count_parent_cells(buf_seq, hp, vp, hpts, vpts);
+  Require(hp == 100 && vp == 100,
+          "Coverage-first refinement must cover 100% of parent voxels on both floor and wall, got " +
+              std::to_string(hp) + "/" + std::to_string(vp));
+  Require(hpts > 100 && vpts > hpts,
+          "Surplus refinement budget should refine both slabs while favoring textured wall, got " +
+              std::to_string(hpts) + " vs " + std::to_string(vpts));
+
+  // 2. Cap equal to base coarse count (cap=200 == ref=200): stays at 0.20 m with 100% coverage.
+  std::vector<uint8_t> buf_exact;
+  const Json rep_exact = ExportLasPly(
+      las_textured, hdr_tex, tmp.path / "exact.ply", 0.20, &model,
+      [](uint64_t) -> uint64_t { return 200ULL; }, {}, nullptr, 2, &buf_exact);
+  Require(rep_exact.at("points").get<uint64_t>() == 200ULL &&
+              rep_exact.at("subsampling_mode").get<std::string>() == "all" &&
+              std::abs(rep_exact.at("near_voxel_size_m").get<double>() - 0.20) < 1e-9,
+          "Cap == ref_voxel_vertices must keep base coarse voxel coverage without splitting");
+  count_parent_cells(buf_exact, hp, vp, hpts, vpts);
+  Require(hp == 100 && vp == 100, "Base coarse mode must preserve 100% of floor and wall parents");
+
+  // 3. Cap below base coarse count (cap=120 < ref=200) on uniform-RGB horizontal vs vertical slabs:
+  //    survival must be orientation-invariant (no dz_world bias starving horizontal floors).
+  const fs::path las_uniform = tmp.path / "uniform.las";
+  build_las(las_uniform, false);
+  const LasHeader hdr_uni = ReadLasHeader(las_uniform);
+  std::vector<uint8_t> buf_uni_seq, buf_uni_par;
+  const Json rep_uni_seq = ExportLasPly(
+      las_uniform, hdr_uni, tmp.path / "uni_seq.ply", 0.20, &model,
+      [](uint64_t) -> uint64_t { return 120ULL; }, {}, nullptr, 1, &buf_uni_seq);
+  const Json rep_uni_par = ExportLasPly(
+      las_uniform, hdr_uni, tmp.path / "uni_par.ply", 0.20, &model,
+      [](uint64_t) -> uint64_t { return 120ULL; }, {}, nullptr, 4, &buf_uni_par);
+  Require(rep_uni_seq.at("points").get<uint64_t>() == 120ULL &&
+              rep_uni_seq.at("subsampling_mode").get<std::string>() == "importance_tiered" &&
+              std::abs(rep_uni_seq.at("near_voxel_size_m").get<double>() - 0.20) < 1e-9,
+          "Cap < ref_voxel_vertices must use coarse importance_tiered mode");
+  Require(buf_uni_seq == buf_uni_par,
+          "Coarse importance_tiered sampling must be bit-identical across workers");
+  count_parent_cells(buf_uni_seq, hp, vp, hpts, vpts);
+  Require(hpts >= 52 && hpts <= 68 && vpts >= 52 && vpts <= 68,
+          "Horizontal floor and vertical wall must survive equally without Z-axis bias, got " +
+              std::to_string(hpts) + " vs " + std::to_string(vpts));
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -5996,6 +6144,8 @@ int main() {
        geosun::TestAlignmentThinWallPlanesAndClutterRejection},
       {"LasDriftWarp_HalfSpaceSeparationAndGates",
        geosun::TestLasDriftWarpHalfSpaceSeparationAndGates},
+      {"LasPly_CoverageFirstAndOrientationInvariance",
+       geosun::TestExportLasPlyCoverageFirstAndOrientationInvariance},
   };
   for (const auto& c : cases) {
     try {

@@ -262,6 +262,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     request["ply_filter"] = {{"max_range_m", 50.0},
                              {"max_points", ply_max_points},
                              {"adaptive_near_voxel", true},
+                             {"coverage_first", true},
                              {"importance_subsampling", true}};
   if (options.enabled)
     request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
