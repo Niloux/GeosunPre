@@ -1,5 +1,6 @@
 #include "geometry/supervision.h"
 #include "geometry/dynamic_las_filter.h"
+#include "geometry/las_warp.h"
 #include "core/image_ops.h"
 #include "gpu/supervision_kernels.h"
 #include "gpu/inference.h"
@@ -186,7 +187,8 @@ class LasPointCache {
   LasPointCache(const fs::path& las, const LasHeader& header, const fs::path& output, int cache_mb,
                 const Reconstruction* model = nullptr, bool save_rgb = false,
                 std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
-                DynamicLasFilter* dynamic_filter = nullptr) {
+                DynamicLasFilter* dynamic_filter = nullptr,
+                const LasDriftWarp* drift_warp = nullptr) {
     struct ReachPromiseNotifier {
       std::promise<std::shared_ptr<const LasReachData>>* promise = nullptr;
       bool fulfilled = false;
@@ -213,7 +215,9 @@ class LasPointCache {
                               header.scale[axis]),
            upper = std::ceil((header.file_upper[axis] - header.origin[axis]) /
                              header.scale[axis]);
-    const auto reach_bounds = model ? ModelReachBounds(header, *model, MaxDepth + 2.5)
+    const bool apply_warp = drift_warp && drift_warp->Active();
+    const double reach_margin = apply_warp ? (MaxDepth + 3.0) : (MaxDepth + 2.5);
+    const auto reach_bounds = model ? ModelReachBounds(header, *model, reach_margin)
                                     : std::nullopt;
     if (reach_bounds) {
       const int32_t rlo = axis == 0 ? reach_bounds->min.x
@@ -226,6 +230,11 @@ class LasPointCache {
       upper = std::min(upper, double(rhi));
       if (upper < lower)
         upper = lower;
+    }
+    if (apply_warp && header.scale[axis] > 0.0) {
+      const double pad = std::ceil(1.0 / header.scale[axis]);
+      lower -= pad;
+      upper += pad;
     }
     const double bin_width = std::max(1., (upper - lower + 1) / SlabBins);
     std::vector<uint64_t> histogram(SlabBins);
@@ -273,7 +282,7 @@ class LasPointCache {
         kept.clear();
         if (write_rgb)
           kept_rgb.clear();
-        if (dynamic_filter) {
+        if (dynamic_filter || apply_warp) {
           in_reach_candidates.clear();
           in_reach_candidates.reserve(chunk.size());
           for (const auto& point : chunk) {
@@ -287,9 +296,12 @@ class LasPointCache {
             }
             in_reach_candidates.push_back(point);
           }
-          dynamic_filter->FilterChunk(header, in_reach_candidates, dynamic_drop);
+          if (apply_warp)
+            drift_warp->WarpChunkToRaw(header, in_reach_candidates);
+          if (dynamic_filter)
+            dynamic_filter->FilterChunk(header, in_reach_candidates, dynamic_drop);
           for (size_t idx = 0; idx < in_reach_candidates.size(); ++idx) {
-            if (dynamic_drop[idx]) {
+            if (dynamic_filter && dynamic_drop[idx]) {
               ++excluded_count;
               continue;
             }
@@ -2265,6 +2277,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"exclusion_masks", masks},
                   {"rolling_shutter", rolling},
                   {"dynamic_las_filter_version", 1},
+                  {"las_drift_warp_version", LasDriftWarp::kVersion},
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};
@@ -2369,9 +2382,9 @@ struct LasSurfelCache::Implementation : LasPointCache {
 LasSurfelCache::LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
                                int cache_mb, const Reconstruction* model, bool save_rgb,
                                std::promise<std::shared_ptr<const LasReachData>>* reach_promise,
-                               DynamicLasFilter* dynamic_filter)
+                               DynamicLasFilter* dynamic_filter, const LasDriftWarp* drift_warp)
     : impl_(std::make_unique<Implementation>(las, header, scratch, cache_mb, model, save_rgb,
-                                             reach_promise, dynamic_filter)) {}
+                                             reach_promise, dynamic_filter, drift_warp)) {}
 LasSurfelCache::~LasSurfelCache() = default;
 void LasSurfelCache::Finish() { impl_->Finish(); }
 std::shared_ptr<const LasReachData> LasSurfelCache::ReachData() const {
@@ -2598,7 +2611,7 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     const Scene& scene, const Reconstruction& model, const fs::path& output,
     const SupervisionOptions& options, const ShutterMotion* motion, LasSurfelCache* surfel_cache,
     bool save_rgb, std::promise<std::shared_ptr<const LasReachData>>* reach_promise,
-    DynamicLasFilter* dynamic_filter) {
+    DynamicLasFilter* dynamic_filter, const LasDriftWarp* drift_warp) {
   SupervisionLasProjections proj;
   proj.scratch_dir = output / ".las_scratch";
   proj.las_proj_path = proj.scratch_dir / "las_proj.bin";
@@ -2615,7 +2628,7 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
       handed_to_cache = true;
       owned_cache = std::make_unique<LasSurfelCache>(scene.las, header, proj.scratch_dir,
                                                      options.cache_mb, &model, save_rgb,
-                                                     reach_promise, dynamic_filter);
+                                                     reach_promise, dynamic_filter, drift_warp);
       active_cache = owned_cache.get();
     }
   } catch (...) {

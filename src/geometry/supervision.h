@@ -9,6 +9,7 @@ namespace geosun {
 struct LasReachData;
 struct RoiCropBox;
 class DynamicLasFilter;
+class LasDriftWarp;
 struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
@@ -34,7 +35,8 @@ class LasSurfelCache {
   LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
                  int cache_mb, const Reconstruction* model = nullptr, bool save_rgb = false,
                  std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
-                 DynamicLasFilter* dynamic_filter = nullptr);
+                 DynamicLasFilter* dynamic_filter = nullptr,
+                 const LasDriftWarp* drift_warp = nullptr);
   ~LasSurfelCache();
   LasSurfelCache(const LasSurfelCache&) = delete;
   LasSurfelCache& operator=(const LasSurfelCache&) = delete;
@@ -150,7 +152,7 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     const SupervisionOptions& options, const ShutterMotion* motion = nullptr,
     LasSurfelCache* surfel_cache = nullptr, bool save_rgb = false,
     std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
-    DynamicLasFilter* dynamic_filter = nullptr);
+    DynamicLasFilter* dynamic_filter = nullptr, const LasDriftWarp* drift_warp = nullptr);
 // Exports sparse verified LAS depth and decoupled OpenCV camera-frame normal maps. With motion,
 // faces are rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,

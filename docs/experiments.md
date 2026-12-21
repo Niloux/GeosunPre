@@ -1169,3 +1169,118 @@
   3. **桌面交互式 GUI 手工冒烟**：三栏暗房界面、D3D11 只增不减纹理缩放、FLIP Magma 热力图、训练期 `telemetry_dock` 曲线、`start_train_modal` 及独立 SH-3 查看待用户实操核验。
   4. **既有单测偶发竞态**：`GeosunPre` `tests/unit_tests.cpp` 的 `SupervisionGpu_TiledMultiCameraParity` 存在 `CopyH2D`（stream 0）与非阻塞流缺少同步的偶发竞态，本轮范围外暂未改动，建议后续单独修复。
   5. **次要非阻塞清理项**：Task 4–8 审查记录的轻微后续优化项汇总于 `.superpowers/sdd/v124-subtraction/progress.md`。
+
+---
+
+## 36. `GeosunSplat v2` Phase 1 纯 CUDA/系统工程加速专项（`feat/v2-phase1-2x-perf`，2026-12-20）
+
+- **目标与路线（Approach B — 两阶段解耦之 Phase 1）**：
+  - 在 `GeosunSplat v2`（分支 `feat/v2-phase1-2x-perf`，基线 `b0d8966e5`，`GeosunPre` 零代码修改）上仅实施**零数学漂移**的纯 CUDA / 系统工程优化（WS1–WS6，共 19 个提交 `b0d8966e5..2ec78d6eb`），保留完整 3DGUT 双鱼眼卷帘主线、`v2` 全套几何/外观监督栈、`SH0 + 2-lobe SB` 与纯 FP32 梯度精度（`tests/test_phase1_photometric.cpp` 0 行修改）；算法协同提速（`K=4` 惰性法向、DashGaussian 进度、延迟 SB、代数二次 `rho2` 反向核等）留待 Phase 2。
+- **核心改动（WS1–WS6）**：
+  1. **WS1（`bwd_splat_kernel` 零寄存器溢出 + 活跃像素压缩 + `kValueOnlyGeom`）**：消除 `CDIM=8 Extra` `152–192 B` 局部内存 spill（96 个实例化全过 `glob=1 && STACK==0`、`STACK <= 48 B`、`0 bytes spill stores/loads`），保留 4 组逐命中高频图（`s_cv_target`/`s_free`/`s_behind`/`s_prior_depth`）于纯 FP32 SMEM（`kSplatBwdSurvivors=72`、`kSplatBwdMinBlocks=10`、`10 blocks/SM`；实测迁出 SMEM 改逐命中 `__ldg` 曾导致 `raster_bwd` 回退至 `17.59 ms`，热修 `0eb58df08` 恢复后降至 `9.41 ms`）；增加 `__ballot_sync` 2-pass 活跃像素压缩与 `kValueOnlyGeom` 编译期裁剪。
+  2. **WS2（`adam_sb_joint` 零溢出 + `Sh0` `dc_reg` 脏块位图）**：全部 6 个 `adam_step_sb_joint_from_color_cu` 实例化 `STACK: 128–416 B -> 0 B` 并用 `w / cos_sim` 省去第 2 次 `powf`；新增 ~10 KB `sh0_oob_block` 脏块位图接入 `step_gut_fused_sh0` 与 `step()`，在 `Morton`/`MRNF` 重排及紧缩 `dc_max_rgb` 时全量失效。
+  3. **WS3（宿主零抖动：`HostCameraMapCache` + Windows 缓存防溢出 + TBB `GrazingSurfelPrior`）**：新增 Pin-on-Fill `HostCameraMapCache`（预算 `min(4096 MiB, 12% RAM)`、薄结构优先、2×4 MiB staging 槽、动态 RGBA 旁路、原生 FP16 `edge_weight_map`）；`PipelinedImageLoader` Windows 默认上限降至 `55% RAM` + O(1) LRU + 无锁盘溢出与 `in_flight_spill_bytes_` 严格双阶段上限 + `_heapmin()`/`HeapCompact` + 5 s 冷却与恢复回升；`GrazingSurfelPrior::build_from_initial_points` 改 TBB 固定分块（`<= 64` 块按 `0..C-1` 确定性归并）+ 胶囊 AABB 预剪枝（`5,114 ms -> 95.8 ms`，**53.4×** 加速，逐比特一致）。
+  4. **WS4 & WS5（单遍 UT 紧凑投影 + 64B `VisibleSplat` AoS + 8 行线性卷帘 + 紧凑 `[nnz]` L2 VJP + `Intersect` 单 Band Gather & 重叠推测排序）**：单遍 `projection_ut_3dgs_compact` 含容量溢出自动回卷重跑与 `GSPLAT_DETERMINISTIC=1` 回退；前后向 4×`float4` `__ldg` 消费 `VisibleSplat`（含 `kGlobalShutter == is_global_shutter_launch` 契约守卫）；8 行线性卷帘带 `1e-4 m` 曲率/NaN 失败关闭守卫；紧凑 `[nnz]` VJP 累积与无锁散写；`Intersect` 单 Band Gather + 哨兵尾填充重叠推测排序与 pre-loss `cudaEventSynchronize` 精确回退。
+  5. **WS6（双输出深度引导 + 零 `clone()` 外观链 + 零分配掩码 + 稀疏 `52 MB` 清零/持久 TLS `gid_to_vis` + 异步周期检查点）**：单核双输出米制深度引导（0-ULP）、`BilateralGrid`/`CameraVeilingGlare` `apply_to` 缓冲复用、NaN 安全原地掩码核、`SparseRowResetState` 状态机稀疏清零与持久 TLS `gid_to_vis`、以及带严格 Join 屏障与 `< 2 GiB` 低内存同步回退的 `VectorOstreamBuf` 后台周期检查点写盘（`LFKP` 逐字节兼容）。
+- **构建、单测、SASS 与交付审计（`2ec78d6eb`）**：
+  - `windows-release` + `windows-headless` + `windows-delivery`（多 SM `80-virtual;86-real;89-real;120-real`、`gs_train.exe`、`GSPLAT_DELIVERY_MODE=ON`）全部 **0 新增 `/W4` 警告**，交付 CLI 零内部开关泄露。
+  - CTest **`131/131`（100%，新增 16 项严格 TDD 回归单测）**，`tests/test_phase1_photometric.cpp` 0 行修改且 100% 通过。
+  - `cuobjdump --dump-resource-usage`（SM 120）：96 个 `bwd_splat_kernel` 变体 `glob=1 && STACK!=0: 0`、`STACK > 48: 0`；6 个 `adam_sb_joint` 变体 `STACK: 0`；`visible_splat_vjp_scatter_kernel` `REG=48 STACK=0`。
+- **实景全量 A/B 对照（`展厅`，RTX 5070 Ti 16 GB，统一 `--full-budget-schedule --seed 42 --eval --test-every 8 --eval-steps 7000,31000 --eval-flip --eval-photo-align --no-save-eval-images --export sog`，74 留出视角）**：
+
+| 版本与输出目录 | 训练耗时（含 2 次 Eval） / 均速 | 相对基线 / 旧参考提速 | 分段速度 `1k / 3k / 15k / 30.5k` (`it/s`) | `GrazingSurfelPrior` | 31k `Raw / Aligned / PhotoAligned` PSNR (dB) | 31k `Raw / Aligned` SSIM | 31k `FLIP` / `NormalDeg` / `DepthAbsRel(med)` | `>1m` 巨点 / 盘溢出 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **基线 (`b0d8966e5`)** ([work/展厅-v2-perf-baseline](../work/展厅-v2-perf-baseline)) | `845.18 s` (`36.7 it/s`) | `1.00×` / `1.20×` | `53.2 / 32.4 / 38.0 / 44.9` | `5,114.3 ms` | `22.9589 / 23.2856 / 24.4864` | `0.8395 / 0.8496` | `0.2373 / 16.202° / 0.0058 (0.0050)` | `2` / `0` |
+| **Wave 1b (`0eb58df08`)** ([work/展厅-v2-perf-w1b](../work/展厅-v2-perf-w1b)) | `687.82 s` (`45.1 it/s`) | `1.23×` / `1.47×` | `60.7 / 40.9 / 47.2 / 53.7` | `99.4 ms` | `22.9287 / 23.2540 / —` | `0.8394 / 0.8495` | `0.2380 / 16.207° / 0.0057 (0.0050)` | `0` / `0` |
+| **Wave 2 终版 (`2ec78d6eb`)** ([work/展厅-v2-perf-w2](../work/展厅-v2-perf-w2)) | **`665.19 s` (`46.6 it/s`)** | **`1.27×` (`-180 s`) / `1.52×`** | **`63.7 / 42.2 / 49.1 / 55.7`** | **`95.8 ms` (`53.4×`)** | **`22.9543 (-0.005) / 23.2812 (-0.004) / 24.4694`** | **`0.8393 / 0.8494`** | **`0.2374 / 16.167° (-0.035°) / 0.0058 (0.0049)`** | **`0` / `0`** |
+
+  - **7k 节点质量对照**：Baseline `Raw 23.0230 / Aligned 23.2868 / Normal 14.238°` vs Wave 2 **`Raw 23.0278 (+0.005) / Aligned 23.2923 (+0.006) / Normal 14.217°`**。
+  - **峰值显存**：`展厅` 训练全程总 GPU 显存峰值 **`5,215 MiB`**（含 Windows 桌面，仅占 16 GB 显卡 `32%`，远低于历史基线 `8,131 MiB` 与 `+256 MiB` 门限）。
+  - **跨场景 2,000 步冒烟回归（`2ec78d6eb`，零 NaN、零溢盘、完整 SOG 导出）**：
+    - **`小场景`**（室外含天空盒 SH3、296 图行卷帘、`2.5M` 点，[work/小场景-v2-perf-smoke](../work/小场景-v2-perf-smoke)）：`72.22 s`、`GrazingSurfelPrior 92.8 ms`、37 留出视角 `PSNR 19.37 / Aligned 19.57 dB`、`SSIM 0.7259`、`NormalDeg 11.60°`、`>1m=0`；
+    - **`厦门室内`**（闭合室内、878 图**列卷帘**、旋转裁剪盒、`1.9M` 点，[work/厦门室内-v2-perf-smoke](../work/厦门室内-v2-perf-smoke)）：`87.18 s`、`GrazingSurfelPrior 76.3 ms`、110 留出视角 `PSNR 21.23 / Aligned 21.34 dB`、`SSIM 0.8392`、`NormalDeg 11.91°`、`>1m=0`。
+- **Phase 1 实测复盘与迈向 `>= 2.0×` 的下一步（Phase 2）**：
+  - Phase 1 已在**严格零质量退化**（`ΔPSNR = -0.0046 dB`、`ΔNormalDeg = -0.035°` 略优）下将 `展厅` 31k 实测总耗时由 `845.2 s` 压至 `665.2 s`（`1.27×` vs `b0d8966e5`、`1.52×` vs 旧 `1,011 s` 基准，`raster_bwd` 降 `-52%`）。
+  - 剩余 `21.46 ms/it` 的两大主瓶颈经 `GSPLAT_GUT_PROFILE=1` 定量定位：① **`raster_bwd ≈ 9.8 ms/it`（46%）** 仍使用 `ray_gaussian_power` 的 `rsqrtf` + 3 次 `cross` + `safe_normalize_bw_precomp`，且在 RTX 5070 Ti 48 MB L2 下 `CompactVjpGradBuf`（13 次原子加 + 30–45 MB清零 + scatter）收益接近中性；改用代数二次型 `rho2`（零 `rsqrtf`/零 `cross`）并评估 `CompactVjpGradBuf` 门控有望再降 `2–3 ms/it`；② **非 GUT 阶段仍占 `~7–8 ms/it`（35%）**，叠加 Phase 2 算法协同（`K=4` 惰性法向监督减免 75% `CDIM=8 Extra` 步、DashGaussian 动态分辨率进度、延迟 SB 激活）方能将总耗时从 `665 s` 进一步压至 `<= 422 s`（达成 `>= 2.0×` 目标）。
+- **未验证项**：① 尚未合入 `v2`（待用户选择合入/PR/保留分支）；② 未执行桌面 GUI 交互冒烟及超 4M 点大场景（如 `电力`）全量训练验证；③ 因非管理员权限限制（`ERR_NVGPUCTRPERM`），未采集 Nsight Compute 硬件计数器。
+
+---
+
+## 37. `GeosunPre` 上游四项根因修复（`厦门室内` 漂移/漂浮点/近距偏浅与空洞，2026-12-20）
+
+- **问题根因与修复路线（Approach A 阶段 1：先动上游、`GeosunSplat` 核心零修改）**：
+  - 针对 `output/厦门室内` 三类实景缺陷：① 前台 `"ORIGIN / DRONES"` 缺失 `'D'/'S'`（前台墙 `+13.8 cm` LAS–SfM 局部漂移 + 孤立字母在 92% 视角被 `free_space` 压死）；② 展厅地面 `370` 个近地漂浮点（`1.las` 含 `74,217` 行人点、`StaticMasks::Judge` `0.20` 低门槛误放回 67 个驻留行人块、`Apply()` 最近邻升采样 `floor` 偏置残留 1px 虚线边、行人残点致 `00145..00150-L` 子面尺度崩塌与 `0.85` 负门限挖坑）；③ 白柱 Face A 疑似 Alpha 空洞（`+7.3 cm` 局部漂移 + 近距 `EstimateSurfels` 无 PCA 平面吸附与 `MaxSplat=8` 导致 `-1.6~-8.0 cm` 偏浅 + `00062-R` 路人点 `-39.7 cm` 深度坑）。
+- **上游四模块改动（分支 `v2`，基线 `bdef786`）**：
+  1. **Module 1 (`StaticMasks`)**：静态恢复门槛收紧至 `MinRatio = 0.65` 且新增 `MinSpanShare = 0.60`（需覆盖该空间点总被观测时间跨度 `>= 60%`）；`Apply()` 改用自适应恢复膨胀核 `2 * ceil(max(w/grid.x, h/grid.y)) + 1`（4000/1024 下为 `9×9`）消除 1px 左上残边；持久化 `cache/static_masks/rig_mask_{0,1}.png`。
+  2. **Module 2 (`DynamicLasFilter`)**：在 `PrepareSupervisionLasProjections` 单遍扫描 LAS 时按最终静态掩码（排除 `rig_mask_{0,1}.png` 与有效域外）剔除距相机 `< 0.30 m` 贴脸点及同步 `gps_time`（自动识别 `week_seconds`/`adjusted_gps`/`full_gps`，重合 `< 10%` 或无时间字段自动降级）`±0.60 s` 窗口内全部观测落入动态掩码（`dyn_hits > 0 && static_hits == 0`）的瞬时动态点，同步净化 `las_proj.bin` 与共享 `LasReachData`（`points3D.ply`）。`BuildStaticMasks` 改用临时未过滤面元缓存随用随放。
+  3. **Module 3 (GPU 面元吸附 + `monocular.cpp`)**：`EstimateSurfels` 将平面面元 `out.raw` 沿法向吸附至局部 trimmed-PCA 平面并收紧 `MaxFootprint = 0.03 m / MaxSplat = 3`；`FitFaceToLas` 收紧 `a_scale ∈ [0.35, 3.0]`、最优拟合相对残差 `<= 0.30`（保持既有 `2×` 前景过冲测试 `rel_scale = 0.2857` 兼容）并新增同图跨子面纯尺度 `[0.40, 2.50] * med_a` 拒止；`ComputeLasDepthConfidence` 将缺失 LAS 法向的 `w_norm` 从 `1.0` 降至 `0.35`，Pass 0 双边 `0.85` 负门限仅对 `conf >= 0.50 && n_las · n_moge >= 0.70` 开放；`EncodeMogeSsiMaps` 增加 `las_ignore_mask`。
+  4. **Module 4 (`OrientedDriftGrid` + 两阶段漂移屏蔽 + SfM 补种)**：当 `cleanup.used == true` 时读取预清理模型（如 `cache/shutter.bin`，附加 `track >= 3 / error <= 1.5 px / parallax >= 1.5° / sigma <= 0.05 m` 纯几何门控）与干净 `las_proj.bin` 构建 `1.5 m × 6` 世界主导法向桶漂移网格（`|err| <= 0.35 m` 拒止玻璃穿透，`3×3×3` 同法向邻域判定 `points >= 3 && obs >= 10 && |med| >= 0.045 m && p75 >= 0.060 m`）；Stage 1 (`pre_drift_grid` 含缺失法向 `IsDriftedFacing` 回退) 保护子面/双边对齐，Stage 2 (`post_drift_grid` 并集 `5×5` 膨胀) 清零漂移面 `depth_u16`/`normal_rgb` 且保持 `masks/` 实心 `255`；漂移面视觉 SfM 种子点在 `ExportLasPly` 抽稀后追加并跳过 `RecolorPlyDiffuseBuffer`（保留 SfM 均值 RGB）。
+- **实景 `厦门室内` 增量导出与上游数据核验（终版 `aaccb11`：[work/厦门室内-upstream-fix-r2](../work/厦门室内-upstream-fix-r2)，对比基线 [output/厦门室内](../output/厦门室内)）**：
+  - **回读校验**：`run.ps1 check` 全量通过（`passed: true`，878/878 图，`depth_pixels = normal_pixels = 495,649,972`）。
+
+| 核验维度 | 基线 (`output/厦门室内`) | 修复后终版 (`work/厦门室内-upstream-fix-r2`) | 核验结论 |
+| --- | :---: | :---: | --- |
+| `StaticMasks` 展厅驻留行人误放回 | 67 块误放回（`00143-L` 两名行人全未遮） | **`0` 像素 / `0` 图误放回**（`00143-L` 实心遮蔽、`+465,605` 零掩码像素，无 1px 残边） | 根治 |
+| `DynamicLasFilter` 动态 LAS 清洗 | 无 | 剔除 `481,630` 近相机 + `1,928,462` 同步动态点（共 `2,410,092 / 221,111,219`，`week_seconds`，支持首段无曝光 lead-in 多块续探） | 生效 |
+| `points3D.ply` 展厅行人清零与前墙补种 | `1,455,725` 点（展厅行人区 `27,746` 点、无 SfM 补种） | `1,426,519` 点（`1,422,563` LAS + **`3,956` SfM 种子**；展厅行人区清掉 **`9,851`** 点；前台 Logo 墙命中 **`1,004`** 种子、墙心 `593` 点与 LAS 偏移 `-22.9 cm`） | 根治 |
+| 全量 878 图 LAS–MoGe 中位绝对误差 | `p50 = 9.6 mm / p90 = 18.1 mm` | **`p50 = 7.0 mm (-27%) / p90 = 14.3 mm (-21%)`** | 显著改善 |
+| 子面纯尺度崩塌（`aligned_scale < 0.35` 且无仿射平移） | `90` 个子面（如 `00145-L` `0.138`、`00148-L` `0.119/0.381`） | **`0` 个纯尺度崩塌**（剩余 9 处均为 `b=+0.27~+1.12 m` 正常仿射斜率；`00147-L` 空地黑坑与 `00062-R` `-39.7 cm` 黑坑完全消失） | 根治 |
+| `OrientedDriftGrid` 定向漂移屏蔽 | 无 | `194 / 967` 定向体素（同号自身门控消除 12 个邻域漫延误标、并行构建耗时 `5.18 s`）、`145.2M` 深度像素置零（单次 `5×5` 膨胀精准覆盖前台 Logo 墙与白柱/窗帘漂移面，保留天花板/走廊/办公桌及展厅正常面） | 生效 |
+
+- **未验证项**：按用户安排跳过本轮 `GeosunSplat` 下游重训，终版交付目录 [work/厦门室内-upstream-fix-r2](../work/厦门室内-upstream-fix-r2)（以及初版 [work/厦门室内-upstream-fix](../work/厦门室内-upstream-fix)）均保留本地供直接试训验证图 1/2/3 渲染效果；室外含天空/无 `gps_time` 场景端到端实景导出未在本轮覆盖（已在单元测试锁定 `full_gps`、lead-in 续探、`< 10%` 降级与旋转坐标系）。
+
+---
+
+## 38. SfM–LAS 错位根因定性（单图光学证伪）与薄双面墙/红降平面约束修复（`展厅` + `厦门室内`，2026-12-21）
+
+- **关键诊断结论（两场景根因截然不同）**：
+  1. **`展厅`（GEOSUN 走廊薄墙分层）确实是 `GeosunPre` 对齐缺陷**：GEOSUN 隔墙厚仅 `10.8 cm`，北侧展厅面密（`14,227` 体素）、南侧走廊面稀（`2,066` 体素），原 `CoherentSurfaces` 的 `k=20` 欧氏 PCA 穿透薄墙导致南侧连贯率 **`0.0%`**（`0/148` 点获得平面约束），叠加密集瓦片惩罚将南侧权重压弱 `7.6×` 与 `p.error <= 2` 引起的 `shutter.polish` 两周期震荡，使南侧墙漂离 LAS `-38.2 mm`。
+  2. **`厦门室内`（前台白柱鼓包）100% 证实是上游 `1.las` 自身 LiDAR-SLAM 弯曲 `0.872°`（`125–150 mm`），而非 SfM 弯曲**：
+     - 同一静止单张实拍照片 `00136-L.JPG`（去卷帘偏移仅 `-0.03 px`）经开放门洞同时直视前景展厅白柱与背景前台奖牌架：当相机刚性锁定至展厅 `1.las`（前景白柱与展厅后墙 `0 px` 贴合）时，前台 `1.las`（奖牌架、玻璃门框、黑椅、吊灯、ORIGIN 字样）整体向右偏离真实像素 **`+14.1 px`（`+125 mm`）**；将 `1.las` 旋转 **`0.872°`** 对齐前台后，前景展厅白柱与后墙立即反向错开 **`-15 px`**（在 `00130-R`/`00104-L`/`00109-R`/`00138-L`/`00430-R` 呈同号 `8–14 px` 矛盾，反向视角 `00046-R` 从前台锁定回看展厅无人机亦呈 `+6.7 px` 矛盾，且 `cleaned.bin` 与出厂 `1.pro` 内参完全一致）。
+     - 相反，纯视觉 `SfM`（`visual.bin` / `cleaned.bin`）在上述全部跨房间单图上均以 `1.00–1.23 px` 无偏同时拟合两房间。先前将弯曲的 `1.las` 投影至正确 `SfM` 相机生成深度/法向监督与 `points3D.ply` 初值（且简化方案去掉 `OrientedDriftGrid` 后，`125 mm` 漂移低于 `GrazingSurfelPrior` `180 mm` 自否决门槛并落在 GM 深度与 `0.85` LAS 法向融合有效带内），导致 3DGS 前台白柱被拉出鼓包。
+     - 由此也否决了实验性 `CovisibilityWarmStart`（强制用同样弯曲的 `CameraPos` 掰弯正确 `SfM` 会引入 `+158k` 视觉代价与 `14 px` 光学冲突），已彻底移除不留包袱。
+- **核心改动（分支 `v2`，涉及 [alignment.h](../src/alignment/alignment.h)、[alignment.cpp](../src/alignment/alignment.cpp)、[optimization.h](../src/sfm/optimization.h)、[optimization.cpp](../src/sfm/optimization.cpp)、[shutter.cpp](../src/sfm/shutter.cpp)、[structure.cpp](../src/sfm/structure.cpp)、[unit_tests.cpp](../tests/unit_tests.cpp)、[reconstruction.md](reconstruction.md)）**：
+  1. **薄双面墙局部单面恢复与三维杂波拒止**（`Surfaces`）：对 `voxel <= 0.12 m` 且原始 `k=20` PCA 无效或噪声 `> 2.5 cm` 的体素，在 `k=36` 邻域按确定性 16 对叉积法向执行薄片/外包壳（`[slab, 3*slab]`）浓度比 `>= 0.70` 检验与局部重拟合，将 `展厅` GEOSUN 南侧连贯率从 **`0.0% -> 72.4%`**，同时合成三维随机植被杂波误检率为 **`0.0%`**。
+  2. **去瓦片惩罚与红降 Cauchy 平面约束**：`BuildPlaneConstraints` 移除误伤薄墙双面的密集瓦片惩罚，以 `PlaneBaseSigma = 8 mm` 为噪底（粗糙面保留实测局部噪声）并按轨迹长度 `sqrt(min(tl, 9) / 3)` 匹配视觉射线数；`Optimize` 改用红降 **`CauchyLoss(PlaneGate / PlaneBaseSigma)`**（`PlaneGate = 2.5 cm`）加 `ScaledLoss`——对 `1–4 cm` 真实 SfM 漂移拉力较旧版增强 `2×`，对 `> 10 cm` 弯曲 LAS 离群区拉力红降至低于旧版（消除了中间实验 `Huber(45 mm)` 撕裂 `厦门室内` ORIGIN 墙 `648` 点超 `2 px` 的副作用）。
+  3. **`LasPlaneConstraints` 误差门限解耦与多轮收敛**：增加 `max_error` 参数（默认 `2.0 px` 供 `CleanSparseStructure` 保留率校验，`shutter.cpp` 传入 `3.0 px` 消除 `polish` 平面数两周期震荡）；`JointRefinement` 补齐 `scene_p90_floor` 与 `unstable_images` 诊断、最多 3 轮重关联；`shutter.polish` 增加 LAS 平面 P90 续轮判据。
+  4. **新增单测**：[tests/unit_tests.cpp](../tests/unit_tests.cpp) 新增 `Optimization_PlaneGatePullsDriftedWallAndBoundsOutlier` 与 `Alignment_ThinWallPlanesAndClutterRejection`（覆盖 `11 cm` 疏密双面薄墙与 `4500` 点三维随机杂波）。
+- **构建、单测与双实景 `align -> shutter -> cleanup` 对照（均零新增 `/W4` 警告，`CTest 2/2 PASS`）**：
+
+| 场景与工作目录 | `align` `p2p` (`med / p90`) / `joint` | `shutter.polish` 平面数 / `used` | `cleanup` `used` / 保留率 | 最终重投影 (`med / p90`) | 最终平面残差 (`med / p90`) | 关键区域核验 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| **`展厅` 基线**（[work/展厅](../work/展厅)） | `5.49 / 16.30 mm` (`True`, `0` 异常图) | `48,750` (`True`) | `True` (`96.41%`) | `0.826 / 1.990 px` | `5.32 / 15.91 mm` | GEOSUN 南侧 **`-38.2 mm`**（`0.69 px`） |
+| **`展厅` 修复后**（[work/展厅-sfmfix](../work/展厅-sfmfix)） | **`4.37 / 15.07 mm`** (`True`, `0` 异常图) | **`69,331`** (`True`) | **`True`** (`95.50%`) | **`0.829 / 1.991 px`** | **`3.92 / 14.59 mm`** | GEOSUN 南侧 **`-22.2 mm (-42%)`**（`0.80 px`） |
+| **`厦门室内` 基线**（[work/厦门室内](../work/厦门室内)） | `11.55 / 47.05 mm` (`True`, `0` 异常图) | `38,366` (`True`) | `True` (`91.33%`) | `0.998 / 2.210 px` | `10.68 / 42.00 mm` | ORIGIN 墙 `1.207 / 1.793 px`（`>2px: 24`） |
+| **`厦门室内` 修复后**（[work/厦门室内-sfmfix](../work/厦门室内-sfmfix)） | **`7.60 / 47.43 mm`** (`True`, `0` 异常图) | **`74,946`** (`True`) | **`True`** (`90.59%`) | **`1.005 / 2.210 px`** | **`7.46 / 40.10 mm`** | ORIGIN 墙 **`1.218 / 1.802 px`（`>2px: 23`，未撕裂）** |
+
+- **未验证项与下一步**：
+  1. 已增量导出 [output/展厅-sfmfix](../output/展厅-sfmfix) 并通过 `run.ps1 check` 全量回读校验（`passed: true`，`588/588` 图、`150,455` 稀疏点、`1,968,410` 初始化 PLY 顶点、`depth_pixels = 340,305,086`、`normal_pixels = 407,357,793`），尚待下游 `GeosunSplat` 重训目视验收 GEOSUN 走廊分层消除效果。
+  2. `厦门室内` 根因已锁定为 `1.las` 前台段相对展厅弯曲 `0.872°`（`125–150 mm`），已在下节落地半空间空间 RBF 非刚性纠偏（`LasDriftWarp`）并导出验证。
+
+---
+
+## 39. 导出阶段轨迹锚定半空间空间 RBF 纠偏（`LasDriftWarp`，`厦门室内` + `展厅` 门控验证，2026-12-21）
+
+- **问题本质与与第 21 节 `LasTimeWarp` 的根本区别**：
+  - 手持多房间室内 LiDAR-SLAM 无 RTK 时易产生 `0.5°–1.0°` 低频偏航弯曲（`1.las` 与 `1_pos / CameraPos` 同图共弯），而双鱼眼全景 SfM 跨门洞保持光学刚性无偏；原 `GeosunPre` 导出阶段假定单一全局 7-DoF 刚体变换恒精确，导致弯曲房间深度/法向图与 `points3D.ply` 相对实拍偏移 `~25 px`（直接引发 `GeosunSplat` 前台白柱鼓包）。
+  - 第 21 节撤回的 `LasTimeWarp` 按扫描时间戳 `Δ(t)` 形变，因 360° 雷达跨房间扫描同一墙面而将单层锐利墙面撕裂重影（只读复测：`planar valid` 由 `4,562` 跌至 `1,524`，前后重访墙面错位最大恶化至 `158.2 mm`）。
+  - 本次改用**半空间空间 RBF（`Δ(p, u_hat)`）**：先对每机架帧 `C_sfm - C_nav` 做 3 s Huber-IRLS 时间平滑并按 `0.75 m` 弧长抽稀锚点；对每个 LAS 点 `p` 用其激光发射位置求室内侧方向 `u_hat = normalize(c_nav(t) - p)`，在**点位 `p` 本身的 3D 空间位置**求高斯 RBF（`σ = 2.0 m`）并以正半空间斜坡 `clip((c_nav_k - p) · u_hat / 0.25, 0, 1)` 隔离 20 cm 隔断墙背面房间。同房间扫到同一墙面的远近射线拿到完全一致位移（**零重影**），空间梯度自动还原房间级偏航旋转（匹配局部 `SE(3)` 至 `< 1 px`）。
+- **核心实现与双重安全门控**（[las_warp.h](../src/geometry/las_warp.h)、[las_warp.cpp](../src/geometry/las_warp.cpp)、[supervision.h](../src/geometry/supervision.h)、[supervision.cpp](../src/geometry/supervision.cpp)、[bundle_export.cpp](../src/export/bundle_export.cpp)、[CMakeLists.txt](../CMakeLists.txt)、[unit_tests.cpp](../tests/unit_tests.cpp)、[supervision.md](supervision.md)）：
+  1. **Stage 1 零 I/O 触发门控**：仅当 LAS 含 `gps_time` 且平滑轨迹漂移 `P90 >= 35 mm`（或 `max >= 55 mm`，`med <= 2.0 m`）才触发——实测正常场景 `展厅` 平滑漂移仅 `med 14.4 / P90 22.1 / max 30.6 mm`（零 I/O 直通），弯曲场景 `厦门室内` 为 `med 22.4 / P90 139.3 / max 170.1 mm`（>4× 清晰分界）。
+  2. **Stage 2 自验证验收门控（仅 `1.13 s`）**：全文件 128 窗跨时序采样（~4M 点）识别时钟模式，并在 4,000 个高置信 SfM 稀疏点（`track >= 4, error < 1.2 px`）上以 3 cm 体素 + 12-NN PCA 验证纠偏前后残差，须同时满足 `p2p P90` 或 `NN P90` 降幅 `>= 12%`、双 P90 均不退化、`p2p` 中位增幅 `<= 3 mm` 及平面有效率保留 `>= 90%`（防撕裂守卫），否则自动回退原始 LAS（保护 POS 异常但 LAS 正常的场景）。
+  3. **单遍无缝合流**：在 `LasPointCache` 读取 LAS 流内使用 8 m 预合并 27 邻格 O(1) 查找实时纠偏并量化回 `Vec3i`（不改写 `input/`），`StaticMasks`、`DynamicLasFilter`、`ExportLasPly`（`points3D.ply` + 漫反射重着色）与监督深度/法向图共享同一套光学对齐几何。
+- **验证结果（`/W4` 零新增警告，`CTest 2/2 PASS`，新增 `LasDriftWarp_HalfSpaceSeparationAndGates`）**：
+  - **只读全区域剖析（`厦门室内` 11M LAS 采样）**：平面有效率 `4,991 -> 4,926 / 8,000`（98.7%，无重影）；LAS 重访墙面一致性 `4.2 / 15.7 / 27.5 -> 4.0 / 13.4 / 17.2 mm`；前台 Reception `p2p P90 / P95` 由 `52.4 / 90.7 mm` 降至 **`19.5 / 27.5 mm` (`-63% / -70%`)**，`NN P90` 由 `82.1 mm` 降至 **`28.6 mm` (`-65%`)**；ORIGIN 墙偏移由 **`-94.8 mm` 降至 `+4.3 mm`**；`00136-L` 跨房间双区与 `00046-R` 白柱/玻璃门框 1:1 叠图均压回 `0–1 px`。
+  - **正式导出与回读验收（[output/厦门室内-sfmfix](../output/厦门室内-sfmfix) vs 基线 [output/厦门室内](../output/厦门室内)）**：
+
+| 指标 | 基线 (`output/厦门室内`) | 纠偏后 (`output/厦门室内-sfmfix`) | 变化 |
+| --- | :---: | :---: | --- |
+| `LasDriftWarp` 门控与耗时 | 未启用 | `active=true` (`week_seconds`, `131` 锚点, **`1.13 s`**) | 零显存增量 |
+| 自验 4,000 SfM 点 `planar_valid` | `2,911` | **`2,911` (`100.0%`)** | 零墙面撕裂 |
+| 自验全场景 `p2p P90` / `NN P90` | `26.85 mm` / `50.72 mm` | **`20.38 mm (-24.1%)`** / **`40.17 mm (-20.8%)`** | 通过验收 |
+| 全量 878 图已验深度像素 / `verified_ratio` 中位 | `567,359,088` / `92.45%` | **`575,365,352 (+8.01M)`** / **`94.31% (+1.86%)`** | 全场一致性提升 |
+| 全量 `las_normal_fusion` `p90_angle_before` 中位 | `9.69°` | **`9.32°`** | 与 MoGe 法向更一致 |
+| 白柱视角 `00046-R` 已验深度 / 通过率 / 法向 P90 | `634,454` / `87.98%` / `14.08°` | **`659,492 (+25k)`** / **`91.19%`** / **`12.86°`** | 交付深度图白柱/门框 0 px 锁齐 |
+| `run.ps1 check` / 导出耗时 / PLY 重着色 | `passed: true` | **`passed: true`** (`4m 46s`, `1,497,488` 点, `78.39%` 重着色) | 全部通过 |
+
+- **未验证项**：[output/厦门室内-sfmfix](../output/厦门室内-sfmfix) 已保留本地，尚待下游 `GeosunSplat` 重训目视验证前台白柱鼓包与 ORIGIN 墙面平整度；另需在下一轮补一次室外大场景的门控回归验证。

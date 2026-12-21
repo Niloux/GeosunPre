@@ -7,6 +7,7 @@
 #include "gpu/inference.h"
 #include "geometry/camera.h"
 #include "geometry/dynamic_las_filter.h"
+#include "geometry/las_warp.h"
 #include "geometry/model.h"
 #include "geometry/monocular.h"
 #include "geometry/photometric.h"
@@ -5528,6 +5529,312 @@ void TestExportLasPlyCullsIsolatedStrayPoints() {
   VerifyInitializationPly(ply_disk, rep_disk.at("points").get<uint64_t>());
 }
 
+void TestOptimizationPlaneGatePullsDriftedWallAndBoundsOutlier() {
+  const Camera cam = MakeFisheyeCamera(0);
+  Reconstruction model;
+  model.cameras = {cam, cam};
+  const uint32_t n_images = 6;
+  model.images.resize(n_images);
+  std::vector<Eigen::Vector3d> nav(n_images);
+  for (uint32_t i = 0; i < n_images; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    const Eigen::Vector3d c_true(double(i) * 0.8 - 2.0, 0.15 * double(i % 2), 0.0);
+    nav[i] = c_true;
+    // Start 4 cm drifted in +Z (typical thin-wall/corridor SfM drift).
+    const Eigen::Vector3d c_init = c_true + Eigen::Vector3d(0.0, 0.0, 0.04);
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c_init);
+  }
+  // 36 points on a wall shifted +0.04 m from the true LAS plane z = 4.0 m, plus two outliers:
+  // id=0 (+1.5 m gross clutter) and id=1 (+0.15 m locally bent LAS).
+  for (int ix = -3; ix <= 2; ++ix) {
+    for (int iy = -2; iy <= 3; ++iy) {
+      ModelPoint pt;
+      pt.xyz = {double(ix) * 0.7, double(iy) * 0.5, 4.04};
+      for (uint32_t i = 0; i < n_images; ++i) {
+        const Eigen::Vector3d v = model.images[i].pose.Apply(pt.xyz);
+        const uint32_t f = uint32_t(model.images[i].pixels.size());
+        model.images[i].pixels.push_back(cam.Project(v));
+        model.images[i].points.push_back(NoPoint);
+        pt.track.push_back({i, f});
+      }
+      model.points.push_back(std::move(pt));
+    }
+  }
+  model.RebuildReferences();
+  std::vector<PlaneConstraint> planes;
+  for (uint64_t id = 0; id < model.points.size(); ++id) {
+    const double target_z = (id == 0) ? 5.50 : ((id == 1) ? 4.15 : 4.00);
+    planes.push_back({id, Eigen::Vector3d(0.0, 0.0, target_z), Eigen::Vector3d::UnitZ(),
+                      PlaneBaseSigma});
+  }
+  const std::array<Camera, 2> initial = model.cameras;
+  const Json rep = Optimize(model, initial, "fixed", 2, 50, {}, planes, nav);
+  Require(rep.at("observations").get<size_t>() > 0, "PlaneGate BA should have observations");
+  double max_inlier_err = 0.0;
+  for (uint64_t id = 2; id < model.points.size(); ++id)
+    max_inlier_err = std::max(max_inlier_err, std::abs(model.points[id].xyz.z() - 4.0));
+  Require(max_inlier_err < 0.005,
+          "PlaneGate BA must pull 4 cm drifted wall onto z=4.0 m, max err=" +
+              std::to_string(max_inlier_err));
+  for (uint32_t i = 0; i < n_images; ++i)
+    Require(std::abs(model.images[i].pose.Center().z()) < 0.005,
+            "PlaneGate BA must pull cameras to z=0.0 m with the wall");
+  Require(std::abs(model.points[0].xyz.z() - 4.0) < 0.02,
+          "Cauchy PlaneGate must bound +1.5 m outlier plane without dragging point off wall, z=" +
+              std::to_string(model.points[0].xyz.z()));
+  Require(std::abs(model.points[1].xyz.z() - 4.0) < 0.03,
+          "Cauchy PlaneGate must redescend on +15 cm bent-LAS outlier without ripping rays, z=" +
+              std::to_string(model.points[1].xyz.z()));
+  for (uint64_t id = 2; id < model.points.size(); ++id)
+    Require(model.PointError(model.points[id]) < 0.5,
+            "Visual reprojection on wall inliers must stay tight after PlaneGate pull");
+}
+
+void TestAlignmentThinWallPlanesAndClutterRejection() {
+  TempDirGuard tmp("thin_wall_planes");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) {
+    return std::array<int32_t, 3>{int32_t(std::llround(p.x() / scale.x())),
+                                  int32_t(std::llround(p.y() / scale.y())),
+                                  int32_t(std::llround(p.z() / scale.z()))};
+  };
+  std::vector<LasPoint> records;
+  // Thin 11 cm two-sided wall: dense face at y = 0.0 (2.5 cm grid), sparser face at y = -0.11
+  // (5 cm grid) matching a thin indoor partition where naive k=20 PCA bleeds across both faces.
+  for (int ix = -60; ix <= 60; ++ix) {
+    for (int iz = 0; iz <= 96; ++iz) {
+      LasPoint p{};
+      p.raw = to_raw({0.025 * ix, 0.0, 0.025 * iz});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  for (int ix = -30; ix <= 30; ++ix) {
+    for (int iz = 0; iz <= 48; ++iz) {
+      LasPoint p{};
+      p.raw = to_raw({0.05 * ix, -0.11, 0.05 * iz});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  // 3D volumetric clutter / foliage cube at x in [4.0, 5.5], y in [-0.75, 0.75], z in [0.2, 1.7].
+  uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
+  auto next_u = [&]() {
+    rng_state ^= rng_state >> 12;
+    rng_state ^= rng_state << 25;
+    rng_state ^= rng_state >> 27;
+    return double((rng_state * 0x2545f4914f6cdd1dULL) >> 11) * (1.0 / double(1ULL << 53));
+  };
+  for (int i = 0; i < 4500; ++i) {
+    LasPoint p{};
+    p.raw = to_raw({4.0 + 1.5 * next_u(), -0.75 + 1.5 * next_u(), 0.2 + 1.5 * next_u()});
+    p.classification = 2;
+    records.push_back(p);
+  }
+  const fs::path las_path = tmp.path / "thin_wall.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const fs::path nav_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "enh.txt";
+  {
+    std::ofstream fn(nav_path), fe(enh_path);
+    fn << std::fixed << std::setprecision(6);
+    fe << std::fixed << std::setprecision(6);
+    const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0.0, 0.0, 0.0),
+                                              Eigen::Vector3d(10.0, 0.0, 0.0),
+                                              Eigen::Vector3d(10.0, 10.0, 0.0),
+                                              Eigen::Vector3d(0.0, 10.0, 5.0)}};
+    for (size_t i = 0; i < pts.size(); ++i) {
+      fn << "2400 " << (100.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' ' << (pts[i].y() + 1e3)
+         << ' ' << (pts[i].z() + 1e3) << '\n';
+      fe << "2400 " << (100.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+         << pts[i].z() << '\n';
+    }
+  }
+
+  Scene scene;
+  scene.las = las_path;
+  scene.navigation = nav_path;
+  scene.enh = enh_path;
+  scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+  model.images.resize(4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    // Place cameras looking along +Y (south side) or -Y (north side) so depths stay positive.
+    const double cy = (i < 2) ? -2.0 : 2.0;
+    const double cx = (i % 2 == 0) ? -0.5 : 0.5;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-cx, -cy, -1.2));
+  }
+  auto add_pt = [&](const Eigen::Vector3d& xyz) {
+    ModelPoint pt;
+    pt.xyz = xyz;
+    pt.error = 0.5;
+    pt.track = {{0, 0}, {1, 0}, {2, 0}};
+    model.points.push_back(std::move(pt));
+  };
+  // 25 query points near South face (y = -0.145, 3.5 cm off the -0.11 face),
+  // 25 query points near North face (y = +0.02, 2 cm off the 0.0 face),
+  // 25 query points inside the 3D clutter cube.
+  const size_t n_south = 25, n_north = 25, n_clutter = 25;
+  for (size_t k = 0; k < n_south; ++k)
+    add_pt({-0.8 + 0.4 * double(k % 5), -0.145, 0.5 + 0.35 * double(k / 5)});
+  for (size_t k = 0; k < n_north; ++k)
+    add_pt({-0.8 + 0.4 * double(k % 5), 0.02, 0.5 + 0.35 * double(k / 5)});
+  for (size_t k = 0; k < n_clutter; ++k)
+    add_pt({4.25 + 0.25 * double(k % 5), -0.4 + 0.2 * double(k / 5), 0.5 + 0.2 * double(k / 5)});
+
+  const auto constraints = LasPlaneConstraints(scene, model, 2, {}, 0.3);
+  size_t south_ok = 0, north_ok = 0, clutter_hits = 0;
+  for (const auto& c : constraints) {
+    if (c.point < n_south) {
+      Require(std::abs(c.normal.y()) > 0.98,
+              "Thin-wall south face plane normal must align with Y, got " +
+                  std::to_string(c.normal.y()));
+      Require(std::abs(c.center.y() - (-0.11)) < 0.015,
+              "Thin-wall south face plane must snap to y=-0.11 (not bleed to y=0), got " +
+                  std::to_string(c.center.y()));
+      ++south_ok;
+    } else if (c.point < n_south + n_north) {
+      Require(std::abs(c.normal.y()) > 0.98 && std::abs(c.center.y()) < 0.015,
+              "Thin-wall north face plane must snap to y=0.0");
+      ++north_ok;
+    } else {
+      ++clutter_hits;
+    }
+  }
+  Require(south_ok >= 20, "Thin-wall south face must recover >= 20/25 coherent planes, got " +
+                              std::to_string(south_ok));
+  Require(north_ok >= 20, "Thin-wall north face must recover >= 20/25 coherent planes, got " +
+                              std::to_string(north_ok));
+  Require(clutter_hits <= 1, "3D volumetric clutter must not fabricate thin-sheet planes, got " +
+                                 std::to_string(clutter_hits));
+}
+
+void TestLasDriftWarpHalfSpaceSeparationAndGates() {
+  using Anchor = LasDriftWarp::FrameAnchor;
+
+  // 1. Clean scene with <= 12 mm smooth drift must not trigger.
+  {
+    std::vector<Anchor> clean_frames;
+    for (int i = 0; i < 24; ++i) {
+      Anchor a;
+      a.week_sec = a.full_gps = a.sort_time = double(i);
+      a.nav_center = Eigen::Vector3d(double(i) * 0.5, 2.0, 1.5);
+      a.drift = Eigen::Vector3d(0.005, 0.010, 0.002);
+      clean_frames.push_back(a);
+    }
+    const auto warp = LasDriftWarp::BuildFromAnchors(clean_frames, nullptr, nullptr, nullptr);
+    Require(!warp.Active() && warp.Stats().reason == "below_drift_threshold",
+            "Clean scene drift < 35 mm must remain inactive, got " + warp.Stats().reason);
+  }
+
+  // 2. Two rooms separated by a 20 cm opaque partition wall (y = +0.10 vs y = -0.10):
+  // Room A (y > 0) LAS bent by -0.12 m in Y (so drift = +0.12 m to reach true SfM);
+  // Room B (y < 0) LAS bent by +0.02 m in Y (so drift = -0.02 m to reach true SfM).
+  std::vector<Anchor> frames;
+  for (int i = 0; i < 15; ++i) {
+    Anchor a;
+    a.week_sec = a.full_gps = a.sort_time = 100.0 + double(i);
+    a.nav_center = Eigen::Vector3d(-4.0 + 0.6 * double(i), 2.0, 1.5);
+    a.drift = Eigen::Vector3d(0.0, 0.12, 0.0);
+    frames.push_back(a);
+  }
+  for (int i = 0; i < 15; ++i) {
+    Anchor a;
+    a.week_sec = a.full_gps = a.sort_time = 200.0 + double(i);
+    a.nav_center = Eigen::Vector3d(-4.0 + 0.6 * double(i), -2.0, 1.5);
+    a.drift = Eigen::Vector3d(0.0, -0.02, 0.0);
+    frames.push_back(a);
+  }
+
+  std::vector<Eigen::Vector3d> las_bent, las_already_aligned, sfm_pts;
+  std::vector<double> las_times;
+  // Dense 4 cm wall grids on both faces of the 20 cm partition (x in [-3, 3], z in [0.5, 2.5]),
+  // each point stamped at the time the scanner passed in front of that x position.
+  for (int ix = -75; ix <= 75; ++ix) {
+    const double x = double(ix) * 0.04;
+    const double local_dt = std::clamp((x + 4.0) / 0.6, 0.0, 14.0);
+    for (int iz = 12; iz <= 62; ++iz) {
+      const double z = double(iz) * 0.04;
+      // Room A face (scanned as robot walks past y = +2.0)
+      las_bent.emplace_back(x, 0.10, z);
+      las_already_aligned.emplace_back(x, 0.22, z);
+      las_times.push_back(100.0 + local_dt);
+      // Room B face (scanned as robot walks past y = -2.0)
+      las_bent.emplace_back(x, -0.10, z);
+      las_already_aligned.emplace_back(x, -0.12, z);
+      las_times.push_back(200.0 + local_dt);
+    }
+  }
+  // True SfM sparse points on both unbent faces.
+  for (int ix = -15; ix <= 15; ++ix) {
+    for (int iz = 2; iz <= 5; ++iz) {
+      const double x = double(ix) * 0.15;
+      const double z = 0.6 + double(iz) * 0.35;
+      sfm_pts.emplace_back(x, 0.22, z);
+      sfm_pts.emplace_back(x, -0.12, z);
+    }
+  }
+
+  const auto warp = LasDriftWarp::BuildFromAnchors(frames, &las_bent, &las_times, &sfm_pts);
+  Require(warp.Active() && warp.Stats().reason == "active",
+          "Bent two-room LAS must activate LasDriftWarp, got reason=" + warp.Stats().reason);
+  Require(warp.Stats().p2p_p90_before_m > 0.10 && warp.Stats().p2p_p90_after_m < 0.01,
+          "Warp must collapse p2p P90 from >100 mm to <10 mm, got " +
+              std::to_string(warp.Stats().p2p_p90_before_m * 1e3) + " -> " +
+              std::to_string(warp.Stats().p2p_p90_after_m * 1e3) + " mm");
+  Require(warp.Stats().planar_valid_after * 10 >= warp.Stats().planar_valid_before * 9,
+          "Half-space warp must preserve >= 90% planar validity");
+
+  // Opposite faces of the 20 cm wall must receive completely independent room shifts (no bleed).
+  const Eigen::Vector3d d_room_a = warp.Displacement(Eigen::Vector3d(0.0, 0.10, 1.5), 107.0);
+  const Eigen::Vector3d d_room_b = warp.Displacement(Eigen::Vector3d(0.0, -0.10, 1.5), 207.0);
+  Require(std::abs(d_room_a.y() - 0.12) < 0.005,
+          "Room A face must shift +120 mm without Room B bleed, got " +
+              std::to_string(d_room_a.y() * 1e3) + " mm");
+  Require(std::abs(d_room_b.y() - (-0.02)) < 0.005,
+          "Room B face must shift -20 mm without Room A bleed, got " +
+              std::to_string(d_room_b.y() * 1e3) + " mm");
+
+  // Verify WarpChunkToRaw round-trip precision on a converted (rotated + translated) LAS header.
+  LasHeader hdr;
+  hdr.format = 3;
+  hdr.scale = Eigen::Vector3d(0.001, 0.001, 0.001);
+  hdr.origin = Eigen::Vector3d(100.0, -50.0, 10.0);
+  hdr.converted = true;
+  hdr.frame.scale = 1.0;
+  hdr.frame.rotation = Eigen::Quaterniond(Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()));
+  hdr.frame.translation = Eigen::Vector3d(-12.5, 4.2, -1.8);
+  std::vector<LasPoint> chunk(2);
+  const std::array<Eigen::Vector3d, 2> test_world = {Eigen::Vector3d(0.0, 0.10, 1.5),
+                                                     Eigen::Vector3d(0.0, -0.10, 1.5)};
+  const std::array<double, 2> test_t = {107.0, 207.0};
+  for (size_t i = 0; i < 2; ++i) {
+    const Eigen::Vector3d file_p =
+        hdr.frame.rotation.conjugate() * (test_world[i] - hdr.frame.translation);
+    for (int k = 0; k < 3; ++k)
+      chunk[i].raw[k] = int32_t(std::llround((file_p[k] - hdr.origin[k]) / hdr.scale[k]));
+    chunk[i].gps_time = test_t[i];
+  }
+  warp.WarpChunkToRaw(hdr, chunk, 2);
+  const Eigen::Vector3d w0 = LasCoordinates(hdr, chunk[0]);
+  const Eigen::Vector3d w1 = LasCoordinates(hdr, chunk[1]);
+  Require((w0 - Eigen::Vector3d(0.0, 0.22, 1.5)).norm() < 0.005,
+          "WarpChunkToRaw converted Room A round-trip error too large");
+  Require((w1 - Eigen::Vector3d(0.0, -0.12, 1.5)).norm() < 0.005,
+          "WarpChunkToRaw converted Room B round-trip error too large");
+
+  // 3. Bad POS guard: if LAS is already aligned with SfM despite large nav drift, gate must reject.
+  const auto rejected =
+      LasDriftWarp::BuildFromAnchors(frames, &las_already_aligned, &las_times, &sfm_pts);
+  Require(!rejected.Active(),
+          "Acceptance gate must reject warp when nav drifted but LAS already matches SfM");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -5623,6 +5930,12 @@ int main() {
        geosun::TestSurfelStrayPointsSkipProjection},
       {"LasPly_CullsIsolatedStrayPoints",
        geosun::TestExportLasPlyCullsIsolatedStrayPoints},
+      {"Optimization_PlaneGatePullsDriftedWallAndBoundsOutlier",
+       geosun::TestOptimizationPlaneGatePullsDriftedWallAndBoundsOutlier},
+      {"Alignment_ThinWallPlanesAndClutterRejection",
+       geosun::TestAlignmentThinWallPlanesAndClutterRejection},
+      {"LasDriftWarp_HalfSpaceSeparationAndGates",
+       geosun::TestLasDriftWarpHalfSpaceSeparationAndGates},
   };
   for (const auto& c : cases) {
     try {
