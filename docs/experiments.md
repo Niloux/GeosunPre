@@ -805,3 +805,15 @@
 
 
 
+
+---
+
+## 26. `normal_consistency_weight` 推导值与门控实测（`友好医院`，2026-12-21）
+
+- **改动**：`scene_policy` 依 `scene.dat` 的 `kFlagHasNormals` / `kFlagHasSupervision` 推导 `normal_consistency_weight = 0.03`（无监督数据保持 `0.0`）；`parameters.hpp` 静态默认仍为 `0.0`，GUI 与单测行为不变；`ScenePolicyOptions` 新增 `explicit_normal_consistency_weight`，CLI 显式给出 `--normal-consistency-weight` 时以指定值为准。
+- **推导验证**：`友好医院` `pre` 的 `scene.dat` 头部 `flags = 0x1FFD`（bit11 `kFlagHasNormals`、bit12 `kFlagHasSupervision` 均为 1），推导分支给出的值确为 `0.03`。
+- **计算是否发生（A/B 单步耗时，同一 `pre`、2000 步、仅切换期望常量重编）**：`0.03` 组 `25.7 / 25.5 ms/iter`，`0.0` 组 `25.4 / 27.6 ms/iter`，差异落在噪声内。
+- **根因**：该项以 `normal_supervision_started` 为前置条件，而该标志来自 `normal_supervision_active(iter)`，其首行在 `use_normal_loss == false` 时直接返回 `false`；SDK headless 解析器只接受 `--data-path/--output-path/--export/--output-name/--iter/--gpu/--max-cap/--cancel-event/--progress-file`，无法开启 `use_normal_loss`，`scene_policy` 也不会将其置 true。故交付路径中该权重虽已赋值但不参与计算。
+- **取舍**：保留上游门控语义（法向监督总闸未开时一致性项不生效），不改训练器计算条件，只在 `docs/supervision.md` 明确该约束。
+- **附带澄清**：此前 `work/友好医院-ncw003`（169,123 顶点 / 334,337 面 / 0.099 GB）与 `work/友好医院-meshverify4`（179,995 / 354,090 / 0.1018 GB）的面数与体积差异不能归因于该权重——两次预处理产物版本不同，且中间叠加了网格跨视图颜色与页面找平改动。
+- **未验证**：开启 `use_normal_loss = true` 后一致性项对画质的实际影响，需单独做全流程 A/B。
