@@ -808,12 +808,20 @@
 
 ---
 
-## 26. `normal_consistency_weight` 推导值与门控实测（`友好医院`，2026-12-21）
+## 26. `normal_consistency_weight` 推导、门控与实效验证（`友好医院`，2026-12-21）
 
-- **改动**：`scene_policy` 依 `scene.dat` 的 `kFlagHasNormals` / `kFlagHasSupervision` 推导 `normal_consistency_weight = 0.03`（无监督数据保持 `0.0`）；`parameters.hpp` 静态默认仍为 `0.0`，GUI 与单测行为不变；`ScenePolicyOptions` 新增 `explicit_normal_consistency_weight`，CLI 显式给出 `--normal-consistency-weight` 时以指定值为准。
-- **推导验证**：`友好医院` `pre` 的 `scene.dat` 头部 `flags = 0x1FFD`（bit11 `kFlagHasNormals`、bit12 `kFlagHasSupervision` 均为 1），推导分支给出的值确为 `0.03`。
-- **计算是否发生（A/B 单步耗时，同一 `pre`、2000 步、仅切换期望常量重编）**：`0.03` 组 `25.7 / 25.5 ms/iter`，`0.0` 组 `25.4 / 27.6 ms/iter`，差异落在噪声内。
-- **根因**：该项以 `normal_supervision_started` 为前置条件，而该标志来自 `normal_supervision_active(iter)`，其首行在 `use_normal_loss == false` 时直接返回 `false`；SDK headless 解析器只接受 `--data-path/--output-path/--export/--output-name/--iter/--gpu/--max-cap/--cancel-event/--progress-file`，无法开启 `use_normal_loss`，`scene_policy` 也不会将其置 true。故交付路径中该权重虽已赋值但不参与计算。
-- **取舍**：保留上游门控语义（法向监督总闸未开时一致性项不生效），不改训练器计算条件，只在 `docs/supervision.md` 明确该约束。
-- **附带澄清**：此前 `work/友好医院-ncw003`（169,123 顶点 / 334,337 面 / 0.099 GB）与 `work/友好医院-meshverify4`（179,995 / 354,090 / 0.1018 GB）的面数与体积差异不能归因于该权重——两次预处理产物版本不同，且中间叠加了网格跨视图颜色与页面找平改动。
-- **未验证**：开启 `use_normal_loss = true` 后一致性项对画质的实际影响，需单独做全流程 A/B。
+- **改动**：`scene_policy` 依 `scene.dat` 的 `kFlagHasNormals` / `kFlagHasSupervision` 推导 `normal_consistency_weight = 0.03`（无监督数据保持 `0.0`）；`parameters.hpp` 裸默认值仍为 `0.0`，GUI 与单测行为不变；`ScenePolicyOptions` 新增 `explicit_normal_consistency_weight`，显式给出时以指定值为准。
+- **推导验证**：`友好医院` `pre` 的 `scene.dat` 头部 `flags = 0x1FFD`（bit11 `kFlagHasNormals`、bit12 `kFlagHasSupervision` 均为 1），推导值确为 `0.03`。
+- **总闸确认**：入口 `default_training_parameters()` 调用 `OptimizationParameters::mrnf_defaults()`，其中 `use_depth_loss` / `use_normal_loss` 均为 `true`（`parameters.hpp` 里的 `false` 只是裸默认，被入口基线覆盖），因此 `normal_supervision_active()` 在第 8% 迭代后返回 `true`。
+- **实效验证**（同一 `pre`、1500–2000 步、仅切换推导常量）：
+
+| 组 | 高斯数 | `opacity.p50` | `scale.s_max_p50` |
+| --- | --- | --- | --- |
+| `0.03` 组（两次重跑） | 1,998,451 / 1,998,353 | 0.2612 / 0.2622 | 0.019724 / 0.019676 |
+| `0.0` 组（两次重跑） | 1,998,415 / 1,998,450 | 0.2689 / 0.2678 | 0.019335 / 0.019368 |
+| 放大到 `5.0` | 1,997,925 | 0.2343 | 0.018155 |
+
+- **结论**：运行间噪声约 `op_p50 ±0.0005`、`s_max_p50 ±2.5e-5`；`0.03` 相对 `0.0` 的差异为 `0.0071`（约 7 倍噪声）与 `3.7e-4`（约 15 倍噪声），放大到 `5.0` 后扩大到 `0.027` / `1.6e-3`（27 / 65 倍噪声）。该项**确实参与训练**，作用方向是压低不透明度中位数与最大尺度中位数。
+- **耗时**：`0.03` 25.7 / 25.5 ms/iter，`0.0` 25.4 / 27.6 ms/iter，差异在噪声内——法向/深度渲染本就为 `normal_loss` 完成，一致性项只复用已有张量并增加一个逐像素核。
+- **误判订正**：曾据 `parameters.hpp` 的裸默认 `use_normal_loss = false` 判断该项不生效，实际入口被 `mrnf_defaults()` 覆盖；另在 `trainer_step_loss.cpp` 插入的探针位于本配置未执行的分支，无输出不能作为“未生效”的依据。
+- **附带澄清**：`work/友好医院-ncw003`（169,123 顶点 / 334,337 面 / 0.099 GB）与 `work/友好医院-meshverify4`（179,995 / 354,090 / 0.1018 GB）的面数与体积差异混杂了预处理版本差异与网格跨视图颜色/页面找平改动，不能单独归因于该权重。
