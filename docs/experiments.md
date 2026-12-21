@@ -692,6 +692,18 @@
 - **合并上游后的默认参数跨场景验证**（2026-12-16，`gs_pre` `E6463233…` / `gs_train` `FFE9B918…` / SDK zip sha256 `eb0c9c39…`）：包内 `examples/cpp_host` 现场编译，包内 `runtime` 跑 `pipeline-mesh`，两场景都不传 `--iter` 与任何 mesh 参数，全部 `state = SUCCEEDED`、`error_code = 0`、`osgb/` 无 `metadata.xml`、无 `mesh.ply` 与 `.mesh.pending` 残留。
   - `work/友好医院-default-merged`（546 图 / LAS 1.6 GB）：15:44:17 → 16:29:13（44 分 56 秒），自适应 `30000` 迭代、`has_background = false`，`splats.ply` 1,990,556 高斯；网格 195,748 顶点 / 388,060 面 / 549 视角；`osgb/` 4 瓦片 × 6 层级、29 文件 / 0.117 GB。同一场景上一版（`gs_pre` 未含漫反射重着色修复）为 21 分 41 秒、199,843 顶点 / 396,610 面 / 546 视角、0.119 GB，差异来自上游修复增加的计算量与重建结果的自然波动，非回归。
   - `work/古建筑-default`（`Image` 平铺目录 / LAS 1.6 GB / L-R 异步错拍约 56 ms）：17:27:23 → 18:34:49（67 分 26 秒），自适应 `53000` 迭代、`has_background = true`，前景 `splats.ply` 7,788,290 高斯、`splats_with_background.ply` 7,795,212 高斯；网格 2,260,673 顶点 / 4,515,269 面 / 1,438 视角；`osgb/` 64 瓦片 × 6 层级、449 文件 / 1.055 GB。
+- **训练器网格清理策略升级后的跨场景对比**（2026-12-17，训练器 `961bc54dc`，`gs_train.exe` sha256 `126b5a02…`）：
+  - 改动（`GeosunSplat`）：`SplatMeshSettings` 新增 `unobserved_patch_area = 0`（按 6 体素² 推导）、`unobserved_patch_edges = 50`、`unobserved_patch_points = 3`，`isolated_component_neighbor_radius` 由 `8` 改为 `5`；`mesh_face_view_score` 增加 `min_points` 入参与 `visible` 输出（可见性判定与打分分离）；小连通分量剔除由「小且远离主表面」改为「不构成场景构件时按所处位置分级」，未观测面片由「无一视图采到」改为「面积与边数双门限」，两者在细化网格上共用一次共享边扫描，并在其后补一次填充后再清理。`mesh --help` 的 `--isolated-neighbor-radius` 默认值同步改为 `5`（原先仍印 `8`）。
+  - 验证口径：只跑 mesh 阶段（同一 `splats.ply` + 同一 `dataset`，不传任何 mesh 参数），避开重跑预处理与训练，直接对照网格与 OSGB 产物。
+
+| 场景（输出目录） | 版本 | 顶点 / 面 | 视角 | 瓦片 / 层级文件 | OSGB 文件数 / 体积 | 网格耗时 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `友好医院`（`work/友好医院-meshverify` vs `work/友好医院-default-merged`） | 旧 `FFE9B918…` → 新 `126b5a02…` | `195,748 / 388,060` → `178,470 / 350,741`（`-8.8% / -9.6%`） | `549 → 549` | `4 / 24 → 4 / 24` | `29 / 0.117 GB` → `29 / 0.101 GB`（`-13.7%`） | `102.8 s → 93.6 s` |
+| `古建筑`（`work/古建筑-meshverify` vs `work/古建筑-default`） | 旧 `FFE9B918…` → 新 `126b5a02…` | `2,260,673 / 4,515,269` → `2,179,732 / 4,295,306`（`-3.6% / -4.9%`） | `1,438 → 1,438` | `64 / 384 → 64 / 384` | `449 / 1.055 GB` → `449 / 0.868 GB`（`-17.7%`） | `— → 364.1 s` |
+
+  - 两次都是「面数小幅下降、OSGB 体积明显下降、瓦片与层级结构不变」，`osgb/` 仍无 `metadata.xml`，`completed` 事件字段（`vertices` / `faces` / `views` / `seconds` / `osgb` / `tiles` / `level_files`）与 SDK 解析契约一致，`headless_runner.cpp` 未改动；新增参数均有默认值，SDK 不传参即走默认，ABI 仍为 `2`。
+  - 口径说明：古建筑这次喂的是 `splats_with_background.ply`，而 SDK `pipeline-mesh` 实际取前景 `splats.ply`（`geosun_sdk.cpp` 中优先 `format == "ply" && !with_background`，缺失才回退 `.sog`），两者相差 6,922 个背景高斯；友好医院两侧都是 `splats.ply`，完全对齐。
+  - 交付包：训练器包覆盖重打（`GeosunSplat-1.2.4-delivery-Windows-x64`，zip sha256 `4573aac7…`），SDK 包同步重打为 `abi_version = 2`、`zip` 3,466,753,261 B、sha256 `dcadb91c…`，`gs_pre.exe` 仍为 `E6463233…`。
 - **未验证项**：
   1. `.resume` 输入不作为契约：客户流程不使用续训检查点，SDK 只做原样透传，未实跑验证（后续若确需支持再补样本）。
   2. 内存不足失败只做了静态映射验证（`ResourceExhausted` 正则与 stderr 兜底），未构造真实 OOM 场景复现。
