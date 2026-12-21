@@ -4662,8 +4662,11 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
     scene.images[i].name = "L/2447-" + std::to_string(int(times[i])) + "-000_" + std::to_string(i) + "-L.JPG";
     model.images[i].camera = 0;
     model.images[i].registered = true;
-    // Camera sits at (0, 0, 0) looking along +Z (R = I, t = 0).
-    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+    // Frames 0..2 sit at (0, 0, 0) looking along +Z; frame 3 moves back to (0, 0, -2) (walking away
+    // from start pose, so a static floor point at (0, 0.236, 0) scanned at t=103 is 0.236m from
+    // frame 0..2's past camera center but 2.01m in front of frame 3).
+    const Eigen::Vector3d cam_center = (i == 3) ? Eigen::Vector3d(0.0, 0.0, -2.0) : Eigen::Vector3d::Zero();
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -cam_center);
   }
 
   // Write valid circular domain masks (r <= 115 px); on frame 1 (t=101), put dynamic person box at center [112..144).
@@ -4714,29 +4717,80 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
   h.frame.rotation = Eigen::Quaterniond::Identity();
   h.frame.translation = Eigen::Vector3d(100.0, -50.0, 20.0);
 
-  // Points at t=101.1 (sync window catches frame 1 at t=101.0):
-  // [0] dynamic center (0, 0, 2.0) -> projects to (128, 128), inside frame 1 dynamic box -> DROP
-  // [1] static right (1.0, 0, 2.0) -> projects to ~(174, 128), mask=255 -> KEEP
-  // [2] rig direction (0, -2.5, 1.5) -> projects to y~30 inside rig_mask_0 -> unobservable -> KEEP
-  // [3] near-camera (0.15, 0, 0.15) -> dist=0.21m < 0.30m even though mask=255 -> DROP
+  // Points at t=101.1 (sync window catches frame 1 at t=101.0), cross-pass floor point at t=103.0,
+  // plus NaN and out-of-window points near past camera (0, 0, 0):
+  // [0] dynamic center (0, 0, 2.0) at t=101.1 -> inside frame 1 dynamic box -> DROP
+  // [1] static right (1.0, 0, 2.0) at t=101.1 -> mask=255 -> KEEP
+  // [2] rig direction (0, -2.5, 1.5) at t=101.1 -> inside rig_mask_0 -> unobservable -> KEEP
+  // [3] simultaneous near-camera (0.15, 0, 0.15) at t=101.1 -> dist=0.21m < 0.30m to frame 1 -> DROP
+  // [4] cross-pass floor point (0, 0.236, 0) at t=103.0 -> dist=0.236m < 0.30m to past frames 0..2,
+  //     but 2.01m from simultaneous frame 3 (mask=255) -> MUST KEEP (regression guard against floor craters)
+  // [5] NaN gps_time at (0, 0.236, 0) after clock lock -> MUST KEEP
+  // [6] out-of-window gps_time=200.0 at (0, 0.236, 0) after clock lock -> MUST KEEP
   std::vector<LasPoint> chunk = {
       make_pt(h, {0.0, 0.0, 2.0}, 101.1),
       make_pt(h, {1.0, 0.0, 2.0}, 101.1),
       make_pt(h, {0.0, -2.5, 1.5}, 101.1),
       make_pt(h, {0.15, 0.0, 0.15}, 101.1),
+      make_pt(h, {0.0, 0.236, 0.0}, 103.0),
+      make_pt(h, {0.0, 0.236, 0.0}, std::numeric_limits<double>::quiet_NaN()),
+      make_pt(h, {0.0, 0.236, 0.0}, 200.0),
   };
 
   {
+    Require(DynamicLasFilter::kVersion == 2, "DynamicLasFilter::kVersion must be bumped to 2");
     DynamicLasFilter filter(scene, model, tmp, 0.0);
     std::vector<uint8_t> drop;
     filter.FilterChunk(h, chunk, drop, 2);
     const auto st = filter.Stats();
     Require(st.enabled && st.synced_gps_time && st.clock_mode == "week_seconds",
             "DynamicLasFilter must detect week_seconds clock");
-    Require(drop.size() == 4 && drop[0] == 1 && drop[1] == 0 && drop[2] == 0 && drop[3] == 1,
-            "DynamicLasFilter must drop sync-dynamic & near-cam while keeping static & rig-occluded");
+    Require(st.ToJson().at("version").get<int>() == DynamicLasFilter::kVersion,
+            "DynamicLasFilterStats::ToJson must report current version");
+    Require(drop.size() == 7 && drop[0] == 1 && drop[1] == 0 && drop[2] == 0 && drop[3] == 1 &&
+                drop[4] == 0 && drop[5] == 0 && drop[6] == 0,
+            "DynamicLasFilter must drop sync-dynamic & sync near-cam while preserving cross-pass, NaN, and out-of-window floor");
     Require(st.culled_sync_mask == 1 && st.culled_near_camera == 1,
             "DynamicLasFilter cull counters must match");
+  }
+
+  // Same-window multi-frame priority & maskless registered frame:
+  // Frame 4 (t=105.0, at (0,0,-2), mask=255) sees (0.10,0,0.10) as static, while later frame 5
+  // (t=105.2, at (0,0,0), NO mask PNG on disk -> empty tri_mask) is 0.14m < 0.30m away in the same
+  // ±0.60s window. Near-camera must take priority over earlier frame's static confirmation, and
+  // far points seen by the maskless frame must be preserved without error.
+  {
+    Scene multi_scene = scene;
+    Reconstruction multi_model = model;
+    multi_scene.images.resize(6);
+    multi_model.images.resize(6);
+    multi_scene.images[4] = scene.images[3];
+    multi_scene.images[4].id = 4;
+    multi_scene.images[4].camera = 1;
+    multi_scene.images[4].seconds = 105.0;
+    multi_model.images[4] = model.images[3];
+    multi_model.images[4].camera = 1;
+    // Write static mask for frame 4; intentionally omit mask file for frame 5.
+    fs::copy_file(tmp / "3.png", tmp / "4.png", fs::copy_options::overwrite_existing);
+    multi_scene.images[5] = scene.images[0];
+    multi_scene.images[5].id = 5;
+    multi_scene.images[5].camera = 0;
+    multi_scene.images[5].seconds = 105.2;
+    multi_model.images[5] = model.images[0];
+    multi_model.images[5].camera = 0;
+
+    std::vector<LasPoint> multi_chunk = {
+        make_pt(h, {0.10, 0.0, 0.10}, 105.1),  // static in frame 4 (t=105.0), near maskless frame 5 (t=105.2) -> DROP
+        make_pt(h, {1.0, 0.0, 2.0}, 105.1),    // static in frame 4, far from maskless frame 5 -> KEEP
+    };
+    DynamicLasFilter filter(multi_scene, multi_model, tmp, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h, multi_chunk, drop, 2);
+    const auto st = filter.Stats();
+    Require(st.synced_gps_time && drop.size() == 2 && drop[0] == 1 && drop[1] == 0,
+            "Same-window near-camera on maskless frame must override earlier static frame without dropping far points");
+    Require(st.culled_near_camera == 1 && st.culled_sync_mask == 0,
+            "Same-window near-camera hit must be counted under culled_near_camera");
   }
 
   // Adjusted Standard GPS time (week*604800 + seconds - 1e9).
@@ -4755,36 +4809,38 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
     Require(drop[0] == 1 && drop[1] == 0, "Adjusted GPS dynamic point must be culled");
   }
 
-  // Unsynced clock / format=2 without gps_time: must gracefully disable sync-mask rule while keeping near-cam.
+  // Unsynced clock / format=2 without gps_time: must gracefully disable both sync-mask and near-cam
+  // rules so static surfaces near low/close cameras are never carved without timestamp correspondence.
   {
     LasHeader h_no_time = h;
     h_no_time.format = 2;
     std::vector<LasPoint> nosync_chunk = {
         make_pt(h_no_time, {0.0, 0.0, 2.0}, 0.0),
-        make_pt(h_no_time, {0.15, 0.0, 0.15}, 0.0),
+        make_pt(h_no_time, {0.0, 0.236, 0.0}, 0.0),
     };
     DynamicLasFilter filter(scene, model, tmp, 0.0);
     std::vector<uint8_t> drop;
     filter.FilterChunk(h_no_time, nosync_chunk, drop, 2);
     const auto st = filter.Stats();
     Require(!st.synced_gps_time && st.clock_mode == "none",
-            "Format-2 LAS without gps_time must disable sync-mask rule");
-    Require(drop[0] == 0 && drop[1] == 1,
-            "Unsynced LAS must keep non-near points and still drop near-camera points");
+            "Format-2 LAS without gps_time must disable sync filtering");
+    Require(drop[0] == 0 && drop[1] == 0 && st.culled_near_camera == 0,
+            "Unsynced LAS must not carve timeless near-camera holes into static surfaces");
   }
 
   // Lead-in chunk before exposures (0% overlap) followed by synced chunk must NOT permanently
-  // disable sync-mask culling; also verify full_gps, unsynced format=3 (<10%), and rotated frame.
+  // disable sync-mask culling and must NOT carve timeless near-camera holes during lead-in;
+  // also verify full_gps, unsynced format=3 (<10%), and rotated frame.
   {
     DynamicLasFilter filter(scene, model, tmp, 0.0);
     std::vector<LasPoint> lead_in = {
         make_pt(h, {0.0, 0.0, 2.0}, 10.0),
-        make_pt(h, {1.0, 0.0, 2.0}, 12.0),
+        make_pt(h, {0.0, 0.236, 0.0}, 12.0),
     };
     std::vector<uint8_t> drop;
     filter.FilterChunk(h, lead_in, drop, 2);
     Require(!filter.Stats().synced_gps_time && drop[0] == 0 && drop[1] == 0,
-            "Non-overlapping lead-in chunk must skip sync-mask without dropping static points");
+            "Non-overlapping lead-in chunk must skip both sync-mask and near-cam without dropping static floor");
 
     std::vector<LasPoint> synced = {
         make_pt(h, {0.0, 0.0, 2.0}, 101.1),
@@ -4819,17 +4875,21 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
             "Rotated converted LAS frame dynamic point must be culled and static point kept");
   }
   {
-    // format=3 with unsynced timestamps (<10% overlap) must stay disabled and keep static points.
+    // format=3 with unsynced timestamps (<10% overlap) must stay disabled and preserve both far
+    // points and static points near past cameras.
     std::vector<LasPoint> bad_time_chunk;
     for (int k = 0; k < 20; ++k)
-      bad_time_chunk.push_back(make_pt(h, {0.0, 0.0, 2.0}, 50000.0 + double(k)));
+      bad_time_chunk.push_back(make_pt(h, (k % 2 == 0) ? Eigen::Vector3d(0.0, 0.0, 2.0)
+                                                       : Eigen::Vector3d(0.0, 0.236, 0.0),
+                                       50000.0 + double(k)));
     DynamicLasFilter filter(scene, model, tmp, 0.0);
     std::vector<uint8_t> drop;
     filter.FilterChunk(h, bad_time_chunk, drop, 2);
-    Require(!filter.Stats().synced_gps_time,
-            "Unsynced format=3 timestamps (<10% overlap) must disable sync-mask rule");
+    const auto st = filter.Stats();
+    Require(!st.synced_gps_time && st.clock_mode == "unsynced" && st.culled_near_camera == 0,
+            "Unsynced format=3 timestamps (<10% overlap) must disable sync-mask and near-camera culling");
     for (uint8_t d : drop)
-      Require(d == 0, "Unsynced format=3 points outside near-camera sphere must not be dropped");
+      Require(d == 0, "Unsynced format=3 chunk must not drop any points");
   }
 
   fs::remove_all(tmp, ec);

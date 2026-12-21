@@ -41,7 +41,8 @@ bool ProjectFisheye(const Eigen::Vector3d& xc, double fx, double fy, double cx, 
 }  // namespace
 
 Json DynamicLasFilterStats::ToJson() const {
-  return {{"enabled", enabled},
+  return {{"version", DynamicLasFilter::kVersion},
+          {"enabled", enabled},
           {"synced_gps_time", synced_gps_time},
           {"clock_mode", clock_mode},
           {"near_camera_radius_m", DynamicLasFilter::kNearCameraRadiusM},
@@ -86,7 +87,8 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
   std::vector<uint32_t> reg_ids;
   reg_ids.reserve(scene.images.size());
   for (const auto& exp : scene.images) {
-    if (exp.id < uncropped_model.images.size() && uncropped_model.images[exp.id].registered)
+    if (exp.id < scene.images.size() && exp.id < uncropped_model.images.size() &&
+        uncropped_model.images[exp.id].registered && uncropped_model.images[exp.id].camera < n_cams)
       reg_ids.push_back(exp.id);
   }
   if (reg_ids.empty())
@@ -131,22 +133,13 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
   }
 
   frames_.reserve(reg_ids.size());
-  cam_centers_.reserve(reg_ids.size());
   for (size_t i = 0; i < reg_ids.size(); ++i) {
     const uint32_t id = reg_ids[i];
     const auto& exp = scene.images[id];
     const auto& img = uncropped_model.images[id];
     const uint32_t c = img.camera;
     const Eigen::Vector3d center = img.pose.Center();
-    const uint32_t cam_idx = uint32_t(cam_centers_.size());
-    cam_centers_.push_back(center);
-    cam_grid_[{int64_t(std::floor(center.x() / kCamCellM)),
-               int64_t(std::floor(center.y() / kCamCellM)),
-               int64_t(std::floor(center.z() / kCamCellM))}]
-        .push_back(cam_idx);
 
-    if (down_masks[i].Empty())
-      continue;
     FrameEntry fe;
     fe.image_id = id;
     fe.camera = c;
@@ -156,17 +149,19 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
     fe.rotation = img.pose.Rotation().toRotationMatrix();
     fe.translation = img.pose.Translation();
     fe.center = center;
-    fe.width = cams_[c].grid_w;
-    fe.height = cams_[c].grid_h;
-    const size_t n_px = down_masks[i].bytes.size();
-    fe.tri_mask.resize(n_px);
-    const auto& dom = domain[c];
-    const auto& mb = down_masks[i].bytes;
-    for (size_t k = 0; k < n_px; ++k) {
-      if (!dom[k])
-        fe.tri_mask[k] = 2;
-      else
-        fe.tri_mask[k] = (mb[k] == 0) ? 1 : 0;
+    if (!down_masks[i].Empty()) {
+      fe.width = cams_[c].grid_w;
+      fe.height = cams_[c].grid_h;
+      const size_t n_px = down_masks[i].bytes.size();
+      fe.tri_mask.resize(n_px);
+      const auto& dom = domain[c];
+      const auto& mb = down_masks[i].bytes;
+      for (size_t k = 0; k < n_px; ++k) {
+        if (!dom[k])
+          fe.tri_mask[k] = 2;
+        else
+          fe.tri_mask[k] = (mb[k] == 0) ? 1 : 0;
+      }
     }
     frames_.push_back(std::move(fe));
   }
@@ -226,7 +221,7 @@ void DynamicLasFilter::DetectClockMode(const LasHeader& header,
   const double overlap = double(modes[best_idx].hits) / double(finite_count);
   if (overlap < kMinClockOverlapFraction) {
     // Do not latch failure on lead-in chunks before exposures begin; keep probing later chunks
-    // cheaply while skipping sync-mask culling on this non-overlapping chunk.
+    // cheaply while skipping both sync-mask and near-camera culling on this non-overlapping chunk.
     stats_.synced_gps_time = false;
     stats_.clock_mode = "unsynced";
     return;
@@ -243,34 +238,14 @@ void DynamicLasFilter::DetectClockMode(const LasHeader& header,
     else
       fe.sort_time = fe.full_gps;
   }
-  std::sort(frames_.begin(), frames_.end(),
-            [](const FrameEntry& a, const FrameEntry& b) { return a.sort_time < b.sort_time; });
+  std::sort(frames_.begin(), frames_.end(), [](const FrameEntry& a, const FrameEntry& b) {
+    if (a.sort_time != b.sort_time)
+      return a.sort_time < b.sort_time;
+    return a.image_id < b.image_id;
+  });
   frame_times_.resize(frames_.size());
   for (size_t i = 0; i < frames_.size(); ++i)
     frame_times_[i] = frames_[i].sort_time;
-}
-
-bool DynamicLasFilter::IsNearAnyCamera(const Eigen::Vector3d& world) const noexcept {
-  if (cam_centers_.empty())
-    return false;
-  constexpr double kR2 = kNearCameraRadiusM * kNearCameraRadiusM;
-  const int64_t gx = int64_t(std::floor(world.x() / kCamCellM));
-  const int64_t gy = int64_t(std::floor(world.y() / kCamCellM));
-  const int64_t gz = int64_t(std::floor(world.z() / kCamCellM));
-  for (int64_t dz = -1; dz <= 1; ++dz) {
-    for (int64_t dy = -1; dy <= 1; ++dy) {
-      for (int64_t dx = -1; dx <= 1; ++dx) {
-        const auto it = cam_grid_.find({gx + dx, gy + dy, gz + dz});
-        if (it == cam_grid_.end())
-          continue;
-        for (const uint32_t ci : it->second) {
-          if ((world - cam_centers_[ci]).squaredNorm() < kR2)
-            return true;
-        }
-      }
-    }
-  }
-  return false;
 }
 
 void DynamicLasFilter::FilterChunk(const LasHeader& header, const std::vector<LasPoint>& chunk,
@@ -281,31 +256,43 @@ void DynamicLasFilter::FilterChunk(const LasHeader& header, const std::vector<La
   if (!clock_checked_)
     DetectClockMode(header, chunk);
 
+  stats_.total_tested += uint64_t(chunk.size());
+  if (!stats_.synced_gps_time || frames_.empty())
+    return;
+
   const int n_workers =
       workers > 0 ? workers : std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
-  const bool use_sync = stats_.synced_gps_time && !frames_.empty();
+  constexpr double kNearR2 = kNearCameraRadiusM * kNearCameraRadiusM;
   std::atomic<uint64_t> near_culled{0};
   std::atomic<uint64_t> sync_culled{0};
 
   ParallelFor(chunk.size(), n_workers, 4096, [&](size_t i) {
     const auto& pt = chunk[i];
-    const Eigen::Vector3d world = LasCoordinates(header, pt);
-    if (IsNearAnyCamera(world)) {
-      out_drop[i] = 1;
-      near_culled.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    if (!use_sync || !std::isfinite(pt.gps_time))
-      return;
     const double tp = pt.gps_time;
+    if (!std::isfinite(tp))
+      return;
     const auto lo_it = std::lower_bound(frame_times_.begin(), frame_times_.end(), tp - kSyncWindowSec);
     if (lo_it == frame_times_.end() || *lo_it > tp + kSyncWindowSec)
       return;
     const size_t lo = size_t(lo_it - frame_times_.begin());
+    const Eigen::Vector3d world = LasCoordinates(header, pt);
+
+    size_t hi = lo;
+    while (hi < frames_.size() && frame_times_[hi] <= tp + kSyncWindowSec) {
+      if ((world - frames_[hi].center).squaredNorm() < kNearR2) {
+        out_drop[i] = 1;
+        near_culled.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      ++hi;
+    }
+
     size_t dyn_hits = 0;
     size_t stat_hits = 0;
-    for (size_t fi = lo; fi < frames_.size() && frame_times_[fi] <= tp + kSyncWindowSec; ++fi) {
+    for (size_t fi = lo; fi < hi; ++fi) {
       const auto& fe = frames_[fi];
+      if (fe.tri_mask.empty())
+        continue;
       const Eigen::Vector3d xc = fe.rotation * world + fe.translation;
       const auto& cp = cams_[fe.camera];
       double u = 0.0, v = 0.0;
@@ -329,7 +316,6 @@ void DynamicLasFilter::FilterChunk(const LasHeader& header, const std::vector<La
     }
   });
 
-  stats_.total_tested += uint64_t(chunk.size());
   stats_.culled_near_camera += near_culled.load(std::memory_order_relaxed);
   stats_.culled_sync_mask += sync_culled.load(std::memory_order_relaxed);
 }

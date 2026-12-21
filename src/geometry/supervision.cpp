@@ -2276,7 +2276,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"static_masks", static_masks},
                   {"exclusion_masks", masks},
                   {"rolling_shutter", rolling},
-                  {"dynamic_las_filter_version", 1},
+                  {"dynamic_las_filter_version", DynamicLasFilter::kVersion},
                   {"las_drift_warp_version", LasDriftWarp::kVersion},
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)

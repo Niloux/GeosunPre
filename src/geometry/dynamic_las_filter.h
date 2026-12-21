@@ -7,7 +7,6 @@
 #include <array>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace geosun {
@@ -15,20 +14,22 @@ namespace geosun {
 struct DynamicLasFilterStats {
   bool enabled = false;
   bool synced_gps_time = false;
-  std::string clock_mode = "none";  // "week_seconds" | "adjusted_gps" | "full_gps" | "none"
+  std::string clock_mode = "none";  // "week_seconds" | "adjusted_gps" | "full_gps" | "unsynced" | "none"
   uint64_t culled_near_camera = 0;
   uint64_t culled_sync_mask = 0;
   uint64_t total_tested = 0;
   Json ToJson() const;
 };
 
-// Filters transient dynamic LAS points (e.g. scanned pedestrians) and near-camera self-hits
-// during LAS ingestion using simultaneous rigid-rig capture invariance: a laser point P(t_P)
-// must have an unobstructed ray at instant t_P, so projecting P into synchronized frames
-// (|t_cam - t_P| <= kSyncWindowSec) separates dynamic people (mask == 0 inside valid non-rig
-// domain) from static surfaces (mask != 0).
+// Filters transient dynamic LAS points (e.g. scanned pedestrians) and simultaneous near-camera
+// self-hits during LAS ingestion using rigid-rig capture invariance: within the synchronized
+// window (|t_cam - t_P| <= kSyncWindowSec), points within kNearCameraRadiusM of a simultaneous
+// camera center or projecting solely into dynamic masks (mask == 0 inside valid non-rig domain)
+// are culled. Cross-pass static surfaces (such as the floor 0.22-0.24m under start/end ground
+// frames or walls passed closely on another trajectory pass) are never culled timelessly.
 class DynamicLasFilter {
  public:
+  static constexpr int kVersion = 2;
   static constexpr double kNearCameraRadiusM = 0.30;
   static constexpr double kSyncWindowSec = 0.60;
   static constexpr int kMaskMaxSize = 512;
@@ -38,7 +39,7 @@ class DynamicLasFilter {
 
   // Evaluates one ScanLas chunk in parallel; writes 1 to out_drop[i] when point i should be culled.
   // On first call for a LAS header, auto-detects GPS clock mode (week_seconds / adjusted_gps /
-  // full_gps); if < 10% points overlap camera span, disables sync-mask rule while keeping near-cam.
+  // full_gps); if < 10% points overlap camera span or gps_time is absent, disables sync culling.
   void FilterChunk(const LasHeader& header, const std::vector<LasPoint>& chunk,
                    std::vector<uint8_t>& out_drop, int workers = 0);
 
@@ -55,7 +56,7 @@ class DynamicLasFilter {
     Eigen::Vector3d translation = Eigen::Vector3d::Zero();
     Eigen::Vector3d center = Eigen::Vector3d::Zero();
     // Tri-state downsampled mask: 0 = static observable, 1 = dynamic (mask==0 in valid non-rig),
-    // 2 = out of valid domain or rig-occluded (unobservable).
+    // 2 = out of valid domain or rig-occluded (unobservable). Empty when mask file is absent.
     int width = 0;
     int height = 0;
     std::vector<uint8_t> tri_mask;
@@ -69,29 +70,11 @@ class DynamicLasFilter {
     int grid_w = 0, grid_h = 0;
   };
 
-  struct CellKey {
-    int64_t x = 0, y = 0, z = 0;
-    bool operator==(const CellKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
-  };
-  struct CellHash {
-    size_t operator()(const CellKey& k) const noexcept {
-      const uint64_t h1 = uint64_t(k.x) * 73856093ULL;
-      const uint64_t h2 = uint64_t(k.y) * 19349663ULL;
-      const uint64_t h3 = uint64_t(k.z) * 83492791ULL;
-      const uint64_t h = h1 ^ h2 ^ h3;
-      return size_t(h ^ (h >> 33));
-    }
-  };
-
   void DetectClockMode(const LasHeader& header, const std::vector<LasPoint>& chunk);
-  bool IsNearAnyCamera(const Eigen::Vector3d& world) const noexcept;
 
-  static constexpr double kCamCellM = 0.50;
   std::array<CamParams, 2> cams_{};
   std::vector<FrameEntry> frames_;
   std::vector<double> frame_times_;
-  std::vector<Eigen::Vector3d> cam_centers_;
-  std::unordered_map<CellKey, std::vector<uint32_t>, CellHash> cam_grid_;
   bool clock_checked_ = false;
   DynamicLasFilterStats stats_;
 };
