@@ -1284,3 +1284,36 @@
 | `run.ps1 check` / 导出耗时 / PLY 重着色 | `passed: true` | **`passed: true`** (`4m 46s`, `1,497,488` 点, `78.39%` 重着色) | 全部通过 |
 
 - **未验证项**：[output/厦门室内-sfmfix](../output/厦门室内-sfmfix) 已保留本地，尚待下游 `GeosunSplat` 重训目视验证前台白柱鼓包与 ORIGIN 墙面平整度；另需在下一轮补一次室外大场景的门控回归验证。
+
+---
+
+## 40. 下游 `GeosunSplat` 共性漂浮点/薄雾幕布与薄轴塌缩系统性修复（`古建筑原始数据` 10k 实景验证，2026-12-21）
+
+- **问题现象与跨场景共性根因**（针对 [output/古建筑原始数据/output](../output/古建筑原始数据/output) `470R` 亭廊红框漂浮薄雾，并交叉核验 `小场景`、`厦门室内`、`展厅` 四场景）：
+  1. **全链路薄轴塌缩（纸片幕布躲避正交视角）**：原 `log_scale_reg`（`adam_kernels.cuh` / `gut_regularization.cu`）、`mrnf_decay_kernel`（`mrnf_kernels.cu`）、`densification_kernels.cu` 分裂内核与侧视角光度梯度均无面片纵横比下限，导致四场景 `aspect p95 = 50,081 .. 9,422,658`、`s_min_p10` 压至 `1e-12 m`；拱门内 `15–23 cm` 悬浮薄雾幕布将 `s_min` 压到 `~1e-7 m`（`aspect = 14k..5.8M`）以完全逃避侧视走廊相机惩罚。
+  2. **可见透明熵正则配置脱节**：`parameters.cpp` 仅启用废弃 FastGS 字段 `vis_opacity_entropy_reg = 0.9`，而 3DGUT 实际读取的 `gut_vis_opacity_entropy_reg` 默认 `0.0`，巨型低不透明雾幕（`op = 0.03..0.15`、`rad = 60..125 px`）长期无惩罚。
+  3. **`free_space` 过早关闭 + `behind_surface` 反向抬升前漂浮点/删真墙（Pass 1 10k 实测暴露）**：`free_space` 在 `45%`（`kFsEnd = 0.45`）硬关停、而 MRNF 持续生长至 `80%`、`metric_depth` 在 `70%` 硬归零；同时 `behind_surface`（权重 `0.60`，自 `30%` 持续到 `100%`）既未校验 metric LAS 深度，又在 `fs_lim <= 0`（`45%` 之后）把 `in_front_surface_band` 恒判为真，对远前漂浮点注入负不透明度梯度（主动抬升幕布不透明度！）并在前层假墙形成时反向删除后方真实 LAS 墙（Pass 1 导致 `470R` 远墙 `12.9 m` 真面流失 `76%`、红框 `front >10cm` 恶化至 `38.14%`）。
+  4. **过曝白洞与过早解锁 `Spherical Beta`**：室内望室外过曝走廊帧（`RGB ≈ [253,250,243]`）缺饱和降权（`loss_saturation_threshold` 默认 `0.0`），且 `sb_start_iter` 在 1,438 相机大场景下未按相机轮次延后，导致 SB 在 `PPISP/BilateralGrid` 未遍历一遍相机前就吸收了 5.2 EV 曝光跳变。
+- **核心修复（全部位于 `GeosunSplat`，24 文件，`/W4` 零新增警告）**：
+  1. **四链路 25:1 / 40:1 面片纵横比护栏**：`log_scale_reg`、`mrnf_decay_kernel` 与长轴分裂内核对 `s_min` 设 `25:1`（`0.04`）衰减下限以对齐 `NormalFlatness.cuh`，并在 `MRNF::initialize` 启用 `AdamOptimizer::set_min_scale_axis_log_ratio(log(0.025))`（`40:1` 硬底），彻底杜绝幕布纸片化躲避侧视。
+  2. **开启 GUT 可见透明熵正则与纯白过曝降权**：`mrnf_defaults()` 启用 `gut_vis_opacity_entropy_reg = 0.9`（5%–15% 渐入并捕获 `compensations_ptr`）与 `loss_saturation_threshold = 0.98`；`grad_alpha.cu` 新增无 FP32 分配的 `u8` 内核并加亮度护栏（保护彩色灯源），双向过曝置 `0`、单向过曝降权 `0.15×`，且仅作用于光度/梯度/致密化误差图（保持 `normal_pixel_weight` 洁净不削弱 LAS 深度/`free_space`），并在 `mask_preprocess.cu` 保留实体 alpha 空洞完整 `solid_boost`。
+  3. **`free_space`、`metric_depth` 与 `behind_surface` 全程安全耦合**：`free_space` 改为 `8%..18%` 爬升至 `0.08`、`18%..80%` 余弦缓降至 `0.03` 并维持至 `100%`；`metric_depth` 在 `70%..100%` 保留 `5%` 轻锚定底；`build_self_sealing_map_kernel` 接入可选已验 metric LAS 深度，在 `d_med_c < d_las - max(0.06 m, 1.5% * d_las)` 时自动放弃自封（禁止删真墙）；三个光栅化反向内核在 `fs_lim <= 0` 时要求 `depth >= 0.75 * |bk_lim|` 才进入 `in_front_surface_band`，禁止对远前漂浮点抬升不透明度。
+  4. **`SB` 解锁延后**：`scene_policy.cpp` 在开启曝光校正且未显式覆盖 `sb_start_iter` 时，将 `sb_start_iter` 至少延至 `min(grid_start + 3 * train_images, 30% * target_iters)`（53k 场景 `4,667` 轮、10k 场景 `3,000` 轮）。
+- **单测与 `古建筑原始数据` 10,000 轮实景 A/B/C 对照**（`GeosunSplat` `windows-release` CTest **`152/154 PASS`**，新增 5 项单测全过，仅 2 项既有无关 `NvJpegIo` 精度失败；`--iter 10000 --max-cap 7700000 --seed 42`，RTX 5070 Ti）：
+
+| 指标 | 基线 `output/古建筑原始数据/output` (`11.6k/53k` 暂停) | Pass 1 (`work/古建筑原始数据-splatfix-10k`, `10k/10k`) | **Pass 2 (`work/古建筑原始数据-splatfix2-10k`, `10k/10k`)** | Pass 2 相对基线变化 |
+| --- | :---: | :---: | :---: | :---: |
+| 全场景 off-PLY (`>20 cm`, `op>0.03`) | `26,602` | `11,145` | **`7,197` (`0.09%`)** | **`-72.9%`** |
+| 全场景宽体雾状漂浮 (`>20 cm`, `s_max>=8 cm`, `op<0.30`) | `6,416` | `2,930` | **`2,870`** | **`-55.3%`** |
+| `aspect` `p50 / p95 / max` | `31.4 / 50,081.5 / >1e6` | `54.5 / 8,992.8 / 5.8M` | **`29.0 / 40.0 / 40.0`** | `p95` 降 **`1,252×`** |
+| `SB rgb_max p95` / `PPISP color_rms` | `0.3822` / `0.3833` | `0.4066` / `0.1922` | **`0.3473`** / **`0.1927`** | `-9.1%` / **`-49.7%`** |
+| `BilateralGrid ch0 EV` 范围 / `Glare slot0 max` | `[-3.551, +3.329]` / `0.0749` | `[-1.421, +1.399]` / `0.0074` | **`[-1.424, +1.395]`** / **`0.0062`** | 跨度缩 `2.4×` / **`-91.7%`** |
+| 训练相机 EMA loss (`p50 / p95`) | `0.2797 / 0.3847` | `0.2681 / 0.3825` | **`0.2672 / 0.3793`** | 全分位改善 |
+| `470R` 红框深度 `front >50 cm` / `>30 cm` | `4.95%` / `7.53%` | `11.48%` / `15.63%` | **`2.92%`** / **`6.61%`** | **`-41.0%`** / `-12.2%` |
+| `470R` 红框深度 `MAE` / `p95 \|err\|` | `0.2149 m` / `1.1789 m` | `0.2921 m` / `1.4325 m` | **`0.1875 m`** / **`0.8220 m`** | **`-12.8%`** / **`-30.3%`** |
+| `470R` 拱门中心 `(520,200)` 深度（GT `9.920 m`） | `8.716 m`（`-1.204 m`） | `8.734 m`（`-1.186 m`） | **`9.739 m`（`-0.181 m`）** | 误差缩 **`-85.0%`** |
+| `470R` 拱门射线 `w(d_ply > 16 cm)`（主拱/远墙画/檐角） | `0.130 / 0.000 / 0.000` | `0.137 / 0.118 / 0.000`（远墙中 `0.765`） | **`0.000 / 0.000 / 0.000`**（远墙中 `0.023`） | 拱门悬浮雾幕清零 |
+
+- **目视与未验证项**：
+  - `470R` 红框渲染与深度误差图确认：Pass 2 彻底清除了基线中的红柱旁/拱门悬浮雾幕、木格栅灰翳以及 Pass 1 暴露的远墙双层/蓝灰檐团；红框内剩余极少量深色误差集中在游廊地面原 LAS 脚下盲区与远端人群/人物衣袖掩膜漏检等**上游 `GeosunPre` 问题**（本轮未改 `GeosunPre` 代码）。
+  - 终版 10k 成果保留于 [work/古建筑原始数据-splatfix2-10k](../work/古建筑原始数据-splatfix2-10k)（含 `.ply`/`.sog`）；**未验证项**：53k 全周期完整训练、`展厅`/`厦门室内`/`小场景` 多场景回归，以及 `windows-delivery`（`gs_train.exe`）打包构建。
