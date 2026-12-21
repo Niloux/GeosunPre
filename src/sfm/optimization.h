@@ -57,10 +57,15 @@ void RefineTrackPoint(const std::vector<Observation>& track, Eigen::Vector3d& po
 }
 void RefinePoint(const Reconstruction& model, const std::vector<Observation>& track,
                  Eigen::Vector3d& point);
-// CameraPos agrees with the final camera centres to 6-19 mm (median) and at most 87 mm on the
-// three test scenes; a centre off by more than the gate is a wrong registration (repeated texture
-// put 展厅 R exposures 0.5-1.4 m away).
-constexpr double NavigationSigma = .03, NavigationGate = .25;
+// CameraPos agrees with the final camera centres to 6-19 mm (median), with occasional 30-60 mm
+// per-frame jitter on sharp handheld turns; keeping 20 mm prevents single-frame nav jitter from
+// inflating reprojection while providing a steady metric gauge alongside LAS plane constraints.
+constexpr double NavigationSigma = .02, NavigationGate = .25;
+// LAS plane constraints match crisp LiDAR surface precision (8 mm floor; noisy surfaces stay at
+// their measured local noise) with a redescending Cauchy scale at PlaneGate (2.5 cm): strong pull
+// across real 1-4 cm SfM drift while redescending on >10 cm locally bent LAS regions so drifted
+// LiDAR cannot rip optically consistent SfM points off their visual rays.
+constexpr double PlaneBaseSigma = .008, PlaneGate = .025;
 // Synchronous L/R exposures share one body pose: R = extrinsic * L. Independent solutions on 室内
 // and 展厅 scatter about the mean extrinsic by 0.03-0.06 degrees and 2 mm (median).
 constexpr double RigRotationSigma = Pi / 180 * .01, RigPositionSigma = .001;

@@ -351,7 +351,7 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
         }))
       continue;
     if (!HasPositiveReferenceDepth(model, p)) {
-      p.error = INFINITY;
+      p.error = 1e6;
       continue;
     }
     touched.push_back(id);
@@ -667,8 +667,10 @@ Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& mo
     }
   });
   for (auto& p : rectified.points) {
-    if (p.track.empty())
+    if (p.track.empty()) {
+      p.error = 0.;
       continue;
+    }
     p.track.erase(std::remove_if(p.track.begin(), p.track.end(),
                                  [&](const Observation& o) {
                                    const Eigen::Vector3d ref =
@@ -676,8 +678,10 @@ Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& mo
                                    return ref.z() <= 1e-3 || ref.norm() < MinRectifyRangeM;
                                  }),
                   p.track.end());
-    if (p.track.size() < 2)
+    if (p.track.size() < 2) {
       p.track.clear();
+      p.error = 0.;
+    }
   }
   rectified.Filter();
   shift.clear();
@@ -878,7 +882,8 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   if (reanchored) {
     Log("Re-anchored " + std::to_string(reanchored) + " rig-outlier poses before shutter BA");
     active_planes.clear();
-    for (const auto& plane : LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache))
+    for (const auto& plane :
+         LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache, limits.p90_m, 3.))
       if (inputs.training.count(plane.point))
         active_planes.push_back(plane);
   }
@@ -1021,7 +1026,8 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
 Json StructuralChecks(const Reconstruction& source, const Reconstruction& candidate,
                       const Json& source_quality, const Json& candidate_quality,
                       const std::vector<PlaneConstraint>& planes, const Json& plane_before,
-                      const Json& plane_after, const Json* baseline_quality = nullptr) {
+                      const Json& plane_after, const Json* baseline_quality = nullptr,
+                      Json* unstable_out = nullptr) {
   const auto& source_images = source_quality.at("images");
   const auto& alt_images =
       baseline_quality ? baseline_quality->at("images") : source_quality.at("images");
@@ -1042,11 +1048,21 @@ Json StructuralChecks(const Reconstruction& source, const Reconstruction& candid
     const auto& a_p90 = source_images[i].at("reprojection_px").at("p90");
     const auto& b_p90 = alt_images[i].at("reprojection_px").at("p90");
     const auto& c_p90 = candidate_images[i].at("reprojection_px").at("p90");
+    const double limit =
+        (a_p90.is_number() && b_p90.is_number())
+            ? std::max({a_p90.get<double>(), b_p90.get<double>(), scene_p90_floor}) * 1.1 + .1
+            : -1.;
     if (!a_p90.is_number() || !b_p90.is_number() || !c_p90.is_number() ||
-        c_p90.get<double>() >
-            std::max({a_p90.get<double>(), b_p90.get<double>(), scene_p90_floor}) * 1.1 + .1) {
+        c_p90.get<double>() > limit) {
       per_image_stable = false;
-      break;
+      if (unstable_out)
+        unstable_out->push_back({{"name", candidate_images[i].at("name")},
+                                 {"source_p90_px", a_p90},
+                                 {"baseline_p90_px", b_p90},
+                                 {"after_p90_px", c_p90},
+                                 {"limit_px", limit}});
+      else
+        break;
     }
   }
   return {{"visual_acceptance", candidate_quality.at("passed")},
@@ -1069,8 +1085,9 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
   if (reanchored)
     Log("Re-anchored " + std::to_string(reanchored) + " rig-outlier poses for global rig fallback");
   const auto active_planes =
-      reanchored ? LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache)
-                 : inputs.planes;
+      reanchored
+          ? LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache, limits.p90_m, 3.)
+          : inputs.planes;
   std::set<uint64_t> active_points;
   for (uint64_t id = 0; id < model.points.size(); ++id)
     if (model.points[id].track.size() >= 2 && HasPositiveReferenceDepth(model, model.points[id]))
@@ -1217,6 +1234,12 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
   Json polish_opt;
   Json track_merge_rounds = Json::array();
   size_t total_merged_points = 0, total_merged_components = 0;
+  auto plane_p90_of = [](const Json& stats) {
+    const auto& v = stats.at("p90");
+    return v.is_number() ? v.get<double>() : INFINITY;
+  };
+  double prev_plane_p90 = plane_p90_of(PlaneErrors(model, inputs.planes));
+  bool plane_improved = false;
   for (int round = 0; round < MaxPolishMergeRounds; ++round) {
     for (uint32_t i = 0; i < model.images.size(); ++i)
       if (model.images[i].registered)
@@ -1232,7 +1255,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
       Log("Rolling-shutter track merge (round " + std::to_string(round + 1) + "): unified " +
           std::to_string(merged_points) + " duplicate points across " +
           std::to_string(merged_components) + " tracks");
-    if (round > 0 && merged_points < MinExtraRoundMerges) {
+    if (round > 0 && merged_points < MinExtraRoundMerges && !plane_improved) {
       if (merged_points)
         for (auto it = all_tracks.begin(); it != all_tracks.end();)
           it = model.points[*it].track.empty() ? all_tracks.erase(it) : std::next(it);
@@ -1247,7 +1270,8 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
       model.points[id].error = ShutterPointError(model, motion, model.points[id]);
     }
     polish_ba_tracks = SelectShutterBaTracks(model, all_tracks);
-    polish_planes = LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache);
+    polish_planes =
+        LasPlaneConstraints(scene, model, workers, inputs.las_sample_cache, limits.p90_m, 3.);
     Log("Rolling-shutter polish (round " + std::to_string(round + 1) + "): " +
         std::to_string(polish_ba_tracks.size()) + "/" + std::to_string(all_tracks.size()) +
         " BA tracks, " + std::to_string(polish_planes.size()) + " LAS planes");
@@ -1255,6 +1279,10 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
                           polish_planes, inputs.navigation, polish_ba_tracks, &motion,
                           polish_frames, {}, false, polish_omega, {}, 1e-7, polish_imu_sigma);
     RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
+    const double cur_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
+    plane_improved = std::isfinite(prev_plane_p90) && std::isfinite(cur_plane_p90) &&
+                     cur_plane_p90 > .02 && (prev_plane_p90 - cur_plane_p90) > .003;
+    prev_plane_p90 = cur_plane_p90;
   }
   const Json track_merge = {{"merged_points", total_merged_points},
                             {"merged_components", total_merged_components},
@@ -1274,8 +1302,9 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
   const bool bounded = MotionStats(source, motion, rotation, translation);
   const auto& unpolished_quality = report.at("candidate_quality");
   const auto& plane_before = report.at("plane_before_m");
+  Json unstable_images = Json::array();
   Json checks = StructuralChecks(source, rectified, inputs.source_quality, quality, inputs.planes,
-                                 plane_before, plane_after, &unpolished_quality);
+                                 plane_before, plane_after, &unpolished_quality, &unstable_images);
   checks["physical_readout"] = consistent;
   checks["motion_within_bounds"] = bounded;
   const auto failed = FailedChecks(checks);
@@ -1301,6 +1330,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
                         {"omega_time_offset", polish_omega_time_report},
                         {"checks", checks},
                         {"failed_checks", failed},
+                        {"unstable_images", unstable_images},
                         {"seconds", Seconds(started)}};
     return;
   }
@@ -1367,7 +1397,8 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
     }
   inputs.navigation = NavigationPositions(scene);
   Log("Rolling-shutter correction: " + std::to_string(source.Registered()) + " images");
-  inputs.planes = LasPlaneConstraints(scene, source, workers, inputs.las_sample_cache);
+  inputs.planes =
+      LasPlaneConstraints(scene, source, workers, inputs.las_sample_cache, limits.p90_m, 3.);
   // Whole tracks are held out of the camera solve and refit afterwards with cameras fixed.
   for (uint64_t id = 0; id < source.points.size(); ++id) {
     const auto& point = source.points[id];

@@ -524,6 +524,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
               const std::vector<RelativeRotationPrior>& relative_rotations,
               double function_tolerance, std::array<double, 2> imu_shutter_sigma) {
   const auto started = Clock::now();
+  // Declared before `problem` so C++ reverse destruction destroys all ScaledLoss wrappers first.
+  ceres::CauchyLoss plane_loss(PlaneGate / PlaneBaseSigma);
   ceres::Problem problem;
   auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
   auto* loss = new ceres::HuberLoss(2.);
@@ -729,9 +731,13 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     }
   }
   for (const auto& p : planes)
-    if (problem.HasParameterBlock(m.points.at(p.point).xyz.data()))
-      problem.AddResidualBlock(new PlaneCost(p.center, p.normal, p.sigma), loss,
-                               m.points[p.point].xyz.data());
+    if (problem.HasParameterBlock(m.points.at(p.point).xyz.data()) && p.sigma > 0.) {
+      const double scale = PlaneBaseSigma / p.sigma;
+      problem.AddResidualBlock(
+          new PlaneCost(p.center, p.normal, PlaneBaseSigma),
+          new ceres::ScaledLoss(&plane_loss, scale * scale, ceres::DO_NOT_TAKE_OWNERSHIP),
+          m.points[p.point].xyz.data());
+    }
   if (!nav.empty()) {
     // Keep full quadratic stiffness across the entire NavigationGate (0.25 m) so large-extent
     // outdoor scenes cannot bow vertically under pixel-only reprojection pull, while still

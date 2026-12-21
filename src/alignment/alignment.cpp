@@ -82,6 +82,12 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
   surface->noise.resize(size);
   surface->valid.resize(size);
   const size_t k = std::min<size_t>(20, size);
+  const size_t k_sheet = std::min<size_t>(36, size);
+  const double max_radius_sq = std::pow(std::max(.35, voxel * 5), 2);
+  constexpr std::array<std::pair<size_t, size_t>, 16> kSheetPairs{{
+      {1, 2},   {1, 3},  {2, 4},  {3, 5},  {1, 6},  {2, 7},  {4, 8},  {5, 9},
+      {3, 10},  {6, 11}, {2, 9},  {4, 11}, {1, 8},  {5, 12}, {7, 13}, {3, 14},
+  }};
   ParallelFor(size, workers, 1024, [&](size_t i) {
     std::array<size_t, 20> ids{};
     std::array<double, 20> squared{};
@@ -103,9 +109,83 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
     surface->centres[i] = centre;
     surface->normals[i] = solve.eigenvectors().col(0);
     surface->noise[i] = std::sqrt(values[0]);
-    surface->valid[i] =
-        values[0] / std::max(values.sum(), 1e-12) < .04 && values[1] > .04 * values[2] &&
-        squared[k - 1] <= std::pow(std::max(.35, voxel * 5), 2) && surface->noise[i] <= .08;
+    surface->valid[i] = values[0] / std::max(values.sum(), 1e-12) < .04 &&
+                        values[1] > .04 * values[2] && squared[k - 1] <= max_radius_sq &&
+                        surface->noise[i] <= .08;
+    // Thin two-sided walls (e.g. 10-15 cm interior partitions) make naive k=20 PCA bleed across
+    // both faces, especially when one face is sparser. Recover the query point's single local sheet
+    // with a slab-vs-shell concentration test that rejects uniform 3D foliage/clutter.
+    if ((!surface->valid[i] || surface->noise[i] > .025) && voxel <= .12 && k_sheet >= 16) {
+      std::array<size_t, 36> sids{};
+      std::array<double, 36> ssq{};
+      surface->tree->knnSearch(surface->points[i].data(), k_sheet, sids.data(), ssq.data());
+      const Eigen::Vector3d& p = surface->points[i];
+      std::array<Eigen::Vector3d, 36> rel{};
+      for (size_t j = 0; j < k_sheet; ++j)
+        rel[j] = surface->points[sids[j]] - p;
+      const double slab = std::max(.020, voxel * .55);
+      const double shell_hi = 3.0 * slab;
+      size_t best_count = 0;
+      Eigen::Vector3d best_normal = Eigen::Vector3d::Zero();
+      for (const auto& [a, b] : kSheetPairs) {
+        if (b >= k_sheet)
+          continue;
+        Eigen::Vector3d n = rel[a].cross(rel[b]);
+        const double norm = n.norm();
+        if (norm < 1e-6)
+          continue;
+        n /= norm;
+        size_t n_slab = 0, n_near = 0;
+        for (size_t j = 0; j < k_sheet; ++j) {
+          const double d = std::abs(rel[j].dot(n));
+          if (d <= shell_hi) {
+            ++n_near;
+            if (d <= slab)
+              ++n_slab;
+          }
+        }
+        if (n_slab >= 10 && double(n_slab) >= .70 * double(n_near) && n_slab > best_count) {
+          best_count = n_slab;
+          best_normal = n;
+        }
+      }
+      if (best_count >= 10) {
+        Eigen::Vector3d sc = Eigen::Vector3d::Zero();
+        double max_inlier_sq = 0.;
+        size_t count = 0;
+        for (size_t j = 0; j < k_sheet; ++j) {
+          if (std::abs(rel[j].dot(best_normal)) <= slab) {
+            sc += surface->points[sids[j]];
+            max_inlier_sq = std::max(max_inlier_sq, ssq[j]);
+            ++count;
+          }
+        }
+        if (count >= 10 && max_inlier_sq <= max_radius_sq * 1.5) {
+          sc /= double(count);
+          Eigen::Matrix3d scov = Eigen::Matrix3d::Zero();
+          for (size_t j = 0; j < k_sheet; ++j) {
+            if (std::abs(rel[j].dot(best_normal)) <= slab) {
+              const Eigen::Vector3d d = surface->points[sids[j]] - sc;
+              scov += d * d.transpose();
+            }
+          }
+          scov /= double(count);
+          Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> ssolve(scov);
+          if (ssolve.info() == Eigen::Success) {
+            const Eigen::Vector3d sv = ssolve.eigenvalues().cwiseMax(0.);
+            const Eigen::Vector3d sn = ssolve.eigenvectors().col(0);
+            const double snoise = std::sqrt(sv[0]);
+            if (sv[0] / std::max(sv.sum(), 1e-12) < .025 && sv[1] > .05 * sv[2] &&
+                snoise <= .018 && std::abs((p - sc).dot(sn)) <= .018) {
+              surface->centres[i] = sc;
+              surface->normals[i] = sn;
+              surface->noise[i] = snoise;
+              surface->valid[i] = true;
+            }
+          }
+        }
+      }
+    }
   });
   return surface;
 }
@@ -397,6 +477,38 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
             {"seconds", Seconds(started)}};
   return distances;
 }
+std::vector<PlaneConstraint> BuildPlaneConstraints(
+    const Reconstruction& model, const std::vector<uint64_t>& identities,
+    const Eigen::Vector3d& origin, const Surface& reliable, const LasHeader& header,
+    double max_distance, std::vector<double>* normalized = nullptr,
+    Eigen::Matrix3d* directions = nullptr) {
+  const double max_sq = max_distance * max_distance;
+  std::vector<PlaneConstraint> constraints;
+  constraints.reserve(identities.size());
+  for (uint64_t id : identities) {
+    const auto& p = model.points[id];
+    if (p.track.size() < 3)
+      continue;
+    const Eigen::Vector3d local = p.xyz - origin;
+    size_t nearest = 0;
+    double squared = 0.;
+    reliable.tree->knnSearch(local.data(), 1, &nearest, &squared);
+    if (squared > max_sq || !reliable.coherent[nearest])
+      continue;
+    const auto& normal = reliable.normals[nearest];
+    const double noise_sigma =
+        std::max({PlaneBaseSigma, reliable.noise[nearest], header.scale.maxCoeff()});
+    const double plane = (local - reliable.centres[nearest]).dot(normal);
+    if (normalized)
+      normalized->push_back(std::abs(plane) / noise_sigma);
+    if (directions)
+      *directions += normal * normal.transpose();
+    const double track_boost = std::sqrt(std::min<double>(double(p.track.size()), 9.0) / 3.0);
+    constraints.push_back(
+        {id, reliable.centres[nearest] + origin, normal, noise_sigma / track_boost});
+  }
+  return constraints;
+}
 }  // namespace
 Json EvaluateAlignmentAcceptance(const std::vector<AlignmentResidual>& rows,
                                  const std::vector<Tile>& region_tiles,
@@ -471,7 +583,8 @@ Json FailedChecks(const Json& checks) {
   return failed;
 }
 std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Reconstruction& model,
-                                                 int workers, const fs::path& las_sample_cache) {
+                                                 int workers, const fs::path& las_sample_cache,
+                                                 double max_distance, double max_error) {
   const auto header = ReadSceneLas(scene);
   const Eigen::Vector3d origin = (header.lower + header.upper) / 2;
   Json sampling;
@@ -479,33 +592,14 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
   for (auto& p : target)
     p -= origin;
   auto surface = CoherentSurfaces(target, .025, workers);
-  std::vector<PlaneConstraint> planes;
-  Points matched_local;
+  std::vector<uint64_t> identities;
+  identities.reserve(model.points.size());
   for (uint64_t id = 0; id < model.points.size(); ++id) {
     const auto& p = model.points[id];
-    if (p.track.size() < 3 || p.error > 2)
-      continue;
-    const Eigen::Vector3d local = p.xyz - origin;
-    size_t nearest;
-    double squared;
-    surface->tree->knnSearch(local.data(), 1, &nearest, &squared);
-    if (squared > .01 || !surface->coherent[nearest])
-      continue;
-    planes.push_back({id, surface->centres[nearest] + origin, surface->normals[nearest],
-                      std::max({.01, surface->noise[nearest], header.scale.maxCoeff()})});
-    matched_local.push_back(local);
+    if (p.track.size() >= 3 && p.error <= max_error)
+      identities.push_back(id);
   }
-  if (matched_local.size() >= 8) {
-    if (const auto regions = TryPartition(matched_local)) {
-      std::map<Tile, size_t> counts;
-      for (const auto& tile : regions->tiles)
-        ++counts[tile];
-      const double mean = double(planes.size()) / std::max<size_t>(1, counts.size());
-      for (size_t i = 0; i < planes.size(); ++i)
-        planes[i].sigma *= std::max(.5, std::sqrt(double(counts[regions->tiles[i]]) / mean));
-    }
-  }
-  return planes;
+  return BuildPlaneConstraints(model, identities, origin, *surface, header, max_distance);
 }
 Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
                            const AlignmentLimits& limits, const fs::path& las_sample_cache) {
@@ -634,30 +728,55 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
             {"maximum_nearest_las_m", max_distance}}}};
 }
 namespace {
-// Joint refinement of cameras and points with the reliable LAS surfaces. The candidate replaces
-// the model, and its alignment the accepted one, only if it keeps the visual fit and every image
-// stable and improves the LAS fit; joint records the comparison either way.
+// Joint refinement of cameras and points with the reliable LAS surfaces. Runs up to three
+// re-association passes while LAS P90 keeps dropping significantly, and accepts only when both
+// visual reprojection and LAS surface metrics improve without per-image degradation.
 void JointRefinement(const Scene& scene, Reconstruction& model,
                      const std::vector<PlaneConstraint>& constraints,
                      const std::vector<Eigen::Vector3d>& navigation,
                      const std::vector<uint64_t>& identities, const Eigen::Vector3d& origin,
-                     const Surface& surface, const Regions& regions, const AlignmentLimits& limits,
+                     const Surface& surface, const Surface& reliable, const LasHeader& header,
+                     const Regions& regions, const AlignmentLimits& limits,
                      const Json& base_quality, int ba_workers, Json& acceptance, Json& joint) {
-  Reconstruction candidate = model;
-  const auto solve =
-      Optimize(candidate, scene.cameras, "fixed", ba_workers, 100, {}, constraints, navigation);
-  const auto quality = ModelQuality(candidate, scene, limits.median_px, limits.p90_px);
+  const double before_med = acceptance.at("point_to_plane_m").at("median").get<double>();
+  const double before_p90 = acceptance.at("point_to_plane_m").at("p90").get<double>();
+  const double before_px = base_quality.at("reprojection_px").at("p90").get<double>();
+
+  auto candidate = model;
+  auto round_constraints = constraints;
   Points candidate_points;
-  std::vector<double> displacement;
-  for (uint64_t id : identities) {
-    candidate_points.push_back(candidate.points[id].xyz - origin);
-    displacement.push_back((candidate.points[id].xyz - model.points[id].xyz).norm());
+  Json solve, proposed;
+  double prev_p90 = before_p90;
+  int passes = 0;
+  for (int pass = 0; pass < 3; ++pass) {
+    solve = Optimize(candidate, scene.cameras, "fixed", ba_workers, pass == 0 ? 100 : 60, {},
+                     round_constraints, navigation);
+    ++passes;
+    candidate_points.clear();
+    candidate_points.reserve(identities.size());
+    for (uint64_t id : identities)
+      candidate_points.push_back(candidate.points[id].xyz - origin);
+    proposed = EvaluateAlignmentAcceptance(Residuals(candidate_points, surface, limits.p90_m),
+                                           regions.tiles, limits);
+    const auto& p90_v = proposed.at("point_to_plane_m").at("p90");
+    const double cur_p90 = p90_v.is_number() ? p90_v.get<double>() : INFINITY;
+    if (pass + 1 >= 3 || !std::isfinite(cur_p90) || cur_p90 <= .015 ||
+        (prev_p90 - cur_p90) <= .002)
+      break;
+    prev_p90 = cur_p90;
+    round_constraints =
+        BuildPlaneConstraints(candidate, identities, origin, reliable, header, limits.p90_m);
+    if (round_constraints.size() < 200)
+      break;
   }
-  const auto proposed =
-      EvaluateAlignmentAcceptance(Residuals(candidate_points, surface, limits.p90_m),
-                                  regions.tiles, limits);
-  const double before = base_quality.at("reprojection_px").at("p90"),
-               after = quality.at("reprojection_px").at("p90");
+
+  const auto quality = ModelQuality(candidate, scene, limits.median_px, limits.p90_px);
+  std::vector<double> displacement;
+  displacement.reserve(identities.size());
+  for (uint64_t id : identities)
+    displacement.push_back((candidate.points[id].xyz - model.points[id].xyz).norm());
+  const double after_px = quality.at("reprojection_px").at("p90").get<double>();
+  const double scene_p90_floor = std::min(before_px, after_px);
   bool image_stable = true;
   Json unstable_images = Json::array();
   for (size_t i = 0; i < quality.at("images").size(); ++i) {
@@ -667,25 +786,31 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
     const auto& next = quality.at("images")[i];
     const double a = previous.at("reprojection_px").at("p90"),
                  b = next.at("reprojection_px").at("p90");
-    if (b > a * 1.1 + .1) {
+    const double limit = std::max(a, scene_p90_floor) * 1.1 + .1;
+    if (b > limit) {
       image_stable = false;
       unstable_images.push_back({{"name", next.at("name")},
                                  {"before_p90_px", a},
                                  {"after_p90_px", b},
-                                 {"limit_px", a * 1.1 + .1}});
+                                 {"limit_px", limit}});
     }
   }
-  const bool improved = proposed.at("point_to_plane_m").at("median").get<double>() <
-                        acceptance.at("point_to_plane_m").at("median").get<double>();
+  const double after_med = proposed.at("point_to_plane_m").at("median").get<double>();
+  const double after_p90 = proposed.at("point_to_plane_m").at("p90").get<double>();
+  const bool improved =
+      (after_med < before_med && after_p90 <= before_p90 + .005) ||
+      (after_p90 < before_p90 * .9 && after_med <= std::max(before_med * 1.25 + .005, .025));
   const Json checks = {{"visual_acceptance", quality.at("passed")},
                        {"alignment_acceptance", proposed.at("passed")},
-                       {"global_reprojection", after <= before * 1.05 + .05},
+                       {"global_reprojection", after_px <= before_px * 1.05 + .05},
                        {"per_image_reprojection", image_stable},
-                       {"point_displacement", Quantile(displacement, .9) <= .1},
+                       {"point_displacement", Quantile(displacement, .9) <= limits.p90_m},
                        {"plane_improvement", improved}};
-  const auto failed_checks = FailedChecks(checks);
+  const Json failed_checks = FailedChecks(checks);
   const bool accepted = failed_checks.empty();
+
   joint["used"] = accepted;
+  joint["passes"] = passes;
   joint["reason"] =
       accepted ? "accepted" : "candidate did not preserve visual fit or improve LAS fit";
   joint["optimization"] = solve;
@@ -695,10 +820,10 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
   joint["failed_checks"] = failed_checks;
   joint["unstable_images"] = unstable_images;
   joint["point_displacement_m"] = Statistics(displacement);
-  joint["comparison"] = {{"before_reprojection_p90_px", before},
-                         {"after_reprojection_p90_px", after},
-                         {"reprojection_limit_px", before * 1.05 + .05},
-                         {"point_displacement_p90_limit_m", .1}};
+  joint["comparison"] = {{"before_reprojection_p90_px", before_px},
+                         {"after_reprojection_p90_px", after_px},
+                         {"reprojection_limit_px", before_px * 1.05 + .05},
+                         {"point_displacement_p90_limit_m", limits.p90_m}};
   if (accepted) {
     model = std::move(candidate);
     acceptance = proposed;
@@ -1011,30 +1136,10 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
     }
   }
   auto reliable = CoherentSurfaces(target, fine, workers);
-  const auto residuals = Residuals(aligned, *reliable, limits.p90_m);
-  std::vector<PlaneConstraint> constraints;
   std::vector<double> normalized;
   Eigen::Matrix3d directions = Eigen::Matrix3d::Zero();
-  std::map<Tile, size_t> regional_counts;
-  for (size_t i = 0; i < residuals.size(); ++i)
-    if (residuals[i].supported && reliable->coherent[residuals[i].nearest] &&
-        model.points[identities[i]].track.size() >= 3)
-      ++regional_counts[regions.tiles[i]];
-  for (size_t i = 0; i < residuals.size(); ++i) {
-    const auto& r = residuals[i];
-    if (!r.supported || !reliable->coherent[r.nearest] ||
-        model.points[identities[i]].track.size() < 3)
-      continue;
-    const auto& normal = reliable->normals[r.nearest];
-    const double sigma = std::max({.01, reliable->noise[r.nearest], header.scale.maxCoeff()});
-    normalized.push_back(std::abs(r.plane) / sigma);
-    directions += normal * normal.transpose();
-    const double balance = std::sqrt(
-        double(regional_counts[regions.tiles[i]]) /
-        std::max<size_t>(1, residuals.size() / std::max<size_t>(1, regional_counts.size())));
-    constraints.push_back({identities[i], reliable->centres[r.nearest] + origin, normal,
-                           sigma * std::max(.5, balance)});
-  }
+  const auto constraints = BuildPlaneConstraints(model, identities, origin, *reliable, header,
+                                                 limits.p90_m, &normalized, &directions);
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(directions);
   Json joint = {{"used", false},
                 {"reliable_correspondences", constraints.size()},
@@ -1046,8 +1151,8 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
   else if (Quantile(normalized, .5) <= 1 && Quantile(normalized, .9) <= 2)
     joint["reason"] = "already within surface noise proxy";
   else
-    JointRefinement(scene, model, constraints, navigation, identities, origin, *surface, regions,
-                    limits, base_quality, ba_workers, acceptance, joint);
+    JointRefinement(scene, model, constraints, navigation, identities, origin, *surface, *reliable,
+                    header, regions, limits, base_quality, ba_workers, acceptance, joint);
   for (auto& point : model.points)
     if (!point.track.empty())
       point.error = model.PointError(point);

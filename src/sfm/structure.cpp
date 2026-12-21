@@ -59,7 +59,7 @@ StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& 
   StructureCleanup cleanup;
   cleanup.candidate = source;
   auto& report = cleanup.report;
-  const auto planes = LasPlaneConstraints(scene, source, workers, las_sample_cache);
+  const auto planes = LasPlaneConstraints(scene, source, workers, las_sample_cache, .1);
   if (planes.size() < 200) {
     report = {{"used", false},
               {"reason", "insufficient reliable LAS support for pruning"},
