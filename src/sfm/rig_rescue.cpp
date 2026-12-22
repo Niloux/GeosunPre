@@ -889,10 +889,11 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
     const double rot_drift = image.pose.Rotation().angularDistance(expected.Rotation());
     const double nav_err = (image.pose.Center() - inputs.navigation[id]).norm();
     const double max_pos_drift = f.synchronous ? 0.03 : 0.05;
+    const bool rot_bounded = motion.rotation[id].cwiseAbs().maxCoeff() < RotationBound * .999;
     const bool ok = errs.size() >= MinimumImageObservations && cells.size() >= MinimumImageCells &&
                     Quantile(errs, .5) <= limits.median_px && Quantile(errs, .9) <= limits.p90_px &&
                     pos_drift <= max_pos_drift && rot_drift <= 1.5 * Pi / 180.0 &&
-                    nav_err < NavigationGate;
+                    nav_err < NavigationGate && rot_bounded;
     if (ok) {
       rescued_cands.insert(id);
       rescued_names.push_back(scene.images[id].name);

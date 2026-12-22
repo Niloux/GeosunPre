@@ -1092,6 +1092,7 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
     EvalResult res;
     std::vector<double> all_errors;
     size_t verified_lenses = 0;
+    bool all_within_gate = true;
     for (uint32_t cid = 0; cid < 2; ++cid) {
       std::vector<Eigen::Quaterniond> samples;
       for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -1124,8 +1125,10 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
         for (size_t k = 0; k < samples.size(); ++k)
           inlier[k] = samples[k].angularDistance(q_mean) <= 5.0 * Pi / 180.0;
       }
-      if (!ok)
-        return {};
+      if (!ok) {
+        all_within_gate = false;
+        continue;
+      }
       std::vector<double> errors_deg;
       errors_deg.reserve(samples.size());
       for (const auto& q : samples) {
@@ -1135,31 +1138,30 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
       }
       res.per_lens[cid] = Quantile(errors_deg, .5);
       if (res.per_lens[cid] > 2.0)
-        return res;
+        all_within_gate = false;
       ++verified_lenses;
     }
-    if (!verified_lenses || all_errors.empty())
-      return res;
-    res.ok = true;
-    res.combined_median = Quantile(all_errors, .5);
+    if (!all_errors.empty())
+      res.combined_median = Quantile(all_errors, .5);
+    res.ok = verified_lenses > 0 && all_within_gate && !all_errors.empty();
     return res;
   };
   const EvalResult base = evaluate(0.0);
-  if (!base.ok) {
-    report = {{"used", false},
-              {"offset_s", 0.0},
-              {"per_lens_before_deg", base.per_lens},
-              {"reason", "attitude_unverified_at_zero"}};
-    return 0.0;
-  }
   double coarse_dt = 0.0;
-  EvalResult coarse_best = base;
+  EvalResult coarse_best = base.ok ? base : EvalResult{};
   for (double dt = min_dt; dt <= max_dt + 1e-9; dt += 0.002) {
     const EvalResult r = evaluate(dt);
     if (r.ok && r.combined_median < coarse_best.combined_median) {
       coarse_best = r;
       coarse_dt = dt;
     }
+  }
+  if (!coarse_best.ok) {
+    report = {{"used", false},
+              {"offset_s", 0.0},
+              {"per_lens_before_deg", base.per_lens},
+              {"reason", "attitude_unverified"}};
+    return 0.0;
   }
   double best_dt = coarse_dt;
   EvalResult best_res = coarse_best;
@@ -1173,9 +1175,12 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
     }
   }
   const bool interior = best_dt > min_dt + BoundaryMargin && best_dt < max_dt - BoundaryMargin;
-  const double abs_gain = base.combined_median - best_res.combined_median;
-  const double rel_gain = abs_gain / std::max(base.combined_median, 1e-9);
-  const bool improved = abs_gain >= 0.015 && (rel_gain >= 0.05 || abs_gain >= 0.03);
+  const bool base_finite = std::isfinite(base.combined_median);
+  const double abs_gain = base_finite ? (base.combined_median - best_res.combined_median) : INFINITY;
+  const double rel_gain =
+      base_finite ? (abs_gain / std::max(base.combined_median, 1e-9)) : INFINITY;
+  const bool improved =
+      !base.ok || (abs_gain >= 0.015 && (rel_gain >= 0.05 || abs_gain >= 0.03));
   bool lens_ok = true;
   for (int cid = 0; cid < 2; ++cid)
     if (base.per_lens[cid] >= 0.0 &&
@@ -1183,12 +1188,13 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
       lens_ok = false;
   const bool used = best_res.ok && interior && improved && lens_ok;
   const double accepted_dt = used ? best_dt : 0.0;
+  const Json before_med = base_finite ? Json(base.combined_median) : Json(nullptr);
   report = {{"used", used},
             {"offset_s", accepted_dt},
             {"offset_ms", accepted_dt * 1000.0},
             {"candidate_offset_ms", best_dt * 1000.0},
-            {"before_median_deg", base.combined_median},
-            {"after_median_deg", used ? best_res.combined_median : base.combined_median},
+            {"before_median_deg", before_med},
+            {"after_median_deg", used ? Json(best_res.combined_median) : before_med},
             {"candidate_median_deg", best_res.combined_median},
             {"per_lens_before_deg", base.per_lens},
             {"per_lens_after_deg", used ? best_res.per_lens : base.per_lens},

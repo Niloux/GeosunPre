@@ -673,6 +673,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
     }
     if (!changed)
       break;
+    bool refined_any = false;
     for (auto& point : model.points) {
       const size_t before_track = point.track.size();
       point.track.erase(
@@ -681,31 +682,39 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
           point.track.end());
       if (point.track.size() < minimum_track_length)
         point.track.clear();
-      else if (point.track.size() != before_track)
+      else if (point.track.size() != before_track) {
         RefinePoint(model, point.track, point.xyz);
+        refined_any = true;
+      }
     }
     model.Filter(max_error, minimum_parallax_degrees);
+    for (auto& point : model.points) {
+      if (point.track.empty())
+        continue;
+      if (point.track.size() < minimum_track_length ||
+          FixedCameraPositionSigma(model, point) > max_sigma)
+        point.track.clear();
+    }
+    if (refined_any) {
+      support_distances =
+          LasSupportDistances(scene, model, header, max_distance, las_sample_cache, support);
+      support_passes.push_back(support);
+      for (uint64_t id = 0; id < model.points.size(); ++id) {
+        auto& point = model.points[id];
+        if (!point.track.empty() && support_distances[id] > max_distance)
+          point.track.clear();
+      }
+    }
   }
   std::vector<double> distances, uncertainty;
   retained = 0;
-  if (!removed_images.empty()) {
-    support_distances =
-        LasSupportDistances(scene, model, header, max_distance, las_sample_cache, support);
-    support_passes.push_back(support);
-  }
   for (uint64_t id = 0; id < model.points.size(); ++id) {
-    auto& point = model.points[id];
+    const auto& point = model.points[id];
     if (point.track.empty())
       continue;
-    const double sigma = FixedCameraPositionSigma(model, point);
-    if (point.track.size() < minimum_track_length || sigma > max_sigma ||
-        support_distances[id] > max_distance) {
-      point.track.clear();
-      continue;
-    }
     ++retained;
     distances.push_back(support_distances[id]);
-    uncertainty.push_back(sigma);
+    uncertainty.push_back(FixedCameraPositionSigma(model, point));
   }
   model.RebuildReferences();
   return {{"points_before", before},

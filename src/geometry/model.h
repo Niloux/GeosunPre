@@ -7,7 +7,7 @@
 
 namespace geosun {
 constexpr uint64_t NoPoint = UINT64_MAX;
-constexpr double ShutterRotationBound = 0.10;
+constexpr double ShutterRotationBound = 0.25;
 constexpr double ShutterReadoutBound = .05;
 inline Eigen::Matrix3d SkewSymmetric(const Eigen::Vector3d& w) {
   Eigen::Matrix3d k;

@@ -491,30 +491,60 @@ std::vector<double> SmoothWbChannel(const Reconstruction& model, const std::vect
     for (int i = 0; i < k; ++i)
       cur[i] = std::clamp(raw_offset[seq[i]], -kWbMaxAbsEv, kWbMaxAbsEv);
 
+    std::vector<double> diag(size_t(k), 0.0);
+    std::vector<double> off(size_t(std::max(0, k - 1)), 0.0);
+    std::vector<double> rhs(size_t(k), 0.0);
+    std::vector<double> sol(size_t(k), 0.0);
     for (int iter = 0; iter < kWbSmoothIters; ++iter) {
-      Eigen::MatrixXd mat = Eigen::MatrixXd::Zero(k, k);
-      Eigen::VectorXd rhs = Eigen::VectorXd::Zero(k);
+      std::fill(diag.begin(), diag.end(), 0.0);
+      std::fill(off.begin(), off.end(), 0.0);
+      std::fill(rhs.begin(), rhs.end(), 0.0);
       for (int i = 0; i < k; ++i) {
         const size_t s = seq[i];
         const double dw = std::min(double(obs_counts[s]), 100.0);
-        mat(i, i) += dw + kWbGlobalPrior;
-        rhs[i] += dw * raw_offset[s];
+        diag[size_t(i)] += dw + kWbGlobalPrior;
+        rhs[size_t(i)] += dw * raw_offset[s];
         if (i + 1 < k) {
           const double dt = std::abs(seconds[written[seq[i + 1]]] - seconds[written[s]]);
           if (dt <= kWbSmoothMaxDtS) {
             const double sw = kWbSmoothWeight * hw[size_t(i)];
-            mat(i, i) += sw;
-            mat(i + 1, i + 1) += sw;
-            mat(i, i + 1) -= sw;
-            mat(i + 1, i) -= sw;
+            diag[size_t(i)] += sw;
+            diag[size_t(i + 1)] += sw;
+            off[size_t(i)] = -sw;
           }
         }
       }
-      const Eigen::VectorXd sol = mat.ldlt().solve(rhs);
-      if (!sol.allFinite())
+      // Symmetric strictly diagonally dominant tridiagonal Thomas elimination (O(k)).
+      bool finite = true;
+      for (int i = 1; i < k; ++i) {
+        const double prev = diag[size_t(i - 1)];
+        if (!(prev > 0.0) || !std::isfinite(prev)) {
+          finite = false;
+          break;
+        }
+        const double e = off[size_t(i - 1)];
+        const double factor = e / prev;
+        diag[size_t(i)] -= factor * e;
+        rhs[size_t(i)] -= factor * rhs[size_t(i - 1)];
+      }
+      if (finite) {
+        const double last = diag[size_t(k - 1)];
+        if (!(last > 0.0) || !std::isfinite(last)) {
+          finite = false;
+        } else {
+          sol[size_t(k - 1)] = rhs[size_t(k - 1)] / last;
+          for (int i = k - 2; i >= 0; --i)
+            sol[size_t(i)] =
+                (rhs[size_t(i)] - off[size_t(i)] * sol[size_t(i + 1)]) / diag[size_t(i)];
+          for (double v : sol)
+            if (!std::isfinite(v))
+              finite = false;
+        }
+      }
+      if (!finite)
         break;
       for (int i = 0; i < k; ++i)
-        cur[i] = std::clamp(sol[i], -kWbMaxAbsEv, kWbMaxAbsEv);
+        cur[i] = std::clamp(sol[size_t(i)], -kWbMaxAbsEv, kWbMaxAbsEv);
       for (int i = 0; i + 1 < k; ++i) {
         const double diff = std::abs(cur[i] - cur[i + 1]);
         hw[size_t(i)] =

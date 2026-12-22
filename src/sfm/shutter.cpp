@@ -196,6 +196,8 @@ std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
   verified = verified_lenses > 0;
   return medians;
 }
+}  // namespace
+
 std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
                                      const ExposureKinematics& kinematics,
                                      const std::vector<Eigen::Vector3d>& navigation,
@@ -206,7 +208,7 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
     lenses.try_emplace(scene.images[i].frame, std::array<uint32_t, 2>{UINT32_MAX, UINT32_MAX})
         .first->second[scene.images[i].camera] = i;
   std::vector<std::array<uint32_t, 2>> paired;
-  double max_abs_dt = 0;
+  std::vector<double> pair_dts;
   for (const auto& [frame, ids] : lenses) {
     (void)frame;
     if (ids[0] == UINT32_MAX || ids[1] == UINT32_MAX)
@@ -214,20 +216,48 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
     const auto& a = scene.images[ids[0]];
     const auto& b = scene.images[ids[1]];
     if (a.week != b.week)
-      return {};
-    max_abs_dt = std::max(max_abs_dt, std::abs(a.seconds - b.seconds));
+      continue;
     paired.push_back(ids);
+    pair_dts.push_back(ExposureTime(a) - ExposureTime(b));
   }
   if (paired.empty())
     return {};
+  const double dt_med = Quantile(pair_dts, .5);
+  const double dt_iqr = Quantile(pair_dts, .75) - Quantile(pair_dts, .25);
+  const bool filter_dt_glitches = pair_dts.size() >= 10 && dt_iqr <= .005;
+  std::vector<std::array<uint32_t, 2>> clean_paired;
+  std::vector<double> clean_dts;
+  clean_paired.reserve(paired.size());
+  clean_dts.reserve(paired.size());
+  double max_abs_dt = 0.0;
+  size_t sync_count = 0;
+  for (size_t i = 0; i < paired.size(); ++i) {
+    const double dt_s = pair_dts[i];
+    if (std::abs(dt_s) <= .002)
+      ++sync_count;
+    if (filter_dt_glitches && std::abs(dt_s - dt_med) > .005)
+      continue;
+    clean_paired.push_back(paired[i]);
+    clean_dts.push_back(dt_s);
+    max_abs_dt = std::max(max_abs_dt, std::abs(dt_s));
+  }
+  if (clean_paired.empty())
+    return {};
   std::vector<RigFrame> frames;
-  frames.reserve(paired.size());
-  if (max_abs_dt <= .002) {
+  frames.reserve(clean_paired.size());
+  const bool is_sync =
+      max_abs_dt <= .002 ||
+      (pair_dts.size() >= 10 && std::abs(dt_med) <= .002 && sync_count * 5 >= pair_dts.size() * 4);
+  if (is_sync) {
+    for (size_t i = 0; i < clean_paired.size(); ++i) {
+      if (std::abs(clean_dts[i]) > .002)
+        continue;
+      frames.push_back({clean_paired[i][0], clean_paired[i][1], clean_dts[i], true,
+                        Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    }
+    if (frames.empty())
+      return {};
     rig_mode = "synchronous";
-    for (const auto& ids : paired)
-      frames.push_back({ids[0], ids[1],
-                        ExposureTime(scene.images[ids[0]]) - ExposureTime(scene.images[ids[1]]),
-                        true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
     return frames;
   }
   if (!imu_attitude_verified || max_abs_dt > .2)
@@ -244,18 +274,9 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
   const Eigen::Vector3d c_offset(Quantile(offsets[0], .5), Quantile(offsets[1], .5),
                                  Quantile(offsets[2], .5));
   rig_mode = "asynchronous";
-  std::vector<double> pair_dts;
-  pair_dts.reserve(paired.size());
-  for (const auto& ids : paired)
-    pair_dts.push_back(ExposureTime(scene.images[ids[0]]) - ExposureTime(scene.images[ids[1]]));
-  const double dt_med = Quantile(pair_dts, .5);
-  const double dt_spread = Quantile(pair_dts, .9) - Quantile(pair_dts, .1);
-  const bool filter_dt_glitches = pair_dts.size() >= 10 && dt_spread <= .005;
-  for (const auto& ids : paired) {
-    const uint32_t l = ids[0], r = ids[1];
-    const double dt_s = ExposureTime(scene.images[l]) - ExposureTime(scene.images[r]);
-    if (filter_dt_glitches && std::abs(dt_s - dt_med) > .005)
-      continue;
+  for (size_t i = 0; i < clean_paired.size(); ++i) {
+    const uint32_t l = clean_paired[i][0], r = clean_paired[i][1];
+    const double dt_s = clean_dts[i];
     const Eigen::Quaterniond dR =
         (kinematics.body_rotation[l] * kinematics.body_rotation[r].conjugate()).normalized();
     const Eigen::Vector3d p_l = kinematics.body_position[l] + c_offset;
@@ -265,6 +286,8 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
   }
   return frames;
 }
+
+namespace {
 std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
                                      const ShutterInputs& inputs, std::string& rig_mode) {
   return BuildRigFrames(scene, model, inputs.kinematics, inputs.navigation,
@@ -693,14 +716,19 @@ bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
                  std::vector<double>& rotation, std::vector<double>& translation) {
   rotation.clear();
   translation.clear();
-  bool bounded = true;
+  size_t registered = 0;
+  size_t clamped_images = 0;
   for (uint32_t i = 0; i < model.images.size(); ++i)
     if (model.images[i].registered) {
+      ++registered;
       rotation.push_back(motion.rotation[i].norm() * 180 / Pi);
       translation.push_back(std::abs(motion.readout[model.images[i].camera]) *
                             motion.velocity[i].norm());
-      bounded = bounded && motion.rotation[i].cwiseAbs().maxCoeff() < RotationBound * .999;
+      if (motion.rotation[i].cwiseAbs().maxCoeff() >= RotationBound * .999)
+        ++clamped_images;
     }
+  const size_t max_clamped = registered >= 20 ? std::max<size_t>(1, registered / 100) : 0;
+  bool bounded = clamped_images <= max_clamped;
   for (uint32_t lens = 0; lens < 2; ++lens)
     bounded = bounded && std::abs(motion.readout[lens]) < ReadoutBound * .999;
   return bounded;

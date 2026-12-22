@@ -216,7 +216,9 @@ class LasPointCache {
            upper = std::ceil((header.file_upper[axis] - header.origin[axis]) /
                              header.scale[axis]);
     const bool apply_warp = drift_warp && drift_warp->Active();
-    const double reach_margin = apply_warp ? (MaxDepth + 3.0) : (MaxDepth + 2.5);
+    const double warp_pad_m =
+        apply_warp ? std::max(1.0, drift_warp->Stats().smooth_drift_max_m + 0.5) : 0.0;
+    const double reach_margin = MaxDepth + 2.5 + warp_pad_m;
     const auto reach_bounds = model ? ModelReachBounds(header, *model, reach_margin)
                                     : std::nullopt;
     if (reach_bounds) {
@@ -232,7 +234,7 @@ class LasPointCache {
         upper = lower;
     }
     if (apply_warp && header.scale[axis] > 0.0) {
-      const double pad = std::ceil(1.0 / header.scale[axis]);
+      const double pad = std::ceil(warp_pad_m / header.scale[axis]);
       lower -= pad;
       upper += pad;
     }
@@ -256,7 +258,9 @@ class LasPointCache {
       reach_data_ = reach;
     }
     const int32_t inf32 = std::numeric_limits<int32_t>::max();
+    const int32_t ninf32 = std::numeric_limits<int32_t>::min();
     Vec3i min_kept_raw{inf32, inf32, inf32};
+    Vec3i max_kept_raw{ninf32, ninf32, ninf32};
     const auto& coordinates = coordinates_file_;
     uint64_t excluded_count = 0, out_of_reach_count = 0;
     {
@@ -310,6 +314,9 @@ class LasPointCache {
             min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
                                  std::min(min_kept_raw.y, point.raw[1]),
                                  std::min(min_kept_raw.z, point.raw[2])};
+            max_kept_raw = Vec3i{std::max(max_kept_raw.x, point.raw[0]),
+                                 std::max(max_kept_raw.y, point.raw[1]),
+                                 std::max(max_kept_raw.z, point.raw[2])};
             if (write_rgb)
               kept_rgb.push_back(point.rgb);
             ++histogram[bin(point.raw[axis])];
@@ -328,6 +335,9 @@ class LasPointCache {
             min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
                                  std::min(min_kept_raw.y, point.raw[1]),
                                  std::min(min_kept_raw.z, point.raw[2])};
+            max_kept_raw = Vec3i{std::max(max_kept_raw.x, point.raw[0]),
+                                 std::max(max_kept_raw.y, point.raw[1]),
+                                 std::max(max_kept_raw.z, point.raw[2])};
             if (write_rgb)
               kept_rgb.push_back(point.rgb);
             ++histogram[bin(point.raw[axis])];
@@ -358,6 +368,22 @@ class LasPointCache {
       throw std::runtime_error("No valid LAS points within camera reach");
     if (reach) {
       reach->kept_count = count_;
+      Eigen::Vector3d lo = Eigen::Vector3d::Constant(INFINITY);
+      Eigen::Vector3d hi = Eigen::Vector3d::Constant(-INFINITY);
+      for (int cx = 0; cx < 2; ++cx)
+        for (int cy = 0; cy < 2; ++cy)
+          for (int cz = 0; cz < 2; ++cz) {
+            LasPoint corner;
+            corner.raw = {cx ? max_kept_raw.x : min_kept_raw.x,
+                          cy ? max_kept_raw.y : min_kept_raw.y,
+                          cz ? max_kept_raw.z : min_kept_raw.z};
+            const Eigen::Vector3d w = LasCoordinates(header, corner);
+            lo = lo.cwiseMin(w);
+            hi = hi.cwiseMax(w);
+          }
+      reach->bounds_lower = lo;
+      reach->bounds_upper = hi;
+      reach->has_bounds = true;
       reach->excluded_count = excluded_count;
       reach->out_of_reach_count = out_of_reach_count;
       reach_notifier.Fulfill(reach_data_);

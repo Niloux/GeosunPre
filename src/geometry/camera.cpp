@@ -151,6 +151,8 @@ Similarity FitSimilarity(const std::vector<Eigen::Vector3d>& a,
 }
 Similarity RobustSimilarity(const std::vector<Eigen::Vector3d>& source,
                             const std::vector<Eigen::Vector3d>& target, double inlier) {
+  if (source.size() != target.size() || source.size() < 3)
+    throw std::runtime_error("Similarity requires at least three correspondences");
   std::mt19937 rng(0);
   std::uniform_int_distribution<size_t> choose(0, source.size() - 1);
   size_t best = 0;
@@ -158,10 +160,15 @@ Similarity RobustSimilarity(const std::vector<Eigen::Vector3d>& source,
   for (int trial = 0; trial < 1000; ++trial) {
     const size_t a = choose(rng), b = choose(rng), c = choose(rng);
     if (a == b || a == c || b == c ||
-        (source[b] - source[a]).cross(source[c] - source[a]).norm() < 1e-6)
+        (source[b] - source[a]).cross(source[c] - source[a]).norm() < 1e-6 ||
+        (target[b] - target[a]).cross(target[c] - target[a]).norm() < 1e-6)
       continue;
-    const auto fit = FitSimilarity({source[a], source[b], source[c]},
-                                   {target[a], target[b], target[c]});
+    Similarity fit;
+    try {
+      fit = FitSimilarity({source[a], source[b], source[c]}, {target[a], target[b], target[c]});
+    } catch (const std::runtime_error&) {
+      continue;
+    }
     size_t support = 0;
     for (size_t i = 0; i < source.size(); ++i)
       if ((fit.Apply(source[i]) - target[i]).norm() <= inlier)
@@ -180,7 +187,13 @@ Similarity RobustSimilarity(const std::vector<Eigen::Vector3d>& source,
         a.push_back(source[i]);
         b.push_back(target[i]);
       }
-    selected = FitSimilarity(a, b);
+    if (a.size() < 3)
+      break;
+    try {
+      selected = FitSimilarity(a, b);
+    } catch (const std::runtime_error&) {
+      break;
+    }
   }
   return selected;
 }

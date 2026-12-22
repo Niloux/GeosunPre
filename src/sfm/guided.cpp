@@ -308,7 +308,7 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     return 0;
 
   const PointDescriptors pt_descs(work, m, compaction);
-  const auto centers = RegisteredCenters(m);
+  auto centers = RegisteredCenters(m);
   GuidedMatchConfig cfg;
   cfg.search_px = 24.0;
   cfg.min_cos = 0.76f;
@@ -388,6 +388,8 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     P_pred.Set(Eigen::Quaterniond(R_screen), -(R_screen * C_screen));
 
     candidate_pids.clear();
+    if (pid_seen.size() < m.points.size())
+      pid_seen.resize(m.points.size(), 0);
     for (uint32_t v = 0; v < n; ++v) {
       if (!m.images[v].registered)
         continue;
@@ -395,7 +397,7 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
           std::abs(ExposureTime(scene.images[v]) - t_id) > 12.0)
         continue;
       for (const uint64_t pid : m.images[v].points) {
-        if (pid == NoPoint || pid >= m.points.size() || pid_seen[pid] ||
+        if (pid == NoPoint || pid >= m.points.size() || pid >= pid_seen.size() || pid_seen[pid] ||
             m.points[pid].track.empty())
           continue;
         pid_seen[pid] = 1;
@@ -464,11 +466,12 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     auto& image = m.images[id];
     image.pose = known_pose;
     image.registered = true;
+    centers[id] = known_pose.Center();
     recent.insert(id);
     size_t attached = 0;
     for (size_t i = 0; i < xyz.size(); ++i) {
       const auto v = known_pose.Apply(m.points[identities[i]].xyz);
-      if (v.z() > 0 && (cam.Project(v) - trial_image.pixels[old_features[i]]).norm() <= 6.0) {
+      if (v.z() > 1e-4 && (cam.Project(v) - trial_image.pixels[old_features[i]]).norm() <= 6.0) {
         const uint32_t cf =
             compaction.EnsureFeature(m, colors, graph.lookup, id, old_features[i]);
         m.points[identities[i]].track.push_back({id, cf});
@@ -496,7 +499,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
   Log("Guided densify: building point descriptors...");
   const PointDescriptors pt_descs(work, m, compaction);
   const uint32_t n = uint32_t(m.images.size());
-  const auto centers = RegisteredCenters(m);
+  auto centers = RegisteredCenters(m);
 
   GuidedMatchConfig cfg;
   cfg.search_px = 4.5;

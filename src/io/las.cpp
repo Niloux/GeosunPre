@@ -891,9 +891,15 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   const int n_workers =
       workers > 0 ? workers : std::clamp(int(std::thread::hardware_concurrency()) / 2, 1, 8);
   const auto source = FileMetadata(las);
+  const Eigen::Vector3d bounds_lo = (reach_cache && reach_cache->has_bounds)
+                                        ? h.lower.cwiseMin(reach_cache->bounds_lower)
+                                        : h.lower;
+  const Eigen::Vector3d bounds_hi = (reach_cache && reach_cache->has_bounds)
+                                        ? h.upper.cwiseMax(reach_cache->bounds_upper)
+                                        : h.upper;
   // PLY stores float32 XYZ. Keep its rounding within 1 mm of the working-frame coordinates.
   constexpr double float32_limit_m = 16777.216;
-  if (std::max(h.lower.cwiseAbs().maxCoeff(), h.upper.cwiseAbs().maxCoeff()) > float32_limit_m)
+  if (std::max(bounds_lo.cwiseAbs().maxCoeff(), bounds_hi.cwiseAbs().maxCoeff()) > float32_limit_m)
     throw std::runtime_error("LAS coordinates exceed 16777 m; float32 PLY would lose millimetre "
                              "precision. Use local LAS coordinates");
   auto workspace = output;
@@ -905,7 +911,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   std::array<int64_t, 3> lower, shape;
   uint64_t grid = 1;
   for (int j = 0; j < 3; ++j) {
-    const double lo = std::floor(h.lower[j] / voxel) - 1, hi = std::floor(h.upper[j] / voxel) + 1;
+    const double lo = std::floor(bounds_lo[j] / voxel) - 1,
+                 hi = std::floor(bounds_hi[j] / voxel) + 1;
     if (std::abs(lo) >= double(INT64_MAX) || std::abs(hi) >= double(INT64_MAX) ||
         hi - lo + 1 >= double(INT64_MAX))
       throw std::runtime_error("LAS voxel grid exceeds supported extent");
@@ -964,8 +971,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       views.push_back(
           {img.pose.Rotation().toRotationMatrix(), img.pose.Translation(), center, img.camera});
     }
-    vis_lo = (cam_min.array() - MaxPlyRange).matrix().cwiseMax(h.lower);
-    vis_hi = (cam_max.array() + MaxPlyRange).matrix().cwiseMin(h.upper);
+    vis_lo = (cam_min.array() - MaxPlyRange).matrix().cwiseMax(bounds_lo);
+    vis_hi = (cam_max.array() + MaxPlyRange).matrix().cwiseMin(bounds_hi);
     if ((vis_hi - vis_lo).minCoeff() < 0)
       vis_empty = true;
     else {

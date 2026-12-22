@@ -51,6 +51,10 @@ Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& mo
                             std::vector<double>& shift);
 bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
                  std::vector<double>& rotation, std::vector<double>& translation);
+std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
+                                     const ExposureKinematics& kinematics,
+                                     const std::vector<Eigen::Vector3d>& navigation,
+                                     bool imu_attitude_verified, std::string& rig_mode);
 void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,
                          ShutterMotion& motion, uint32_t id);
 void RescueRigFrames(const Scene& scene, const std::filesystem::path& work,

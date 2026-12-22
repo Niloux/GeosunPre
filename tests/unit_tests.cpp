@@ -11,6 +11,7 @@
 #include "geometry/model.h"
 #include "geometry/monocular.h"
 #include "geometry/photometric.h"
+#include "geometry/photometric_internal.h"
 #include "geometry/solvers.h"
 #include "geometry/static_masks_internal.h"
 #include "geometry/supervision.h"
@@ -6043,6 +6044,659 @@ void TestExportLasPlyCoverageFirstAndOrientationInvariance() {
               std::to_string(hpts) + " vs " + std::to_string(vpts));
 }
 
+void TestSolversP3PAndRobustSimilarityEdgeCases() {
+  // 1. SolveP3P across wide geometric conditioning (skinny, small-baseline, large-coord, wide-FOV,
+  //    and exact A ~ 0 projective-root configurations).
+  std::mt19937 rng(20261222u);
+  std::uniform_real_distribution<double> u_ang(-1.0, 1.0);
+  const std::vector<double> scales = {1e-3, 1.0, 2500.0};
+  for (double sc : scales) {
+    for (int trial = 0; trial < 40; ++trial) {
+      const Eigen::Vector3d axis = Eigen::Vector3d(u_ang(rng), u_ang(rng), u_ang(rng)).normalized();
+      const Eigen::Quaterniond q_gt(Eigen::AngleAxisd(0.9 * u_ang(rng), axis));
+      const Eigen::Vector3d c_gt(sc * u_ang(rng), sc * u_ang(rng), sc * u_ang(rng));
+      const Eigen::Vector3d t_gt = -(q_gt * c_gt);
+      std::array<Eigen::Vector3d, 3> world_pts{};
+      std::array<Eigen::Vector3d, 3> rays{};
+      bool ok_geom = true;
+      for (int k = 0; k < 3; ++k) {
+        // Include near-90-deg and >90-deg wide fisheye rays as well as asymmetric depths.
+        const double depth = sc * (0.4 + (k == 0 ? 0.15 : (k == 1 ? 1.8 : 4.2)) * (0.5 + 0.5 * std::abs(u_ang(rng))));
+        const double az = (2.0 * Pi / 3.0) * k + 0.25 * u_ang(rng);
+        const double el = (trial % 5 == 0 && k == 2) ? (95.0 * Pi / 180.0) : ((25.0 + 20.0 * k) * Pi / 180.0);
+        const Eigen::Vector3d ray(std::sin(el) * std::cos(az), std::sin(el) * std::sin(az), std::cos(el));
+        rays[size_t(k)] = ray.normalized();
+        world_pts[size_t(k)] = q_gt.conjugate() * (depth * rays[size_t(k)] - t_gt);
+      }
+      const Eigen::Vector3d ab = world_pts[1] - world_pts[0];
+      const Eigen::Vector3d ac = world_pts[2] - world_pts[0];
+      if (ab.cross(ac).norm() <= 1e-4 * ab.norm() * ac.norm())
+        ok_geom = false;
+      if (!ok_geom)
+        continue;
+      const auto poses = SolveP3P(world_pts, rays);
+      bool matched = false;
+      for (const auto& p : poses) {
+        if (p.Rotation().angularDistance(q_gt) < 1e-5 &&
+            (p.Center() - c_gt).norm() < 1e-4 * sc) {
+          matched = true;
+          break;
+        }
+      }
+      Require(matched, "SolveP3P failed to recover ground-truth pose at scale " + std::to_string(sc) +
+                           " trial " + std::to_string(trial));
+    }
+  }
+
+  // 2. RobustSimilarity must survive collinear/coincident target subsets without throwing.
+  const Similarity gt{1.25, Eigen::Quaterniond(Eigen::AngleAxisd(0.4, Eigen::Vector3d(0.3, -0.5, 0.8).normalized())),
+                      Eigen::Vector3d(12.0, -7.5, 3.2)};
+  std::vector<Eigen::Vector3d> src, dst;
+  for (int i = 0; i < 20; ++i) {
+    const double ang = 0.31 * i;
+    const Eigen::Vector3d p(std::cos(ang) * (2.0 + 0.1 * i), std::sin(ang) * 3.0, 0.2 * (i % 5));
+    src.push_back(p);
+    // Inject 4 coincident/collinear degenerate target outliers that would crash FitSimilarity if uncaught.
+    if (i < 4)
+      dst.emplace_back(100.0, 100.0, 100.0);
+    else
+      dst.push_back(gt.Apply(p));
+  }
+  const Similarity fit = RobustSimilarity(src, dst, 0.05);
+  RequireNearScalar(fit.scale, gt.scale, 1e-6, "RobustSimilarity scale mismatch");
+  Require(fit.rotation.angularDistance(gt.rotation) < 1e-6, "RobustSimilarity rotation mismatch");
+  RequireNear(fit.translation, gt.translation, 1e-5, "RobustSimilarity translation mismatch");
+}
+
+void TestVerifyKnownRotationUsesFreePoseInliers() {
+  Scene scene;
+  scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  scene.images.resize(2);
+  scene.images[0].id = 0;
+  scene.images[0].camera = 0;
+  scene.images[1].id = 1;
+  scene.images[1].camera = 0;
+
+  Reconstruction model;
+  model.cameras = scene.cameras;
+  model.images.resize(2);
+  model.images[0].camera = 0;
+  model.images[1].camera = 0;
+
+  // True relative rotation is 4.0 deg off R_prior (enough for R_prior epipolar lines to exceed
+  // 30 px on f=1120 so R_prior 2-pt RANSAC finds < 24 loose inliers, while <= 5 deg refinement
+  // gate still admits the true rotation when seeded from free_pose with its own inliers).
+  const Eigen::Matrix3d R_prior = Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d R_true =
+      Eigen::AngleAxisd(4.0 * Pi / 180.0, Eigen::Vector3d(0.2, 0.95, 0.24).normalized())
+          .toRotationMatrix();
+  const Eigen::Vector3d t_true = Eigen::Vector3d(1.0, 0.12, -0.08).normalized();
+  Pose pose_a, pose_b;
+  pose_b.Set(Eigen::Quaterniond(R_true), t_true);
+
+  MatchSet matches{0, 1, {}};
+  std::mt19937 rng(777u);
+  std::uniform_real_distribution<double> u_xy(-2.5, 2.5), u_z(2.5, 8.0);
+  const auto& cam = model.cameras[0];
+  for (int i = 0; i < 80; ++i) {
+    const Eigen::Vector3d X(u_xy(rng), u_xy(rng), u_z(rng));
+    const Eigen::Vector3d va = pose_a.Apply(X);
+    const Eigen::Vector3d vb = pose_b.Apply(X);
+    if (va.z() <= 0.5 || vb.z() <= 0.5)
+      continue;
+    const Eigen::Vector2d pa = cam.Project(va);
+    const Eigen::Vector2d pb = cam.Project(vb);
+    if (pa.x() < 200 || pa.x() > cam.width - 200 || pa.y() < 200 || pa.y() > cam.height - 200 ||
+        pb.x() < 200 || pb.x() > cam.width - 200 || pb.y() < 200 || pb.y() > cam.height - 200)
+      continue;
+    const uint32_t fa = uint32_t(model.images[0].pixels.size());
+    const uint32_t fb = uint32_t(model.images[1].pixels.size());
+    model.images[0].pixels.push_back(pa);
+    model.images[1].pixels.push_back(pb);
+    matches.matches.push_back({fa, fb, 0.95f});
+  }
+  Require(matches.matches.size() >= 50, "Synthetic two-view fixture needs >= 50 matches");
+
+  // Seed free_pose slightly perturbed from R_true (still within 5 deg of R_prior).
+  Pose free_pose;
+  free_pose.Set(
+      Eigen::Quaterniond(
+          Eigen::AngleAxisd(0.4 * Pi / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_true),
+      t_true);
+  const Pair verified = VerifyKnownRotation(scene, model, matches, R_prior, &free_pose);
+  Require(verified.inliers.size() >= 45,
+          "VerifyKnownRotation must recover valid free_pose via its own inliers, got " +
+              std::to_string(verified.inliers.size()));
+  const double err_deg =
+      RotationAngleDeg(verified.relative.Rotation().toRotationMatrix() * R_true.transpose());
+  Require(err_deg < 0.8, "Recovered rotation should match ground truth, err_deg=" +
+                             std::to_string(err_deg));
+
+  // Verify a bogus free_pose 8 deg away from R_prior (with matching 8 deg geometry) is still rejected.
+  const Eigen::Matrix3d R_far =
+      Eigen::AngleAxisd(8.0 * Pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  Pose bogus_pose;
+  bogus_pose.Set(Eigen::Quaterniond(R_far), t_true);
+  Reconstruction model_far = model;
+  model_far.images[0].pixels.clear();
+  model_far.images[1].pixels.clear();
+  MatchSet matches_far{0, 1, {}};
+  for (int i = 0; i < 80; ++i) {
+    const Eigen::Vector3d X(u_xy(rng), u_xy(rng), u_z(rng));
+    const Eigen::Vector3d vb = bogus_pose.Apply(X);
+    if (X.z() <= 0.5 || vb.z() <= 0.5)
+      continue;
+    const uint32_t fa = uint32_t(model_far.images[0].pixels.size());
+    const uint32_t fb = uint32_t(model_far.images[1].pixels.size());
+    model_far.images[0].pixels.push_back(cam.Project(X));
+    model_far.images[1].pixels.push_back(cam.Project(vb));
+    matches_far.matches.push_back({fa, fb, 0.95f});
+  }
+  const Pair rejected = VerifyKnownRotation(scene, model_far, matches_far, R_prior, &bogus_pose);
+  Require(rejected.inliers.empty(),
+          "VerifyKnownRotation must still reject >5 deg rotation discrepancy from R_prior");
+}
+
+void TestEstimateImuTimeOffsetRecoversLargeOffset() {
+  TempDirGuard tmp("imu_time_offset_large");
+  const fs::path pos_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "pos_enh.txt";
+
+  // 200 Hz synthetic trajectory over [100.0, 108.0] s with sinusoidal yaw (up to 140 deg/s).
+  // A 45 ms clock offset causes > 2.5 deg boresight scatter at dt = 0, which previously aborted
+  // EstimateImuTimeOffset with "attitude_unverified_at_zero" before searching [-80, +80] ms.
+  auto body_rot_at = [](double t) {
+    const double u = t - 100.0;
+    const double yaw_deg = 70.0 * std::sin(2.0 * u);
+    const double pitch_deg = 12.0 * std::cos(1.3 * u);
+    const double roll_deg = 8.0 * std::sin(1.7 * u);
+    const Eigen::Matrix3d rot =
+        (Eigen::AngleAxisd(yaw_deg * Pi / 180.0, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(pitch_deg * Pi / 180.0, Eigen::Vector3d::UnitX()) *
+         Eigen::AngleAxisd(roll_deg * Pi / 180.0, Eigen::Vector3d::UnitY()))
+            .toRotationMatrix();
+    return std::tuple<Eigen::Quaterniond, double, double, double>(
+        Eigen::Quaterniond(rot).normalized(), pitch_deg, roll_deg, yaw_deg);
+  };
+  {
+    std::ofstream f_pos(pos_path), f_enh(enh_path);
+    Require(bool(f_pos) && bool(f_enh), "Failed to open synthetic POS files");
+    f_pos.precision(9);
+    f_enh.precision(9);
+    for (int k = 0; k <= 1600; ++k) {
+      const double t = 100.0 + 0.005 * k;
+      const double u = t - 100.0;
+      const double x = 10.0 * std::cos(0.2 * u);
+      const double y = 10.0 * std::sin(0.2 * u);
+      const double z = 0.2 * std::sin(u);
+      const auto [q, pitch_deg, roll_deg, yaw_deg] = body_rot_at(t);
+      (void)q;
+      f_pos << "2400 " << std::fixed << t << " " << x << " " << y << " " << z
+            << " 0 0 0 " << pitch_deg << " " << roll_deg << " " << yaw_deg << "\n";
+      f_enh << "2400 " << std::fixed << t << " " << x << " " << y << " " << z
+            << " 0 0 0 " << pitch_deg << " " << roll_deg << " " << yaw_deg << "\n";
+    }
+  }
+
+  Scene scene;
+  scene.navigation = pos_path;
+  scene.enh = enh_path;
+  scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  constexpr double kTrueOffsetS = 0.045;
+  const std::array<Eigen::Quaterniond, 2> boresights = {
+      Eigen::Quaterniond(Eigen::AngleAxisd(0.7, Eigen::Vector3d(0.3, 0.8, -0.5).normalized())),
+      Eigen::Quaterniond(Eigen::AngleAxisd(-1.1, Eigen::Vector3d(-0.6, 0.5, 0.6).normalized()))};
+  for (int i = 0; i < 20; ++i) {
+    const double t_true = 101.0 + 0.3 * i;
+    const auto [q_b2w, p_d, r_d, y_d] = body_rot_at(t_true);
+    (void)p_d;
+    (void)r_d;
+    (void)y_d;
+    for (uint32_t cid = 0; cid < 2; ++cid) {
+      Exposure exp;
+      exp.id = uint32_t(scene.images.size());
+      exp.camera = cid;
+      exp.frame = i;
+      exp.week = 2400;
+      exp.seconds = t_true - kTrueOffsetS;
+      exp.pose_seconds = t_true - kTrueOffsetS;
+      scene.images.push_back(exp);
+
+      ModelImage im;
+      im.camera = cid;
+      im.registered = true;
+      // pose.Rotation() = R_b2c * R_w2b(t_true) so pose.Rotation() * q_b2w(t_pos + dt) == R_b2c at dt = kTrueOffsetS.
+      im.pose.Set((boresights[cid] * q_b2w.conjugate()).normalized(), Eigen::Vector3d::Zero());
+      model.images.push_back(im);
+    }
+  }
+
+  Json report;
+  const double est_dt = EstimateImuTimeOffset(scene, model, report);
+  Require(report.at("used").get<bool>(),
+          "EstimateImuTimeOffset must recover large offset even when dt=0 exceeds 2 deg, report=" +
+              report.dump());
+  RequireNearScalar(est_dt, kTrueOffsetS, 0.001, "Estimated IMU time offset mismatch");
+  Require(report.at("after_median_deg").get<double>() < 0.2,
+          "Post-offset boresight median should drop near zero");
+
+  // Also test the asymmetric case where lens 0 fails quaternion convergence at dt=0 while lens 1
+  // happens to have a tiny median (finite base.combined_median, !base.ok): EstimateImuTimeOffset
+  // must still adopt kTrueOffsetS once both lenses pass.
+  Scene asym_scene;
+  asym_scene.navigation = pos_path;
+  asym_scene.enh = enh_path;
+  asym_scene.cameras = scene.cameras;
+  Reconstruction asym_model;
+  asym_model.cameras = scene.cameras;
+  for (int i = 0; i < 20; ++i) {
+    // Lens 0 sampled during fast rotation (large scatter at dt=0 -> !ok); lens 1 sampled near
+    // stationary turning points (small scatter at dt=0, finite base.combined_median).
+    const double t_fast = 101.0 + 0.3 * i;
+    const double t_slow = 100.0 + (Pi / 4.0) + 0.002 * (i - 10);
+    for (uint32_t cid = 0; cid < 2; ++cid) {
+      const double t_true = (cid == 0) ? t_fast : t_slow;
+      const auto [q_b2w, p_d, r_d, y_d] = body_rot_at(t_true);
+      (void)p_d;
+      (void)r_d;
+      (void)y_d;
+      Exposure exp;
+      exp.id = uint32_t(asym_scene.images.size());
+      exp.camera = cid;
+      exp.frame = i;
+      exp.week = 2400;
+      exp.seconds = t_true - kTrueOffsetS;
+      exp.pose_seconds = t_true - kTrueOffsetS;
+      asym_scene.images.push_back(exp);
+
+      ModelImage im;
+      im.camera = cid;
+      im.registered = true;
+      im.pose.Set((boresights[cid] * q_b2w.conjugate()).normalized(), Eigen::Vector3d::Zero());
+      asym_model.images.push_back(im);
+    }
+  }
+  Json asym_report;
+  const double asym_dt = EstimateImuTimeOffset(asym_scene, asym_model, asym_report);
+  Require(asym_report.at("used").get<bool>(),
+          "EstimateImuTimeOffset must accept valid offset when !base.ok even with finite single-lens "
+          "base median, report=" +
+              asym_report.dump());
+  RequireNearScalar(asym_dt, kTrueOffsetS, 0.001, "Asymmetric IMU time offset mismatch");
+}
+
+void TestBuildRigFramesGlitchFilteringAndMotionStats() {
+  auto make_rig_scene = [](const std::vector<double>& dts) {
+    Scene scene;
+    scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+    Reconstruction model;
+    model.cameras = scene.cameras;
+    ExposureKinematics kin;
+    std::vector<Eigen::Vector3d> nav;
+    for (size_t f = 0; f < dts.size(); ++f) {
+      const double t_r = 100.0 + double(f);
+      const double t_l = t_r + dts[f];
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        Exposure exp;
+        exp.id = uint32_t(scene.images.size());
+        exp.camera = cid;
+        exp.frame = int(f);
+        exp.week = 2400;
+        exp.seconds = cid == 0 ? t_l : t_r;
+        exp.pose_seconds = exp.seconds;
+        scene.images.push_back(exp);
+
+        ModelImage im;
+        im.camera = cid;
+        im.registered = true;
+        im.pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-double(f), 0.0, 0.0));
+        model.images.push_back(im);
+
+        kin.body_rotation.push_back(Eigen::Quaterniond::Identity());
+        kin.body_position.emplace_back(double(f), 0.0, 0.0);
+        kin.velocity.emplace_back(1.0, 0.0, 0.0);
+        kin.omega_world.push_back(Eigen::Vector3d::Zero());
+        kin.lever_arm.push_back(Eigen::Vector3d::Zero());
+        nav.emplace_back(double(f), 0.0, 0.0);
+      }
+    }
+    return std::tuple{scene, model, kin, nav};
+  };
+
+  // 1. Synchronous rig with isolated 4 ms and 350 ms timestamp glitches must stay synchronous.
+  std::vector<double> sync_dts(15, 0.0);
+  sync_dts[3] = 0.004;
+  sync_dts[11] = 0.350;
+  {
+    const auto [scene, model, kin, nav] = make_rig_scene(sync_dts);
+    std::string mode;
+    const auto frames = BuildRigFrames(scene, model, kin, nav, false, mode);
+    Require(mode == "synchronous" && frames.size() == 13,
+            "Synchronous rig must filter isolated >2ms/>0.2s glitches, got mode=" + mode +
+                " count=" + std::to_string(frames.size()));
+  }
+
+  // 2. Asynchronous rig (60 ms offset) with an isolated 400 ms glitch must stay asynchronous.
+  std::vector<double> async_dts(15, 0.060);
+  async_dts[7] = 0.400;
+  {
+    const auto [scene, model, kin, nav] = make_rig_scene(async_dts);
+    std::string mode;
+    const auto frames = BuildRigFrames(scene, model, kin, nav, true, mode);
+    Require(mode == "asynchronous" && frames.size() == 14,
+            "Asynchronous rig must filter isolated >0.2s glitch before rejection, got mode=" + mode +
+                " count=" + std::to_string(frames.size()));
+  }
+
+  // 3. MotionStats: 0.15 rad passes under 0.25 rad bound; 1 outlier frame in 25 passes; 2 fails;
+  //    pegged readout_s fails.
+  Reconstruction m;
+  m.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  m.images.resize(25);
+  ShutterMotion mot;
+  mot.rotation.assign(25, Eigen::Vector3d(0.0, 0.15, 0.0));
+  mot.velocity.assign(25, Eigen::Vector3d(1.0, 0.0, 0.0));
+  mot.readout = {0.030, 0.030};
+  for (uint32_t i = 0; i < 25; ++i) {
+    m.images[i].camera = i % 2;
+    m.images[i].registered = true;
+  }
+  std::vector<double> rot, trans;
+  Require(MotionStats(m, mot, rot, trans),
+          "MotionStats must accept 0.15 rad handheld turns under ShutterRotationBound=0.25");
+  mot.rotation[0] = Eigen::Vector3d(0.0, ShutterRotationBound, 0.0);
+  Require(MotionStats(m, mot, rot, trans),
+          "Single bound-hitting frame out of 25 should not veto rolling shutter for whole scene");
+  mot.rotation[1] = Eigen::Vector3d(0.0, ShutterRotationBound, 0.0);
+  Require(!MotionStats(m, mot, rot, trans),
+          "Multiple bound-hitting frames (>1%) must still fail MotionStats");
+  mot.rotation[0].setZero();
+  mot.rotation[1].setZero();
+  mot.readout[0] = ShutterReadoutBound;
+  Require(!MotionStats(m, mot, rot, trans), "Pegged readout_s must fail MotionStats");
+}
+
+void TestGuidedRegisterStalledGrowsPointsAndCenters() {
+  TempDirGuard tmp("guided_register_stalled_grow");
+  Scene scene;
+  scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  Reconstruction m;
+  m.cameras = scene.cameras;
+
+  // 4 images along X axis: images 0,1 registered, images 2,3 stalled and rescued in one call.
+  const std::array<Eigen::Vector3d, 4> cam_centers = {
+      Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Vector3d(1.5, 0.0, 0.0),
+      Eigen::Vector3d(3.0, 0.0, 0.0), Eigen::Vector3d(4.5, 0.0, 0.0)};
+  scene.images.resize(4);
+  m.images.resize(4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].frame = int(i);
+    scene.images[i].name = "L/img_" + std::to_string(i) + ".JPG";
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 100.0 + double(i);
+    scene.images[i].pose_seconds = 100.0 + double(i);
+    m.images[i].camera = 0;
+    m.images[i].registered = (i < 2);
+    if (i < 2)
+      m.images[i].pose.Set(Eigen::Quaterniond::Identity(), -cam_centers[i]);
+  }
+
+  // Generate 48 base 3D points (observed by 0,1 and visible to 2,3) plus 12 extra 3D points
+  // (linked via tracks between 0, 2, 3 so registering image 2 triggers AddPoint growing m.points!).
+  const auto& cam = m.cameras[0];
+  std::vector<Eigen::Vector3d> base_pts, extra_pts;
+  for (int gx = 0; gx < 8; ++gx)
+    for (int gy = 0; gy < 6; ++gy)
+      base_pts.emplace_back(-3.0 + 1.5 * gx, -4.5 + 1.8 * gy, 4.5 + 0.3 * ((gx + gy) % 3));
+  for (int k = 0; k < 12; ++k)
+    extra_pts.emplace_back(0.5 + 0.4 * k, -1.2 + 0.22 * k, 4.8 + 0.2 * (k % 3));
+
+  auto make_unit_desc = [](uint32_t seed) {
+    std::mt19937 g(seed * 2654435761u ^ 0x1234567u);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::array<float, 256> d{};
+    float n2 = 0.f;
+    for (float& v : d) {
+      v = nd(g);
+      n2 += v * v;
+    }
+    const float inv = 1.f / std::sqrt(std::max(n2, 1e-12f));
+    for (float& v : d)
+      v *= inv;
+    return d;
+  };
+
+  std::array<FeatureSet, 4> fsets;
+  FeatureColors colors(4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    fsets[i].image = i;
+    fsets[i].dimension = 256;
+  }
+  auto add_feat = [&](uint32_t img, const Eigen::Vector2d& px, const std::array<float, 256>& d) {
+    const uint32_t fid = uint32_t(fsets[img].pixels.size());
+    fsets[img].pixels.push_back({float(px.x()), float(px.y())});
+    fsets[img].normalized.push_back({0.f, 0.f});
+    fsets[img].scores.push_back(1.f);
+    fsets[img].descriptors.insert(fsets[img].descriptors.end(), d.begin(), d.end());
+    fsets[img].colors.push_back({120, 140, 160});
+    m.images[img].pixels.push_back(px);
+    m.images[img].points.push_back(NoPoint);
+    colors[img].push_back({120, 140, 160});
+    return fid;
+  };
+
+  for (size_t p = 0; p < base_pts.size(); ++p) {
+    const auto desc = make_unit_desc(uint32_t(100 + p));
+    ModelPoint mp;
+    mp.xyz = base_pts[p];
+    const uint64_t pid = uint64_t(m.points.size());
+    for (uint32_t i = 0; i < 4; ++i) {
+      const Eigen::Vector2d px = cam.Project(base_pts[p] - cam_centers[i]);
+      const uint32_t fid = add_feat(i, px, desc);
+      if (i < 2) {
+        mp.track.push_back({i, fid});
+        m.images[i].points[fid] = pid;
+      }
+    }
+    m.points.push_back(std::move(mp));
+  }
+
+  // Extra tracks connecting image 0, image 2, and image 3 via verified pair (0, 2) so AddPoint
+  // appends new points into m.points right after image 2 registers.
+  std::vector<Pair> pairs;
+  Pair p02{0, 2};
+  for (size_t k = 0; k < extra_pts.size(); ++k) {
+    const auto desc = make_unit_desc(uint32_t(1000 + k));
+    const uint32_t f0 = add_feat(0, cam.Project(extra_pts[k] - cam_centers[0]), desc);
+    const uint32_t f2 = add_feat(2, cam.Project(extra_pts[k] - cam_centers[2]), desc);
+    (void)add_feat(3, cam.Project(extra_pts[k] - cam_centers[3]), desc);
+    p02.inliers.push_back({f0, f2, 0.9f});
+  }
+  pairs.push_back(p02);
+
+  for (uint32_t i = 0; i < 4; ++i)
+    WriteFeatures(FeaturePath(tmp.path, i), fsets[i]);
+
+  FeatureCompaction compaction;
+  compaction.Compact(m, pairs, colors);
+  Tracks graph(m, pairs);
+  std::vector<uint64_t> points(graph.tracks.size(), NoPoint);
+  std::vector<std::vector<size_t>> adjacency(4);
+  adjacency[0].push_back(0);
+  adjacency[2].push_back(0);
+  std::vector<Eigen::Vector3d> positions(cam_centers.begin(), cam_centers.end());
+
+  ImuPriorContext imu;
+  imu.available = true;
+  imu.body_rotation.assign(4, Eigen::Quaterniond::Identity());
+  imu.boresight = {Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
+  imu.verified = {true, false};
+  imu.source = {"navigation", "none"};
+
+  const size_t points_before = m.points.size();
+  std::set<uint32_t> recent;
+  size_t attempted = 0;
+  const size_t rescued = GuidedRegisterStalled(tmp.path, scene, m, pairs, adjacency, positions, imu,
+                                               compaction, colors, graph, points, recent, attempted);
+  Require(rescued == 2 && m.images[2].registered && m.images[3].registered,
+          "GuidedRegisterStalled must rescue both stalled images safely, rescued=" +
+              std::to_string(rescued));
+  Require(m.points.size() > points_before,
+          "Fixture must grow m.points during loop to exercise pid_seen resizing");
+  RequireNear(m.images[2].pose.Center(), cam_centers[2], 1e-2, "Rescued image 2 center mismatch");
+  RequireNear(m.images[3].pose.Center(), cam_centers[3], 1e-2, "Rescued image 3 center mismatch");
+}
+
+void TestLasPlyPreservesWarpedBoundsBeyondHeader() {
+  TempDirGuard tmp("las_ply_warped_bounds");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0), scale(0.001, 0.001, 0.001);
+
+  // Raw LAS header spans X in [-1, 1], Y in [-1, 1], Z in [3, 4].
+  std::vector<LasPoint> raw_records;
+  for (int ix = -4; ix <= 4; ++ix)
+    for (int iy = -4; iy <= 4; ++iy) {
+      LasPoint p;
+      p.raw = {ix * 250, iy * 250, 3500};
+      p.rgb = {30000, 30000, 30000};
+      raw_records.push_back(p);
+    }
+  const fs::path las_path = tmp.path / "raw.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, raw_records);
+  const LasHeader hdr = ReadLasHeader(las_path);
+
+  // Simulate LasDriftWarp displacing points by +0.60 m along +X (pushing outer points to X = 1.60 m,
+  // well beyond raw hdr.upper.x = 1.00 m).
+  LasReachData reach;
+  reach.coordinates_file = tmp.path / "coords.cache";
+  reach.rgb_file = tmp.path / "rgb.cache";
+  reach.source_metadata = FileMetadata(las_path);
+  reach.total_records = hdr.count;
+  reach.kept_count = raw_records.size();
+  reach.has_rgb = true;
+  Eigen::Vector3d lo = Eigen::Vector3d::Constant(INFINITY);
+  Eigen::Vector3d hi = Eigen::Vector3d::Constant(-INFINITY);
+  {
+    std::ofstream c_out(reach.coordinates_file, std::ios::binary);
+    std::ofstream r_out(reach.rgb_file, std::ios::binary);
+    for (const auto& r : raw_records) {
+      LasPoint warped = r;
+      warped.raw[0] += 600;  // +0.60 m shift
+      const Eigen::Vector3d w = LasCoordinates(hdr, warped);
+      lo = lo.cwiseMin(w);
+      hi = hi.cwiseMax(w);
+      c_out.write(reinterpret_cast<const char*>(warped.raw.data()), 3 * sizeof(int32_t));
+      r_out.write(reinterpret_cast<const char*>(warped.rgb.data()), 3 * sizeof(uint16_t));
+    }
+  }
+  reach.bounds_lower = lo;
+  reach.bounds_upper = hi;
+  reach.has_bounds = true;
+
+  Reconstruction model;
+  model.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  model.images.resize(1);
+  model.images[0].camera = 0;
+  model.images[0].registered = true;
+  model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+
+  std::vector<uint8_t> buf;
+  const Json rep = ExportLasPly(las_path, hdr, tmp.path / "warped.ply", 0.25, &model, {}, {},
+                                &reach, 2, &buf);
+  Require(rep.at("points").get<uint64_t>() == raw_records.size(),
+          "Warped points pushed beyond unwarped LAS header AABB must not be silently clipped, got " +
+              std::to_string(rep.at("points").get<uint64_t>()) + "/" +
+              std::to_string(raw_records.size()));
+  // Verify at least one exported PLY vertex sits at X > 1.5 m (outside hdr.upper.x = 1.0 m).
+  float max_x = -1e9f;
+  for (size_t i = 0; i < buf.size(); i += 27) {
+    float x = 0.f;
+    std::memcpy(&x, buf.data() + i, sizeof(float));
+    max_x = std::max(max_x, x);
+  }
+  Require(max_x > 1.5f, "Exported PLY must preserve warped vertices past original header max_x=1.0");
+}
+
+void TestSmoothWbChannelTridiagonalMatchesDense() {
+  using namespace photometric_internal;
+  Reconstruction model;
+  model.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  const size_t n = 120;
+  model.images.resize(n);
+  std::vector<uint32_t> written(n);
+  std::vector<double> seconds(n), raw_offset(n);
+  std::vector<int> obs_counts(n);
+  std::mt19937 rng(4242u);
+  std::normal_distribution<double> noise(0.0, 0.25);
+  for (size_t i = 0; i < n; ++i) {
+    written[i] = uint32_t(i);
+    model.images[i].camera = uint32_t(i % 2);
+    model.images[i].registered = true;
+    // Include gaps > kWbSmoothMaxDtS (2.5 s) and large step jumps to exercise Huber IRLS.
+    seconds[i] = double(i / 2) * 0.8 + (i >= 60 ? 10.0 : 0.0);
+    raw_offset[i] = (i >= 40 && i < 80 ? 0.55 : -0.20) + noise(rng);
+    obs_counts[i] = int(5 + (i * 17) % 140);
+  }
+  const std::vector<double> fast = SmoothWbChannel(model, written, seconds, raw_offset, obs_counts);
+
+  // Reference dense Eigen::MatrixXd::ldlt() implementation.
+  std::vector<double> dense = raw_offset;
+  for (uint32_t cid = 0; cid < 2; ++cid) {
+    std::vector<size_t> seq;
+    for (size_t s = 0; s < n; ++s)
+      if (model.images[written[s]].camera == cid)
+        seq.push_back(s);
+    std::sort(seq.begin(), seq.end(), [&](size_t a, size_t b) {
+      const double sa = seconds[written[a]], sb = seconds[written[b]];
+      if (sa != sb)
+        return sa < sb;
+      return written[a] != written[b] ? written[a] < written[b] : a < b;
+    });
+    const int k = int(seq.size());
+    std::vector<double> hw(size_t(std::max(0, k - 1)), 1.0);
+    std::vector<double> cur(size_t(k), 0.0);
+    for (int iter = 0; iter < kWbSmoothIters; ++iter) {
+      Eigen::MatrixXd mat = Eigen::MatrixXd::Zero(k, k);
+      Eigen::VectorXd rhs = Eigen::VectorXd::Zero(k);
+      for (int i = 0; i < k; ++i) {
+        const size_t s = seq[size_t(i)];
+        const double dw = std::min(double(obs_counts[s]), 100.0);
+        mat(i, i) += dw + kWbGlobalPrior;
+        rhs[i] += dw * raw_offset[s];
+        if (i + 1 < k) {
+          const double dt = std::abs(seconds[written[seq[size_t(i + 1)]]] - seconds[written[s]]);
+          if (dt <= kWbSmoothMaxDtS) {
+            const double sw = kWbSmoothWeight * hw[size_t(i)];
+            mat(i, i) += sw;
+            mat(i + 1, i + 1) += sw;
+            mat(i, i + 1) -= sw;
+            mat(i + 1, i) -= sw;
+          }
+        }
+      }
+      const Eigen::VectorXd sol = mat.ldlt().solve(rhs);
+      for (int i = 0; i < k; ++i)
+        cur[size_t(i)] = std::clamp(sol[i], -kWbMaxAbsEv, kWbMaxAbsEv);
+      for (int i = 0; i + 1 < k; ++i) {
+        const double diff = std::abs(cur[size_t(i)] - cur[size_t(i + 1)]);
+        hw[size_t(i)] =
+            diff < kWbSmoothHuberEv ? 1.0 : kWbSmoothHuberEv / std::max(diff, 1e-6);
+      }
+    }
+    for (int i = 0; i < k; ++i)
+      dense[seq[size_t(i)]] = cur[size_t(i)];
+  }
+  double max_diff = 0.0;
+  for (size_t i = 0; i < n; ++i)
+    max_diff = std::max(max_diff, std::abs(fast[i] - dense[i]));
+  Require(max_diff < 1e-12, "Thomas tridiagonal WB smoother drifted from dense LDLT: max_diff=" +
+                                std::to_string(max_diff));
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -6146,6 +6800,20 @@ int main() {
        geosun::TestLasDriftWarpHalfSpaceSeparationAndGates},
       {"LasPly_CoverageFirstAndOrientationInvariance",
        geosun::TestExportLasPlyCoverageFirstAndOrientationInvariance},
+      {"Solvers_P3PAndRobustSimilarityEdgeCases",
+       geosun::TestSolversP3PAndRobustSimilarityEdgeCases},
+      {"Verification_KnownRotationUsesFreePoseInliers",
+       geosun::TestVerifyKnownRotationUsesFreePoseInliers},
+      {"Scene_EstimateImuTimeOffsetRecoversLargeOffset",
+       geosun::TestEstimateImuTimeOffsetRecoversLargeOffset},
+      {"Shutter_BuildRigFramesGlitchesAndMotionStats",
+       geosun::TestBuildRigFramesGlitchFilteringAndMotionStats},
+      {"Sfm_GuidedRegisterStalledGrowsPointsAndCenters",
+       geosun::TestGuidedRegisterStalledGrowsPointsAndCenters},
+      {"LasPly_PreservesWarpedBoundsBeyondHeader",
+       geosun::TestLasPlyPreservesWarpedBoundsBeyondHeader},
+      {"Photometric_SmoothWbTridiagonalMatchesDense",
+       geosun::TestSmoothWbChannelTridiagonalMatchesDense},
   };
   for (const auto& c : cases) {
     try {

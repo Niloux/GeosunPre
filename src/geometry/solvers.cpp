@@ -148,8 +148,10 @@ bool SolveQuadricPair(const Eigen::Matrix3d& D, const Eigen::Vector3d& tau,
   const double C = e_t.dot(D * e_t);
   const double quad_scale = std::max({std::abs(A), std::abs(B), std::abs(C), 1e-30});
   if (std::abs(A) < 1e-12 * quad_scale) {
+    // Projective root at t = 0: lambda = e_s.
+    push_dir(1.0, 0.0);
     if (std::abs(B) >= 1e-12 * quad_scale)
-      push_dir(-C / B, 1.0);
+      push_dir(-C, B);
     return true;
   }
   double disc = B * B - 4.0 * A * C;
@@ -157,9 +159,14 @@ bool SolveQuadricPair(const Eigen::Matrix3d& D, const Eigen::Vector3d& tau,
     return true;
   disc = std::max(0.0, disc);
   const double sq = std::sqrt(disc);
-  push_dir((-B + sq) / (2.0 * A), 1.0);
-  if (sq > 1e-14 * quad_scale)
-    push_dir((-B - sq) / (2.0 * A), 1.0);
+  const double q_root = -0.5 * (B + std::copysign(sq, B));
+  if (std::abs(q_root) > 1e-15 * quad_scale) {
+    push_dir(q_root, A);
+    if (sq > 1e-14 * quad_scale)
+      push_dir(C, q_root);
+  } else {
+    push_dir(0.0, 1.0);
+  }
   return true;
 }
 
@@ -199,8 +206,14 @@ std::vector<Pose> SolveP3P(const std::array<Eigen::Vector3d, 3>& world_pts,
   M23(2, 2) = 1.0;
   M23(1, 2) = M23(2, 1) = -b23;
 
-  const Eigen::Matrix3d D1 = a23 * M12 - a12 * M23;
-  const Eigen::Matrix3d D2 = a23 * M13 - a13 * M23;
+  const double a_scale = std::max({a12, a13, a23});
+  const double na12 = a12 / a_scale;
+  const double na13 = a13 / a_scale;
+  const double na23 = a23 / a_scale;
+  const Eigen::Matrix3d D1 = na23 * M12 - na12 * M23;
+  const Eigen::Matrix3d D2 = na23 * M13 - na13 * M23;
+  const double n1 = D1.norm();
+  const double n2 = D2.norm();
 
   const double c0 = Det3(D1);
   const double c1 = (Adjugate3(D1) * D2).trace();
@@ -213,16 +226,21 @@ std::vector<Pose> SolveP3P(const std::array<Eigen::Vector3d, 3>& world_pts,
     Eigen::Vector3d tau_a, tau_b;
     if (!FactorRank2Symmetric(D0, tau_a, tau_b))
       continue;
-    const Eigen::Matrix3d& ref = D2.norm() >= D1.norm() ? D2 : D1;
+    // Choose the quadric most linearly independent from D0 = D1 + gamma * D2.
+    const Eigen::Matrix3d& ref = (std::abs(gamma) * n2 > n1) ? D1 : D2;
     SolveQuadricPair(ref, tau_a, cand_dirs);
     SolveQuadricPair(ref, tau_b, cand_dirs);
-    if (!cand_dirs.empty())
-      break;
   }
 
   const Eigen::Vector3d x_bar = (world_pts[0] + world_pts[1] + world_pts[2]) / 3.0;
   const std::array<Eigen::Vector3d, 3> x_centered = {
       world_pts[0] - x_bar, world_pts[1] - x_bar, world_pts[2] - x_bar};
+  auto cosine_res = [&](const Eigen::Vector3d& l) {
+    return Eigen::Vector3d(
+        l[0] * l[0] + l[1] * l[1] - 2.0 * b12 * l[0] * l[1] - a12,
+        l[0] * l[0] + l[2] * l[2] - 2.0 * b13 * l[0] * l[2] - a13,
+        l[1] * l[1] + l[2] * l[2] - 2.0 * b23 * l[1] * l[2] - a23);
+  };
 
   for (Eigen::Vector3d lam : cand_dirs) {
     const double q_sum =
@@ -231,14 +249,12 @@ std::vector<Pose> SolveP3P(const std::array<Eigen::Vector3d, 3>& world_pts,
       continue;
     lam *= std::sqrt((a12 + a13 + a23) / q_sum);
 
-    // 3 iterations of Gauss-Newton polish on the 3 cosine-law equations.
-    bool valid = true;
+    // Up to 3 monotonic Gauss-Newton polish iterations on the 3 cosine-law equations; keep the
+    // best positive iterate rather than discarding an accurate pre-polish pose near degeneracies.
+    Eigen::Vector3d r = cosine_res(lam);
+    double r_norm = r.norm();
     for (int it = 0; it < 3; ++it) {
-      Eigen::Vector3d r;
-      r[0] = lam[0] * lam[0] + lam[1] * lam[1] - 2.0 * b12 * lam[0] * lam[1] - a12;
-      r[1] = lam[0] * lam[0] + lam[2] * lam[2] - 2.0 * b13 * lam[0] * lam[2] - a13;
-      r[2] = lam[1] * lam[1] + lam[2] * lam[2] - 2.0 * b23 * lam[1] * lam[2] - a23;
-      if (r.cwiseAbs().maxCoeff() <= 1e-12 * std::max({a12, a13, a23}))
+      if (r.cwiseAbs().maxCoeff() <= 1e-12 * a_scale)
         break;
       Eigen::Matrix3d J = Eigen::Matrix3d::Zero();
       J(0, 0) = 2.0 * (lam[0] - b12 * lam[1]);
@@ -248,18 +264,19 @@ std::vector<Pose> SolveP3P(const std::array<Eigen::Vector3d, 3>& world_pts,
       J(2, 1) = 2.0 * (lam[1] - b23 * lam[2]);
       J(2, 2) = 2.0 * (lam[2] - b23 * lam[1]);
       const Eigen::Vector3d step = J.fullPivLu().solve(-r);
-      if (!step.allFinite()) {
-        valid = false;
+      if (!step.allFinite())
         break;
-      }
-      lam += step;
-      if ((lam.array() <= 0.0).any()) {
-        valid = false;
+      const Eigen::Vector3d next_lam = lam + step;
+      if ((next_lam.array() <= 0.0).any())
         break;
-      }
+      const Eigen::Vector3d next_r = cosine_res(next_lam);
+      const double next_norm = next_r.norm();
+      if (!std::isfinite(next_norm) || next_norm >= r_norm)
+        break;
+      lam = next_lam;
+      r = next_r;
+      r_norm = next_norm;
     }
-    if (!valid)
-      continue;
 
     const std::array<Eigen::Vector3d, 3> y_pts = {lam[0] * y1, lam[1] * y2, lam[2] * y3};
     const Eigen::Vector3d y_bar = (y_pts[0] + y_pts[1] + y_pts[2]) / 3.0;

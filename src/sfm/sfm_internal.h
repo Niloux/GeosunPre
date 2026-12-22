@@ -78,6 +78,9 @@ std::optional<Similarity> FitImuAnchoredSimilarity(const Scene& scene, const Rec
                                                    const std::vector<Eigen::Vector3d>& centers,
                                                    const std::vector<Eigen::Vector3d>& targets);
 
+Pair VerifyKnownRotation(const Scene& scene, const Reconstruction& model, const MatchSet& matches,
+                         const Eigen::Matrix3d& R_prior, const Pose* free_pose = nullptr);
+
 std::vector<Pair> VerifyPairs(const Scene& scene, const Reconstruction& model,
                               const std::filesystem::path& work,
                               const std::vector<std::array<uint32_t, 2>>& candidates, int workers,

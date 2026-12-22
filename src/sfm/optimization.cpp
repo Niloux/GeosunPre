@@ -926,7 +926,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     std::array<double, 7> rig{};
   };
   std::optional<BaSnapshot> snapshot;
-  if (use_cuda_dense && options.use_mixed_precision_solves) {
+  if (use_cuda_dense) {
     BaSnapshot snap;
     snap.points.resize(m.points.size());
     for (size_t i = 0; i < m.points.size(); ++i)

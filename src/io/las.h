@@ -43,6 +43,10 @@ struct LasReachData {
   uint64_t excluded_count = 0;
   uint64_t out_of_reach_count = 0;
   bool has_rgb = false;
+  // Working-frame AABB of kept coordinates (accounts for in-place LasDriftWarp displacements).
+  Eigen::Vector3d bounds_lower = Eigen::Vector3d::Zero();
+  Eigen::Vector3d bounds_upper = Eigen::Vector3d::Zero();
+  bool has_bounds = false;
 
   LasReachData() = default;
   LasReachData(const LasReachData&) = delete;

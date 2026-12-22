@@ -847,6 +847,8 @@ bool RefineNearRotation(const std::vector<Measurement>& ra, const std::vector<Me
   return true;
 }
 
+}  // namespace
+
 Pair VerifyKnownRotation(const Scene& scene, const Reconstruction& model, const MatchSet& matches,
                          const Eigen::Matrix3d& R_prior, const Pose* free_pose) {
   Pair result{matches.a, matches.b};
@@ -909,14 +911,6 @@ Pair VerifyKnownRotation(const Scene& scene, const Reconstruction& model, const 
       trials = std::min(trials, size_t(std::clamp(needed, 32., 256.)));
     }
   }
-  if (best_loose < 24)
-    return result;
-  std::vector<size_t> loose_inliers;
-  const Eigen::Matrix3d E_loose = CrossMatrix(best_t) * R_prior;
-  for (size_t i = 0; i < ra.size(); ++i)
-    if (EpipolarSquared(E_loose, ra[i], rb[i]) <= loose_sq)
-      loose_inliers.push_back(i);
-
   auto eval_strict = [&](const Eigen::Matrix3d& R_cand, const Eigen::Vector3d& t_cand,
                          size_t& support, double& cost) {
     const Eigen::Matrix3d E = CrossMatrix(t_cand) * R_cand;
@@ -931,20 +925,40 @@ Pair VerifyKnownRotation(const Scene& scene, const Reconstruction& model, const 
 
   Eigen::Matrix3d R_best = R_prior;
   Eigen::Vector3d t_best = best_t;
-  bool have_refined =
-      RefineNearRotation(ra, rb, loose_inliers, R_prior, rot_sigma_rad, 3.0, R_best, t_best) &&
-      RotationAngleDeg(R_best * R_prior.transpose()) <= 5.0;
+  bool have_refined = false;
   size_t best_strict = 0;
   double best_strict_cost = INFINITY;
-  if (have_refined)
-    eval_strict(R_best, t_best, best_strict, best_strict_cost);
+  if (best_loose >= 24) {
+    std::vector<size_t> loose_inliers;
+    const Eigen::Matrix3d E_loose = CrossMatrix(best_t) * R_prior;
+    for (size_t i = 0; i < ra.size(); ++i)
+      if (EpipolarSquared(E_loose, ra[i], rb[i]) <= loose_sq)
+        loose_inliers.push_back(i);
+    have_refined =
+        RefineNearRotation(ra, rb, loose_inliers, R_prior, rot_sigma_rad, 3.0, R_best, t_best) &&
+        RotationAngleDeg(R_best * R_prior.transpose()) <= 5.0;
+    if (have_refined)
+      eval_strict(R_best, t_best, best_strict, best_strict_cost);
+  }
   if (free_pose &&
       RotationAngleDeg(free_pose->Rotation().toRotationMatrix() * R_prior.transpose()) <= 10.0) {
     Eigen::Matrix3d R_alt = free_pose->Rotation().toRotationMatrix();
     Eigen::Vector3d t_alt = free_pose->Translation();
     if (t_alt.norm() >= 1e-12) {
       t_alt.normalize();
-      if (RefineNearRotation(ra, rb, loose_inliers, R_prior, rot_sigma_rad, 3.0, R_alt, t_alt) &&
+      const Eigen::Matrix3d E_free = CrossMatrix(t_alt) * R_alt;
+      std::vector<size_t> free_inliers;
+      for (size_t i = 0; i < ra.size(); ++i)
+        if (EpipolarSquared(E_free, ra[i], rb[i]) <= 9.0)
+          free_inliers.push_back(i);
+      if (free_inliers.size() < 24) {
+        free_inliers.clear();
+        for (size_t i = 0; i < ra.size(); ++i)
+          if (EpipolarSquared(E_free, ra[i], rb[i]) <= loose_sq)
+            free_inliers.push_back(i);
+      }
+      if (free_inliers.size() >= 6 &&
+          RefineNearRotation(ra, rb, free_inliers, R_prior, rot_sigma_rad, 3.0, R_alt, t_alt) &&
           RotationAngleDeg(R_alt * R_prior.transpose()) <= 5.0) {
         size_t alt_strict = 0;
         double alt_cost = INFINITY;
@@ -1007,7 +1021,6 @@ Pair VerifyKnownRotation(const Scene& scene, const Reconstruction& model, const 
   result.angle = best_angles.empty() ? 0 : Quantile(best_angles, .5);
   return result;
 }
-}  // namespace
 
 // Each pair is verified independently with its own fixed seed, so the result does not depend on
 // the thread count.
