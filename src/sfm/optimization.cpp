@@ -1,5 +1,6 @@
 #include "sfm/optimization.h"
 #include "gpu/device.h"
+#include "io/scene.h"
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
 #include <ceres/product_manifold.h>
@@ -262,7 +263,21 @@ struct Position {
     T c[3];
     Center(pose, c);
     for (int i = 0; i < 3; ++i)
-      r[i] = (c[i] - T(target[i])) / T(NavigationSigma);
+      r[i] = (c[i] - T(target[i])) / T(NavigationGlobalSigma);
+    return true;
+  }
+};
+// Short-window consecutive same-lens camera-center displacement prior: C_b - C_a ≈ delta.
+struct RelativePositionCost {
+  Eigen::Vector3d delta;
+  double sigma = NavigationRelativeSigma;
+  template <class T>
+  bool operator()(const T* pose_a, const T* pose_b, T* r) const {
+    T ca[3], cb[3];
+    Center(pose_a, ca);
+    Center(pose_b, cb);
+    for (int i = 0; i < 3; ++i)
+      r[i] = ((cb[i] - ca[i]) - T(delta[i])) / T(sigma);
     return true;
   }
 };
@@ -515,6 +530,38 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
   rig.Set(q, t);
   return true;
 }
+std::vector<RelativePositionPrior> BuildRelativePositionPriors(
+    const Scene& scene, const Reconstruction& model,
+    const std::vector<Eigen::Vector3d>& navigation) {
+  std::vector<RelativePositionPrior> priors;
+  if (navigation.size() != model.images.size() || scene.images.size() != model.images.size())
+    return priors;
+  constexpr double kMaxDtS = 5.0;
+  constexpr double kMaxStepM = 8.0;
+  std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
+  for (uint32_t id = 0; id < model.images.size(); ++id) {
+    if (!model.images[id].registered || !navigation[id].allFinite())
+      continue;
+    const uint32_t cam = model.images[id].camera;
+    if (cam < 2)
+      by_lens[cam].emplace_back(ExposureTime(scene.images[id]), id);
+  }
+  for (uint32_t cam = 0; cam < 2; ++cam) {
+    auto& seq = by_lens[cam];
+    std::sort(seq.begin(), seq.end());
+    for (size_t i = 1; i < seq.size(); ++i) {
+      const double dt = seq[i].first - seq[i - 1].first;
+      if (!(dt > 0.0) || dt > kMaxDtS)
+        continue;
+      const uint32_t a = seq[i - 1].second, b = seq[i].second;
+      const Eigen::Vector3d delta = navigation[b] - navigation[a];
+      if (!delta.allFinite() || delta.norm() > kMaxStepM)
+        continue;
+      priors.push_back({a, b, delta, NavigationRelativeSigma});
+    }
+  }
+  return priors;
+}
 Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
               int workers, int iterations, const std::set<uint32_t>& variable_images,
               const std::vector<PlaneConstraint>& planes, const std::vector<Eigen::Vector3d>& nav,
@@ -522,7 +569,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
               const std::vector<RigFrame>& frames, const std::set<uint64_t>& fixed_points,
               bool fixed_rig_and_readout, const std::vector<Eigen::Vector3d>& imu_omega,
               const std::vector<RelativeRotationPrior>& relative_rotations,
-              double function_tolerance, std::array<double, 2> imu_shutter_sigma) {
+              double function_tolerance, std::array<double, 2> imu_shutter_sigma,
+              const std::vector<RelativePositionPrior>& relative_positions) {
   const auto started = Clock::now();
   // Declared before `problem` so C++ reverse destruction destroys all ScaledLoss wrappers first.
   ceres::CauchyLoss plane_loss(PlaneGate / PlaneBaseSigma);
@@ -739,10 +787,9 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           m.points[p.point].xyz.data());
     }
   if (!nav.empty()) {
-    // Keep full quadratic stiffness across the entire NavigationGate (0.25 m) so large-extent
-    // outdoor scenes cannot bow vertically under pixel-only reprojection pull, while still
-    // limiting extreme GPS glitches beyond the gate.
-    auto* nav_loss = new ceres::HuberLoss(NavigationGate / NavigationSigma);
+    // Redescending Cauchy global position anchor (sigma = 10 cm, gate = 15 cm) anchors the metric
+    // coordinate frame while releasing smoothly on locally bent or jumped SLAM segments (>15 cm).
+    auto* nav_loss = new ceres::CauchyLoss(NavigationGlobalGate / NavigationGlobalSigma);
     for (uint32_t id : used_images) {
       if (shutter)
         problem.AddResidualBlock(
@@ -752,6 +799,34 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         problem.AddResidualBlock(
             new ceres::AutoDiffCostFunction<Position, 3, 7>(new Position{nav.at(id)}), nav_loss,
             m.images[id].pose.params.data());
+    }
+  }
+  size_t relative_position_count = 0;
+  if (!relative_positions.empty()) {
+    ceres::LossFunction* rel_pos_loss = nullptr;
+    for (const auto& rp : relative_positions) {
+      if (!used_images.count(rp.a) || !used_images.count(rp.b) || !(rp.sigma > 0.0) ||
+          !rp.delta.allFinite())
+        continue;
+      const bool fixed_a = (!metric && rp.a == m.gauge_image) ||
+                           (!variable_images.empty() && !variable_images.count(rp.a));
+      const bool fixed_b = (!metric && rp.b == m.gauge_image) ||
+                           (!variable_images.empty() && !variable_images.count(rp.b));
+      if (fixed_a && fixed_b)
+        continue;
+      if (!rel_pos_loss)
+        rel_pos_loss = new ceres::CauchyLoss(NavigationRelativeGate / NavigationRelativeSigma);
+      if (shutter)
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<RelativePositionCost, 3, 10, 10>(
+                new RelativePositionCost{rp.delta, rp.sigma}),
+            rel_pos_loss, shutter_images[rp.a].data(), shutter_images[rp.b].data());
+      else
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<RelativePositionCost, 3, 7, 7>(
+                new RelativePositionCost{rp.delta, rp.sigma}),
+            rel_pos_loss, m.images[rp.a].pose.params.data(), m.images[rp.b].pose.params.data());
+      ++relative_position_count;
     }
   }
   if (shutter && !imu_omega.empty()) {
@@ -1084,6 +1159,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           {"metric_constraints", metric},
           {"rig_frames", rig_frames},
           {"relative_rotation_priors", relative_rotation_count},
+          {"relative_position_priors", relative_position_count},
           {"rolling_shutter", shutter != nullptr},
           {"observations", observations},
           {"solver", ceres::LinearSolverTypeToString(summary.linear_solver_type_used)},

@@ -119,6 +119,12 @@ PoseEstimate EstimateImagePose(const Scene& scene, const Reconstruction& model,
                                const Eigen::Vector3d* navigation, const ImuPriorContext& imu,
                                bool in_nav_frame);
 
+Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& model,
+                                      const std::vector<Pair>& pairs,
+                                      const std::vector<size_t>& neighbors,
+                                      const std::vector<Eigen::Vector3d>& positions, uint32_t id,
+                                      Eigen::Vector3d* out_offset = nullptr);
+
 Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model,
                                  const std::vector<Pair>& pairs,
                                  const std::vector<std::vector<size_t>>& adjacency,

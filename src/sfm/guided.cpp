@@ -331,8 +331,8 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     const Eigen::Vector3d& C_pred = positions[id];
     const double t_id = ExposureTime(scene.images[id]);
 
-    // Estimate local SfM-vs-prior offset from nearby well-aligned images strictly for 2D-3D
-    // projection screening; SolvePnPKnownRotation still enforces the uncompensated NavigationGate.
+    // Estimate local SfM-vs-prior offset from nearby registered images for both 2D-3D projection
+    // screening and the relative NavigationGate center passed to SolvePnPKnownRotation.
     std::array<std::vector<double>, 3> dv_axes, dr_axes;
     for (uint32_t v = 0; v < n; ++v) {
       if (!m.images[v].registered || v >= positions.size() || !positions[v].allFinite())
@@ -341,7 +341,7 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
           std::abs(ExposureTime(scene.images[v]) - t_id) > 12.0)
         continue;
       const Eigen::Vector3d dv = centers[v] - positions[v];
-      if (dv.norm() <= 0.50) {
+      if (dv.norm() <= 5.0) {
         for (int k = 0; k < 3; ++k)
           dv_axes[k].push_back(dv[k]);
       }
@@ -368,11 +368,11 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
       return out;
     };
     Eigen::Vector3d C_screen = C_pred;
-    if (dv_axes[0].size() >= 3) {
+    if (!dv_axes[0].empty()) {
       Eigen::Vector3d delta_C = median_vec(dv_axes);
       const double n_dc = delta_C.norm();
-      if (n_dc > 0.35)
-        delta_C *= (0.35 / n_dc);
+      if (n_dc > 5.0)
+        delta_C *= (5.0 / n_dc);
       C_screen += delta_C;
     }
     Eigen::Matrix3d R_screen = R_pred;
@@ -459,7 +459,7 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     trial_image.camera = cam_id;
     trial_image.pixels = compaction.original_pixels[id];
     Pose known_pose;
-    if (!SolvePnPKnownRotation(cam, trial_image, xyz, old_features, R_pred, &positions[id], id,
+    if (!SolvePnPKnownRotation(cam, trial_image, xyz, old_features, R_pred, &C_screen, id,
                                known_pose))
       continue;
 
@@ -499,7 +499,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
   Log("Guided densify: building point descriptors...");
   const PointDescriptors pt_descs(work, m, compaction);
   const uint32_t n = uint32_t(m.images.size());
-  auto centers = RegisteredCenters(m);
+  const auto centers = RegisteredCenters(m);
 
   GuidedMatchConfig cfg;
   cfg.search_px = 4.5;

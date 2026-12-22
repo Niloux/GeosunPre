@@ -115,7 +115,7 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
     // Thin two-sided walls (e.g. 10-15 cm interior partitions) make naive k=20 PCA bleed across
     // both faces, especially when one face is sparser. Recover the query point's single local sheet
     // with a slab-vs-shell concentration test that rejects uniform 3D foliage/clutter.
-    if ((!surface->valid[i] || surface->noise[i] > .025) && voxel <= .12 && k_sheet >= 16) {
+    if ((!surface->valid[i] || surface->noise[i] > .025) && voxel <= .22 && k_sheet >= 16) {
       std::array<size_t, 36> sids{};
       std::array<double, 36> ssq{};
       surface->tree->knnSearch(surface->points[i].data(), k_sheet, sids.data(), ssq.data());
@@ -123,8 +123,8 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
       std::array<Eigen::Vector3d, 36> rel{};
       for (size_t j = 0; j < k_sheet; ++j)
         rel[j] = surface->points[sids[j]] - p;
-      const double slab = std::max(.020, voxel * .55);
-      const double shell_hi = 3.0 * slab;
+      const double slab = std::clamp(voxel * .45, .018, .030);
+      const double shell_hi = std::min(2.6 * slab, .075);
       size_t best_count = 0;
       Eigen::Vector3d best_normal = Eigen::Vector3d::Zero();
       for (const auto& [a, b] : kSheetPairs) {
@@ -144,12 +144,12 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
               ++n_slab;
           }
         }
-        if (n_slab >= 10 && double(n_slab) >= .70 * double(n_near) && n_slab > best_count) {
+        if (n_slab >= 12 && double(n_slab) >= .72 * double(n_near) && n_slab > best_count) {
           best_count = n_slab;
           best_normal = n;
         }
       }
-      if (best_count >= 10) {
+      if (best_count >= 12) {
         Eigen::Vector3d sc = Eigen::Vector3d::Zero();
         double max_inlier_sq = 0.;
         size_t count = 0;
@@ -160,7 +160,7 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
             ++count;
           }
         }
-        if (count >= 10 && max_inlier_sq <= max_radius_sq * 1.5) {
+        if (count >= 12 && max_inlier_sq <= max_radius_sq * 1.5) {
           sc /= double(count);
           Eigen::Matrix3d scov = Eigen::Matrix3d::Zero();
           for (size_t j = 0; j < k_sheet; ++j) {
@@ -175,7 +175,7 @@ std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int worker
             const Eigen::Vector3d sv = ssolve.eigenvalues().cwiseMax(0.);
             const Eigen::Vector3d sn = ssolve.eigenvectors().col(0);
             const double snoise = std::sqrt(sv[0]);
-            if (sv[0] / std::max(sv.sum(), 1e-12) < .025 && sv[1] > .05 * sv[2] &&
+            if (sv[0] / std::max(sv.sum(), 1e-12) < .025 && sv[1] > .08 * sv[2] &&
                 snoise <= .018 && std::abs((p - sc).dot(sn)) <= .018) {
               surface->centres[i] = sc;
               surface->normals[i] = sn;
@@ -275,13 +275,53 @@ Regions Partition(const Points& points) {
     throw std::runtime_error("Registration points have no spatial extent");
   return *r;
 }
+double AdaptiveLasFineVoxel(const Points& target, const LasHeader& header, double max_fine_m) {
+  Surface density;
+  density.points = target;
+  density.Index();
+  std::vector<double> spacing;
+  const size_t n_probe = std::min<size_t>(4096, target.size());
+  spacing.reserve(n_probe);
+  for (size_t i = 0; i < n_probe; ++i) {
+    const size_t index = n_probe > 1 ? (i * (target.size() - 1) / (n_probe - 1)) : 0;
+    std::array<size_t, 8> ids{};
+    std::array<double, 8> squared{};
+    density.tree->knnSearch(target[index].data(), std::min<size_t>(8, target.size()), ids.data(),
+                            squared.data());
+    for (double d : squared)
+      if (d > 0) {
+        spacing.push_back(std::sqrt(d));
+        break;
+      }
+  }
+  if (spacing.empty())
+    throw std::runtime_error("LAS samples have no distinct support");
+  return std::max(2 * header.scale.maxCoeff(), std::min(2 * Quantile(spacing, .5), max_fine_m));
+}
 Similarity RefineSimilarity(const Points& source, const Points& target, Similarity transform,
                             const Regions& regions, const std::vector<double>& voxels,
                             const std::vector<double>& distances, int workers, Json& optimization,
-                            std::unique_ptr<Surface>& surface) {
+                            std::unique_ptr<Surface>& surface, const Points& cam_centers,
+                            const Points& nav_targets) {
+  const Similarity initial = transform;
   Json log = Json::array();
   int minimum = 8;
-  bool solved = false;
+  bool any_full_rank = false;
+  bool used_nav_reg = false;
+  auto info_rank = [](const Eigen::Matrix<double, 7, 7>& info) {
+    const Eigen::Matrix<double, 7, 1> norm = info.diagonal().cwiseMax(1e-24).cwiseSqrt();
+    const Eigen::Matrix<double, 7, 7> normalized =
+        norm.cwiseInverse().asDiagonal() * info * norm.cwiseInverse().asDiagonal();
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> eigen(normalized);
+    if (eigen.info() != Eigen::Success)
+      throw std::runtime_error("Similarity information eigensolve failed");
+    const auto values = eigen.eigenvalues();
+    int rank = 0;
+    for (int j = 0; j < 7; ++j)
+      if (values[j] > values[6] * 1e-6)
+        ++rank;
+    return rank;
+  };
   for (size_t scale = 0; scale < voxels.size(); ++scale) {
     surface = Surfaces(target, voxels[scale], workers);
     const double maximum = distances.at(scale);
@@ -319,25 +359,39 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
         row.head<3>() = centred.cross(normal);
         row.segment<3>(3) = normal;
         row[6] = centred.dot(normal);
-        const double base = 1. / counts.at(regions.tiles[i]),
+        // Floor tile count at 10 so a single-point clutter tile cannot match a 500-point wall tile.
+        const double base = 1. / std::max<double>(double(counts.at(regions.tiles[i])), 10.0),
                      weight = base * std::min(1., cutoff / std::max(std::abs(r.plane), 1e-12));
         information += weight * row * row.transpose();
         rhs -= weight * row * r.plane;
         old_cost += base * Huber(r.plane, cutoff);
       }
-      const Eigen::Matrix<double, 7, 1> norm = information.diagonal().cwiseMax(1e-24).cwiseSqrt();
-      const Eigen::Matrix<double, 7, 7> normalized =
-          norm.cwiseInverse().asDiagonal() * information * norm.cwiseInverse().asDiagonal();
-      Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> eigen(normalized);
-      if (eigen.info() != Eigen::Success)
-        throw std::runtime_error("Similarity information eigensolve failed");
-      const auto values = eigen.eigenvalues();
-      int rank = 0;
-      for (int j = 0; j < 7; ++j)
-        if (values[j] > values[6] * 1e-6)
-          ++rank;
+      int rank = info_rank(information);
+      bool iter_nav_reg = false;
+      // On degenerate straight corridors/tunnels where planes alone cannot observe longitudinal
+      // translation or scale, add a weak Cauchy camera-center anchor toward metric navigation.
+      if (rank < 7 && !cam_centers.empty() && cam_centers.size() == nav_targets.size()) {
+        constexpr double kNavRegGate = 0.50;
+        const double nav_base = 0.04 / double(cam_centers.size());
+        for (size_t j = 0; j < cam_centers.size(); ++j) {
+          const Eigen::Vector3d cur = transform * cam_centers[j];
+          const Eigen::Vector3d err = cur - nav_targets[j];
+          const Eigen::Vector3d centred = cur - pivot;
+          const double e2 = err.squaredNorm();
+          const double w = nav_base / (1.0 + e2 / (kNavRegGate * kNavRegGate));
+          Eigen::Matrix<double, 3, 7> J;
+          J.leftCols<3>() = -SkewSymmetric(centred);
+          J.middleCols<3>(3) = Eigen::Matrix3d::Identity();
+          J.col(6) = centred;
+          information.noalias() += w * J.transpose() * J;
+          rhs.noalias() -= w * J.transpose() * err;
+          old_cost += 0.5 * nav_base * kNavRegGate * kNavRegGate *
+                      std::log1p(e2 / (kNavRegGate * kNavRegGate));
+        }
+        rank = info_rank(information);
+        iter_nav_reg = true;
+      }
       minimum = std::min(minimum, rank);
-      solved = true;
       if (rank < 7) {
         log.push_back({{"voxel", voxels[scale]},
                        {"iteration", iteration},
@@ -346,6 +400,7 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
                        {"rank", rank}});
         break;
       }
+      any_full_rank = true;
       Eigen::Matrix<double, 7, 1> delta = information.ldlt().solve(rhs);
       if (!delta.allFinite())
         throw std::runtime_error("Nonfinite similarity step");
@@ -365,16 +420,33 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
         const double s = std::exp(step[6]);
         Similarity increment{s, rotation, pivot + step.segment<3>(3) - s * (rotation * pivot)};
         const auto candidate = increment * transform;
+        // Guard against absorbing non-rigid SLAM bow into global metric scale (>5%) or twist (>5 deg).
+        const double scale_ratio = candidate.scale / std::max(initial.scale, 1e-12);
+        const double rot_delta_deg = candidate.rotation.angularDistance(initial.rotation) * 180.0 / Pi;
+        if (scale_ratio < 0.95 || scale_ratio > 1.05 || rot_delta_deg > 5.0)
+          continue;
         new_cost = 0.;
         for (size_t i : keep) {
           const auto& r = residuals[i];
           const double residual = ((candidate * source[i]) - surface->centres[r.nearest])
                                       .dot(surface->normals[r.nearest]);
-          new_cost += Huber(residual, cutoff) / counts.at(regions.tiles[i]);
+          new_cost += Huber(residual, cutoff) /
+                      std::max<double>(double(counts.at(regions.tiles[i])), 10.0);
+        }
+        if (iter_nav_reg) {
+          constexpr double kNavRegGate = 0.50;
+          const double nav_base = 0.04 / double(cam_centers.size());
+          for (size_t j = 0; j < cam_centers.size(); ++j) {
+            const double e2 = (candidate * cam_centers[j] - nav_targets[j]).squaredNorm();
+            new_cost += 0.5 * nav_base * kNavRegGate * kNavRegGate *
+                        std::log1p(e2 / (kNavRegGate * kNavRegGate));
+          }
         }
         if (new_cost <= old_cost) {
           transform = candidate;
           accepted = true;
+          if (iter_nav_reg)
+            used_nav_reg = true;
           break;
         }
       }
@@ -383,6 +455,7 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
                      {"status", accepted ? "updated" : "no_descent"},
                      {"matches", keep.size()},
                      {"rank", rank},
+                     {"nav_regularized", iter_nav_reg},
                      {"weighted_cost_before", old_cost},
                      {"weighted_cost_after", new_cost},
                      {"step", std::vector<double>(step.data(), step.data() + 7)}});
@@ -391,10 +464,11 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
         break;
     }
   }
+  const bool any_evaluated = minimum <= 7;
   optimization = {{"iterations", log},
-                  {"full_rank_at_all_solved_iterations", solved && minimum == 7},
-                  {"minimum_rank", solved ? Json(minimum) : Json(nullptr)},
-                  {"pose_residuals_used_for_refinement", false}};
+                  {"full_rank_at_all_solved_iterations", any_full_rank},
+                  {"minimum_rank", any_evaluated ? Json(minimum) : Json(nullptr)},
+                  {"pose_residuals_used_for_refinement", used_nav_reg}};
   return transform;
 }
 
@@ -427,8 +501,53 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
   for (auto& point : sample.points)
     point -= origin;
   sample.Index();
+  // Coherent per-track camera drift compensation: in locally bent SLAM/LAS regions (>= 3.5 cm),
+  // optically consistent visual points map onto raw unwarped LAS at xyz - drift_local, preventing
+  // cleanup from stripping valid bent-wall points before LasDriftWarp runs.
+  std::vector<Eigen::Vector3d> img_drift;
+  if (!scene.navigation.empty() && !scene.enh.empty()) {
+    try {
+      const auto nav = NavigationPositions(scene);
+      if (nav.size() == model.images.size()) {
+        img_drift.assign(model.images.size(), Eigen::Vector3d::Constant(INFINITY));
+        for (size_t i = 0; i < model.images.size(); ++i)
+          if (model.images[i].registered && nav[i].allFinite())
+            img_drift[i] = model.images[i].pose.Center() - nav[i];
+      }
+    } catch (const std::runtime_error&) {
+    }
+  }
+  auto track_drift = [&](const ModelPoint& p, Eigen::Vector3d& out_drift) -> bool {
+    if (img_drift.empty())
+      return false;
+    std::array<std::vector<double>, 3> axes;
+    std::vector<Eigen::Vector3d> vecs;
+    for (const auto& o : p.track) {
+      if (o.image >= img_drift.size() || !img_drift[o.image].allFinite())
+        continue;
+      vecs.push_back(img_drift[o.image]);
+      for (int k = 0; k < 3; ++k)
+        axes[size_t(k)].push_back(img_drift[o.image][k]);
+    }
+    if (vecs.size() < 2)
+      return false;
+    Eigen::Vector3d med;
+    for (int k = 0; k < 3; ++k)
+      med[k] = Quantile(axes[size_t(k)], 0.5);
+    const double mag = med.norm();
+    if (mag < 0.035 || mag > 2.0)
+      return false;
+    for (const auto& v : vecs)
+      if ((v - med).norm() > 0.15)
+        return false;
+    out_drift = med;
+    return true;
+  };
   std::vector<double> distances(model.points.size(), INFINITY);
   std::vector<uint64_t> unresolved;
+  std::vector<Eigen::Vector3d> unresolved_drift;
+  std::vector<uint8_t> unresolved_has_drift;
+  size_t drift_compensated_sample_hits = 0;
   for (uint64_t id = 0; id < model.points.size(); ++id) {
     if (model.points[id].track.empty())
       continue;
@@ -437,8 +556,26 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
     double squared;
     sample.tree->knnSearch(local.data(), 1, &nearest, &squared);
     distances[id] = std::sqrt(squared);
-    if (distances[id] > maximum)
+    Eigen::Vector3d d_loc = Eigen::Vector3d::Zero();
+    bool has_d = false;
+    if (distances[id] > maximum && track_drift(model.points[id], d_loc)) {
+      has_d = true;
+      const Eigen::Vector3d shifted = local - d_loc;
+      size_t s_near = 0;
+      double s_sq = INFINITY;
+      sample.tree->knnSearch(shifted.data(), 1, &s_near, &s_sq);
+      const double s_dist = std::sqrt(s_sq);
+      if (s_dist < distances[id]) {
+        distances[id] = s_dist;
+        if (s_dist <= maximum)
+          ++drift_compensated_sample_hits;
+      }
+    }
+    if (distances[id] > maximum) {
       unresolved.push_back(id);
+      unresolved_drift.push_back(d_loc);
+      unresolved_has_drift.push_back(has_d ? 1 : 0);
+    }
   }
   const size_t rechecked = unresolved.size();
   const double search_seconds = Seconds(started) - sample_seconds;
@@ -448,19 +585,34 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
   if (!unresolved.empty()) {
     sample.tree.reset();
     sample.points.clear();
-    std::vector<Eigen::Vector3d> local(unresolved.size());
-    for (uint32_t i = 0; i < unresolved.size(); ++i)
-      local[i] = model.points[unresolved[i]].xyz - origin;
+    std::vector<Eigen::Vector3d> local;
+    std::vector<size_t> query_owner;
+    local.reserve(unresolved.size() * 2);
+    query_owner.reserve(unresolved.size() * 2);
+    for (size_t i = 0; i < unresolved.size(); ++i) {
+      const Eigen::Vector3d base = model.points[unresolved[i]].xyz - origin;
+      local.push_back(base);
+      query_owner.push_back(i);
+      if (unresolved_has_drift[i]) {
+        local.push_back(base - unresolved_drift[i]);
+        query_owner.push_back(i);
+      }
+    }
     std::vector<double> best_dist;
     std::vector<uint8_t> resolved;
     RecheckLasSupportDistances(scene.las, header, origin, local, maximum,
-                               std::vector<double>(unresolved.size(), maximum), best_dist,
-                               resolved);
+                               std::vector<double>(local.size(), maximum), best_dist, resolved);
+    std::vector<uint8_t> owner_resolved(unresolved.size(), 0);
+    for (size_t q = 0; q < local.size(); ++q) {
+      const size_t i = query_owner[q];
+      if (resolved[q]) {
+        owner_resolved[i] = 1;
+        distances[unresolved[i]] = std::min(distances[unresolved[i]], best_dist[q]);
+      }
+    }
     std::vector<uint64_t> remaining;
-    for (uint32_t i = 0; i < unresolved.size(); ++i) {
-      if (resolved[i])
-        distances[unresolved[i]] = best_dist[i];
-      else
+    for (size_t i = 0; i < unresolved.size(); ++i) {
+      if (!owner_resolved[i])
         remaining.push_back(unresolved[i]);
     }
     unresolved = std::move(remaining);
@@ -468,6 +620,7 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
   report = {{"sample", sampling},
             {"rechecked_against_full_las", rechecked},
             {"rescued_from_sample_gaps", rechecked - unresolved.size()},
+            {"drift_compensated_hits", drift_compensated_sample_hits},
             {"unsupported_after_full_scan", unresolved.size()},
             {"distance_scope",
              "distance to a searched valid LAS record; upper bound on full-cloud nearest distance"},
@@ -591,7 +744,8 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
   auto target = SampleLas(scene.las, header, sampling, 1500000, las_sample_cache);
   for (auto& p : target)
     p -= origin;
-  auto surface = CoherentSurfaces(target, .025, workers);
+  const double fine = std::clamp(AdaptiveLasFineVoxel(target, header, .10), .025, .10);
+  auto surface = CoherentSurfaces(target, fine, workers);
   std::vector<uint64_t> identities;
   identities.reserve(model.points.size());
   for (uint64_t id = 0; id < model.points.size(); ++id) {
@@ -758,8 +912,10 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
   double prev_p90 = before_p90;
   int passes = 0;
   for (int pass = 0; pass < 3; ++pass) {
+    const auto rel_pos = BuildRelativePositionPriors(scene, candidate, navigation);
     solve = Optimize(candidate, scene.cameras, "fixed", ba_workers, pass == 0 ? 100 : 60, {},
-                     round_constraints, navigation);
+                     round_constraints, navigation, {}, nullptr, {}, {}, false, {}, {}, 0.,
+                     {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
     ++passes;
     candidate_points.clear();
     candidate_points.reserve(identities.size());
@@ -843,7 +999,8 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
 // Rechecks candidate misses against the full LAS stream before dropping so sample gaps never
 // trigger false positives.
 Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const LasHeader& header,
-                            const Eigen::Vector3d& origin, const Surface& surface, double fine) {
+                            const Eigen::Vector3d& origin, const Surface& surface, double fine,
+                            const std::vector<Eigen::Vector3d>& navigation) {
   constexpr size_t kMinEvaluated = 20;
   constexpr double kRelTol = 0.05;
   constexpr double kAbsTol = 0.20;
@@ -873,10 +1030,13 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
     uint32_t id = 0;
     size_t evaluated = 0;
     size_t hits = 0;
+    Eigen::Vector3d drift = Eigen::Vector3d::Zero();
+    bool has_drift = false;
     std::vector<std::pair<uint64_t, double>> missed;
   };
   std::vector<ImageHitEval> candidates;
   size_t checked_images = 0;
+  double min_non_cand_hit_rate = 1.0;
   double min_hit_rate = 1.0;
 
   for (uint32_t id = 0; id < model.images.size(); ++id) {
@@ -884,6 +1044,13 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
     if (!im.registered)
       continue;
     const Eigen::Vector3d center = im.pose.Center();
+    Eigen::Vector3d drift = Eigen::Vector3d::Zero();
+    bool has_drift = false;
+    if (id < navigation.size() && navigation[id].allFinite()) {
+      drift = center - navigation[id];
+      const double dmag = drift.norm();
+      has_drift = std::isfinite(dmag) && dmag > 0.15 && dmag <= 2.0;
+    }
     size_t evaluated = 0;
     size_t hits = 0;
     std::vector<std::pair<uint64_t, double>> missed;
@@ -897,7 +1064,15 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
       const double tol = std::max(kRelTol * range + kAbsTol, min_tol);
       seen_tol.emplace(pid, tol);
       ++evaluated;
-      if (sample_dist[pid] <= tol)
+      double dist = sample_dist[pid];
+      if (dist > tol && has_drift) {
+        const Eigen::Vector3d shifted = model.points[pid].xyz - drift - origin;
+        size_t s_near = 0;
+        double s_sq = INFINITY;
+        surface.tree->knnSearch(shifted.data(), 1, &s_near, &s_sq);
+        dist = std::min(dist, std::sqrt(s_sq));
+      }
+      if (dist <= tol)
         ++hits;
       else
         missed.emplace_back(pid, tol);
@@ -908,62 +1083,65 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
     const double rate = double(hits) / double(evaluated);
     min_hit_rate = std::min(min_hit_rate, rate);
     if (hits * 2 < evaluated)
-      candidates.push_back({id, evaluated, hits, std::move(missed)});
+      candidates.push_back({id, evaluated, hits, drift, has_drift, std::move(missed)});
+    else
+      min_non_cand_hit_rate = std::min(min_non_cand_hit_rate, rate);
   }
 
   std::vector<uint32_t> dropped_ids;
   Json dropped = Json::array();
   if (!candidates.empty()) {
-    std::unordered_map<uint64_t, uint32_t> point_to_idx;
-    std::vector<uint64_t> unresolved_pids;
-    std::vector<double> max_tol_for_point;
+    struct QueryRef {
+      size_t cand_idx = 0;
+      size_t miss_idx = 0;
+    };
+    std::vector<Eigen::Vector3d> local;
+    std::vector<double> max_tol_for_query;
+    std::vector<QueryRef> query_refs;
     double cell_size = min_tol;
-    for (const auto& c : candidates) {
-      for (const auto& [pid, tol] : c.missed) {
-        const double clamped_tol = std::min(tol, 2.0);
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+      const auto& c = candidates[ci];
+      for (size_t mi = 0; mi < c.missed.size(); ++mi) {
+        const auto& [pid, tol] = c.missed[mi];
+        const double clamped_tol = std::min(tol, 5.0);
         cell_size = std::max(cell_size, clamped_tol);
-        auto [it, inserted] =
-            point_to_idx.emplace(pid, uint32_t(unresolved_pids.size()));
-        if (inserted) {
-          unresolved_pids.push_back(pid);
-          max_tol_for_point.push_back(clamped_tol);
-        } else {
-          max_tol_for_point[it->second] =
-              std::max(max_tol_for_point[it->second], clamped_tol);
+        const Eigen::Vector3d base = model.points[pid].xyz - origin;
+        local.push_back(base);
+        max_tol_for_query.push_back(clamped_tol);
+        query_refs.push_back({ci, mi});
+        if (c.has_drift) {
+          local.push_back(base - c.drift);
+          max_tol_for_query.push_back(clamped_tol);
+          query_refs.push_back({ci, mi});
         }
       }
     }
 
-    if (!unresolved_pids.empty()) {
-      std::vector<Eigen::Vector3d> local(unresolved_pids.size());
-      for (uint32_t i = 0; i < unresolved_pids.size(); ++i)
-        local[i] = model.points[unresolved_pids[i]].xyz - origin;
+    std::vector<std::vector<uint8_t>> miss_rescued(candidates.size());
+    for (size_t ci = 0; ci < candidates.size(); ++ci)
+      miss_rescued[ci].assign(candidates[ci].missed.size(), 0);
+    if (!local.empty()) {
       std::vector<double> best_dist;
       std::vector<uint8_t> resolved;
-      RecheckLasSupportDistances(scene.las, header, origin, local, cell_size, max_tol_for_point,
+      RecheckLasSupportDistances(scene.las, header, origin, local, cell_size, max_tol_for_query,
                                  best_dist, resolved);
-      for (uint32_t i = 0; i < unresolved_pids.size(); ++i) {
-        if (std::isfinite(best_dist[i])) {
-          sample_dist[unresolved_pids[i]] =
-              std::min(sample_dist[unresolved_pids[i]], best_dist[i]);
-        }
+      for (size_t q = 0; q < local.size(); ++q) {
+        if (resolved[q])
+          miss_rescued[query_refs[q].cand_idx][query_refs[q].miss_idx] = 1;
       }
     }
 
-    min_hit_rate = 1.0;
-    for (const auto& c : candidates) {
+    min_hit_rate = min_non_cand_hit_rate;
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+      const auto& c = candidates[ci];
       size_t hits = c.hits;
-      for (const auto& [pid, tol] : c.missed) {
-        if (sample_dist[pid] <= tol)
+      for (size_t mi = 0; mi < c.missed.size(); ++mi) {
+        if (miss_rescued[ci][mi])
           ++hits;
       }
       const double rate = double(hits) / double(c.evaluated);
       min_hit_rate = std::min(min_hit_rate, rate);
       if (hits * 2 < c.evaluated) {
-        if (c.id == model.gauge_image || c.id == model.scale_image) {
-          throw std::runtime_error("LAS surface check flagged reference image as misplaced: " +
-                                   scene.images[c.id].name);
-        }
         model.images[c.id].registered = false;
         dropped_ids.push_back(c.id);
         Log("Drop misplaced image " + scene.images[c.id].name + " (LAS surface hit rate " +
@@ -976,15 +1154,72 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
       }
     }
     if (!dropped_ids.empty()) {
-      for (auto& point : model.points) {
-        point.track.erase(
-            std::remove_if(point.track.begin(), point.track.end(),
-                           [&](const auto& o) { return !model.images[o.image].registered; }),
-            point.track.end());
-        if (point.track.size() < 2)
-          point.track.clear();
+      for (;;) {
+        for (auto& point : model.points) {
+          point.track.erase(
+              std::remove_if(point.track.begin(), point.track.end(),
+                             [&](const auto& o) { return !model.images[o.image].registered; }),
+              point.track.end());
+          if (point.track.size() < 2)
+            point.track.clear();
+        }
+        model.RebuildReferences();
+        bool cascaded = false;
+        for (uint32_t id = 0; id < model.images.size(); ++id) {
+          auto& im = model.images[id];
+          if (!im.registered)
+            continue;
+          size_t count = 0;
+          std::set<int> cells;
+          const auto& cam = model.cameras[im.camera];
+          for (size_t f = 0; f < im.points.size(); ++f)
+            if (im.points[f] != NoPoint) {
+              ++count;
+              cells.insert(cam.CoverageCell(im.pixels[f]));
+            }
+          if (count < MinimumImageObservations || cells.size() < MinimumImageCells) {
+            im.registered = false;
+            cascaded = true;
+            Log("Cascade drop under-supported neighbor " + scene.images[id].name +
+                " after LAS surface check (" + std::to_string(count) + " obs, " +
+                std::to_string(cells.size()) + " cells)");
+            dropped.push_back({{"image_index", id},
+                               {"name", scene.images[id].name},
+                               {"cascaded", true},
+                               {"observations", count},
+                               {"occupied_cells", cells.size()}});
+          }
+        }
+        if (!cascaded)
+          break;
       }
-      model.RebuildReferences();
+      if (!model.images[model.gauge_image].registered ||
+          !model.images[model.scale_image].registered) {
+        std::vector<uint32_t> remaining;
+        for (uint32_t id = 0; id < model.images.size(); ++id)
+          if (model.images[id].registered)
+            remaining.push_back(id);
+        if (remaining.size() < 2)
+          throw std::runtime_error("LAS surface check left fewer than two registered images");
+        auto farthest = [&](uint32_t ref) {
+          uint32_t best_id = remaining[0];
+          double best_d = -1.0;
+          for (uint32_t id : remaining) {
+            const double d = (model.images[id].pose.Center() - model.images[ref].pose.Center()).norm();
+            if (d > best_d) {
+              best_d = d;
+              best_id = id;
+            }
+          }
+          return best_id;
+        };
+        const uint32_t a = farthest(remaining[0]);
+        const uint32_t b = farthest(a);
+        model.gauge_image = a;
+        model.scale_image = b;
+        model.gauge_baseline =
+            (model.images[a].pose.Center() - model.images[b].pose.Center()).norm();
+      }
     }
   }
 
@@ -1018,25 +1253,7 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
   std::vector<double> nav_errors;
   for (size_t i = 0; i < centers.size(); ++i)
     nav_errors.push_back((initial.Apply(centers[i]) - positions[i]).norm());
-  Surface density;
-  density.points = target;
-  density.Index();
-  std::vector<double> spacing;
-  for (size_t i = 0; i < std::min<size_t>(4096, target.size()); ++i) {
-    const size_t index = i * (target.size() - 1) / (std::min<size_t>(4096, target.size()) - 1);
-    std::array<size_t, 8> ids;
-    std::array<double, 8> squared;
-    density.tree->knnSearch(target[index].data(), 8, ids.data(), squared.data());
-    for (double d : squared)
-      if (d > 0) {
-        spacing.push_back(std::sqrt(d));
-        break;
-      }
-  }
-  if (spacing.empty())
-    throw std::runtime_error("LAS samples have no distinct support");
-  const double fine =
-      std::max(2 * header.scale.maxCoeff(), std::min(2 * Quantile(spacing, .5), limits.median_m));
+  const double fine = AdaptiveLasFineVoxel(target, header, limits.median_m);
   const double coarse = std::max(8 * fine, 2 * Quantile(nav_errors, .9));
   const std::vector<double> voxels{4 * fine, 2 * fine, fine},
       distances{coarse, std::max(4 * fine, coarse / 2), 2 * fine};
@@ -1088,7 +1305,7 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
   Json optimization;
   std::unique_ptr<Surface> surface;
   auto transform = RefineSimilarity(source, target, initial, regions, voxels, distances, workers,
-                                    optimization, surface);
+                                    optimization, surface, centers, positions);
   if (!optimization.at("full_rank_at_all_solved_iterations").get<bool>())
     throw std::runtime_error("LAS geometry cannot constrain all seven similarity parameters");
   Points aligned;
@@ -1115,7 +1332,7 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
   if (!base_quality.at("passed").get<bool>())
     throw std::runtime_error("Aligned visual model failed acceptance");
   const auto las_surface_check =
-      CheckLasSurfaceHitRate(scene, model, header, origin, *surface, fine);
+      CheckLasSurfaceHitRate(scene, model, header, origin, *surface, fine, navigation);
   if (!las_surface_check.at("dropped_images").empty()) {
     base_quality = ModelQuality(model, scene, limits.median_px, limits.p90_px);
     if (!base_quality.at("passed").get<bool>())

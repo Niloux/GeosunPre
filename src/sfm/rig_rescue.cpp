@@ -342,7 +342,8 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
     if (r0 == r1)
       continue;
     const uint32_t missing = r0 ? f.right : f.left, known = r0 ? f.left : f.right;
-    if ((model.images[known].pose.Center() - inputs.navigation[known]).norm() >= NavigationGate)
+    const Eigen::Vector3d dv_known = model.images[known].pose.Center() - inputs.navigation[known];
+    if (!dv_known.allFinite() || dv_known.norm() > 5.0)
       continue;
     const Pose predicted = PredictCompanionPose(model.images[known].pose, rig, f, !r1);
     Eigen::Vector3d pred_rot = Eigen::Vector3d::Zero();
@@ -355,7 +356,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
       else if (r1 && std::abs(tr_global) > 1e-6)
         pred_rot = (tl_global / tr_global) * (rig.Rotation().conjugate() * motion.rotation[known]);
     }
-    if ((predicted.Center() - inputs.navigation[missing]).norm() >= NavigationGate)
+    if (((predicted.Center() - inputs.navigation[missing]) - dv_known).norm() >= NavigationGate)
       continue;
     for (int k = 0; k < 3; ++k)
       pred_rot[k] = std::clamp(pred_rot[k], -RotationBound * .98, RotationBound * .98);
@@ -848,15 +849,18 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
                       [](uint64_t pid) { return pid != NoPoint; }))
         active_cands.insert(u);
     if (!active_cands.empty()) {
+      const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
       Optimize(model, scene.cameras, "fixed", ba_workers, 40, active_cands, {}, inputs.navigation,
-               selected_points, &motion, rescue_frames, selected_points, true, inputs.imu_omega);
+               selected_points, &motion, rescue_frames, selected_points, true, inputs.imu_omega,
+               {}, 0., {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
       for (const uint32_t u : active_cands)
         UpdateImageVelocity(model, inputs, motion, u);
       sanitize_tracks(4.0, false);
       if (!selected_points.empty()) {
         Optimize(model, scene.cameras, "fixed", ba_workers, 30, active_cands, {},
                  inputs.navigation, selected_points, &motion, rescue_frames, touched_existing,
-                 true, inputs.imu_omega);
+                 true, inputs.imu_omega, {}, 0.,
+                 {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
         for (const uint32_t u : active_cands)
           UpdateImageVelocity(model, inputs, motion, u);
         sanitize_tracks(3.0, true);
@@ -887,7 +891,9 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
         PredictCompanionPose(model.images[cand.known].pose, rig, f, cand.missing_is_right);
     const double pos_drift = (image.pose.Center() - expected.Center()).norm();
     const double rot_drift = image.pose.Rotation().angularDistance(expected.Rotation());
-    const double nav_err = (image.pose.Center() - inputs.navigation[id]).norm();
+    const Eigen::Vector3d dv_known =
+        model.images[cand.known].pose.Center() - inputs.navigation[cand.known];
+    const double nav_err = ((image.pose.Center() - inputs.navigation[id]) - dv_known).norm();
     const double max_pos_drift = f.synchronous ? 0.03 : 0.05;
     const bool rot_bounded = motion.rotation[id].cwiseAbs().maxCoeff() < RotationBound * .999;
     const bool ok = errs.size() >= MinimumImageObservations && cells.size() >= MinimumImageCells &&

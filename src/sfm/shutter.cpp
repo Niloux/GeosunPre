@@ -357,7 +357,9 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
     const uint32_t target = move_right ? f.right : f.left;
     const uint32_t anchor = move_right ? f.left : f.right;
     const Pose snapped = PredictCompanionPose(model.images[anchor].pose, rig, f, move_right);
-    if ((snapped.Center() - inputs.navigation[target]).norm() < NavigationGate) {
+    const Eigen::Vector3d dv_anchor =
+        model.images[anchor].pose.Center() - inputs.navigation[anchor];
+    if (((snapped.Center() - inputs.navigation[target]) - dv_anchor).norm() < NavigationGate) {
       max_shift = std::max(max_shift, (snapped.Center() - model.images[target].pose.Center()).norm());
       model.images[target].pose = snapped;
       moved.insert(target);
@@ -880,9 +882,11 @@ AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& source,
     if (HasPositiveShutterDepth(model, motion, model.points[id]))
       active_screen_tracks.insert(id);
   screen.tracks = active_screen_tracks.size();
+  const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
   const auto opt = Optimize(model, scene.cameras, "fixed", ba_workers, 3, {}, screen_planes,
                             inputs.navigation, active_screen_tracks, &motion, inputs.frames, {},
-                            false, inputs.imu_omega);
+                            false, inputs.imu_omega, {}, 0.,
+                            {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
   const auto consistency =
       ReadoutConsistency(scene, model, motion, inputs.imu_omega, screen.consistent);
   screen.readout = motion.readout;
@@ -935,10 +939,12 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   auto& report = result.report;
   report = {{"readout_axis", axis ? "rows" : "columns"}, {"used", false}};
   // Synchronous L/R reference (middle-line) poses are rigid; this is the only BA given the rig.
+  const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
   report["optimization"] =
       Optimize(model, scene.cameras, "principal", ba_workers, 150, {}, active_planes,
                inputs.navigation, ba_training, &motion, inputs.frames, {}, false,
-               inputs.imu_omega, {}, 1e-7);
+               inputs.imu_omega, {}, 1e-7, {ImuShutterRotationSigma, ImuShutterRotationSigma},
+               rel_pos);
   RefitExcludedShutterTracks(model, motion, active_training, ba_training, workers);
   // Held-out reprojection with every camera fixed: the source projection against the
   // rolling-shutter projection, each with its points refit to the same observations.
@@ -1120,9 +1126,11 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
   for (uint64_t id = 0; id < model.points.size(); ++id)
     if (model.points[id].track.size() >= 2 && HasPositiveReferenceDepth(model, model.points[id]))
       active_points.insert(id);
+  const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
   const auto opt = Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, active_planes,
                             inputs.navigation, active_points, nullptr, inputs.frames, {}, false,
-                            inputs.imu_omega);
+                            inputs.imu_omega, {}, 0.,
+                            {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
   bool cleared = false;
   for (auto& p : model.points)
     if (!p.track.empty() && !HasPositiveReferenceDepth(model, p)) {
@@ -1303,9 +1311,11 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     Log("Rolling-shutter polish (round " + std::to_string(round + 1) + "): " +
         std::to_string(polish_ba_tracks.size()) + "/" + std::to_string(all_tracks.size()) +
         " BA tracks, " + std::to_string(polish_planes.size()) + " LAS planes");
+    const auto polish_rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
     polish_opt = Optimize(model, scene.cameras, "principal", ba_workers, round == 0 ? 100 : 60, {},
                           polish_planes, inputs.navigation, polish_ba_tracks, &motion,
-                          polish_frames, {}, false, polish_omega, {}, 1e-7, polish_imu_sigma);
+                          polish_frames, {}, false, polish_omega, {}, 1e-7, polish_imu_sigma,
+                          polish_rel_pos);
     RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
     const double cur_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
     plane_improved = std::isfinite(prev_plane_p90) && std::isfinite(cur_plane_p90) &&

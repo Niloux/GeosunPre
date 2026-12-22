@@ -6697,6 +6697,376 @@ void TestSmoothWbChannelTridiagonalMatchesDense() {
                                 std::to_string(max_diff));
 }
 
+void TestOptimizationRelativeNavAndCauchyGlobalAnchor() {
+  const Camera cam = MakeFisheyeCamera(0);
+  Scene scene;
+  scene.cameras = {cam, cam};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  const uint32_t n_images = 12;
+  scene.images.resize(n_images);
+  model.images.resize(n_images);
+  std::vector<Eigen::Vector3d> c_true(n_images), nav(n_images);
+  const Eigen::Vector3d jump(0.80, 0.0, 0.0);
+  // Start optical model with a 3% global scale perturbation so BA must recover metric scale from
+  // relative nav displacement without bending across the +0.80 m jump between images 5 and 6.
+  constexpr double kInitScale = 1.03;
+  for (uint32_t i = 0; i < n_images; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 100.0 + double(i);
+    scene.images[i].name = "L/chain_" + std::to_string(i) + "-L.JPG";
+    c_true[i] = Eigen::Vector3d(double(i) * 0.6, 0.12 * double(i % 2), 0.0);
+    nav[i] = (i < 6) ? c_true[i] : (c_true[i] + jump);
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    const Eigen::Vector3d c_init = c_true[i] * kInitScale;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c_init);
+  }
+  for (int ix = -1; ix <= 10; ++ix) {
+    for (int iy = -2; iy <= 2; ++iy) {
+      const Eigen::Vector3d pt_true(double(ix) * 0.65, double(iy) * 0.55,
+                                    3.6 + 0.5 * double((ix + iy + 20) % 3));
+      ModelPoint pt;
+      pt.xyz = pt_true * kInitScale;
+      for (uint32_t i = 0; i < n_images; ++i) {
+        const Eigen::Vector3d v = pt_true - c_true[i];
+        if (v.z() <= 0.5)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if (px.x() < 0.0 || px.x() >= cam.width || px.y() < 0.0 || px.y() >= cam.height)
+          continue;
+        const uint32_t f = uint32_t(model.images[i].pixels.size());
+        model.images[i].pixels.push_back(px);
+        model.images[i].points.push_back(NoPoint);
+        pt.track.push_back({i, f});
+      }
+      if (pt.track.size() >= 4)
+        model.points.push_back(std::move(pt));
+    }
+  }
+  model.RebuildReferences();
+
+  const auto rel_pos = BuildRelativePositionPriors(scene, model, nav);
+  Require(rel_pos.size() == n_images - 1,
+          "Expected 11 consecutive relative position priors, got " +
+              std::to_string(rel_pos.size()));
+  const Json rep = Optimize(model, scene.cameras, "fixed", 2, 100, {}, {}, nav, {}, nullptr, {},
+                            {}, false, {}, {}, 0.,
+                            {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+  Require(rep.at("relative_position_priors").get<size_t>() == n_images - 1,
+          "Optimize must report all relative position priors");
+
+  double max_reproj = 0.0;
+  for (const auto& pt : model.points)
+    if (!pt.track.empty())
+      max_reproj = std::max(max_reproj, model.PointError(pt));
+  Require(max_reproj < 0.5,
+          "Optically rigid chain must not be bent by +0.80 m global nav jump, max_reproj=" +
+              std::to_string(max_reproj));
+
+  for (uint32_t i = 0; i + 1 < n_images; ++i) {
+    const Eigen::Vector3d step = model.images[i + 1].pose.Center() - model.images[i].pose.Center();
+    const Eigen::Vector3d truth = c_true[i + 1] - c_true[i];
+    const double err = (step - truth).norm();
+    const double tol = (i == 5) ? 0.035 : 0.015;
+    Require(err < tol, "Step " + std::to_string(i) + "->" + std::to_string(i + 1) +
+                           " deviated from true metric baseline: err=" + std::to_string(err));
+  }
+}
+
+void TestSfmLocalNavigationTargetTracksSmoothDrift() {
+  const Camera cam = MakeFisheyeCamera(0);
+  Scene scene;
+  scene.cameras = {cam, cam};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  const uint32_t n = 5;
+  scene.images.resize(n);
+  model.images.resize(n);
+  std::vector<Eigen::Vector3d> nav(n);
+  const Eigen::Vector3d drift(0.60, -0.20, 0.05);
+  for (uint32_t i = 0; i < n; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 200.0 + double(i);
+    nav[i] = Eigen::Vector3d(double(i) * 0.8, 0.0, 0.0);
+    model.images[i].camera = 0;
+    model.images[i].registered = (i < 3);
+    if (i < 3) {
+      const Eigen::Vector3d c = nav[i] + drift;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c);
+    }
+  }
+  std::vector<Pair> pairs;
+  std::vector<std::vector<size_t>> adj(n);
+  for (uint32_t reg : {1u, 2u}) {
+    Pair pr;
+    pr.a = reg;
+    pr.b = 3;
+    const size_t pidx = pairs.size();
+    pairs.push_back(pr);
+    adj[reg].push_back(pidx);
+    adj[3].push_back(pidx);
+  }
+
+  // Case A: Co-visible neighbors carry coherent +0.60 m smooth drift -> target tracks drift.
+  Eigen::Vector3d off = Eigen::Vector3d::Zero();
+  const Eigen::Vector3d t3 = LocalNavigationTarget(scene, model, pairs, adj[3], nav, 3, &off);
+  Require((off - drift).norm() < 1e-9 && (t3 - (nav[3] + drift)).norm() < 1e-9,
+          "LocalNavigationTarget must track coherent co-visible neighbor drift");
+
+  // Case A2: Unpaired image 4 falls back to spatio-temporal neighbors (<= 12 m / 12 s).
+  const Eigen::Vector3d t4 = LocalNavigationTarget(scene, model, pairs, adj[4], nav, 4, &off);
+  Require((off - drift).norm() < 1e-9 && (t4 - (nav[4] + drift)).norm() < 1e-9,
+          "LocalNavigationTarget must fall back to spatio-temporal neighbors when unpaired");
+
+  // Case B: Neighbors have zero drift -> single-step nav jump at image 3 is NOT absorbed.
+  for (uint32_t i = 0; i < 3; ++i)
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -nav[i]);
+  const Eigen::Vector3d nav_jump_target =
+      LocalNavigationTarget(scene, model, pairs, adj[3], nav, 3, &off);
+  Require(off.norm() < 1e-9 && (nav_jump_target - nav[3]).norm() < 1e-9,
+          "Zero-drift neighbors must keep LocalNavigationTarget anchored at raw nav[id]");
+
+  // Case C: Wild > 5 m neighbor offset is rejected by the 5.0 m sanity cap.
+  const Eigen::Vector3d wild(8.0, 0.0, 0.0);
+  for (uint32_t i = 0; i < 3; ++i)
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -(nav[i] + wild));
+  const Eigen::Vector3d capped = LocalNavigationTarget(scene, model, pairs, adj[3], nav, 3, &off);
+  Require(off.norm() < 1e-9 && (capped - nav[3]).norm() < 1e-9,
+          "LocalNavigationTarget must reject > 5 m neighbor drift offsets");
+}
+
+void TestAlignmentThinWallCoarseVoxelAndDriftAwareCleanup() {
+  TempDirGuard tmp("thin_wall_coarse_and_drift_cleanup");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) {
+    return std::array<int32_t, 3>{int32_t(std::llround(p.x() / scale.x())),
+                                  int32_t(std::llround(p.y() / scale.y())),
+                                  int32_t(std::llround(p.z() / scale.z()))};
+  };
+
+  // Part 1: Sparser 12 cm two-sided thin wall (5 cm / 8 cm grids) + 3D volumetric clutter.
+  {
+    std::vector<LasPoint> records;
+    for (int ix = -40; ix <= 40; ++ix) {
+      for (int iz = 0; iz <= 60; ++iz) {
+        LasPoint p{};
+        p.raw = to_raw({0.05 * ix, 0.0, 0.05 * iz});
+        p.classification = 2;
+        records.push_back(p);
+      }
+    }
+    for (int ix = -25; ix <= 25; ++ix) {
+      for (int iz = 0; iz <= 38; ++iz) {
+        LasPoint p{};
+        p.raw = to_raw({0.08 * ix, -0.12, 0.08 * iz});
+        p.classification = 2;
+        records.push_back(p);
+      }
+    }
+    uint64_t rng = 0x517cc1b727220a95ULL;
+    auto next_u = [&]() {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      return double((rng * 0x2545f4914f6cdd1dULL) >> 11) * (1.0 / double(1ULL << 53));
+    };
+    for (int i = 0; i < 4000; ++i) {
+      LasPoint p{};
+      p.raw = to_raw({4.0 + 1.5 * next_u(), -0.75 + 1.5 * next_u(), 0.2 + 1.5 * next_u()});
+      p.classification = 2;
+      records.push_back(p);
+    }
+    const fs::path las_path = tmp.path / "sparse_thin_wall.las";
+    WriteSyntheticLas12Format2(las_path, origin, scale, records);
+    const fs::path nav_path = tmp.path / "pos1.txt";
+    const fs::path enh_path = tmp.path / "enh1.txt";
+    {
+      std::ofstream fn(nav_path), fe(enh_path);
+      fn << std::fixed << std::setprecision(6);
+      fe << std::fixed << std::setprecision(6);
+      const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(10, 0, 0),
+                                                Eigen::Vector3d(10, 10, 0),
+                                                Eigen::Vector3d(0, 10, 5)}};
+      for (size_t i = 0; i < pts.size(); ++i) {
+        fn << "2400 " << (100.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' '
+           << (pts[i].y() + 1e3) << ' ' << (pts[i].z() + 1e3) << '\n';
+        fe << "2400 " << (100.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+           << pts[i].z() << '\n';
+      }
+    }
+    Scene scene;
+    scene.las = las_path;
+    scene.navigation = nav_path;
+    scene.enh = enh_path;
+    scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+    Reconstruction model;
+    model.cameras = scene.cameras;
+    model.images.resize(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0, 0, -1.0));
+    }
+    auto add_pt = [&](const Eigen::Vector3d& xyz) {
+      ModelPoint pt;
+      pt.xyz = xyz;
+      pt.error = 0.4;
+      pt.track = {{0, 0}, {1, 0}, {2, 0}};
+      model.points.push_back(std::move(pt));
+    };
+    const size_t n_south = 20, n_north = 20, n_clutter = 20;
+    for (size_t k = 0; k < n_south; ++k)
+      add_pt({-0.8 + 0.4 * double(k % 5), -0.15, 0.5 + 0.45 * double(k / 5)});
+    for (size_t k = 0; k < n_north; ++k)
+      add_pt({-0.8 + 0.4 * double(k % 5), 0.03, 0.5 + 0.45 * double(k / 5)});
+    for (size_t k = 0; k < n_clutter; ++k)
+      add_pt({4.25 + 0.25 * double(k % 5), -0.4 + 0.2 * double(k / 5), 0.5 + 0.25 * double(k / 5)});
+
+    const auto constraints = LasPlaneConstraints(scene, model, 2, {}, 0.3);
+    size_t south_ok = 0, north_ok = 0, clutter_hits = 0;
+    for (const auto& c : constraints) {
+      if (c.point < n_south) {
+        Require(std::abs(c.normal.y()) > 0.98 && std::abs(c.center.y() - (-0.12)) < 0.02,
+                "Sparse thin-wall south face must snap to y=-0.12");
+        ++south_ok;
+      } else if (c.point < n_south + n_north) {
+        Require(std::abs(c.normal.y()) > 0.98 && std::abs(c.center.y()) < 0.02,
+                "Sparse thin-wall north face must snap to y=0.0");
+        ++north_ok;
+      } else {
+        ++clutter_hits;
+      }
+    }
+    Require(south_ok >= 14 && north_ok >= 14,
+            "Sparse thin-wall must recover coherent faces on both sides, got south=" +
+                std::to_string(south_ok) + " north=" + std::to_string(north_ok));
+    Require(clutter_hits <= 1, "3D clutter must stay rejected, got " + std::to_string(clutter_hits));
+  }
+
+  // Part 2: Drift-aware FilterSparseStructure retains optically consistent wall points shifted by
+  // +18 cm coherent SLAM bend (> 10 cm max_distance) while still pruning 80 cm floating outliers.
+  {
+    std::vector<LasPoint> records;
+    // Raw unwarped LAS wall at z = 4.00 m covering x in [-4.5, 4.5], y in [-3.5, 3.5].
+    for (int ix = -90; ix <= 90; ++ix) {
+      for (int iy = -70; iy <= 70; ++iy) {
+        LasPoint p{};
+        p.raw = to_raw({0.05 * ix, 0.05 * iy, 4.0});
+        p.classification = 2;
+        records.push_back(p);
+      }
+    }
+    const fs::path las_path = tmp.path / "bent_wall.las";
+    WriteSyntheticLas12Format2(las_path, origin, scale, records);
+    const fs::path nav_path = tmp.path / "pos2.txt";
+    const fs::path enh_path = tmp.path / "enh2.txt";
+    {
+      std::ofstream fn(nav_path), fe(enh_path);
+      fn << std::fixed << std::setprecision(6);
+      fe << std::fixed << std::setprecision(6);
+      const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(10, 0, 0),
+                                                Eigen::Vector3d(10, 10, 0),
+                                                Eigen::Vector3d(0, 10, 5)}};
+      for (size_t i = 0; i < pts.size(); ++i) {
+        fn << "2400 " << (300.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' '
+           << (pts[i].y() + 1e3) << ' ' << (pts[i].z() + 1e3) << '\n';
+        fe << "2400 " << (300.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+           << pts[i].z() << '\n';
+      }
+    }
+    const Camera cam0 = MakeFisheyeCamera(0);
+    const Camera cam1 = MakeFisheyeCamera(1);
+    Scene scene;
+    scene.las = las_path;
+    scene.navigation = nav_path;
+    scene.enh = enh_path;
+    scene.cameras = {cam0, cam1};
+    Reconstruction model;
+    model.cameras = scene.cameras;
+
+    const uint32_t n_imgs = 10;
+    const Eigen::Vector3d coherent_drift(0.0, 0.0, 0.18);
+    scene.images.resize(n_imgs);
+    model.images.resize(n_imgs);
+    for (uint32_t i = 0; i < n_imgs; ++i) {
+      const Eigen::Vector3d nav_c(-2.25 + 0.50 * double(i), (i % 2 == 0) ? -0.35 : 0.35, 0.0);
+      const Eigen::Vector3d sfm_c = nav_c + coherent_drift;
+      scene.images[i].id = i;
+      scene.images[i].camera = i % 2;
+      scene.images[i].week = 2400;
+      scene.images[i].seconds = 300.0 + double(i) * 0.5;
+      scene.images[i].name = (i % 2 == 0 ? "L/w_" : "R/w_") + std::to_string(i) + ".JPG";
+      scene.images[i].navigation_raw = nav_c + Eigen::Vector3d(1e3, 1e3, 1e3);
+      model.images[i].camera = i % 2;
+      model.images[i].registered = true;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -sfm_c);
+    }
+
+    auto add_observed_point = [&](const Eigen::Vector3d& xyz) {
+      ModelPoint pt;
+      pt.xyz = xyz;
+      for (uint32_t i = 0; i < n_imgs; ++i) {
+        const auto& c = model.cameras[model.images[i].camera];
+        const Eigen::Vector3d v = model.images[i].pose.Apply(xyz);
+        if (v.z() <= 0.5)
+          continue;
+        const Eigen::Vector2d px = c.Project(v);
+        if (px.x() < 0.0 || px.x() >= c.width || px.y() < 0.0 || px.y() >= c.height)
+          continue;
+        const uint32_t f = uint32_t(model.images[i].pixels.size());
+        model.images[i].pixels.push_back(px);
+        model.images[i].points.push_back(NoPoint);
+        pt.track.push_back({i, f});
+      }
+      pt.error = 0.0;
+      model.points.push_back(std::move(pt));
+    };
+
+    // 80 optically consistent points on the bent wall (z = 4.18 m, 18 cm off raw LAS z = 4.00 m).
+    for (int ix = -4; ix <= 5; ++ix)
+      for (int iy = -4; iy <= 3; ++iy)
+        add_observed_point({double(ix) * 0.75, double(iy) * 0.65, 4.18});
+    const size_t n_wall = model.points.size();
+    // 12 floating outliers at z = 3.20 m (80 cm off raw LAS and 98 cm off compensated wall).
+    for (int k = 0; k < 12; ++k)
+      add_observed_point({-1.5 + 0.5 * double(k % 6), (k < 6) ? -0.8 : 0.8, 3.20});
+    model.RebuildReferences();
+
+    AlignmentLimits limits;
+    limits.median_m = 0.10;
+    limits.p90_m = 0.20;
+    const Json rep = FilterSparseStructure(scene, model, limits);
+
+    size_t kept_wall = 0, kept_floaters = 0;
+    for (size_t id = 0; id < model.points.size(); ++id) {
+      if (model.points[id].track.empty())
+        continue;
+      if (id < n_wall)
+        ++kept_wall;
+      else
+        ++kept_floaters;
+    }
+    Require(kept_wall >= n_wall - 2,
+            "Drift-aware cleanup must retain coherently drifted wall points, kept " +
+                std::to_string(kept_wall) + "/" + std::to_string(n_wall));
+    Require(kept_floaters == 0,
+            "Drift-aware cleanup must still remove floating outliers, kept " +
+                std::to_string(kept_floaters));
+    Require(rep.at("removed_images").empty(),
+            "All cameras must remain registered when drifted wall points are retained");
+    Require(rep.at("las_support_passes").at(0).at("drift_compensated_hits").get<size_t>() > 0,
+            "Report must record drift-compensated LAS support hits");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -6814,6 +7184,12 @@ int main() {
        geosun::TestLasPlyPreservesWarpedBoundsBeyondHeader},
       {"Photometric_SmoothWbTridiagonalMatchesDense",
        geosun::TestSmoothWbChannelTridiagonalMatchesDense},
+      {"Optimization_RelativeNavAndCauchyGlobalAnchor",
+       geosun::TestOptimizationRelativeNavAndCauchyGlobalAnchor},
+      {"Sfm_LocalNavigationTargetTracksSmoothDrift",
+       geosun::TestSfmLocalNavigationTargetTracksSmoothDrift},
+      {"Alignment_ThinWallCoarseVoxelAndDriftAwareCleanup",
+       geosun::TestAlignmentThinWallCoarseVoxelAndDriftAwareCleanup},
   };
   for (const auto& c : cases) {
     try {

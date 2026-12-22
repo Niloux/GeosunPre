@@ -1387,3 +1387,39 @@
      - 审查前非 AoS 路径（[work/古建筑原始数据-doorfix-10k](../work/古建筑原始数据-doorfix-10k)）：`337.1 s`（`29.7 it/s`，较 §41 `276.1 s` 慢 `+22.1%`），EMA loss `0.2665 / 0.3766`，off-LAS `>20 cm` `14,312`（`op>0.5`: `2,202`，`470-R 10 m`: `457`）；
      - **审查收口 `bwd_micro_kernel` AoS 恢复版（[work/古建筑原始数据-doorfix-micro-10k](../work/古建筑原始数据-doorfix-micro-10k)）**：耗时骤降至 **`264.7 s`（`37.8 it/s`，较审查前 `-21.5%` / `-72.3 s`，较 §41 基线 `276.1 s` 再快 `-4.1%`）**；训练相机 EMA loss `p50 / p95` 进一步降至 **`0.2663 / 0.3762`**（§41 基线 `0.2669 / 0.3785`）；同口径全场 off-LAS `>20 cm`（`op > 0.03`）由 §41 的 `17,319` 降至 **`14,269`（`-17.6%`）**，高不透明（`op > 0.5`）由 `3,041` 降至 **`2,108`（`-30.7%`）**，`470-R` 10 m 走廊区由 `576` 降至 **`503`（`-12.7%`）**。
 - **未验证项**：`厦门室内` 全周期重训、`古建筑原始数据` 53k 完整周期，以及桌面 GUI 3D 视口人工漫游目检（已保留全部 `work/*-doorfix*` `.ply`/`.sog` 供直接在 GUI 打开核验）。
+
+---
+
+## 43. `GeosunPre` 重建鲁棒性 P0 缺陷清零与导航/LAS 信任链重构（升级 1，2026-12-22）
+
+- **背景与架构问题**：全仓审阅 `GeosunPre` 重建链路确认 9 项确定性 P0 缺陷，以及一处核心架构矛盾：`sfm`（原 `NavigationSigma = 2 cm` Huber `12.5` + 绝对 `NavigationGate = 0.25 m`）、`align`、`shutter` 与 `cleanup` 将原始导航/LAS 当作全局刚性真值，而 `export` 的 `LasDriftWarp` 却反过来以 `SfM - Nav` 纠偏弯曲 LAS——结果在局部弯曲 SLAM 区域先被导航拉弯视觉、又在 `cleanup` 阶段误删弯曲墙面上光学一致的三维点。
+- **第一阶段：9 项确定性 P0 修复与回归单测**（涉及 [guided.cpp](../src/sfm/guided.cpp)、[verification.cpp](../src/sfm/verification.cpp)、[sfm_internal.h](../src/sfm/sfm_internal.h)、[solvers.cpp](../src/geometry/solvers.cpp)、[camera.cpp](../src/geometry/camera.cpp)、[optimization.cpp](../src/sfm/optimization.cpp)、[scene.cpp](../src/io/scene.cpp)、[model.h](../src/geometry/model.h)、[shutter.cpp](../src/sfm/shutter.cpp)、[shutter_internal.h](../src/sfm/shutter_internal.h)、[rig_rescue.cpp](../src/sfm/rig_rescue.cpp)、[alignment.cpp](../src/alignment/alignment.cpp)、[las.h](../src/io/las.h)、[las.cpp](../src/io/las.cpp)、[supervision.cpp](../src/geometry/supervision.cpp)、[photometric_solver.cpp](../src/geometry/photometric_solver.cpp)）：
+  1. `GuidedRegisterStalled` 修复 `AddPoint` 扩容后 `pid_seen` 越界、`centers[id]` 未更新及深度阈 `v.z() > 1e-4`。
+  2. `VerifyKnownRotation` 取消 `best_loose < 24` 对 `free_pose` 的提前截断，并为 `free_pose` 独立构造内点集。
+  3. `SolveQuadricPair` 补全 `|A| ≈ 0` 射影根 `(1, 0)`、改用 Citardauq 无抵消求根并归一 `a12/a13/a23`、修正 `ref` 二次型选择与单调 3 步 GN 精调；`RobustSimilarity` 补目标共线检测、RANSAC 内 `try/catch` 及 3 遍精调 `>= 3` 保护。
+  4. `Optimize` 为全部 `use_cuda_dense`（含 FP64）保存 `BaSnapshot`，确保回退 `ITERATIVE_SCHUR` 时状态洁净。
+  5. `EstimateImuTimeOffset` 移除 `dt = 0` 处的先验自否决死锁，全区间扫完后再判有效。
+  6. `ShutterRotationBound` 提至 `0.25 rad`、`MotionStats` 允许 `max(1, N/100)`（`N >= 20`）触边、`RigRescue` 补逐帧 `rot_bounded` 检查；`BuildRigFrames` 改用 `ExposureTime` + IQR（`p75 - p25 <= 5 ms`）毛刺过滤与先过滤后 `>= 80%` 同步判定。
+  7. `FilterSparseStructure` 将后置 `sigma`/LAS 剪枝并入覆盖率不动点循环；`LasReachData` 记录 `LasDriftWarp` 后真实包围盒供 `ExportLasPly` 并集防裁剪；`SmoothWbChannel` 以精确 $O(k)$ 对称三对角 Thomas 求解替换 20× $O(k^3)$ 稠密 `ldlt()`。
+- **第二阶段（升级 1）：导航与 LAS 信任链 4 模块重构**（涉及 [optimization.h](../src/sfm/optimization.h)、[optimization.cpp](../src/sfm/optimization.cpp)、[sfm_internal.h](../src/sfm/sfm_internal.h)、[reconstruction.cpp](../src/sfm/reconstruction.cpp)、[guided.cpp](../src/sfm/guided.cpp)、[shutter.cpp](../src/sfm/shutter.cpp)、[rig_rescue.cpp](../src/sfm/rig_rescue.cpp)、[alignment.cpp](../src/alignment/alignment.cpp)、[input.md](input.md)、[reconstruction.md](reconstruction.md)）：
+  1. **BA 导航先验拆分**：拆为同镜头连续帧短窗相对位移 `RelativePositionCost`（`dt <= 5 s, ||Δ|| <= 8 m`, `σ = 2 cm`, `8 cm` Cauchy 红降）+ 全局绝对锚定 `Position`（`σ = 10 cm`, `15 cm` Cauchy 红降，尾部力比 `5 cm` 降为 1/4、比旧 `2 cm` Huber 弱 `33×–89×`），并在全部 SfM/Align/Shutter/RigRescue BA 中接入。
+  2. **局部漂移自适应门限与停滞跳变桥接**：新增 `LocalNavigationTarget`（共视已注册邻域 `pose.Center() - nav` 中位偏移，不足 2 帧回退 `12 m / 12 s` 时空近邻，封顶 `5 m`），贯通 SfM 增量注册、`GuidedRegisterStalled`（`C_screen`）、`ReanchorRigOutliers` 与 `RigRescue`；首次停滞且 `guided_rescue` 耗尽后新增高置信视觉+IMU 跳变桥接（`>= 64` 对应、无导航位姿 `inliers >= 64`、`cells >= 12`、中位 `<= 2.0 px`、IMU `<= 3.0°`、局部跳变 `(0.25, 5.0] m` 及固定地图单帧自洽复核，记入 `navigation_frame.jump_bridges` 并关闭后续全局重对齐）。
+  3. **`Align` 稳健加固**：`RefineSimilarity` 瓦片权底 `max(count, 10)`、平面缺秩（`< 7`）时弱 Cauchy 导航正则兜底、`any_full_rank` 跟踪与 `±5% / 5°` 尺度转角护栏；薄双面墙恢复扩展至粗体素 `<= 0.22 m` 并收紧三维杂波拒止；`LasPlaneConstraints` 改用自适应细体素 `clamp(AdaptiveLasFineVoxel, 0.025, 0.10)`；`CheckLasSurfaceHitRate` 补相机局部漂移补偿（`0.15..2.0 m`）、`5.0 m` 全量复核上限、邻域覆盖率级联与规范参考图重选。
+  4. **漂移感知 `FilterSparseStructure`（`LasSupportDistances`）**：对观测相机呈相干漂移（`>= 2` 观测、中位偏移 `3.5 cm..2.0 m`、离散度 `<= 15 cm`）的轨迹在抽样与全量 LAS 复核中同步评估 `p.xyz - d_med`，避免在 `LasDriftWarp` 运行前误删局部弯曲墙面上的光学一致点。
+- **构建与单测**：
+  - `.\tools\windows\build.ps1 -Tests`（Dev Release，`/W4` **0 新增警告**）：CTest **2/2 `[PASS]`**（`3.94 s`），`geosunpre_tests.exe` **73/73 `[PASS]`**（新增 7 项 P0 回归单测 + 3 项升级 1 单测：`Optimization_RelativeNavAndCauchyGlobalAnchor`、`Sfm_LocalNavigationTargetTracksSmoothDrift`、`Alignment_ThinWallCoarseVoxelAndDriftAwareCleanup`）。
+  - `.\tools\windows\build.ps1 -Delivery -Tests`（Delivery Release，`/W4` **0 新增警告**）：CTest **2/2 `[PASS]`**（`3.51 s`）。
+- **实景对比验证**（所有新产物保留在独立 `work/*-navtrust` 目录，均通过 `geosunpre check` `passed: true`）：
+
+| 场景与对比目录（严格同输入核验） | 注册率 | `sfm+align+shutter+cleanup` 耗时 | `align` `planar_sup` / `p2p (med/p90)` | `shutter` 留出验证 (`before → after`) / `polish` 平面数 | `cleanup` 点数变化 / `removed_las` / `drift_hits` | 最终重投影 (`med/p90`) / 关键特征 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| **`厦门室内` 基线**（[work/厦门室内](../work/厦门室内) / [output/厦门室内](../output/厦门室内)，今日同 `6fe2e76` 同 `1.pro`） | `867 → 878/878` | `1,098.0 s` (`sfm 238.4 / sh 760.1`) | `80.92%` / `7.6 / 46.9 mm` | `1.433 → 1.248 px` / `74,540` (`plane_after 9.73/79.63 mm`) | `265,765 → 166,816` / `32,879` / `—` | `1.005 / 2.212 px`；`00046-R 0.99/2.16 (1058)`、`00430-R (513)`；Warp `p2p P90 25.6 → 19.6 mm` |
+| **`厦门室内` 升级 1**（[work/厦门室内-navtrust](../work/厦门室内-navtrust)） | **`867 → 878/878`** | **`832.0 s` (`-24.2%`, `sfm 159.5 / sh 553.0`)** | **`82.31%` (`+1.39 pp`)** / `7.6 / 48.1 mm` | **`1.428 → 1.240 px`** / **`75,677` (`plane_after 9.44/75.37 mm`)** | **`265,725 → 171,788` (`+4,972`)** / **`27,807` (`-5,072`)** / **`6,973`** | **`1.000 / 2.205 px`**；`00046-R 0.96/2.06 (1087)`、`00430-R (579, +12.9%)`；Warp `p2p P90 46.1 → 20.6 mm (-55.3%)`、`NN P90 69.2 → 39.0 mm (-43.6%)` |
+| **`小场景` 历史基线**（`GeosunEval/pre_cache/a4e343b/小场景`，同 `1120.pro` 但早于 §38） | `296/296` | `95.6 s` | `—` / `6.3 / 22.3 mm` (`las_sup 98.33%`) | `1.112 → 0.871 px` / `—` | `162,547 → 120,502` | `0.682 / 1.726 px`；`surface_check min_hit 0.891` |
+| **`小场景` 升级 1**（[work/小场景-navtrust](../work/小场景-navtrust)） | **`296/296`** | `151.6 s` | `89.86%` / **`4.2 / 17.9 mm`** (`las_sup 98.55%`) | **`1.126 → 0.865 px`** | `158,219 → 117,096` / `drift_hits 864` | `0.703 / 1.760 px`；`surface_check min_hit 0.904 (0 dropped)`；Warp 自验 `p2p 2.4 / 8.7 mm`（未误触发） |
+
+- **关于 `涵洞` 的实证排除说明**：同期另在 `D:\Data\涵洞` 跑通了 [work/涵洞-navtrust](../work/涵洞-navtrust)（`832/832` 全注册、`p2p 6.1/20.0 mm`、`check passed: true`），但核对 `manifest.json` / `sampling` 确认当前 `D:\Data\涵洞` 已更换为新版无漂移输入 `1221.pro`（`22,027,097` 点），与旧 `eval_cache` 的有漂移输入 `涵洞.pro`（`21,260,629` 点）**非同一输入**，故严格排除出 A/B 对比表，仅作新版输入健康回归记录。
+- **未验证项**：
+  1. 真实含 `> 0.5 m` SLAM 跳变的实景数据上的端到端跳变桥接（`jump_bridges`）尚未实景压测（仅在单元测试覆盖了 `LocalNavigationTarget` 边界与 `RelativePositionCost` 跨跳变红降）。
+  2. 尚未以 [work/厦门室内-navtrust](../work/厦门室内-navtrust) 执行下游 `GeosunSplat` 训练并定量/目视核验前台白柱与 `ORIGIN` 墙面渲染。
+  3. 架构升级 2（IMU 时差与一阶无深度旋转去卷帘前移至 SfM、全链路单位射线替换针孔五点/三角化、`CalibrateHandEye` 平面退化修复、消除 `RectifyModel ↔ OriginalPhotoObservations` 往返）尚未实施，待本阶段确认后再推进。

@@ -3,6 +3,7 @@
 #include <set>
 
 namespace geosun {
+struct Scene;
 void RefinePose(const Camera& camera, Pose& pose, const std::vector<Eigen::Vector3d>& points,
                 const std::vector<Eigen::Vector2d>& pixels);
 // Robust cost of a reprojection error, quadratic up to 2 px.
@@ -57,10 +58,16 @@ void RefineTrackPoint(const std::vector<Observation>& track, Eigen::Vector3d& po
 }
 void RefinePoint(const Reconstruction& model, const std::vector<Observation>& track,
                  Eigen::Vector3d& point);
-// CameraPos agrees with the final camera centres to 6-19 mm (median), with occasional 30-60 mm
-// per-frame jitter on sharp handheld turns; keeping 20 mm prevents single-frame nav jitter from
-// inflating reprojection while providing a steady metric gauge alongside LAS plane constraints.
-constexpr double NavigationSigma = .02, NavigationGate = .25;
+// Global absolute navigation anchor uses redescending Cauchy loss (sigma = 10 cm, gate = 15 cm)
+// so well-aligned frames keep a steady metric gauge while locally bent or jumped SLAM segments
+// (>15 cm) smoothly release without exerting strong tail torque on optically rigid visual geometry.
+constexpr double NavigationGlobalSigma = .10, NavigationGlobalGate = .15;
+// Short-window consecutive same-lens relative navigation displacement prior (sigma = 2 cm, Cauchy
+// gate = 8 cm) preserves cm-level local metric scale across drifted segments while redescending on
+// isolated SLAM jumps.
+constexpr double NavigationRelativeSigma = .02, NavigationRelativeGate = .08;
+// Legacy alias for global nav sigma & local relative registration gate radius (25 cm).
+constexpr double NavigationSigma = NavigationGlobalSigma, NavigationGate = .25;
 // LAS plane constraints match crisp LiDAR surface precision (8 mm floor; noisy surfaces stay at
 // their measured local noise) with a redescending Cauchy scale at PlaneGate (2.5 cm): strong pull
 // across real 1-4 cm SfM drift while redescending on >10 cm locally bent LAS regions so drifted
@@ -80,6 +87,17 @@ struct RelativeRotationPrior {
   Eigen::Quaterniond relative = Eigen::Quaterniond::Identity();
   double sigma = ImuRelativeRotationSigma;
 };
+struct RelativePositionPrior {
+  uint32_t a = 0, b = 0;
+  // World-frame camera-center displacement prior: C_b - C_a ≈ delta (= nav[b] - nav[a]).
+  Eigen::Vector3d delta = Eigen::Vector3d::Zero();
+  double sigma = NavigationRelativeSigma;
+};
+// Builds consecutive same-lens relative navigation displacement priors (dt <= 5 s, ||delta|| <= 8 m)
+// over currently registered images.
+std::vector<RelativePositionPrior> BuildRelativePositionPriors(
+    const Scene& scene, const Reconstruction& model,
+    const std::vector<Eigen::Vector3d>& navigation);
 struct RigFrame {
   uint32_t left = 0, right = 0;
   double dt_seconds = 0;
@@ -105,5 +123,6 @@ Json Optimize(Reconstruction& model, const std::array<Camera, 2>& initial, const
               const std::vector<RelativeRotationPrior>& relative_rotations = {},
               double function_tolerance = 0.,
               std::array<double, 2> imu_shutter_sigma = {ImuShutterRotationSigma,
-                                                         ImuShutterRotationSigma});
+                                                         ImuShutterRotationSigma},
+              const std::vector<RelativePositionPrior>& relative_positions = {});
 }  // namespace geosun

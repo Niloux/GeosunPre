@@ -811,6 +811,52 @@ PoseEstimate EstimateImagePose(const Scene& scene, const Reconstruction& model,
   return result;
 }
 
+Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& model,
+                                      const std::vector<Pair>& pairs,
+                                      const std::vector<size_t>& neighbors,
+                                      const std::vector<Eigen::Vector3d>& positions, uint32_t id,
+                                      Eigen::Vector3d* out_offset) {
+  if (out_offset)
+    out_offset->setZero();
+  if (id >= positions.size() || !positions[id].allFinite())
+    return Eigen::Vector3d::Zero();
+  constexpr double kMaxSaneDriftM = 5.0;
+  std::array<std::vector<double>, 3> axes;
+  std::set<uint32_t> used;
+  auto push_neighbor = [&](uint32_t v) {
+    if (v >= model.images.size() || v >= positions.size() || !model.images[v].registered ||
+        !positions[v].allFinite() || !used.insert(v).second)
+      return;
+    const Eigen::Vector3d dv = model.images[v].pose.Center() - positions[v];
+    if (!dv.allFinite() || dv.norm() > kMaxSaneDriftM)
+      return;
+    for (int k = 0; k < 3; ++k)
+      axes[size_t(k)].push_back(dv[k]);
+  };
+  for (const size_t pidx : neighbors) {
+    const auto& pr = pairs[pidx];
+    push_neighbor(pr.a == id ? pr.b : pr.a);
+  }
+  if (axes[0].size() < 2 && id < scene.images.size()) {
+    const double t_id = ExposureTime(scene.images[id]);
+    for (uint32_t v = 0; v < model.images.size() && v < scene.images.size(); ++v) {
+      if (!model.images[v].registered || v >= positions.size() || !positions[v].allFinite())
+        continue;
+      if ((positions[v] - positions[id]).squaredNorm() <= 144.0 ||
+          std::abs(ExposureTime(scene.images[v]) - t_id) <= 12.0)
+        push_neighbor(v);
+    }
+  }
+  Eigen::Vector3d offset = Eigen::Vector3d::Zero();
+  if (!axes[0].empty()) {
+    for (int k = 0; k < 3; ++k)
+      offset[k] = Quantile(axes[size_t(k)], 0.5);
+  }
+  if (out_offset)
+    *out_offset = offset;
+  return positions[id] + offset;
+}
+
 Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model,
                                  const std::vector<Pair>& pairs,
                                  const std::vector<std::vector<size_t>>& adjacency,
@@ -840,7 +886,9 @@ Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model
                                                features, nullptr, imu, true);
     if (!est.ok)
       continue;
-    const double nav_err_m = (est.pose.Center() - positions[id]).norm();
+    const Eigen::Vector3d target =
+        LocalNavigationTarget(scene, model, pairs, adjacency[id], positions, id);
+    const double nav_err_m = (est.pose.Center() - target).norm();
     if (!std::isfinite(nav_err_m) || nav_err_m <= NavigationGate)
       continue;
     nav_errors.push_back(nav_err_m);
@@ -1074,8 +1122,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   // pose hypothesis in registration lost three R exposures).
   auto ba = [&](const std::string& stage, int iterations, const std::set<uint32_t>& variable = {},
                 const std::set<uint64_t>& selected = {}, double function_tolerance = 0.) {
+    const auto rel_pos =
+        nav.empty() ? std::vector<RelativePositionPrior>{}
+                    : BuildRelativePositionPriors(scene, m, nav);
     return Optimize(m, scene.cameras, stage, ba_workers, iterations, variable, {}, nav, selected,
-                    nullptr, {}, {}, false, {}, rel_rot_priors, function_tolerance);
+                    nullptr, {}, {}, false, {}, rel_rot_priors, function_tolerance,
+                    {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
   };
   std::vector<uint32_t> reg_neighbors(m.images.size(), 0);
   auto rebuild_reg_neighbors = [&] {
@@ -1403,8 +1455,10 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   };
   bool similarity_realigned = false;
   size_t nav_realignments = 0;
+  size_t jump_bridges = 0;
+  Json jump_bridge_log = Json::array();
   auto realign_to_navigation = [&]() -> bool {
-    if (nav.empty())
+    if (nav.empty() || jump_bridges > 0)
       return false;
     std::vector<uint32_t> ids;
     std::vector<Eigen::Vector3d> centers, targets;
@@ -1505,8 +1559,13 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       if (count < 24)
         break;
       const auto registration_started = Clock::now();
-      const bool success = Register(scene, m, pairs, adjacency[id], id,
-                                    nav.empty() ? nullptr : &positions[id], imu, !nav.empty());
+      Eigen::Vector3d local_nav;
+      const Eigen::Vector3d* nav_ptr = nullptr;
+      if (!nav.empty()) {
+        local_nav = LocalNavigationTarget(scene, m, pairs, adjacency[id], positions, id);
+        nav_ptr = &local_nav;
+      }
+      const bool success = Register(scene, m, pairs, adjacency[id], id, nav_ptr, imu, !nav.empty());
       registration_seconds += Seconds(registration_started);
       if (!success)
         continue;
@@ -1621,6 +1680,156 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           guided_registered += n_rescued;
           rebuild_reg_neighbors();
           continue;
+        }
+      }
+      // High-confidence visual + IMU bridge across isolated upstream SLAM/POS jumps (>0.25 m)
+      // after normal growth and guided rescue have exhausted all local-gate candidates.
+      const size_t max_jump_bridges = std::max<size_t>(16, m.images.size() / 20);
+      if (!nav.empty() && jump_bridges < max_jump_bridges) {
+        struct BridgeCandidate {
+          uint32_t id = UINT32_MAX;
+          Pose pose;
+          size_t inliers = 0;
+          size_t cells = 0;
+          double med_err = INFINITY;
+          double jump_m = 0.0;
+          std::vector<Eigen::Vector3d> xyz;
+          std::vector<uint32_t> features;
+          std::vector<uint64_t> identities;
+        } best_bridge;
+        for (const auto& [count, id] : options) {
+          if (count < 64)
+            break;
+          std::vector<Eigen::Vector3d> xyz;
+          std::vector<Eigen::Vector2d> xy;
+          std::vector<uint32_t> features;
+          std::vector<uint64_t> identities;
+          if (Correspondences(m, pairs, adjacency[id], id, &xyz, &xy, &features, &identities) < 64)
+            continue;
+          const PoseEstimate est = EstimateImagePose(scene, m, pairs, adjacency[id], id, xyz,
+                                                     features, nullptr, imu, true);
+          if (!est.ok || est.inliers < 64 || est.occupied_cells < 12)
+            continue;
+          Eigen::Matrix3d R_pred;
+          if (PredictImageRotation(scene, m, pairs, adjacency[id], id, imu, true, R_pred) &&
+              RotationAngleDeg(est.pose.Rotation().toRotationMatrix() * R_pred.transpose()) > 3.0)
+            continue;
+          const Eigen::Vector3d local_nav =
+              LocalNavigationTarget(scene, m, pairs, adjacency[id], positions, id);
+          const double jump_m = (est.pose.Center() - local_nav).norm();
+          if (!std::isfinite(jump_m) || jump_m <= NavigationGate || jump_m > 5.0)
+            continue;
+          const auto& cam = m.cameras[m.images[id].camera];
+          std::vector<double> errs;
+          errs.reserve(xyz.size());
+          for (size_t k = 0; k < xyz.size(); ++k) {
+            const Eigen::Vector3d v = est.pose.Apply(xyz[k]);
+            if (v.z() <= 1e-4)
+              continue;
+            const double e = (cam.Project(v) - m.images[id].pixels[features[k]]).norm();
+            if (e <= 6.0)
+              errs.push_back(e);
+          }
+          if (errs.size() < 64)
+            continue;
+          const double med_err = Quantile(errs, 0.5);
+          if (med_err > 2.0)
+            continue;
+          if (best_bridge.id == UINT32_MAX || est.inliers > best_bridge.inliers ||
+              (est.inliers == best_bridge.inliers && med_err < best_bridge.med_err) ||
+              (est.inliers == best_bridge.inliers && med_err == best_bridge.med_err &&
+               id < best_bridge.id)) {
+            best_bridge = {id,     est.pose, est.inliers, est.occupied_cells, med_err,
+                           jump_m, std::move(xyz), std::move(features), std::move(identities)};
+          }
+        }
+        if (best_bridge.id != UINT32_MAX) {
+          const uint32_t id = best_bridge.id;
+          auto& image = m.images[id];
+          const auto& cam = m.cameras[image.camera];
+          image.pose = best_bridge.pose;
+          image.registered = true;
+          std::vector<std::pair<uint64_t, uint32_t>> attached;
+          std::set<uint64_t> attached_pids;
+          for (size_t i = 0; i < best_bridge.xyz.size(); ++i) {
+            const uint64_t pid = best_bridge.identities[i];
+            const uint32_t feat = best_bridge.features[i];
+            const auto v = best_bridge.pose.Apply(m.points[pid].xyz);
+            if (v.z() > 1e-4 && (cam.Project(v) - image.pixels[feat]).norm() <= 6.0) {
+              m.points[pid].track.push_back({id, feat});
+              image.points[feat] = pid;
+              attached.emplace_back(pid, feat);
+              attached_pids.insert(pid);
+            }
+          }
+          // Verify single-frame pose self-consistency against fixed map points before mutating any
+          // neighbor pose or committing the bridge.
+          const auto rel_pos = BuildRelativePositionPriors(scene, m, nav);
+          Optimize(m, scene.cameras, "fixed", ba_workers, 30, {id}, {}, nav, attached_pids,
+                   nullptr, {}, attached_pids, false, {}, rel_rot_priors, 1e-3,
+                   {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+          std::vector<double> verify_errs;
+          std::set<int> verify_cells;
+          for (const auto& [pid, feat] : attached) {
+            const auto v = image.pose.Apply(m.points[pid].xyz);
+            if (v.z() <= 1e-4)
+              continue;
+            const double e = (cam.Project(v) - image.pixels[feat]).norm();
+            if (e <= 4.0) {
+              verify_errs.push_back(e);
+              verify_cells.insert(cam.CoverageCell(image.pixels[feat]));
+            }
+          }
+          const bool bridge_consistent = verify_errs.size() >= MinimumImageObservations &&
+                                         verify_cells.size() >= MinimumImageCells &&
+                                         Quantile(verify_errs, 0.5) <= 2.0;
+          if (!bridge_consistent) {
+            for (const auto& [pid, feat] : attached) {
+              auto& tr = m.points[pid].track;
+              if (!tr.empty() && tr.back().image == id && tr.back().feature == feat)
+                tr.pop_back();
+              else
+                tr.erase(std::remove_if(tr.begin(), tr.end(),
+                                        [&](const auto& o) {
+                                          return o.image == id && o.feature == feat;
+                                        }),
+                         tr.end());
+              image.points[feat] = NoPoint;
+            }
+            image.registered = false;
+          } else {
+            mark_registered(id);
+            recent.insert(id);
+            std::set<uint32_t> touched;
+            for (uint32_t track : graph.lookup[id])
+              if (track != UINT32_MAX)
+                touched.insert(track);
+            for (uint32_t track : touched)
+              AddPoint(m, graph.tracks[track], points[track]);
+            std::set<uint32_t> local = recent;
+            for (const size_t pidx : adjacency[id]) {
+              const uint32_t nb = pairs[pidx].a == id ? pairs[pidx].b : pairs[pidx].a;
+              if (m.images[nb].registered)
+                local.insert(nb);
+            }
+            optimization.push_back(ba("fixed", 30, local, {}, 1e-3));
+            filter_subset(local);
+            recent.clear();
+            ++jump_bridges;
+            guided_rounds = 0;
+            jump_bridge_log.push_back({{"image_index", id},
+                                       {"name", scene.images[id].name},
+                                       {"inliers", best_bridge.inliers},
+                                       {"occupied_cells", best_bridge.cells},
+                                       {"median_err_px", best_bridge.med_err},
+                                       {"jump_m", best_bridge.jump_m}});
+            navigation_frame["jump_bridges"] = jump_bridge_log;
+            Log("Navigation jump bridge registered " + scene.images[id].name + " (" +
+                std::to_string(best_bridge.inliers) + " inliers, " +
+                std::to_string(best_bridge.cells) + " cells, jump " +
+                std::to_string(best_bridge.jump_m) + " m)");
+            continue;
+          }
         }
       }
       std::vector<uint32_t> missing_ids;
