@@ -825,3 +825,26 @@
 - **耗时**：`0.03` 25.7 / 25.5 ms/iter，`0.0` 25.4 / 27.6 ms/iter，差异在噪声内——法向/深度渲染本就为 `normal_loss` 完成，一致性项只复用已有张量并增加一个逐像素核。
 - **误判订正**：曾据 `parameters.hpp` 的裸默认 `use_normal_loss = false` 判断该项不生效，实际入口被 `mrnf_defaults()` 覆盖；另在 `trainer_step_loss.cpp` 插入的探针位于本配置未执行的分支，无输出不能作为“未生效”的依据。
 - **附带澄清**：`work/友好医院-ncw003`（169,123 顶点 / 334,337 面 / 0.099 GB）与 `work/友好医院-meshverify4`（179,995 / 354,090 / 0.1018 GB）的面数与体积差异混杂了预处理版本差异与网格跨视图颜色/页面找平改动，不能单独归因于该权重。
+
+---
+
+## 27. 分块训练接入 SDK 主流程（`篮球场原始数据`，2026-12-22）
+
+- **目标**：相机数超阈值时由 `gs_train` 自动转入 `partition-train`，且不破坏 SDK 既有的进度/取消/产物契约。
+- **契约归属**：分块派生的子进程完全静默（不接 `--progress-file` / `--cancel-event` / `--skip-export-on-cancel`），由父进程独占宿主契约——发 `loading`→`training`→`merge`→`export` 阶段事件、tail 各块 `progress.jsonl` 折算全局进度、持有取消事件并在中断时终止当前块后发 `failed{cancelled}` 并返回 130、最后只发一条 `completed`。
+- **背景变体**：每块加 `--export-background-variants` 写出 `splats_with_background.ply`，父进程按区域归属二次合并成唯一天空壳（不是按块叠加），再转 `.sog`；`completed` 中带 `with_background=true` 的 ply/sog 条目。缺该产物会让 SDK 发布校验直接失败，故必须合并而非丢弃。
+- **mesh 去重**：分块自带 `mesh_after_merge`，与 SDK 训练后的 `gs_train mesh` 重复；检测到宿主契约（`--progress-file` / `--cancel-event`）且传了 `--partition-mesh*` 时直接报错退出（返回 2），不静默忽略。
+- **踩坑**：交付态数据集把 mask/深度/法向存进 `.gs/c0|c1|c2`，分块准备阶段原先只镜像明文 `masks/`、`depths/`、`normals/`，导致每块缺监督、训练初始化即失败；`prepare.cpp` 现镜像 `.gs`（硬链接，不额外占盘），区域掩码也写进 `.gs/c0`。
+- **全流程实测**（`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222b` + `pipeline-mesh` + 原始 `.pro`/`Image`/`pos`/`pos_ENH`/`las`，输出 `work/sdk-e2e-lanqiu-20261222b`，退出码 `0`）：
+
+| 阶段 | 耗时 | 产出 |
+| --- | --- | --- |
+| 预处理 | 6m09s | `dataset/`，536 相机（`.gs` 三组各 536 文件） |
+| 分块训练（2 块，全局预算 42705） | 21m00s | `splats.ply` 584.5 MB（9,011,849 高斯）、`splats_with_background.ply` 584.9 MB（9,018,888 高斯，天空壳 +7,039） |
+| mesh | 17m59s | `osgb/` 128 瓦片 / 768 层级文件 / 1.38 GB，4,625,905 顶点 / 9,044,526 面 |
+| 合计 | 46m19s | `completed_iterations = 30000`，`has_background = true` |
+
+- **迭代预算口径**：每块 `iterations = max(50 × 本块帧数, round(30000 × 本块帧数 / 536))`；本块帧数含 `ring_fraction=0.1` 借来的邻块帧，两块为 400 / 363，故合计 `42705`（≈ `30000 × 763/536`）大于整场景基准。`completed_iterations` 仍报整场景基准 30000，与单次训练语义一致。
+- **清理**：成功/失败/取消均删除 `_partition_tmp_*`（数据集根下，`running.lock` 判活）；宿主被强杀时由 SDK 失败路径删除整个 `.dataset.pending` 一并收掉；两者同时被强杀或断电时靠下次同目录运行的启动扫描兜底，不接受为此增加常驻看守进程。
+- **阈值**：测试期 `kAutoPartitionCameraThreshold = 500`，全流程通过后按计划改回 `1500`，重打 `GeosunSplat-1.2.4-delivery-20261222c` 与 `Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222c`（536 相机因此走单次训练，强制分块需显式 `partition-train`）。
+- **未做**：块级 checkpoint 复用（中断即所有块重训）、SDK 侧显式「允许分块」开关、单次训练与 2 块的同场景 A/B（时间/显存/接缝）。
