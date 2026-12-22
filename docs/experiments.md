@@ -1423,3 +1423,43 @@
   1. 真实含 `> 0.5 m` SLAM 跳变的实景数据上的端到端跳变桥接（`jump_bridges`）尚未实景压测（仅在单元测试覆盖了 `LocalNavigationTarget` 边界与 `RelativePositionCost` 跨跳变红降）。
   2. 尚未以 [work/厦门室内-navtrust](../work/厦门室内-navtrust) 执行下游 `GeosunSplat` 训练并定量/目视核验前台白柱与 `ORIGIN` 墙面渲染。
   3. 架构升级 2（IMU 时差与一阶无深度旋转去卷帘前移至 SfM、全链路单位射线替换针孔五点/三角化、`CalibrateHandEye` 平面退化修复、消除 `RectifyModel ↔ OriginalPhotoObservations` 往返）尚未实施，待本阶段确认后再推进。
+
+---
+
+## 43. `GeosunPre` 架构升级 2A：160° 鱼眼单位射线几何、手眼平面退化守卫、卷帘轴预筛去偏与原像素直通清理导出（2026-12-22）
+
+- **实施范围与核心改动**（基于 `v2` `6818dbc`；架构升级 2B 的 SfM 早期旋转去卷帘按决策暂缓）：
+  1. **全链路球面单位射线替代针孔 `x/z, y/z`**（[sfm_internal.h](../src/sfm/sfm_internal.h)、[verification.cpp](../src/sfm/verification.cpp)、[reconstruction.cpp](../src/sfm/reconstruction.cpp)、[guided.cpp](../src/sfm/guided.cpp)）：
+     - `FivePoint` 改为直接以 `std::array<Eigen::Vector3d, 5>` 单位射线构造 `rb ⊗ ra` 约束行（零堆分配，且在 `θ >= 90°` 即 `z = 0` 时无除零奇异）；
+     - `Triangulate` 由针孔 4×4 DLT 改为闭式**反距平方加权角度中点**（`w_a = u²/(s²+u²)`, `w_b = s²/(s²+u²)`），解析最小化双视图单位球平方角误差并避免宽视场边缘 `z` 放大；实测在 `小场景` 种子像对 `(29, 31)` 上较旧 DLT 救回 `+87` 个真匹配（`1,312 → 1,399`，零丢失，中位重投影误差 `0.957 → 0.769 px`），在跨镜头 `L-R` 像对 `(29, 134)` 上由 `53 → 154`（`2.9×`）；
+     - 彻底移除 `Correspondences` 中废弃的针孔 `xy` 出参。
+  2. **`CalibrateHandEye` 近平面退化守卫**（[verification.cpp](../src/sfm/verification.cpp)）：
+     - 基于 9 个实景数据集 POS 实测旋转激励（最平手持场景 `古建筑原始数据` 二轴 RMS `2.46°`，其余 `3.18°–14.66°`），为 `A X = X B` 新增归一化特征值间隙门限 `eigvals[1] >= 1e-4 * max(eigvals[8], 1e-12)` 与加权内点旋转矢量散度矩阵二轴 RMS `>= 1.5°` 守卫，防止平面纯偏航运动（车载/推车）将未激励的俯仰/横滚自由度锁为伪视轴。
+  3. **`ScreenAlongAxis` 卷帘轴预筛去偏**（[shutter.cpp](../src/sfm/shutter.cpp)）：
+     - 预筛前共享构建一次去偏全局快门基线 `screen_base`（执行一次 `ReanchorRigOutliers`、重锚时同步重关联 `screen_planes`，再跑 3 轮固定内参全局快门 `RigLink`+平面 BA 后统一旋转 `screen_velocity`），随后从该同一基线出发对 `rows`/`columns` 各跑 5 轮卷帘轻量预筛，使 `cost_drop_ratio` 剥离 `RigLink`/平面松弛混杂、纯粹反映卷帘增益。
+  4. **消除有损 `RectifyModel → cleanup → OriginalPhotoObservations` 像素往返**（[model.h](../src/geometry/model.h)、[model.cpp](../src/geometry/model.cpp)、[optimization.h](../src/sfm/optimization.h)、[optimization.cpp](../src/sfm/optimization.cpp)、[shutter.h](../src/sfm/shutter.h)、[shutter_internal.h](../src/sfm/shutter_internal.h)、[shutter.cpp](../src/sfm/shutter.cpp)、[rig_rescue.cpp](../src/sfm/rig_rescue.cpp)、[alignment.h](../src/alignment/alignment.h)、[alignment.cpp](../src/alignment/alignment.cpp)、[structure.h](../src/sfm/structure.h)、[structure.cpp](../src/sfm/structure.cpp)、[pipeline.cpp](../src/app/pipeline.cpp)、[bundle_export.cpp](../src/export/bundle_export.cpp)）：
+     - 彻底删除 `Rectify`、`RectifyModel`、`OriginalPhotoObservations` 与 `MaximumShutterRange`；
+     - `RefineShutterPoint` 下沉至 `sfm/optimization.{h,cpp}`，`Reconstruction::Filter`、`FixedCameraPositionSigma`、`FilterSparseStructure`、`CleanSparseStructure`、`PostprocessResult` 均新增 `const ShutterMotion* motion = nullptr`，`shutter.bin` / `cleaned.bin` 全程保持原始照片像素坐标零篡改，在 `shutter → cleanup → export` 全链路直接按精确卷帘投影评估与导出。
+  5. **实景验真顺带修复既有 SfM 单镜头全局 BA 被吞缺陷**（[reconstruction.cpp](../src/sfm/reconstruction.cpp)）：
+     - 修复 `if (registered >= 32 && !calibrated)` 内嵌 `if (counts[0] >= 8 && counts[1] >= 8)` 导致单镜头增长满 32 帧而另一镜头尚不足 8 帧期间外层 `else if` 全局 BA 被完全跳过（`小场景-u2a` 初测曾连续 102 帧无全局 BA）；平展至外层条件后立即恢复每 `+40` 帧全局 BA 与导航重对齐（`小场景` `align` 联合 BA 位移 P90 `94.0 → 61.8 mm`、`shutter` `117.6 → 84.0 s`）。
+  6. **文档同步**：同步更新 [docs/reconstruction.md](reconstruction.md) 与 [docs/cache.md](cache.md)。
+
+- **构建与单测**：
+  - `.\tools\windows\build.ps1 -Tests`（Dev Release，`/W4` **0 新增警告**）：CTest **2/2 `[PASS]`**，`geosunpre_tests.exe` **76/76 `[PASS]`**（新增 3 项单测：`Verification_UnitRayFivePointAndTriangulateWideFov`、`Verification_HandEyeRejectsPlanarMotionAccepts3D`、`Shutter_NativeRollingShutterCleanupWithoutRectification`）。
+  - `.\tools\windows\build.ps1 -Delivery -Tests`（Delivery Release，`/W4` **0 新增警告**）：CTest **2/2 `[PASS]`**。
+
+- **三实景全流程对比验证**（所有新产物保留于独立 `work/*-u2a*` 目录，均通过 `geosunpre check` `passed: true`）：
+
+| 场景与对比目录 | 注册率 / 总耗时 | `sfm` 点数 / 观测数 | `align` `p2p (med/p90)` | `axis_screen` 相对降幅 (`主轴 vs 错轴` / 对比度) | 最终清理点数 / 观测数 | `result.json` vs 导出 `quality.json` 中位重投影差 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`厦门室内` 升级 1** ([work/厦门室内-navtrust](../work/厦门室内-navtrust)，`6818dbc`) | `878/878` / `1,796.9 s` | `270,235` / `1,338,169` | `7.62 / 48.10 mm` | `cols 34.6%` vs `rows 22.3%` (`1.55×`) | `171,788` / `969,035` (`drift_hits 6,973`) | `2.37e-4 px` (`0.9996 / 2.2051`) |
+| **`厦门室内` 升级 2A** ([work/厦门室内-u2a](../work/厦门室内-u2a)) | **`878/878` / `1,468.5 s` (`-18.3%`)** | **`286,731 (+16,496)` / `1,385,425 (+47,256)`** | **`7.55 / 48.58 mm`** (`disp P90 17.6 mm`) | **`cols 19.4%` vs `rows 5.7%` (`3.43×`, 错轴 `-4×`)** | **`177,088 (+5,300)` / `983,950 (+14,915)` (`drift_hits 7,103`)** | **`2.89e-15 px`** (`1.0112 / 2.2255`，Warp `p2p P90 43.2 → 20.6 mm`) |
+| **`展厅` 缓存基线** (`GeosunEval/pre_cache/a4e343b/展厅`) | `588/588` | `208,804` / `978,158` | `5.50 / 15.85 mm` | `rows 58.3%` vs `cols 48.2%` (`1.21×`) | `153,822` / `766,778` | `7.69e-6 px` (`0.8204 / 1.9802`) |
+| **`展厅` 升级 2A** ([work/展厅-u2a](../work/展厅-u2a)) | **`588/588` / `681.7 s`** (`rig_rescue 2/2`) | **`217,576 (+8,772)` / `998,249 (+20,091)`** | **`4.43 (-19.5%) / 15.10 mm`** | **`rows 26.3%` vs `cols 9.9%` (`2.66×`, 错轴 `-4.9×`)** | `153,568` / **`770,238 (+3,460)`** | **`1.14e-13 px`** (`0.8363 / 2.0043`，P90 逐位一致) |
+| **`小场景` 升级 1** ([work/小场景-navtrust](../work/小场景-navtrust)，`6818dbc`) | `296/296` / `309.5 s` (`sh 95.3 s`) | `162,840` / `546,307` | `4.17 / 17.90 mm` | `rows 30.3%` vs `cols 18.9%` (`1.60×`) | `117,096` / `419,067` | `5.72e-5 px` (`0.7033 / 1.7597`) |
+| **`小场景` 升级 2A** ([work/小场景-u2a2](../work/小场景-u2a2)) | **`296/296` / `310.9 s` (`sh 84.0 s`)** | **`168,686 (+5,846)` / `548,495 (+2,188)`** | `4.58 / 18.31 mm` | **`rows 25.1%` vs `cols 12.4%` (`2.03×`)** | **`117,998 (+902)`** / `410,562` | **`1.11e-13 px`** (`0.7104 / 1.7761`) |
+
+- **未验证项**：
+  1. 依用户指示，本轮未运行下游 `GeosunSplat` 3DGS 训练对比（因 `GeosunSplat` 训练端近期已独立大幅改动，跨版本 3DGS 不可直接归因于上游改动）。
+  2. `CalibrateHandEye` 平面退化守卫在 3 个手持实景（二轴激励 `3.18°–14.66°`）上确认零误拒，在纯偏航/平面运动上的拒止目前通过单元测试 `Verification_HandEyeRejectsPlanarMotionAccepts3D` 验证，尚无真实车载纯平面采集数据集实测。
+  3. 架构升级 2B（SfM 早期基于 200 Hz IMU 的无深度旋转去卷帘）与大场景全量夜间回归（`古建筑原始数据`/`日本`/`生产车间`/`树林`）暂未执行；当前升级 2A 改动位于工作区尚未 `git commit`。

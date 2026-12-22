@@ -5,10 +5,6 @@
 #include <thread>
 
 namespace geosun {
-namespace {
-constexpr double MaximumShutterRange = 65.535;
-}  // namespace
-
 size_t Reconstruction::Registered() const {
   return std::count_if(images.begin(), images.end(), [](const auto& i) { return i.registered; });
 }
@@ -47,7 +43,8 @@ void Reconstruction::RebuildReferences() {
     }
   }
 }
-void Reconstruction::Filter(double threshold, double min_angle, int workers) {
+void Reconstruction::Filter(double threshold, double min_angle, int workers,
+                            const ShutterMotion* motion) {
   const double cosine = std::cos(min_angle * Pi / 180);
   std::vector<Eigen::Matrix3d> rotations(images.size());
   std::vector<Eigen::Vector3d> translations(images.size()), centers(images.size());
@@ -73,13 +70,25 @@ void Reconstruction::Filter(double threshold, double min_angle, int workers) {
       double error = 0;
       for (const auto& o : p.track) {
         const auto& image = images[o.image];
-        const auto xyz = rotations[o.image] * p.xyz + translations[o.image];
         const auto& c = cameras[image.camera];
-        const double e = (c.Project(xyz) - image.pixels[o.feature]).norm();
-        if (xyz.z() > 1e-4 && xyz.allFinite() && std::isfinite(e) && e <= threshold) {
+        const auto v_ref = rotations[o.image] * p.xyz + translations[o.image];
+        if (v_ref.z() <= 1e-4 || !v_ref.allFinite())
+          continue;
+        Eigen::Vector3d v = v_ref;
+        Eigen::Vector3d cam_center = centers[o.image];
+        if (motion) {
+          const double s = motion->Fraction(c, image.pixels[o.feature]);
+          v = motion->Apply(o.image, image.camera, s, v_ref);
+          if (v.z() <= 1e-4 || !v.allFinite())
+            continue;
+          cam_center += s * motion->readout[image.camera] *
+                        (rotations[o.image].transpose() * motion->velocity[o.image]);
+        }
+        const double e = (c.Project(v) - image.pixels[o.feature]).norm();
+        if (std::isfinite(e) && e <= threshold) {
           track.push_back(o);
           error += e;
-          directions.push_back((p.xyz - centers[o.image]).normalized());
+          directions.push_back((p.xyz - cam_center).normalized());
         }
       }
       bool parallax = false;
@@ -222,11 +231,6 @@ double ShutterPointError(const Reconstruction& model, const ShutterMotion& motio
     error += ShutterError(model, motion, o, point.xyz);
   return point.track.empty() ? 0 : error / point.track.size();
 }
-Eigen::Vector2d Rectify(const Camera& camera, const ShutterMotion& motion, uint32_t image,
-                        uint32_t lens, const Eigen::Vector2d& pixel, double range) {
-  const double s = motion.Fraction(camera, pixel);
-  return camera.Project(motion.Reference(image, lens, s, range * camera.Ray(pixel)));
-}
 Json MotionToJson(const ShutterMotion& motion, const Reconstruction& model) {
   Json images = Json::array();
   for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -266,83 +270,5 @@ ShutterMotion MotionFromJson(const Json& value, size_t count) {
     if (!std::isfinite(t) || std::abs(t) > ShutterReadoutBound)
       throw std::runtime_error("Invalid rolling-shutter readout time");
   return motion;
-}
-Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
-                                         const ShutterMotion& motion, int workers) {
-  auto original = corrected;
-  std::array<double, 2> max_mono_r{};
-  for (size_t c = 0; c < 2; ++c) {
-    const auto& p = corrected.cameras[c].params;
-    double peak_r = 0;
-    for (double t = 0.005; t <= Pi; t += 0.005) {
-      const double t2 = t * t;
-      const double df = 1 + t2 * (3 * p[4] + t2 * (5 * p[5] + t2 * (7 * p[6] + t2 * 9 * p[7])));
-      if (df <= 1e-3)
-        break;
-      const double r = t * (1 + t2 * (p[4] + t2 * (p[5] + t2 * (p[6] + t2 * p[7]))));
-      if (r <= peak_r)
-        break;
-      peak_r = r;
-    }
-    max_mono_r[c] = 0.95 * peak_r;
-  }
-  ParallelFor(corrected.images.size(), std::max(1, workers), 4, [&](size_t i) {
-    const auto& source = corrected.images[i];
-    auto& image = original.images[i];
-    if (!image.registered)
-      return;
-    const auto& camera = corrected.cameras[image.camera];
-    const double max_r = max_mono_r[image.camera];
-    auto clamp_pixel = [&](Eigen::Vector2d& px) {
-      if (max_r <= 0)
-        return;
-      const double nx = (px.x() - camera.params[2]) / camera.params[0];
-      const double ny = (px.y() - camera.params[3]) / camera.params[1];
-      const double nr = std::hypot(nx, ny);
-      if (nr > max_r && nr > 0) {
-        const double scale = max_r / nr;
-        px = {camera.params[0] * nx * scale + camera.params[2],
-              camera.params[1] * ny * scale + camera.params[3]};
-      }
-    };
-    constexpr double MinInvertRangeM = 0.20;
-    std::vector<double> known;
-    for (uint32_t k = 0; k < image.pixels.size(); ++k)
-      if (image.points[k] != NoPoint) {
-        const double d = image.pose.Apply(corrected.points[image.points[k]].xyz).norm();
-        if (d >= MinInvertRangeM)
-          known.push_back(d);
-      }
-    const double fallback = known.empty() ? MaximumShutterRange : Quantile(known, .5);
-    // Invert the rectification: the original pixel is the one that rectifies to the delivered
-    // reference pixel at the range of its point.
-    for (uint32_t k = 0; k < image.pixels.size(); ++k) {
-      const auto& target = source.pixels[k];
-      Eigen::Vector2d pixel = target;
-      clamp_pixel(pixel);
-      for (int iteration = 0; iteration < 8; ++iteration) {
-        double range = fallback;
-        if (image.points[k] != NoPoint) {
-          const double r =
-              motion
-                  .Apply(uint32_t(i), image.camera, motion.Fraction(camera, pixel),
-                         image.pose.Apply(corrected.points[image.points[k]].xyz))
-                  .norm();
-          if (r >= MinInvertRangeM)
-            range = r;
-        }
-        const Eigen::Vector2d step =
-            target - Rectify(camera, motion, uint32_t(i), image.camera, pixel, range);
-        pixel += step;
-        clamp_pixel(pixel);
-        if (step.norm() < 1e-9)
-          break;
-      }
-      image.pixels[k] = pixel;
-    }
-  });
-  for (auto& point : original.points)
-    point.error = ShutterPointError(original, motion, point);
-  return original;
 }
 }  // namespace geosun

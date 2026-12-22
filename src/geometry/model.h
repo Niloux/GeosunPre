@@ -101,7 +101,8 @@ struct Reconstruction {
   size_t Observations() const;
   void Apply(const Similarity& transform);
   void RebuildReferences();
-  void Filter(double max_error = 6, double min_angle_degrees = .5, int workers = 0);
+  void Filter(double max_error = 6, double min_angle_degrees = .5, int workers = 0,
+              const ShutterMotion* motion = nullptr);
   void FilterSubset(const std::set<uint32_t>& subset_images, double max_error = 6,
                     double min_angle_degrees = .5);
   // Mean reprojection distance of a point over its track, 0 for an empty track.
@@ -115,12 +116,6 @@ double ShutterError(const Reconstruction& model, const ShutterMotion& motion, co
 // Mean rolling-shutter reprojection error of a point over its track.
 double ShutterPointError(const Reconstruction& model, const ShutterMotion& motion,
                          const ModelPoint& point);
-Eigen::Vector2d Rectify(const Camera& camera, const ShutterMotion& motion, uint32_t image,
-                        uint32_t lens, const Eigen::Vector2d& pixel, double range);
 Json MotionToJson(const ShutterMotion& motion, const Reconstruction& model);
 ShutterMotion MotionFromJson(const Json& value, size_t images);
-// Maps the observations of a corrected model back into the original rolling-shutter photos and
-// sets each point error to its rolling-shutter reprojection.
-Reconstruction OriginalPhotoObservations(const Reconstruction& corrected,
-                                         const ShutterMotion& motion, int workers);
 }  // namespace geosun

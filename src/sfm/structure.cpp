@@ -51,9 +51,10 @@ Json StructureCoverage(const Reconstruction& before, const Reconstruction& after
 }  // namespace
 StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& source, int workers,
                                       const AlignmentLimits& limits,
-                                      const fs::path& las_sample_cache) {
+                                      const fs::path& las_sample_cache,
+                                      const ShutterMotion* motion) {
   const auto started = Clock::now();
-  const auto source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px);
+  const auto source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px, motion);
   if (!source_quality.at("passed").get<bool>())
     throw std::runtime_error("Cleanup source reconstruction failed visual acceptance");
   StructureCleanup cleanup;
@@ -67,8 +68,9 @@ StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& 
               {"seconds", Seconds(started)}};
     return cleanup;
   }
-  report = FilterSparseStructure(scene, cleanup.candidate, limits, las_sample_cache);
-  const auto quality = ModelQuality(cleanup.candidate, scene, limits.median_px, limits.p90_px);
+  report = FilterSparseStructure(scene, cleanup.candidate, limits, las_sample_cache, motion);
+  const auto quality =
+      ModelQuality(cleanup.candidate, scene, limits.median_px, limits.p90_px, motion);
   report["coverage"] = StructureCoverage(source, cleanup.candidate, planes);
   std::vector<PlaneConstraint> retained_planes;
   for (const auto& plane : planes)

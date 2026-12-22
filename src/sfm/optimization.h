@@ -58,6 +58,8 @@ void RefineTrackPoint(const std::vector<Observation>& track, Eigen::Vector3d& po
 }
 void RefinePoint(const Reconstruction& model, const std::vector<Observation>& track,
                  Eigen::Vector3d& point);
+void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion,
+                        const std::vector<Observation>& track, Eigen::Vector3d& point);
 // Global absolute navigation anchor uses redescending Cauchy loss (sigma = 10 cm, gate = 15 cm)
 // so well-aligned frames keep a steady metric gauge while locally bent or jumped SLAM segments
 // (>15 cm) smoothly release without exerting strong tail torque on optically rigid visual geometry.

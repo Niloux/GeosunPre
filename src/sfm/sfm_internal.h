@@ -68,6 +68,8 @@ struct Tracks {
 };
 
 Measurement Measure(const Camera& camera, const Eigen::Vector2d& pixel);
+std::vector<Eigen::Matrix3d> FivePoint(const std::array<Eigen::Vector3d, 5>& a,
+                                       const std::array<Eigen::Vector3d, 5>& b);
 bool Triangulate(const Pose& a, const Pose& b, const Eigen::Vector3d& ra, const Eigen::Vector3d& rb,
                  Eigen::Vector3d& point);
 double RotationAngleDeg(const Eigen::Matrix3d& R);
@@ -92,7 +94,6 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
 size_t Correspondences(const Reconstruction& model, const std::vector<Pair>& pairs,
                        const std::vector<size_t>& neighbors, uint32_t id,
                        std::vector<Eigen::Vector3d>* xyz = nullptr,
-                       std::vector<Eigen::Vector2d>* xy = nullptr,
                        std::vector<uint32_t>* features = nullptr,
                        std::vector<uint64_t>* identities = nullptr);
 

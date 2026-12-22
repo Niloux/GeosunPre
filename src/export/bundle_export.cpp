@@ -93,8 +93,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                   uint64_t ply_max_points) {
   if (ply_max_points < 1)
     throw std::invalid_argument("ply_max_points must be >= 1");
-  // A rolling-shutter corrected model describes photos at its reference poses; they are delivered
-  // original, with the readout motion beside the model.
+  // A rolling-shutter corrected model retains original photo observations at its reference poses,
+  // delivered alongside the readout motion.
   const bool rolling = report.contains("shutter") && report.at("shutter").value("used", false);
   auto masks = work / "cache/masks";
   auto step = Clock::now();
@@ -288,11 +288,15 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   ArchiveInterrupted(pending);
   fs::create_directories(pending / "sparse/0");
   timed("source checks");
-  const auto original = rolling ? OriginalPhotoObservations(selected, motion, 8) : selected;
   const ShutterMotion uncropped_motion = motion;
   if (windows && rolling)
-    motion = CropMotion(motion, original, *windows);
-  const auto model = windows ? CropModel(original, *windows, rolling ? &motion : nullptr) : original;
+    motion = CropMotion(motion, selected, *windows);
+  Reconstruction model =
+      windows ? CropModel(selected, *windows, rolling ? &motion : nullptr) : selected;
+  if (!windows && rolling) {
+    for (auto& point : model.points)
+      point.error = ShutterPointError(model, motion, point);
+  }
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
   const bool supervision_writes_masks =

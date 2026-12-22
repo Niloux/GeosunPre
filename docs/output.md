@@ -61,7 +61,7 @@ quality.track_lengths 保存有效三维点的轨迹长度数量、中位数和 
 
 `result.json` 的 joint 保存联合优化候选的完整质量、点位移统计、逐图退化明细、各项接受条件及 failed_checks；候选被拒绝时保留所选原模型，验收阈值不因诊断而放宽。
 
-默认在 LAS 对齐后执行卷帘快门校正和独立稀疏点清理，再导出最终所选模型。`result.json` 的 alignment、joint、sfm 是各阶段原报告；shutter 保存读出时间、读出转动与平移统计、`imu_attitude`（含曝光–IMU 时钟偏置自标定 `time_offset`）、各镜头读出一致性、留出误差、同组 LAS 平面误差、观测换算位移、各项检查及 used；cleanup 单独保存稀疏点清理与验收。配置 `"rolling_shutter": false` 时 shutter.enabled=false。quality 与 navigation_error_m 更新为最终模型统计。
+默认在 LAS 对齐后执行卷帘快门校正和独立稀疏点清理，再导出最终所选模型。`result.json` 的 alignment、joint、sfm 是各阶段原报告；shutter 保存读出时间、读出转动与平移统计、`imu_attitude`（含曝光–IMU 时钟偏置自标定 `time_offset`）、各镜头读出一致性、留出误差、同组 LAS 平面误差、曝光与参考位姿投影位移统计（`observation_shift_px`）、各项检查及 used；cleanup 单独保存稀疏点清理与验收。配置 `"rolling_shutter": false` 时 shutter.enabled=false。quality 与 navigation_error_m 更新为最终模型统计。
 
 清理候选未通过时保留清理前的模型，未采用原因明确记录。允许清理最多 1% 的已注册照片，且每镜头至少保留 98%、可靠 LAS 支撑轨迹至少保留 90%；最终照片名单以交付 registration 为准。清理不改变相机内参和位姿，也不改变 LAS 初始化 PLY。
 

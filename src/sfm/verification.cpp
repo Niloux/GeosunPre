@@ -56,16 +56,23 @@ Cubic Combine(const Cubic& p, double a, const Cubic& q, double b) {
     r.c[i] = a * p.c[i] + b * q.c[i];
   return r;
 }
-// Essential matrices with b^T E a = 0 for five perspective correspondences, unit Frobenius norm:
-// E = xX + yY + zZ + W spans the null space of the epipolar constraints; det(E) = 0 and
+}  // namespace
+
+// Essential matrices with b^T E a = 0 for five spherical unit-ray correspondences, unit Frobenius
+// norm: E = xX + yY + zZ + W spans the null space of the epipolar constraints; det(E) = 0 and
 // 2 E E^T E - tr(E E^T) E = 0 give ten cubics, whose degree-3 monomials are eliminated to an
 // action matrix for multiplication by x. Its real eigenvectors are the solutions (Stewenius).
-std::vector<Eigen::Matrix3d> FivePoint(const std::vector<Eigen::Vector2d>& a,
-                                       const std::vector<Eigen::Vector2d>& b) {
+// Operating directly on unit bearing rays avoids the tan(theta) perspective blowup on wide 160 deg
+// fisheye imagery and stays conditioned even at/past theta = 90 deg.
+std::vector<Eigen::Matrix3d> FivePoint(const std::array<Eigen::Vector3d, 5>& a,
+                                       const std::array<Eigen::Vector3d, 5>& b) {
   Eigen::Matrix<double, 5, 9> q;
-  for (int i = 0; i < 5; ++i)
-    q.row(i) << b[i].x() * a[i].x(), b[i].x() * a[i].y(), b[i].x(), b[i].y() * a[i].x(),
-        b[i].y() * a[i].y(), b[i].y(), a[i].x(), a[i].y(), 1;
+  for (int i = 0; i < 5; ++i) {
+    const Eigen::Vector3d ra = a[size_t(i)].normalized();
+    const Eigen::Vector3d rb = b[size_t(i)].normalized();
+    q.row(i) << rb.x() * ra.x(), rb.x() * ra.y(), rb.x() * ra.z(), rb.y() * ra.x(), rb.y() * ra.y(),
+        rb.y() * ra.z(), rb.z() * ra.x(), rb.z() * ra.y(), rb.z() * ra.z();
+  }
   const Eigen::JacobiSVD<Eigen::Matrix<double, 5, 9>> svd(q, Eigen::ComputeFullV);
   const Eigen::Matrix<double, 9, 4> basis = svd.matrixV().rightCols<4>();
   std::array<Cubic, 9> e;
@@ -138,25 +145,36 @@ std::vector<Eigen::Matrix3d> FivePoint(const std::vector<Eigen::Vector2d>& a,
   }
   return solutions;
 }
-}  // namespace
 
 bool Triangulate(const Pose& a, const Pose& b, const Eigen::Vector3d& ra, const Eigen::Vector3d& rb,
                  Eigen::Vector3d& point) {
-  Eigen::Matrix<double, 3, 4> pa, pb;
-  pa.leftCols<3>() = a.Rotation().toRotationMatrix();
-  pa.col(3) = a.Translation();
-  pb.leftCols<3>() = b.Rotation().toRotationMatrix();
-  pb.col(3) = b.Translation();
-  Eigen::Matrix4d design;
-  design.row(0) = ra.x() * pa.row(2) - ra.z() * pa.row(0);
-  design.row(1) = ra.y() * pa.row(2) - ra.z() * pa.row(1);
-  design.row(2) = rb.x() * pb.row(2) - rb.z() * pb.row(0);
-  design.row(3) = rb.y() * pb.row(2) - rb.z() * pb.row(1);
-  const auto v = design.jacobiSvd(Eigen::ComputeFullV).matrixV().col(3).eval();
-  if (std::abs(v[3]) < 1e-12)
+  // Inverse-range-squared weighted unit-ray midpoint minimizes sum of squared angular errors on
+  // the unit sphere without perspective z-division blowup near wide fisheye edges.
+  const Eigen::Vector3d ca = a.Center();
+  const Eigen::Vector3d cb = b.Center();
+  const Eigen::Vector3d da = (a.Rotation().conjugate() * ra).normalized();
+  const Eigen::Vector3d db = (b.Rotation().conjugate() * rb).normalized();
+  if (!da.allFinite() || !db.allFinite())
     return false;
-  point = v.head<3>() / v[3];
-  return point.allFinite() && a.Apply(point).z() > 0 && b.Apply(point).z() > 0;
+  const double dot = da.dot(db);
+  const double det = 1.0 - dot * dot;
+  if (det <= 1e-12)
+    return false;
+  const Eigen::Vector3d delta = cb - ca;
+  const double d_a = da.dot(delta);
+  const double d_b = db.dot(delta);
+  const double s = (d_a - dot * d_b) / det;
+  const double u = (dot * d_a - d_b) / det;
+  if (!(s > 0.0) || !(u > 0.0) || !std::isfinite(s) || !std::isfinite(u))
+    return false;
+  const double scale = std::max(s, u);
+  const double sn = s / scale, un = u / scale;
+  const double sn2 = sn * sn, un2 = un * un;
+  const double inv_sum = 1.0 / (sn2 + un2);
+  const Eigen::Vector3d pa = ca + s * da;
+  const Eigen::Vector3d pb = cb + u * db;
+  point = (un2 * pa + sn2 * pb) * inv_sum;
+  return point.allFinite() && a.Apply(point).z() > 1e-4 && b.Apply(point).z() > 1e-4;
 }
 
 Measurement Measure(const Camera& camera, const Eigen::Vector2d& pixel) {
@@ -246,7 +264,6 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
     return result;
   const auto& ca = model.cameras[scene.images[matches.a].camera];
   const auto& cb = model.cameras[scene.images[matches.b].camera];
-  std::vector<Eigen::Vector2d> na, nb;
   std::vector<Eigen::Vector3d> rays_a, rays_b;
   std::vector<Measurement> ra, rb;
   for (const auto& m : matches.matches) {
@@ -256,8 +273,6 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
     rb.push_back(y);
     rays_a.push_back(x.ray);
     rays_b.push_back(y.ray);
-    na.emplace_back(x.ray.x() / x.ray.z(), x.ray.y() / x.ray.z());
-    nb.emplace_back(y.ray.x() / y.ray.z(), y.ray.y() / y.ray.z());
   }
   Eigen::Matrix3d essential;
   size_t best = 0;
@@ -279,22 +294,22 @@ Pair Verify(const Scene& scene, const Reconstruction& model, const MatchSet& mat
     return false;
   };
   const uint32_t seed = matches.a * 73856093u ^ matches.b * 19349663u;
-  // Five-point hypotheses use perspective coordinates only for the minimal
-  // solve. Consensus and local refinement use the native fisheye pixel metric.
+  // Five-point hypotheses operate directly on spherical unit bearing rays;
+  // consensus and local refinement use the native fisheye pixel metric.
   std::mt19937 rng(seed);
   std::uniform_int_distribution<size_t> choose(0, ra.size() - 1);
   size_t trials = 1024;
   for (size_t trial = 0; trial < trials; ++trial) {
     std::array<size_t, 5> ids;
-    std::vector<Eigen::Vector2d> sa, sb;
+    std::array<Eigen::Vector3d, 5> sa, sb;
     for (size_t k = 0; k < ids.size(); ++k) {
       size_t id;
       do {
         id = choose(rng);
       } while (std::find(ids.begin(), ids.begin() + k, id) != ids.begin() + k);
       ids[k] = id;
-      sa.push_back(na[id]);
-      sb.push_back(nb[id]);
+      sa[k] = rays_a[id];
+      sb[k] = rays_b[id];
     }
     bool improved = false;
     for (const auto& e : FivePoint(sa, sb))
@@ -463,7 +478,32 @@ void ImuPriorContext::CalibrateHandEye(const Scene& scene, const std::vector<Pai
     }
     if (inliers < 8 || errors_deg.size() != obs.size())
       continue;
-    if (eigvals[1] / std::max(eigvals[0], 1e-12) < 2.0)
+    if (eigvals[1] / std::max(eigvals[0], 1e-12) < 2.0 ||
+        eigvals[1] < 1e-4 * std::max(eigvals[8], 1e-12))
+      continue;
+    // Planar-motion observability guard: AX = XB has a 1-DOF rotation ambiguity around the motion
+    // axis when body rotations are nearly planar (e.g., pure-yaw wheeled walk). Require at least
+    // 1.5 deg RMS rotation excitation along a second independent axis before locking hand-eye.
+    Eigen::Matrix3d axis_scatter = Eigen::Matrix3d::Zero();
+    double axis_w = 0.0;
+    for (const auto& item : obs) {
+      if (!(item.w > 0.0))
+        continue;
+      const Eigen::AngleAxisd aa(item.B);
+      if (!(aa.angle() > 1e-6) || !aa.axis().allFinite())
+        continue;
+      const Eigen::Vector3d omega = aa.angle() * aa.axis();
+      axis_scatter.noalias() += item.w * omega * omega.transpose();
+      axis_w += item.w;
+    }
+    if (!(axis_w > 0.0))
+      continue;
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> axis_eig(axis_scatter / axis_w);
+    if (axis_eig.info() != Eigen::Success)
+      continue;
+    const double secondary_rms_deg =
+        std::sqrt(std::max(0.0, axis_eig.eigenvalues()[1])) * 180.0 / Pi;
+    if (secondary_rms_deg < 1.5)
       continue;
     const double median = Quantile(errors_deg, .5);
     if (median <= 2.0) {

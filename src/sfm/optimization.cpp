@@ -433,6 +433,33 @@ void RefinePoint(const Reconstruction& model, const std::vector<Observation>& tr
       },
       "Nonfinite triangulation refinement");
 }
+void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion,
+                        const std::vector<Observation>& track, Eigen::Vector3d& point) {
+  auto cost_of = [&](const Eigen::Vector3d& p) -> double {
+    double cost = 0;
+    for (const auto& o : track) {
+      const double error = ShutterError(model, motion, o, p);
+      if (!std::isfinite(error))
+        return INFINITY;
+      cost += TrackCost(error);
+    }
+    return cost;
+  };
+  RefineTrackPoint(
+      track, point, cost_of,
+      [&](const Observation& o, const Eigen::Vector3d& p, Eigen::Vector2d& residual,
+          Eigen::Matrix<double, 2, 3>& j) {
+        const auto& image = model.images[o.image];
+        const auto& camera = model.cameras[image.camera];
+        const auto& pixel = image.pixels[o.feature];
+        const double s = motion.Fraction(camera, pixel);
+        const Eigen::Vector3d v = motion.Apply(o.image, image.camera, s, image.pose.Apply(p));
+        residual = camera.Project(v) - pixel;
+        j = camera.ProjectionJacobian(v) * Readout(motion, o.image, s) *
+            image.pose.Rotation().toRotationMatrix();
+      },
+      "Nonfinite rolling-shutter triangulation refinement");
+}
 void RefinePose(const Camera& camera, Pose& pose, const std::vector<Eigen::Vector3d>& points,
                 const std::vector<Eigen::Vector2d>& pixels) {
   auto calibration = camera.params;

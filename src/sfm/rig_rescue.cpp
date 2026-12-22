@@ -276,7 +276,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
                      EvaluatedAxis& accepted_axis) {
   const auto started = Clock::now();
   auto& report = accepted_axis.correction.report;
-  Reconstruction model = accepted_axis.unrectified;
+  Reconstruction model = accepted_axis.unfinalized;
   ShutterMotion motion = accepted_axis.correction.motion;
   std::vector<RigFrame> rescue_frames = inputs.frames;
   if (inputs.rig_mode == "asynchronous" && inputs.imu_attitude_verified) {
@@ -372,7 +372,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
     return;
   }
 
-  const Reconstruction saved_model = accepted_axis.unrectified;
+  const Reconstruction saved_model = accepted_axis.unfinalized;
   const ShutterMotion saved_motion = accepted_axis.correction.motion;
   std::set<uint32_t> cand_set, local_set;
   for (const auto& c : candidates) {
@@ -914,7 +914,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
   if (!rejected_cands.empty())
     sanitize_tracks(3.0, true);
   if (rescued_cands.empty()) {
-    accepted_axis.unrectified = saved_model;
+    accepted_axis.unfinalized = saved_model;
     accepted_axis.correction.motion = saved_motion;
     report["rig_rescue"] = {{"attempted_images", candidates.size()},
                             {"rescued_images", 0},
@@ -929,15 +929,15 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
     model.points[pid].error = ShutterPointError(model, motion, model.points[pid]);
 
   std::vector<double> shift;
-  auto rectified = RectifyModel(model, motion, workers, shift);
-  const auto quality = ModelQuality(rectified, scene, limits.median_px, limits.p90_px);
+  auto finalized = FinalizeShutterModel(model, motion, workers, shift);
+  const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);
   bool consistent = false;
   const auto consistency =
-      ReadoutConsistency(scene, rectified, motion, inputs.imu_omega, consistent);
+      ReadoutConsistency(scene, finalized, motion, inputs.imu_omega, consistent);
   std::vector<double> rotation, translation;
   const bool bounded = MotionStats(model, motion, rotation, translation);
   if (!quality.at("passed").get<bool>() || !consistent || !bounded) {
-    accepted_axis.unrectified = saved_model;
+    accepted_axis.unfinalized = saved_model;
     accepted_axis.correction.motion = saved_motion;
     Log("Rig rescue rejected after global check (" + std::to_string(rescued_cands.size()) +
         " candidate images rolled back)");
@@ -961,8 +961,8 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
       if (rescued_cands.count(o.image))
         ++added_obs;
 
-  accepted_axis.unrectified = std::move(model);
-  accepted_axis.correction.candidate = std::move(rectified);
+  accepted_axis.unfinalized = std::move(model);
+  accepted_axis.correction.candidate = std::move(finalized);
   accepted_axis.correction.motion = std::move(motion);
   report["readout_rotation_deg"] = Statistics(rotation);
   report["readout_translation_m"] = Statistics(translation);

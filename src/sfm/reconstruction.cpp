@@ -421,11 +421,9 @@ Json CompleteUnassignedTracks(Reconstruction& model, const Tracks& graph) {
 size_t Correspondences(const Reconstruction& model, const std::vector<Pair>& pairs,
                        const std::vector<size_t>& neighbors, uint32_t id,
                        std::vector<Eigen::Vector3d>* xyz,
-                       std::vector<Eigen::Vector2d>* xy,
                        std::vector<uint32_t>* features,
                        std::vector<uint64_t>* identities) {
   const auto& im = model.images[id];
-  const auto& cam = model.cameras[im.camera];
   std::vector<uint8_t> supported(im.pixels.size());
   struct Vote {
     size_t count = 0;
@@ -479,8 +477,6 @@ size_t Correspondences(const Reconstruction& model, const std::vector<Pair>& pai
     if (used.insert(candidate.point).second) {
       const auto& p = model.points[candidate.point].xyz;
       xyz->push_back(p);
-      const auto ray = cam.Ray(im.pixels[candidate.feature]);
-      xy->emplace_back(ray.x() / ray.z(), ray.y() / ray.z());
       features->push_back(candidate.feature);
       identities->push_back(candidate.point);
     }
@@ -872,11 +868,10 @@ Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model
     if (id >= model.images.size() || model.images[id].registered || id >= adjacency.size())
       continue;
     std::vector<Eigen::Vector3d> xyz;
-    std::vector<Eigen::Vector2d> xy;
     std::vector<uint32_t> features;
     std::vector<uint64_t> identities;
     const size_t cand_obs =
-        Correspondences(model, pairs, adjacency[id], id, &xyz, &xy, &features, &identities);
+        Correspondences(model, pairs, adjacency[id], id, &xyz, &features, &identities);
     if (cand_obs < 24)
       continue;
     ++frontier_candidates;
@@ -922,10 +917,9 @@ bool Register(const Scene& scene, Reconstruction& model, const std::vector<Pair>
               const std::vector<size_t>& neighbors, uint32_t id,
               const Eigen::Vector3d* navigation, ImuPriorContext& imu, bool in_nav_frame) {
   std::vector<Eigen::Vector3d> xyz;
-  std::vector<Eigen::Vector2d> xy;
   std::vector<uint32_t> features;
   std::vector<uint64_t> identities;
-  if (Correspondences(model, pairs, neighbors, id, &xyz, &xy, &features, &identities) < 24)
+  if (Correspondences(model, pairs, neighbors, id, &xyz, &features, &identities) < 24)
     return false;
   const PoseEstimate est = EstimateImagePose(scene, model, pairs, neighbors, id, xyz, features,
                                              navigation, imu, in_nav_frame);
@@ -1612,21 +1606,18 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
             rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
         }
       }
-      if (registered >= 32 && !calibrated) {
-        const auto counts = lens_counts();
-        if (counts[0] >= 8 && counts[1] >= 8) {
-          realign_to_navigation();
-          optimization.push_back(ba("focal", 100, {}, {}, 5e-4));
-          filter();
-          completion.push_back(CompleteTracks(m, graph, points));
-          optimization.push_back(ba("radial", 100, {}, {}, 5e-4));
-          filter();
-          completion.push_back(CompleteTracks(m, graph, points));
-          calibrated = true;
-          last_global = registered;
-        }
+      const auto counts = lens_counts();
+      if (registered >= 32 && !calibrated && counts[0] >= 8 && counts[1] >= 8) {
+        realign_to_navigation();
+        optimization.push_back(ba("focal", 100, {}, {}, 5e-4));
+        filter();
+        completion.push_back(CompleteTracks(m, graph, points));
+        optimization.push_back(ba("radial", 100, {}, {}, 5e-4));
+        filter();
+        completion.push_back(CompleteTracks(m, graph, points));
+        calibrated = true;
+        last_global = registered;
       } else if (registered >= std::max(last_global + 40, size_t(last_global * 1.35))) {
-        const auto counts = lens_counts();
         if (!nav.empty() && calibrated && !principal_calibrated && counts[0] >= 32 &&
             counts[1] >= 32)
           principal_calibrated = true;
@@ -1701,10 +1692,9 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           if (count < 64)
             break;
           std::vector<Eigen::Vector3d> xyz;
-          std::vector<Eigen::Vector2d> xy;
           std::vector<uint32_t> features;
           std::vector<uint64_t> identities;
-          if (Correspondences(m, pairs, adjacency[id], id, &xyz, &xy, &features, &identities) < 64)
+          if (Correspondences(m, pairs, adjacency[id], id, &xyz, &features, &identities) < 64)
             continue;
           const PoseEstimate est = EstimateImagePose(scene, m, pairs, adjacency[id], id, xyz,
                                                      features, nullptr, imu, true);

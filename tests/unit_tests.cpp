@@ -4494,10 +4494,9 @@ void TestSfmStallDiagnosticsNavigationGate() {
   //    EstimateImagePose recovers the exact visual pose without mutating model.
   ImuPriorContext imu_off;
   std::vector<Eigen::Vector3d> xyz2;
-  std::vector<Eigen::Vector2d> xy2;
   std::vector<uint32_t> feat2;
   std::vector<uint64_t> ids2;
-  Require(Correspondences(model, pairs, adjacency[2], 2, &xyz2, &xy2, &feat2, &ids2) == 48,
+  Require(Correspondences(model, pairs, adjacency[2], 2, &xyz2, &feat2, &ids2) == 48,
           "Image 2 must have 48 correspondences");
   const PoseEstimate est_gated =
       EstimateImagePose(scene, model, pairs, adjacency[2], 2, xyz2, feat2, &positions[2], imu_off,
@@ -7067,6 +7066,347 @@ void TestAlignmentThinWallCoarseVoxelAndDriftAwareCleanup() {
   }
 }
 
+void TestVerificationUnitRayFivePointAndTriangulateWideFov() {
+  // Part 1: FivePoint directly on spherical unit bearing rays handles extreme fisheye angles
+  // up to and including theta = 90 deg (z = 0) where pinhole x/z, y/z divides by zero.
+  {
+    const Eigen::Matrix3d R_true =
+        (Eigen::AngleAxisd(0.07, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(-0.31, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitX()))
+            .toRotationMatrix();
+    const Eigen::Vector3d t_true = Eigen::Vector3d(0.70, -0.35, 0.62).normalized();
+    Eigen::Matrix3d E_true = SkewSymmetric(t_true) * R_true;
+    E_true /= E_true.norm();
+
+    // Five non-coplanar 3D points in camera A's frame, including one strictly on z = 0 (90 deg)
+    // and others at 78-86 deg FOV.
+    const std::array<Eigen::Vector3d, 5> pts_a{{
+        Eigen::Vector3d(2.5, 0.4, 0.0),      // theta = 90.0 deg (z = 0!)
+        Eigen::Vector3d(-3.0, 1.2, 0.25),    // theta = 85.6 deg
+        Eigen::Vector3d(1.8, -2.6, 0.45),    // theta = 82.0 deg
+        Eigen::Vector3d(-1.5, -2.2, 0.55),   // theta = 78.4 deg
+        Eigen::Vector3d(0.9, 1.9, 1.1),      // interior ray for non-coplanarity
+    }};
+    std::array<Eigen::Vector3d, 5> ra, rb;
+    for (size_t k = 0; k < 5; ++k) {
+      ra[k] = pts_a[k].normalized();
+      rb[k] = (R_true * pts_a[k] + t_true).normalized();
+    }
+    const auto solutions = FivePoint(ra, rb);
+    Require(!solutions.empty(), "Unit-ray FivePoint must return essential matrix hypotheses");
+    double best_err = INFINITY;
+    for (const auto& E : solutions) {
+      const Eigen::Matrix3d En = E / std::max(E.norm(), 1e-12);
+      const double err = std::min((En - E_true).norm(), (En + E_true).norm());
+      best_err = std::min(best_err, err);
+    }
+    Require(best_err < 1e-6, "Unit-ray FivePoint must recover exact E with 90-deg ray, err=" +
+                                 std::to_string(best_err));
+  }
+
+  // Part 2: Inverse-range-squared weighted angular midpoint Triangulate on wide-FOV asymmetric
+  // depth pair (s ~ 1 m, u ~ 10 m) recovers exact 3D point and beats unweighted midpoint under noise.
+  {
+    Pose a, b;
+    a.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+    const Eigen::Quaterniond qb(Eigen::AngleAxisd(-0.25, Eigen::Vector3d::UnitY()));
+    const Eigen::Vector3d cb(8.0, 1.0, -5.0);
+    b.Set(qb, -(qb * cb));
+
+    // Point near camera A (range ~1.1 m, theta ~ 80 deg) and far from camera B (range ~8.7 m).
+    const Eigen::Vector3d X_true(1.08, 0.15, 0.19);
+    const Eigen::Vector3d ra_true = a.Apply(X_true).normalized();
+    const Eigen::Vector3d rb_true = b.Apply(X_true).normalized();
+    Eigen::Vector3d X_est;
+    Require(Triangulate(a, b, ra_true, rb_true, X_est),
+            "Triangulate must succeed for wide-FOV asymmetric-depth rays");
+    RequireNear(X_est, X_true, 1e-9, "Exact wide-FOV Triangulate point mismatch");
+
+    // Inject small out-of-epipolar-plane angular noise (0.15 deg in camera B) and compare total
+    // squared angular error against naive unweighted midpoint.
+    const Eigen::Vector3d epipolar_normal_w =
+        (a.Rotation().conjugate() * ra_true).cross(b.Rotation().conjugate() * rb_true).normalized();
+    const Eigen::Vector3d axis_in_plane_b =
+        rb_true.cross(b.Rotation() * epipolar_normal_w).normalized();
+    const Eigen::Vector3d rb_noisy =
+        (Eigen::AngleAxisd(0.15 * Pi / 180.0, axis_in_plane_b) * rb_true).normalized();
+    Eigen::Vector3d X_weighted;
+    Require(Triangulate(a, b, ra_true, rb_noisy, X_weighted),
+            "Triangulate must succeed with small angular noise");
+    auto angular_err_sq = [&](const Eigen::Vector3d& X) {
+      const double ea = std::acos(std::clamp(a.Apply(X).normalized().dot(ra_true), -1.0, 1.0));
+      const double eb = std::acos(std::clamp(b.Apply(X).normalized().dot(rb_noisy), -1.0, 1.0));
+      return ea * ea + eb * eb;
+    };
+    const Eigen::Vector3d ca = a.Center();
+    const Eigen::Vector3d da = (a.Rotation().conjugate() * ra_true).normalized();
+    const Eigen::Vector3d db = (b.Rotation().conjugate() * rb_noisy).normalized();
+    const double dot = da.dot(db);
+    const double det = 1.0 - dot * dot;
+    const Eigen::Vector3d delta = cb - ca;
+    const double s = (da.dot(delta) - dot * db.dot(delta)) / det;
+    const double u = (dot * da.dot(delta) - db.dot(delta)) / det;
+    const Eigen::Vector3d X_unweighted = 0.5 * ((ca + s * da) + (cb + u * db));
+    const double err_sq_w = angular_err_sq(X_weighted);
+    const double err_sq_u = angular_err_sq(X_unweighted);
+    Require(err_sq_w < 0.1 * err_sq_u,
+            "Inverse-range-squared Triangulate must sharply beat unweighted midpoint on ~8:1 "
+            "asymmetric depth");
+
+    // Behind-camera rays must be rejected.
+    Eigen::Vector3d X_bad;
+    Require(!Triangulate(a, b, -ra_true, -rb_true, X_bad),
+            "Triangulate must reject negative-depth rays");
+  }
+}
+
+void TestVerificationHandEyeRejectsPlanarMotionAccepts3D() {
+  const Eigen::Matrix3d R_cb_true =
+      (Eigen::AngleAxisd(0.61, Eigen::Vector3d::UnitZ()) *
+       Eigen::AngleAxisd(-0.22, Eigen::Vector3d::UnitY()) *
+       Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitX()))
+          .toRotationMatrix();
+  const uint32_t n = 16;
+  Scene scene;
+  scene.images.resize(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+  }
+
+  auto build_case = [&](double pitch_amp_deg, double roll_amp_deg, double yaw_span_rad) {
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      const double t = double(i) / double(n - 1);
+      const double yaw = t * yaw_span_rad;
+      const double pitch = (pitch_amp_deg * Pi / 180.0) * std::sin(2.0 * Pi * t);
+      const double roll = (roll_amp_deg * Pi / 180.0) * std::cos(3.0 * Pi * t);
+      imu.body_rotation[i] = Eigen::Quaterniond(
+          Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+          Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX()));
+    }
+    std::vector<Pair> pairs;
+    for (uint32_t i = 0; i + 1 < n; ++i) {
+      Pair p;
+      p.a = i;
+      p.b = i + 1;
+      const Eigen::Matrix3d B =
+          (imu.body_rotation[p.b].conjugate() * imu.body_rotation[p.a]).toRotationMatrix();
+      const Eigen::Matrix3d A = R_cb_true * B * R_cb_true.transpose();
+      p.relative.Set(Eigen::Quaterniond(A), Eigen::Vector3d(1.0, 0.0, 0.0));
+      p.inliers.resize(64);
+      pairs.push_back(std::move(p));
+    }
+    imu.CalibrateHandEye(scene, pairs);
+    return imu;
+  };
+
+  // Planar pure-yaw motion with tiny 0.25 deg wobble must be rejected (trips both eigenvalue gap
+  // and secondary-axis scatter guard).
+  const ImuPriorContext planar_tiny = build_case(0.25, 0.20, Pi);
+  Require(!planar_tiny.verified[0],
+          "CalibrateHandEye must reject nearly-planar pure-yaw motion");
+
+  // Mild wobble with smaller yaw step (~3 deg/step): normalized 9x9 gap exceeds 1e-4, so rejection
+  // specifically exercises the >= 1.5 deg secondary-axis RMS excitation guard.
+  const ImuPriorContext planar_mild = build_case(0.85, 0.70, Pi * 0.25);
+  Require(!planar_mild.verified[0],
+          "CalibrateHandEye must reject weak-wobble motion with secondary RMS < 1.5 deg");
+
+  // Genuine 3D handheld rotation excites all axes and must recover exact boresight.
+  const ImuPriorContext full3d = build_case(12.0, 9.0, Pi);
+  Require(full3d.verified[0] && full3d.source[0] == "hand_eye",
+          "CalibrateHandEye must accept genuine 3D rotation excitation");
+  const double boresight_err_deg = RotationAngleDeg(full3d.boresight[0].transpose() * R_cb_true);
+  Require(boresight_err_deg < 0.5,
+          "CalibrateHandEye must recover accurate boresight on 3D motion, err_deg=" +
+              std::to_string(boresight_err_deg));
+}
+
+void TestShutterNativeRollingShutterCleanupWithoutRectification() {
+  TempDirGuard tmp("rs_native_cleanup");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) {
+    return std::array<int32_t, 3>{int32_t(std::llround(p.x() / scale.x())),
+                                  int32_t(std::llround(p.y() / scale.y())),
+                                  int32_t(std::llround(p.z() / scale.z()))};
+  };
+  std::vector<LasPoint> records;
+  for (int ix = -90; ix <= 90; ++ix) {
+    for (int iy = -70; iy <= 70; ++iy) {
+      LasPoint p{};
+      p.raw = to_raw({0.05 * ix, 0.05 * iy, 4.0});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  const fs::path las_path = tmp.path / "flat_wall.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const fs::path nav_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "enh.txt";
+  {
+    std::ofstream fn(nav_path), fe(enh_path);
+    fn << std::fixed << std::setprecision(6);
+    fe << std::fixed << std::setprecision(6);
+    const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(10, 0, 0),
+                                              Eigen::Vector3d(10, 10, 0),
+                                              Eigen::Vector3d(0, 10, 5)}};
+    for (size_t i = 0; i < pts.size(); ++i) {
+      fn << "2400 " << (400.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' '
+         << (pts[i].y() + 1e3) << ' ' << (pts[i].z() + 1e3) << '\n';
+      fe << "2400 " << (400.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+         << pts[i].z() << '\n';
+    }
+  }
+  const Camera cam0 = MakeFisheyeCamera(0);
+  const Camera cam1 = MakeFisheyeCamera(1);
+  Scene scene;
+  scene.las = las_path;
+  scene.navigation = nav_path;
+  scene.enh = enh_path;
+  scene.cameras = {cam0, cam1};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  // Add 10 well-supported cameras + 1 weak camera (index 10, observing only 6 wall points < 32)
+  // so the fixpoint weak-image-removal -> RefineShutterPoint branch is exercised too.
+  const uint32_t n_strong = 10;
+  const uint32_t n_imgs = n_strong + 1;
+  scene.images.resize(n_imgs);
+  model.images.resize(n_imgs);
+  ShutterMotion motion;
+  motion.axis = 1;  // rows
+  motion.readout = {0.025, 0.025};
+  motion.rotation.assign(n_imgs, Eigen::Vector3d(0.0, 0.12, 0.0));
+  motion.velocity.assign(n_imgs, Eigen::Vector3d(1.5, 0.0, 0.0));
+  for (uint32_t i = 0; i < n_imgs; ++i) {
+    const Eigen::Vector3d c(i < n_strong ? (-2.25 + 0.50 * double(i)) : 0.0,
+                            (i % 2 == 0) ? -0.35 : 0.35, i < n_strong ? 0.0 : -0.20);
+    scene.images[i].id = i;
+    scene.images[i].camera = i % 2;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 400.0 + double(i) * 0.5;
+    scene.images[i].name = (i % 2 == 0 ? "L/rs_" : "R/rs_") + std::to_string(i) + ".JPG";
+    scene.images[i].navigation_raw = c + Eigen::Vector3d(1e3, 1e3, 1e3);
+    model.images[i].camera = i % 2;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c);
+  }
+
+  auto project_rs_exact = [&](uint32_t img_id, const Eigen::Vector3d& xyz,
+                              Eigen::Vector2d& out_px) -> bool {
+    const auto& im = model.images[img_id];
+    const auto& cam = model.cameras[im.camera];
+    const Eigen::Vector3d v_ref = im.pose.Apply(xyz);
+    if (v_ref.z() <= 0.5)
+      return false;
+    Eigen::Vector2d px = cam.Project(v_ref);
+    for (int it = 0; it < 12; ++it) {
+      const double s = motion.Fraction(cam, px);
+      const Eigen::Vector3d v = motion.Apply(img_id, im.camera, s, v_ref);
+      if (v.z() <= 0.5)
+        return false;
+      px = cam.Project(v);
+    }
+    if (px.x() < 0.0 || px.x() >= cam.width || px.y() < 0.0 || px.y() >= cam.height)
+      return false;
+    out_px = px;
+    return true;
+  };
+
+  auto add_rs_point = [&](const Eigen::Vector3d& xyz, bool include_weak) {
+    ModelPoint pt;
+    pt.xyz = xyz;
+    const uint32_t limit_imgs = include_weak ? n_imgs : n_strong;
+    for (uint32_t i = 0; i < limit_imgs; ++i) {
+      Eigen::Vector2d px;
+      if (!project_rs_exact(i, xyz, px))
+        continue;
+      const uint32_t f = uint32_t(model.images[i].pixels.size());
+      model.images[i].pixels.push_back(px);
+      model.images[i].points.push_back(NoPoint);
+      pt.track.push_back({i, f});
+    }
+    pt.error = 0.0;
+    model.points.push_back(std::move(pt));
+  };
+
+  // 80 wall points spread vertically (including strong top/bottom RS shift rows) + 10 floaters.
+  // First 6 wall points are also observed by weak image 10 so dropping image 10 triggers
+  // RefineShutterPoint on those 6 tracks.
+  size_t wall_idx = 0;
+  for (int ix = -4; ix <= 5; ++ix)
+    for (int iy = -4; iy <= 3; ++iy)
+      add_rs_point({double(ix) * 0.70, double(iy) * 0.75, 4.0}, wall_idx++ < 6);
+  const size_t n_wall = model.points.size();
+  for (int k = 0; k < 10; ++k)
+    add_rs_point({-1.2 + 0.5 * double(k % 5), (k < 5) ? -0.9 : 0.9, 3.2}, false);
+  model.RebuildReferences();
+
+  // Save exact original pixels to verify cleanup never mutates them.
+  std::vector<std::vector<Eigen::Vector2d>> original_pixels(n_imgs);
+  for (uint32_t i = 0; i < n_imgs; ++i)
+    original_pixels[i] = model.images[i].pixels;
+
+  // Verify global-shutter filter would destroy these strong-RS points (confirming test validity).
+  Reconstruction gs_copy = model;
+  gs_copy.Filter(3.0, 1.5, 1, nullptr);
+  size_t gs_kept_wall = 0;
+  for (size_t id = 0; id < n_wall; ++id)
+    gs_kept_wall += !gs_copy.points[id].track.empty();
+  Require(gs_kept_wall < n_wall / 2,
+          "Global-shutter filter should drop strong-RS wall points, kept " +
+              std::to_string(gs_kept_wall));
+
+  // Native rolling-shutter cleanup keeps wall points, removes floaters, drops only weak image 10
+  // (refining its 6 shared tracks via RefineShutterPoint), and preserves exact pixels.
+  AlignmentLimits limits;
+  limits.median_m = 0.10;
+  limits.p90_m = 0.20;
+  const Json rep = FilterSparseStructure(scene, model, limits, {}, &motion);
+
+  size_t rs_kept_wall = 0, rs_kept_floaters = 0;
+  for (size_t id = 0; id < model.points.size(); ++id) {
+    if (model.points[id].track.empty())
+      continue;
+    if (id < n_wall)
+      ++rs_kept_wall;
+    else
+      ++rs_kept_floaters;
+  }
+  Require(rs_kept_wall >= n_wall - 2,
+          "Native RS cleanup must retain valid RS wall points, kept " +
+              std::to_string(rs_kept_wall) + "/" + std::to_string(n_wall));
+  Require(rs_kept_floaters == 0,
+          "Native RS cleanup must prune floating outliers, kept " +
+              std::to_string(rs_kept_floaters));
+  Require(rep.at("removed_images").size() == 1 &&
+              rep.at("removed_images").at(0).at("image_index").get<uint32_t>() == n_strong,
+          "Only weak image 10 must be dropped during fixpoint RS cleanup");
+  Require(!model.images[n_strong].registered, "Weak image 10 must be unregistered");
+  for (uint32_t i = 0; i < n_strong; ++i)
+    Require(model.images[i].registered, "All strong cameras must remain registered");
+  for (size_t id = 0; id < 6; ++id)
+    Require(!model.points[id].track.empty() && model.points[id].error < 0.05,
+            "RS tracks shrunk by weak-image removal must survive RefineShutterPoint with <0.05 px");
+
+  for (uint32_t i = 0; i < n_imgs; ++i) {
+    Require(model.images[i].pixels.size() == original_pixels[i].size(),
+            "Original pixel count must remain unchanged");
+    for (size_t f = 0; f < original_pixels[i].size(); ++f)
+      Require(model.images[i].pixels[f] == original_pixels[i][f],
+              "Native RS cleanup must not mutate original photo pixel coordinates");
+  }
+  const Json q = ModelQuality(model, scene, 2.0, 4.0, &motion);
+  Require(q.at("passed").get<bool>() && q.at("reprojection_px").at("p90").get<double>() < 0.05,
+          "ModelQuality under &motion must pass with near-zero RS error");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -7190,6 +7530,12 @@ int main() {
        geosun::TestSfmLocalNavigationTargetTracksSmoothDrift},
       {"Alignment_ThinWallCoarseVoxelAndDriftAwareCleanup",
        geosun::TestAlignmentThinWallCoarseVoxelAndDriftAwareCleanup},
+      {"Verification_UnitRayFivePointAndTriangulateWideFov",
+       geosun::TestVerificationUnitRayFivePointAndTriangulateWideFov},
+      {"Verification_HandEyeRejectsPlanarMotionAccepts3D",
+       geosun::TestVerificationHandEyeRejectsPlanarMotionAccepts3D},
+      {"Shutter_NativeRollingShutterCleanupWithoutRectification",
+       geosun::TestShutterNativeRollingShutterCleanupWithoutRectification},
   };
   for (const auto& c : cases) {
     try {

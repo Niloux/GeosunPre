@@ -227,7 +227,7 @@ void Verify(const fs::path& work, const Json& files) {
       throw std::runtime_error("Completed stage artifact changed: " + name);
 }
 Json PostprocessResult(const Scene& scene, const Reconstruction& selected, const Json& original,
-                       const std::string& selected_model) {
+                       const std::string& selected_model, const ShutterMotion* motion = nullptr) {
   std::vector<double> navigation_errors;
   const auto navigation = NavigationPositions(scene);
   for (uint32_t image = 0; image < selected.images.size(); ++image)
@@ -235,8 +235,9 @@ Json PostprocessResult(const Scene& scene, const Reconstruction& selected, const
       navigation_errors.push_back(
           (selected.images[image].pose.Center() - navigation[image]).norm());
   Json result = original;
-  result["quality"] = ModelQuality(selected, scene, original.at("quality").at("limits").at("median_px"),
-                                       original.at("quality").at("limits").at("p90_px"));
+  result["quality"] =
+      ModelQuality(selected, scene, original.at("quality").at("limits").at("median_px"),
+                   original.at("quality").at("limits").at("p90_px"), motion);
   result["selected_model"] = selected_model;
   result["navigation_error_m"] = Statistics(navigation_errors);
   result["build"] = BuildInfo();
@@ -357,7 +358,8 @@ std::vector<fs::path> CorrectShutter(const Scene& scene, const fs::path& work,
                                  work / "cache/shutter_result.json"};
   const auto& selected =
       (correction.accepted || correction.rig_refined) ? correction.candidate : model;
-  auto result = PostprocessResult(scene, selected, original, "shutter");
+  auto result = PostprocessResult(scene, selected, original, "shutter",
+                                  correction.accepted ? &correction.motion : nullptr);
   result["shutter"] = report;
   auto saved = report;
   saved["motion"] = MotionToJson(correction.motion, correction.candidate);
@@ -376,11 +378,16 @@ std::vector<fs::path> CleanSelected(const Scene& scene, const fs::path& work, co
     original["shutter"] = {{"enabled", false}, {"used", false},
                            {"reason", "disabled by configuration"}};
   const auto model = ReadModel(SelectedModelPath(work, original));
+  const bool rolling = original.at("shutter").value("used", false);
+  ShutterMotion motion;
+  if (rolling)
+    motion = MotionFromJson(ReadJson(work / "cache/shutter.json").at("motion"), model.images.size());
+  const ShutterMotion* active_motion = rolling ? &motion : nullptr;
   auto cleanup = CleanSparseStructure(scene, model, settings.at("workers"), Limits(settings),
-                                      work / "cache/las_sample.bin");
+                                      work / "cache/las_sample.bin", active_motion);
   cleanup.report["source_model"] = original.value("selected_model", std::string("aligned"));
   const auto& selected = cleanup.accepted ? cleanup.candidate : model;
-  auto result = PostprocessResult(scene, selected, original, "cleaned");
+  auto result = PostprocessResult(scene, selected, original, "cleaned", active_motion);
   result["cleanup"] = cleanup.report;
   WriteModel(work / "cache/cleaned.bin", selected);
   WriteJson(work / "cache/cleanup.json", cleanup.report);

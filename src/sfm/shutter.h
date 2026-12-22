@@ -4,8 +4,9 @@
 
 namespace geosun {
 struct ShutterCorrection {
-  // Accepted: cameras, points and every observation in the image the reference (middle-row) pose
-  // would have recorded, so later stages and COLMAP use the ordinary global-shutter projection.
+  // Accepted: refined reference (middle-line) poses, intrinsics and 3D points with true original
+  // photo observations kept intact; downstream cleanup and export evaluate them directly under
+  // motion without a lossy pixel-rectification round-trip.
   Reconstruction candidate;
   ShutterMotion motion;
   Json report;

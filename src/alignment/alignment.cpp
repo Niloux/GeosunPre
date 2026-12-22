@@ -475,19 +475,38 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
 }  // namespace
 
 namespace {
-double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& point) {
+double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& point,
+                                const ShutterMotion* motion = nullptr) {
   // Local uncertainty proxy with camera parameters fixed, not absolute accuracy.
   Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
   for (const auto& o : point.track) {
     const auto& image = model.images[o.image];
-    const Eigen::Matrix<double, 2, 3> j =
-        model.cameras[image.camera].ProjectionJacobian(image.pose.Apply(point.xyz)) *
-        image.pose.Rotation().toRotationMatrix();
+    const auto& camera = model.cameras[image.camera];
+    const Eigen::Vector3d v_ref = image.pose.Apply(point.xyz);
+    Eigen::Matrix<double, 2, 3> j;
+    if (motion) {
+      const double s = motion->Fraction(camera, image.pixels[o.feature]);
+      const Eigen::Vector3d v = motion->Apply(o.image, image.camera, s, v_ref);
+      if (v.z() <= 1e-4 || !v.allFinite())
+        continue;
+      j = camera.ProjectionJacobian(v) * Readout(*motion, o.image, s) *
+          image.pose.Rotation().toRotationMatrix();
+    } else {
+      if (v_ref.z() <= 1e-4 || !v_ref.allFinite())
+        continue;
+      j = camera.ProjectionJacobian(v_ref) * image.pose.Rotation().toRotationMatrix();
+    }
+    if (!j.allFinite())
+      continue;
     information.noalias() += j.transpose() * j;
   }
-  const auto eigen =
-      Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(information).eigenvalues().eval();
-  return std::max(.5, point.error) / std::sqrt(std::max(eigen[0], 1e-18));
+  const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(information);
+  if (solver.info() != Eigen::Success)
+    return INFINITY;
+  const double min_eig = solver.eigenvalues()[0];
+  if (!std::isfinite(min_eig))
+    return INFINITY;
+  return std::max(.5, point.error) / std::sqrt(std::max(min_eig, 1e-18));
 }
 std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction& model,
                                         const LasHeader& header, double maximum,
@@ -756,7 +775,8 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
   return BuildPlaneConstraints(model, identities, origin, *surface, header, max_distance);
 }
 Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
-                           const AlignmentLimits& limits, const fs::path& las_sample_cache) {
+                           const AlignmentLimits& limits, const fs::path& las_sample_cache,
+                           const ShutterMotion* motion) {
   // Camera refinement requires >=3 views; reliable two-view points can still
   // seed 3DGS when parallax, depth precision and LAS support pass.
   constexpr size_t minimum_track_length = 2;
@@ -768,7 +788,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
   size_t before = 0, short_tracks = 0, uncertain = 0, unsupported = 0, retained = 0;
   for (const auto& p : model.points)
     before += !p.track.empty();
-  model.Filter(max_error, minimum_parallax_degrees);
+  model.Filter(max_error, minimum_parallax_degrees, 0, motion);
   for (auto& point : model.points) {
     if (point.track.empty())
       continue;
@@ -777,7 +797,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
       ++short_tracks;
       continue;
     }
-    const double sigma = FixedCameraPositionSigma(model, point);
+    const double sigma = FixedCameraPositionSigma(model, point, motion);
     if (sigma > max_sigma) {
       point.track.clear();
       ++uncertain;
@@ -837,16 +857,19 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
       if (point.track.size() < minimum_track_length)
         point.track.clear();
       else if (point.track.size() != before_track) {
-        RefinePoint(model, point.track, point.xyz);
+        if (motion)
+          RefineShutterPoint(model, *motion, point.track, point.xyz);
+        else
+          RefinePoint(model, point.track, point.xyz);
         refined_any = true;
       }
     }
-    model.Filter(max_error, minimum_parallax_degrees);
+    model.Filter(max_error, minimum_parallax_degrees, 0, motion);
     for (auto& point : model.points) {
       if (point.track.empty())
         continue;
       if (point.track.size() < minimum_track_length ||
-          FixedCameraPositionSigma(model, point) > max_sigma)
+          FixedCameraPositionSigma(model, point, motion) > max_sigma)
         point.track.clear();
     }
     if (refined_any) {
@@ -868,7 +891,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
       continue;
     ++retained;
     distances.push_back(support_distances[id]);
-    uncertainty.push_back(FixedCameraPositionSigma(model, point));
+    uncertainty.push_back(FixedCameraPositionSigma(model, point, motion));
   }
   model.RebuildReferences();
   return {{"points_before", before},

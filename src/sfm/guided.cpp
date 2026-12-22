@@ -422,10 +422,9 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     });
 
     std::vector<Eigen::Vector3d> arch_xyz;
-    std::vector<Eigen::Vector2d> arch_xy;
     std::vector<uint32_t> arch_feat;
     std::vector<uint64_t> arch_pid;
-    Correspondences(m, pairs, adjacency[id], id, &arch_xyz, &arch_xy, &arch_feat, &arch_pid);
+    Correspondences(m, pairs, adjacency[id], id, &arch_xyz, &arch_feat, &arch_pid);
 
     std::set<uint32_t> used_old_feat;
     std::set<uint64_t> used_pid;

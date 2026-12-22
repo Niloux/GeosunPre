@@ -35,11 +35,9 @@ struct ShutterInputs {
 
 struct EvaluatedAxis {
   ShutterCorrection correction;
-  Reconstruction unrectified;
+  Reconstruction unfinalized;
 };
 
-void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion,
-                        const std::vector<Observation>& track, Eigen::Vector3d& point);
 Json ReadoutConsistency(const Scene& scene, const Reconstruction& model,
                         const ShutterMotion& motion,
                         const std::vector<Eigen::Vector3d>& imu_omega, bool& consistent);
@@ -47,8 +45,8 @@ Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
                           bool missing_is_right);
 Json MergeShutterTracks(const std::filesystem::path& work, Reconstruction& model,
                         const ShutterMotion& motion, int workers);
-Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& motion, int workers,
-                            std::vector<double>& shift);
+Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMotion& motion,
+                                    int workers, std::vector<double>& shift);
 bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
                  std::vector<double>& rotation, std::vector<double>& translation);
 std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,

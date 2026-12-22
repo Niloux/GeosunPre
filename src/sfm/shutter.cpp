@@ -14,7 +14,6 @@
 
 namespace geosun {
 namespace {
-constexpr double MaximumRange = 65.535;
 constexpr size_t MinimumImageHoldout = 16;
 constexpr double MinimumExplainedRotation = .1;
 }  // namespace
@@ -36,40 +35,6 @@ bool HasPositiveShutterDepth(const Reconstruction& model, const ShutterMotion& m
          });
 }
 }  // namespace
-
-namespace {
-double ShutterPointCost(const Reconstruction& model, const ShutterMotion& motion,
-                        const std::vector<Observation>& track, const Eigen::Vector3d& point) {
-  double cost = 0;
-  for (const auto& o : track) {
-    const double error = ShutterError(model, motion, o, point);
-    if (!std::isfinite(error))
-      return INFINITY;
-    cost += TrackCost(error);
-  }
-  return cost;
-}
-}  // namespace
-
-// RefinePoint with the cameras and their readout motion fixed.
-void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion,
-                        const std::vector<Observation>& track, Eigen::Vector3d& point) {
-  RefineTrackPoint(
-      track, point,
-      [&](const Eigen::Vector3d& p) { return ShutterPointCost(model, motion, track, p); },
-      [&](const Observation& o, const Eigen::Vector3d& p, Eigen::Vector2d& residual,
-          Eigen::Matrix<double, 2, 3>& j) {
-        const auto& image = model.images[o.image];
-        const auto& camera = model.cameras[image.camera];
-        const auto& pixel = image.pixels[o.feature];
-        const double s = motion.Fraction(camera, pixel);
-        const Eigen::Vector3d v = motion.Apply(o.image, image.camera, s, image.pose.Apply(p));
-        residual = camera.Project(v) - pixel;
-        j = camera.ProjectionJacobian(v) * Readout(motion, o.image, s) *
-            image.pose.Rotation().toRotationMatrix();
-      },
-      "Nonfinite rolling-shutter triangulation refinement");
-}
 
 // Readout rotation predicted by the readout time and the camera rotation rate. With verified IMU
 // attitude the rate is the instantaneous 200 Hz rate at the exposure (+-20 ms), in the same sign
@@ -657,41 +622,35 @@ Json MergeShutterTracks(const fs::path& work, Reconstruction& model, const Shutt
   return MergeShutterTracksWithIndex(matches_path, index, model, motion, workers);
 }
 
-Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& motion, int workers,
-                            std::vector<double>& shift) {
-  constexpr double MinRectifyRangeM = 0.20;
-  Reconstruction rectified = model;
+// Sanitizes a rolling-shutter model without mutating original photo pixels, pruning invalid/too-near
+// observations under exact rolling-shutter projection and collecting the diagnostic pixel shift
+// between exposed and reference-pose projections.
+Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMotion& motion,
+                                    int workers, std::vector<double>& shift) {
+  constexpr double MinShutterRangeM = 0.20;
+  Reconstruction finalized = model;
   const size_t n = model.images.size();
   std::vector<std::vector<double>> shifts(n);
   ParallelFor(n, workers, 4, [&](size_t i) {
-    auto& image = rectified.images[i];
+    const auto& image = model.images[i];
     if (!image.registered)
       return;
     const auto& camera = model.cameras[image.camera];
-    std::vector<double> ranges(image.pixels.size(), 0), known;
-    for (uint32_t k = 0; k < image.pixels.size(); ++k)
-      if (image.points[k] != NoPoint) {
-        const Eigen::Vector3d exp =
-            Exposed(model, motion, {uint32_t(i), k}, model.points[image.points[k]].xyz);
-        const Eigen::Vector3d ref =
-            model.images[i].pose.Apply(model.points[image.points[k]].xyz);
-        const double exp_d = exp.norm(), ref_d = ref.norm();
-        if (exp.z() > 1e-3 && ref.z() > 1e-3 && exp_d >= MinRectifyRangeM &&
-            ref_d >= MinRectifyRangeM) {
-          ranges[k] = exp_d;
-          known.push_back(exp_d);
-        }
-      }
-    const double fallback = known.empty() ? MaximumRange : Quantile(known, .5);
     for (uint32_t k = 0; k < image.pixels.size(); ++k) {
-      const auto original = model.images[i].pixels[k];
-      image.pixels[k] = Rectify(camera, motion, uint32_t(i), image.camera, original,
-                                ranges[k] > 0 ? ranges[k] : fallback);
-      if (image.points[k] != NoPoint && ranges[k] > 0)
-        shifts[i].push_back((image.pixels[k] - original).norm());
+      if (image.points[k] == NoPoint)
+        continue;
+      const Eigen::Vector3d& xyz = model.points[image.points[k]].xyz;
+      const Eigen::Vector3d ref = image.pose.Apply(xyz);
+      const Eigen::Vector3d exp = Exposed(model, motion, {uint32_t(i), k}, xyz);
+      if (exp.allFinite() && ref.allFinite() && exp.z() > 1e-3 && ref.z() > 1e-3 &&
+          exp.norm() >= MinShutterRangeM && ref.norm() >= MinShutterRangeM) {
+        const double d = (camera.Project(exp) - camera.Project(ref)).norm();
+        if (std::isfinite(d))
+          shifts[i].push_back(d);
+      }
     }
   });
-  for (auto& p : rectified.points) {
+  for (auto& p : finalized.points) {
     if (p.track.empty()) {
       p.error = 0.;
       continue;
@@ -699,8 +658,11 @@ Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& mo
     p.track.erase(std::remove_if(p.track.begin(), p.track.end(),
                                  [&](const Observation& o) {
                                    const Eigen::Vector3d ref =
-                                       rectified.images[o.image].pose.Apply(p.xyz);
-                                   return ref.z() <= 1e-3 || ref.norm() < MinRectifyRangeM;
+                                       finalized.images[o.image].pose.Apply(p.xyz);
+                                   const Eigen::Vector3d exp = Exposed(finalized, motion, o, p.xyz);
+                                   return !ref.allFinite() || !exp.allFinite() ||
+                                          ref.z() <= 1e-3 || ref.norm() < MinShutterRangeM ||
+                                          exp.z() <= 1e-3 || exp.norm() < MinShutterRangeM;
                                  }),
                   p.track.end());
     if (p.track.size() < 2) {
@@ -708,11 +670,11 @@ Reconstruction RectifyModel(const Reconstruction& model, const ShutterMotion& mo
       p.error = 0.;
     }
   }
-  rectified.Filter();
+  finalized.Filter(6., .5, workers, &motion);
   shift.clear();
   for (const auto& rows : shifts)
     shift.insert(shift.end(), rows.begin(), rows.end());
-  return rectified;
+  return finalized;
 }
 bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
                  std::vector<double>& rotation, std::vector<double>& translation) {
@@ -862,28 +824,25 @@ void RefitExcludedShutterTracks(Reconstruction& model, const ShutterMotion& moti
       p.xyz = candidate;
   });
 }
-AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& source,
-                           const ShutterInputs& inputs, const std::set<uint64_t>& screen_tracks,
-                           const std::vector<PlaneConstraint>& screen_planes, int axis, int workers,
+AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& screen_base,
+                           const std::vector<Eigen::Vector3d>& screen_velocity,
+                           const ShutterInputs& inputs,
+                           const std::set<uint64_t>& active_screen_tracks,
+                           const std::vector<PlaneConstraint>& screen_planes, int axis,
                            int ba_workers) {
   const auto started = Clock::now();
   AxisScreen screen;
   screen.axis = axis;
-  auto model = source;
-  const size_t reanchored = ReanchorRigOutliers(model, inputs, workers);
+  auto model = screen_base;
   ShutterMotion motion;
   motion.axis = axis;
-  motion.rotation.assign(source.images.size(), Eigen::Vector3d::Zero());
-  motion.velocity = inputs.velocity;
-  if (reanchored)
-    RotateVelocitiesForReanchored(source, model, motion.velocity);
-  std::set<uint64_t> active_screen_tracks;
-  for (const uint64_t id : screen_tracks)
-    if (HasPositiveShutterDepth(model, motion, model.points[id]))
-      active_screen_tracks.insert(id);
+  motion.rotation.assign(screen_base.images.size(), Eigen::Vector3d::Zero());
+  motion.velocity = screen_velocity;
   screen.tracks = active_screen_tracks.size();
   const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
-  const auto opt = Optimize(model, scene.cameras, "fixed", ba_workers, 3, {}, screen_planes,
+  // Start from the pre-settled global-shutter screen_base so initial_cost -> final_cost measures
+  // pure rolling-shutter cost reduction unconfounded by RigLink/plane relaxation.
+  const auto opt = Optimize(model, scene.cameras, "fixed", ba_workers, 5, {}, screen_planes,
                             inputs.navigation, active_screen_tracks, &motion, inputs.frames, {},
                             false, inputs.imu_omega, {}, 0.,
                             {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
@@ -954,7 +913,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
     RefinePoint(before, before.points[id].track, before.points[id].xyz);
     RefineShutterPoint(model, motion, model.points[id].track, model.points[id].xyz);
   });
-  evaluated.unrectified = model;
+  evaluated.unfinalized = model;
   HoldoutErrors held_before, held_after;
   for (const uint64_t id : validation)
     for (const auto& o : source.points[id].track) {
@@ -995,16 +954,17 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
                           {"before_p90", c},
                           {"after_p90", d}});
   }
-  // Every observation moves to the reference pose at the range of its point; observations
-  // without a point use the median range of the image's points.
+  // Keep original photo pixels intact and evaluate quality directly under rolling-shutter
+  // projection, avoiding lossy RectifyModel -> cleanup -> OriginalPhotoObservations round-trips.
   std::vector<double> shift;
-  auto& rectified = result.candidate;
-  rectified = RectifyModel(model, motion, workers, shift);
-  const auto quality = ModelQuality(rectified, scene, limits.median_px, limits.p90_px);
-  const auto plane_before = PlaneErrors(source, planes), plane_after = PlaneErrors(rectified, planes);
+  auto& finalized = result.candidate;
+  finalized = FinalizeShutterModel(model, motion, workers, shift);
+  const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);
+  const auto plane_before = PlaneErrors(source, planes),
+             plane_after = PlaneErrors(finalized, planes);
   bool consistent = false;
   const auto consistency =
-      ReadoutConsistency(scene, rectified, motion, inputs.imu_omega, consistent);
+      ReadoutConsistency(scene, finalized, motion, inputs.imu_omega, consistent);
   std::vector<double> rotation, translation;
   const bool bounded = MotionStats(source, motion, rotation, translation);
   const auto validation_before = Statistics(held_before.all),
@@ -1026,7 +986,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
                               plane_before.at("p90").get<double>() * 1.25 + .01},
       {"physical_readout", consistent},
       {"motion_within_bounds", bounded},
-      {"registered_images_preserved", rectified.Registered() == source.Registered()}};
+      {"registered_images_preserved", finalized.Registered() == source.Registered()}};
   result.accepted = FailedChecks(checks).empty();
   report["used"] = result.accepted;
   report["reason"] = result.accepted ? "accepted" : "rolling-shutter candidate failed acceptance";
@@ -1191,7 +1151,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
                            ShutterInputs& inputs, int workers, const AlignmentLimits& limits,
                            int ba_workers, EvaluatedAxis& accepted_axis) {
   const auto started = Clock::now();
-  Reconstruction model = accepted_axis.unrectified;
+  Reconstruction model = accepted_axis.unfinalized;
   ShutterMotion motion = accepted_axis.correction.motion;
   ExposureKinematics polish_kinematics = inputs.kinematics;
   std::vector<Eigen::Vector3d> polish_omega = inputs.imu_omega;
@@ -1329,19 +1289,19 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     if (model.images[i].registered)
       UpdateImageVelocity(model, polish_kinematics, motion, i);
   std::vector<double> shift;
-  auto rectified = RectifyModel(model, motion, workers, shift);
-  const auto quality = ModelQuality(rectified, scene, limits.median_px, limits.p90_px);
-  const auto plane_after = PlaneErrors(rectified, inputs.planes);
-  const auto polish_plane_fit = PlaneErrors(rectified, polish_planes);
+  auto finalized = FinalizeShutterModel(model, motion, workers, shift);
+  const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);
+  const auto plane_after = PlaneErrors(finalized, inputs.planes);
+  const auto polish_plane_fit = PlaneErrors(finalized, polish_planes);
   bool consistent = false;
   const auto consistency =
-      ReadoutConsistency(scene, rectified, motion, polish_omega, consistent);
+      ReadoutConsistency(scene, finalized, motion, polish_omega, consistent);
   std::vector<double> rotation, translation;
   const bool bounded = MotionStats(source, motion, rotation, translation);
   const auto& unpolished_quality = report.at("candidate_quality");
   const auto& plane_before = report.at("plane_before_m");
   Json unstable_images = Json::array();
-  Json checks = StructuralChecks(source, rectified, inputs.source_quality, quality, inputs.planes,
+  Json checks = StructuralChecks(source, finalized, inputs.source_quality, quality, inputs.planes,
                                  plane_before, plane_after, &unpolished_quality, &unstable_images);
   checks["physical_readout"] = consistent;
   checks["motion_within_bounds"] = bounded;
@@ -1377,8 +1337,8 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     inputs.imu_omega = std::move(polish_omega);
     inputs.frames = std::move(polish_frames);
   }
-  accepted_axis.unrectified = std::move(model);
-  accepted_axis.correction.candidate = std::move(rectified);
+  accepted_axis.unfinalized = std::move(model);
+  accepted_axis.correction.candidate = std::move(finalized);
   accepted_axis.correction.motion = std::move(motion);
   report["readout_s"] = accepted_axis.correction.motion.readout;
   report["readout_rotation_deg"] = Statistics(rotation);
@@ -1454,17 +1414,41 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   for (const auto& plane : inputs.planes)
     if (inputs.training.count(plane.point))
       inputs.training_planes.push_back(plane);
-  // Screen both readout axes sequentially on a compact multi-view track subset so the full BA runs
-  // uncontended on ba_workers for the winning axis, falling back to the second axis if the first
-  // fails acceptance or screening does not unambiguously separate them.
+  // Pre-settle a shared global-shutter baseline (ReanchorRigOutliers + 3-iter RigLink/plane BA)
+  // once before screening both axes so cost_drop_ratio isolates pure rolling-shutter improvement.
   const auto screen_tracks = SelectScreenTracks(source, inputs.training);
+  auto screen_base = source;
+  const size_t screen_reanchored = ReanchorRigOutliers(screen_base, inputs, workers);
   std::vector<PlaneConstraint> screen_planes;
-  for (const auto& plane : inputs.training_planes)
-    if (screen_tracks.count(plane.point))
-      screen_planes.push_back(plane);
+  if (screen_reanchored) {
+    for (const auto& plane :
+         LasPlaneConstraints(scene, screen_base, workers, inputs.las_sample_cache, limits.p90_m, 3.))
+      if (screen_tracks.count(plane.point))
+        screen_planes.push_back(plane);
+  } else {
+    for (const auto& plane : inputs.training_planes)
+      if (screen_tracks.count(plane.point))
+        screen_planes.push_back(plane);
+  }
+  std::set<uint64_t> active_screen_tracks;
+  for (const uint64_t id : screen_tracks)
+    if (HasPositiveReferenceDepth(screen_base, screen_base.points[id]))
+      active_screen_tracks.insert(id);
+  const auto screen_rel_pos = BuildRelativePositionPriors(scene, screen_base, inputs.navigation);
+  Optimize(screen_base, scene.cameras, "fixed", ba_workers, 3, {}, screen_planes,
+           inputs.navigation, active_screen_tracks, nullptr, inputs.frames, {}, false, {}, {}, 0.,
+           {ImuShutterRotationSigma, ImuShutterRotationSigma}, screen_rel_pos);
+  std::set<uint64_t> settled_screen_tracks;
+  for (const uint64_t id : active_screen_tracks)
+    if (HasPositiveReferenceDepth(screen_base, screen_base.points[id]))
+      settled_screen_tracks.insert(id);
+  auto screen_velocity = inputs.velocity;
+  RotateVelocitiesForReanchored(source, screen_base, screen_velocity);
   const std::array<AxisScreen, 2> screens{
-      ScreenAlongAxis(scene, source, inputs, screen_tracks, screen_planes, 1, workers, ba_workers),
-      ScreenAlongAxis(scene, source, inputs, screen_tracks, screen_planes, 0, workers, ba_workers)};
+      ScreenAlongAxis(scene, screen_base, screen_velocity, inputs, settled_screen_tracks,
+                      screen_planes, 1, ba_workers),
+      ScreenAlongAxis(scene, screen_base, screen_velocity, inputs, settled_screen_tracks,
+                      screen_planes, 0, ba_workers)};
 #ifndef GEOSUN_DELIVERY_MODE
   for (const auto& s : screens)
     Log(std::string("Shutter axis screen ") + (s.axis ? "rows" : "columns") + ": consistent=" +

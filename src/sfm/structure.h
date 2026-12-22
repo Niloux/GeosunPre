@@ -10,5 +10,6 @@ struct StructureCleanup {
 };
 StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& source, int workers,
                                       const AlignmentLimits& limits,
-                                      const fs::path& las_sample_cache = {});
+                                      const fs::path& las_sample_cache = {},
+                                      const ShutterMotion* motion = nullptr);
 }  // namespace geosun
