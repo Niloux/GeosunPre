@@ -11,8 +11,7 @@
 #include <set>
 #include <unordered_map>
 namespace geosun {
-namespace {
-using Tile = std::array<int64_t, 3>;
+namespace alignment_detail {
 using Points = std::vector<Eigen::Vector3d>;
 struct Cloud {
   const Points* points;
@@ -32,8 +31,29 @@ struct Surface {
   Cloud cloud{&points};
   std::unique_ptr<Tree> tree;
   double voxel = 0.;
+  Surface() = default;
+  Surface(const Surface&) = delete;
+  Surface& operator=(const Surface&) = delete;
   void Index();
 };
+void Surface::Index() {
+  tree = std::make_unique<Tree>(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
+  tree->buildIndex();
+}
+}  // namespace alignment_detail
+
+struct LasPlaneIndex::Impl {
+  LasHeader header;
+  Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+  std::unique_ptr<alignment_detail::Surface> surface;
+};
+
+namespace {
+using Tile = std::array<int64_t, 3>;
+using alignment_detail::Cloud;
+using alignment_detail::Points;
+using alignment_detail::Surface;
+using alignment_detail::Tree;
 struct Regions {
   Eigen::Vector3d origin;
   double size;
@@ -43,10 +63,6 @@ struct Regions {
 double Huber(double value, double cutoff) {
   const double a = std::abs(value);
   return a <= cutoff ? .5 * value * value : cutoff * (a - .5 * cutoff);
-}
-void Surface::Index() {
-  tree = std::make_unique<Tree>(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
-  tree->buildIndex();
 }
 std::unique_ptr<Surface> Surfaces(const Points& points, double voxel, int workers) {
   struct Record {
@@ -659,13 +675,13 @@ std::vector<PlaneConstraint> BuildPlaneConstraints(
   constraints.reserve(identities.size());
   for (uint64_t id : identities) {
     const auto& p = model.points[id];
-    if (p.track.size() < 3)
+    if (p.track.size() < 3 || !p.xyz.allFinite())
       continue;
     const Eigen::Vector3d local = p.xyz - origin;
     size_t nearest = 0;
-    double squared = 0.;
-    reliable.tree->knnSearch(local.data(), 1, &nearest, &squared);
-    if (squared > max_sq || !reliable.coherent[nearest])
+    double squared = INFINITY;
+    const size_t found = reliable.tree->knnSearch(local.data(), 1, &nearest, &squared);
+    if (found == 0 || !(squared <= max_sq) || !reliable.coherent[nearest])
       continue;
     const auto& normal = reliable.normals[nearest];
     const double noise_sigma =
@@ -675,7 +691,7 @@ std::vector<PlaneConstraint> BuildPlaneConstraints(
       normalized->push_back(std::abs(plane) / noise_sigma);
     if (directions)
       *directions += normal * normal.transpose();
-    const double track_boost = std::sqrt(std::min<double>(double(p.track.size()), 9.0) / 3.0);
+    const double track_boost = PlaneTrackBoost(p.track.size());
     constraints.push_back(
         {id, reliable.centres[nearest] + origin, normal, noise_sigma / track_boost});
   }
@@ -754,17 +770,42 @@ Json FailedChecks(const Json& checks) {
       failed.push_back(name);
   return failed;
 }
-std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Reconstruction& model,
-                                                 int workers, const fs::path& las_sample_cache,
-                                                 double max_distance, double max_error) {
-  const auto header = ReadSceneLas(scene);
-  const Eigen::Vector3d origin = (header.lower + header.upper) / 2;
+LasPlaneIndex BuildLasPlaneIndex(const Scene& scene, int workers,
+                                 const fs::path& las_sample_cache) {
+  auto impl = std::make_shared<LasPlaneIndex::Impl>();
+  impl->header = ReadSceneLas(scene);
+  impl->origin = (impl->header.lower + impl->header.upper) / 2;
   Json sampling;
-  auto target = SampleLas(scene.las, header, sampling, 1500000, las_sample_cache);
+  auto target = SampleLas(scene.las, impl->header, sampling, 1500000, las_sample_cache);
   for (auto& p : target)
-    p -= origin;
-  const double fine = std::clamp(AdaptiveLasFineVoxel(target, header, .10), .025, .10);
-  auto surface = CoherentSurfaces(target, fine, workers);
+    p -= impl->origin;
+  const double fine = std::clamp(AdaptiveLasFineVoxel(target, impl->header, .10), .025, .10);
+  impl->surface = CoherentSurfaces(target, fine, std::max(1, workers));
+  return {std::move(impl)};
+}
+std::vector<PlaneConstraint> LasPlaneConstraintsForPoints(const LasPlaneIndex& index,
+                                                          const Reconstruction& model,
+                                                          const std::vector<uint64_t>& identities,
+                                                          double max_distance) {
+  if (!index.impl || !index.impl->surface)
+    throw std::invalid_argument("LasPlaneIndex is empty");
+  if (!std::isfinite(max_distance) || max_distance <= 0.)
+    throw std::invalid_argument("max_distance must be finite and positive");
+  for (uint64_t id : identities)
+    if (id >= model.points.size())
+      throw std::out_of_range("Plane constraint point id out of range");
+  return BuildPlaneConstraints(model, identities, index.impl->origin, *index.impl->surface,
+                               index.impl->header, max_distance);
+}
+std::vector<PlaneConstraint> LasPlaneConstraints(const LasPlaneIndex& index,
+                                                 const Reconstruction& model, double max_distance,
+                                                 double max_error) {
+  if (!index.impl || !index.impl->surface)
+    throw std::invalid_argument("LasPlaneIndex is empty");
+  if (!std::isfinite(max_distance) || max_distance <= 0.)
+    throw std::invalid_argument("max_distance must be finite and positive");
+  if (std::isnan(max_error) || max_error < 0.)
+    throw std::invalid_argument("max_error must be non-negative and non-NaN");
   std::vector<uint64_t> identities;
   identities.reserve(model.points.size());
   for (uint64_t id = 0; id < model.points.size(); ++id) {
@@ -772,7 +813,13 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
     if (p.track.size() >= 3 && p.error <= max_error)
       identities.push_back(id);
   }
-  return BuildPlaneConstraints(model, identities, origin, *surface, header, max_distance);
+  return LasPlaneConstraintsForPoints(index, model, identities, max_distance);
+}
+std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Reconstruction& model,
+                                                 int workers, const fs::path& las_sample_cache,
+                                                 double max_distance, double max_error) {
+  return LasPlaneConstraints(BuildLasPlaneIndex(scene, workers, las_sample_cache), model,
+                             max_distance, max_error);
 }
 Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
                            const AlignmentLimits& limits, const fs::path& las_sample_cache,

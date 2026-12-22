@@ -1504,3 +1504,36 @@
 | **双侧修复（`GeosunSplat ed6573efc` + `GeosunPre` 本次修复）** | **`1,413 / 32` · `[-0.051, -0.011, -0.001] m`** | **`5,769 / 131` · `[+0.002, +0.009, +0.026] m`** | **`3,263 / 0` · `[-0.012, -0.006, -0.002] m`** |
 
 - **未验证项**：① 尚未对全套夜间回归场景（如 `展厅`、`电力`、`树林`、`古建筑原始数据`）执行 `GeosunEval` 全量夜间基准对比；② 尚未在实机以 `--supervision-max-size 4096` 运行完整压测（4K 内存限流逻辑经代码路径核算验证，`1024` 实景像素与耗时零回归）。
+
+## 46. `shutter` 阶段耗时暴涨（2.9×–4.9×）深层根因定位与系统性修复（三实景受控验证，2026-12-22）
+
+- **问题现象与实测归因**（对照旧基线 `a4e343b` 与 `5309e8f`）：`展厅` `shutter` 从 `78.5 s` 涨至 `381.8 s`（`4.86×`）、`厦门室内` 从 `213.6 s` 涨至 `612.4 s`（`2.87×`，且 `polish` R2 撞 60 iter 上限 `NO_CONVERGENCE`）、`小场景` 从 `31.1 s` 涨至 `90.5 s`（`2.91×`）。经逐轮 Ceres 曲线、源码审计与隔离复现定位出三类相互叠加的缺陷（源自 `51a7b70` / `9cfcf69` / `5195223`）：
+  1. **静态 LAS 相干表面反复从零重建**：`CorrectRollingShutter` / 预筛重锚 / `CorrectAlongAxis` / `GlobalRigFallback` / `PolishAcceptedShutter` 每轮均重复调用 `LasPlaneConstraints`，在 `shutter` 内 4–7 次重载 150 万点 `las_sample.bin` 并重建双尺度 `CoherentSurfaces`（且 `5195223` 将薄墙 `k=36`×16 对恢复放宽至粗体素 `<= 0.22 m`）。
+  2. **`PolishAcceptedShutter` 跨轮 2-周期平面震荡 + 过低合并门限 + 跨集 `plane_improved` 误判**：每轮无状态以 `error <= 3.0 px` 全量重查 LAS 平面，引发 `3.0 px` 硬阈值与墙角处的严格 2-周期震荡（`小场景` `55,327 → 55,459 → 55,314 → 55,455`），使仅合并 20–84 点的追加轮出现 `6k–12k` 虚假代价跳升并拖满 60 iter；同时固定 `MinExtraRoundMerges = 16` 仅为大场景轨迹的 `0.005%–0.01%`，且 Round 0 用旧集 `inputs.planes` 与新集 `polish_planes` 比较 `plane_p90` 引入跨集偏差。
+  3. **`CauchyLoss(PlaneGate=2.5 cm)` × `0.30 m` 关联半径 × `1e-7` 容差诱发 Ceres IRLS 鞍点逃逸孤立波**：Ceres `corrector.cc` 在 `rho[2] <= 0` 时将 Triggs 修正钳为 `alpha = 0`，`9cfcf69` 将 `shutter` 平面匹配半径由 `0.10 m` 扩至 `0.30 m` 后，大量 `(10 cm, 30 cm]` 弯曲 LAS/遮挡点落入 Cauchy 非凸双阱与鞍结瓶颈，单点慢爬与雪崩产生连续钟形 `dcost` 波浪（`rel = 1e-7 .. 6e-7`），反复重置 `1e-7` 停机条件，令主 BA 与 `polish` 空耗 40–60 轮（总代价仅变 `0.0005%–0.0011%`）。
+- **核心改动**（涉及 [alignment.h](../src/alignment/alignment.h)、[alignment.cpp](../src/alignment/alignment.cpp)、[shutter_internal.h](../src/sfm/shutter_internal.h)、[shutter.cpp](../src/sfm/shutter.cpp)、[unit_tests.cpp](../tests/unit_tests.cpp)、[reconstruction.md](reconstruction.md)）：
+  1. **一次构建、全程复用的 `LasPlaneIndex`**：新增 `BuildLasPlaneIndex` 与 `LasPlaneConstraints` / `LasPlaneConstraintsForPoints` 重载，在 `CorrectRollingShutter` 构建一次并由 `ShutterInputs::las_surface` 复用于所有 5 处调用点（空索引显式抛 `std::invalid_argument`）。
+  2. **`shutter` 平面关联半径收紧至 `min(limits.p90_m, 0.10 m)`**：与 `CleanSparseStructure` 对齐并远离 `13 cm+` Cauchy 双阱区，同时完整保留 `align` 阶段 `0.30 m` 粗配准与 `CauchyLoss(2.5 cm)` 抗弯曲 LAS 保护。
+  3. **`polish` 单调滞回平面追踪、同集 `plane_improved` 与规模缩放合并门限**：新增 `PolishPlaneState` + `UpdatePolishPlanes`（新点 `<= 3.0 px` 准入后冻结中心/法向，已激活点在 `<= 4.5 px` 滞回带内保面仅按 `track_boost` 刷新 `sigma`，超 `4.5 px` 单调丢弃且不再重入）；新增 `PolishPlaneFitImproved` 改为单轮 BA 前后对同一 `polish_planes` 比较 `p90`；追加轮合并门限改为 `PolishMinExtraMerges(total_tracks) = max(200, total_tracks / 400)`。
+  4. **主卷帘 BA 与 `polish` 收敛容差回归 `1e-6`**：与 `align` / `sfm` 终局 BA 一致，切断 `[1e-6, 1e-7]` 尾部单个 Cauchy 鞍结瓶颈空转；三实景 `1e-7` vs `1e-6` 受控消融实测确认 `readout_s` 差异 `<= 0.001 ms`、`explained_rot` 差异 `<= 0.0001`、`val_px` 差异 `<= 0.0002 px`、清理后 `plane_p90` 差异 `0.0 mm`。
+- **构建与回归单测**（含独立 Code Review 收口加固：`BuildPlaneConstraints` 拦截非有限 `p.xyz` 与 `nanoflann` 0 命中、`LasPlaneConstraintsForPoints`/`LasPlaneConstraints`/`UpdatePolishPlanes` 参数显式校验、`BuildLasPlaneIndex` `workers` 夹紧、`Surface` 禁拷贝/移动、`UpdatePolishPlanes` 全路径单调 `dropped`、共享 `PlaneTrackBoost`、清理废弃 `ShutterInputs::las_sample_cache`，并于 `小场景` 实景复验逐位一致）：
+  - `.\tools\windows\build.ps1 -Tests`（Dev Release，`/W4` **0 警告**）：CTest **2/2 `[PASS]`**（`3.97 s`），新增 `Alignment_LasPlaneIndexParityAndDistanceGate` 与 `Shutter_PolishPlaneHysteresisAndMergeGate`。
+  - `.\tools\windows\build.ps1 -Delivery -Tests`（Delivery Release，改动文件 **0 警告**）：CTest **2/2 `[PASS]`**（`5.47 s`）。
+- **三实景同输入受控 A/B 对比**（严格复用各场景既有 `aligned.bin` / `las_sample.bin` / `matches.bin` / `features/`，独立运行 `shutter → cleanup` 至 `work/*-shutterfix` (`1e-7` 消融) 与 `work/*-shutterfix2` (终版 `1e-6`)，全部场景 `shutter.used=true`、`cleanup.used=true`、全帧注册且零失败检查）：
+
+| 场景与版本 | `shutter` 耗时 (主 BA / `polish`) | 合并轮次 | `readout_s` (ms) | `explained_rot` | 留出 `val_after` (`med/p90` px) | 清理后点数 & 重投影 (`med/p90` px) | 清理后 `plane_p90` / `las_p90` (m) | `rig_rescue` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`小场景` `a4e343b`** | `31.1 s` (`33i 10.4s` / `36i 16.3s`) | `[]` | `[-39.682, 39.668]` | `[0.4248, 0.5823]` | `0.8707 / 2.4375` | `120,502` · `0.6821 / 1.7264` | `0.0132 / 0.0509` | `0/0` |
+| **`小场景` `5309e8f` 改前** | `90.5 s` (`64i 13.1s` / `60i 68.1s`) | `[3861,422,84,20,11]` | `[-44.578, 44.563]` | `[0.4332, 0.5428]` | `0.8860 / 2.4837` | `117,998` · `0.7104 / 1.7761` | `0.0120 / 0.0533` | `0/0` |
+| **`小场景` 消融 `1e-7`** ([work/小场景-shutterfix](../work/小场景-shutterfix)) | `32.0 s` (`41i 7.3s` / `36i 20.2s`) | `[3857,413,83]` | `[-44.521, 44.507]` | `[0.4374, 0.5470]` | `0.8857 / 2.4842` | `118,040` · `0.7104 / 1.7762` | `0.0119 / 0.0534` | `0/0` |
+| **`小场景` 终版 `1e-6`** ([work/小场景-shutterfix2](../work/小场景-shutterfix2)) | **`20.6 s (4.39×)`** (`30i 4.9s` / `18i 11.3s`) | `[3857,413,83]` | `[-44.521, 44.507]` | **`[0.4374, 0.5471]`** | **`0.8857 / 2.4842`** | **`118,041`** · `0.7105 / 1.7762` | **`0.0119 / 0.0534`** | `0/0` |
+| **`展厅` `a4e343b`** | `78.5 s` (`26i 25.7s` / `32i 42.9s`) | `[]` | `[24.571, 24.556]` | `[0.9666, 0.9632]` | `1.0125 / 2.9818` | `153,822` · `0.8204 / 1.9802` | `0.0156 / 0.0551` | `0/0` |
+| **`展厅` `5309e8f` 改前** | `381.8 s` (`88i 139.7s` / `53i 213.6s`) | `[3857,156,10]` | `[24.801, 24.785]` | `[0.9766, 0.9735]` | `1.0315 / 3.0262` | `153,568` · `0.8363 / 2.0043` | `0.0147 / 0.0551` | `2/2` |
+| **`展厅` 消融 `1e-7`** ([work/展厅-shutterfix](../work/展厅-shutterfix)) | `152.4 s` (`67i 71.0s` / `45i 61.7s`) | `[3869,149]` | `[24.658, 24.642]` | `[0.9670, 0.9629]` | `1.0316 / 3.0256` | `153,613` · `0.8365 / 2.0064` | `0.0147 / 0.0553` | `2/2` |
+| **`展厅` 终版 `1e-6`** ([work/展厅-shutterfix2](../work/展厅-shutterfix2)) | **`72.1 s (5.29×)`** (`23i 24.4s` / `20i 28.1s`) | `[3869,147]` | `[24.657, 24.641]` | `[0.9670, 0.9629]` | **`1.0315 / 3.0254`** | **`153,607`** · `0.8365 / 2.0067` | **`0.0147 / 0.0552`** | **`2/2`** |
+| **`厦门室内` `a4e343b`** | `213.6 s` (`25i 58.0s` / `33i 97.7s`) | `[]` | `[22.781, -22.783]` | `[0.9730, 0.9725]` | `1.2511 / 3.5040` | `169,191` · `0.9965 / 2.1996` | `0.0393 / 0.0777` | `10/10` |
+| **`厦门室内` `5309e8f` 改前** | `612.4 s` (`70i 157.3s` / `61i NO_C 410.0s`) | `[3282,224,14]` | `[21.689, -21.689]` | `[0.9564, 0.9566]` | `1.2733 / 3.5906` | `189,651` · `1.0235 / 2.2396` | `0.0406 / 0.0756` | `10/10` |
+| **`厦门室内` 消融 `1e-7`** ([work/厦门室内-shutterfix](../work/厦门室内-shutterfix)) | `421.7 s` (`51i 125.4s` / `40i 254.0s`) | `[3293,204,6]` | `[21.769, -21.770]` | `[0.9588, 0.9586]` | `1.2731 / 3.5896` | `189,305` · `1.0224 / 2.2380` | `0.0393 / 0.0753` | `10/10` |
+| **`厦门室内` 终版 `1e-6`** ([work/厦门室内-shutterfix2](../work/厦门室内-shutterfix2)) | **`221.0 s (2.77×)`** (`28i 63.2s` / `20i 117.0s`) | `[3295,202,8]` | `[21.769, -21.769]` | **`[0.9588, 0.9586]`** | **`1.2731 / 3.5897`** | `189,316` · **`1.0224 / 2.2381`** | **`0.0393 / 0.0753`** | **`10/10`** |
+
+- **未验证项**：尚未执行含 `export` 与下游 `GeosunSplat` 训练的 `GeosunEval` 全量夜间回归（`shutter` 输出位姿、读出时间、留出重投影误差与清理后几何精度均与改前持平或略优）。

@@ -7796,6 +7796,323 @@ void TestShutterNativeRollingShutterCleanupWithoutRectification() {
           "ModelQuality under &motion must pass with near-zero RS error");
 }
 
+void TestAlignmentLasPlaneIndexParityAndDistanceGate() {
+  TempDirGuard tmp("las_plane_index");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) {
+    return std::array<int32_t, 3>{int32_t(std::llround(p.x() / scale.x())),
+                                  int32_t(std::llround(p.y() / scale.y())),
+                                  int32_t(std::llround(p.z() / scale.z()))};
+  };
+  std::vector<LasPoint> records;
+  for (int ix = -60; ix <= 60; ++ix) {
+    for (int iz = 0; iz <= 96; ++iz) {
+      LasPoint p{};
+      p.raw = to_raw({0.025 * ix, 0.0, 0.025 * iz});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  const fs::path las_path = tmp.path / "wall.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const fs::path nav_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "enh.txt";
+  {
+    std::ofstream fn(nav_path), fe(enh_path);
+    fn << std::fixed << std::setprecision(6);
+    fe << std::fixed << std::setprecision(6);
+    const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0.0, 0.0, 0.0),
+                                              Eigen::Vector3d(10.0, 0.0, 0.0),
+                                              Eigen::Vector3d(10.0, 10.0, 0.0),
+                                              Eigen::Vector3d(0.0, 10.0, 5.0)}};
+    for (size_t i = 0; i < pts.size(); ++i) {
+      fn << "2400 " << (100.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' ' << (pts[i].y() + 1e3)
+         << ' ' << (pts[i].z() + 1e3) << '\n';
+      fe << "2400 " << (100.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+         << pts[i].z() << '\n';
+    }
+  }
+  Scene scene;
+  scene.las = las_path;
+  scene.navigation = nav_path;
+  scene.enh = enh_path;
+  scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+
+  Reconstruction model;
+  model.cameras = scene.cameras;
+  model.images.resize(3);
+  for (uint32_t i = 0; i < 3; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+  }
+  auto add_pt = [&](const Eigen::Vector3d& xyz, double err, size_t views) {
+    ModelPoint pt;
+    pt.xyz = xyz;
+    pt.error = err;
+    for (size_t v = 0; v < views; ++v)
+      pt.track.push_back({uint32_t(v), 0});
+    model.points.push_back(std::move(pt));
+  };
+  add_pt({0.0, 0.04, 1.2}, 1.0, 3);  // 0: 4 cm, valid
+  add_pt({0.3, 0.16, 1.2}, 1.0, 3);  // 1: 16 cm, inside 0.30 m but outside 0.10 m
+  add_pt({0.6, 0.04, 1.2}, 3.5, 3);  // 2: error > 3.0 px
+  add_pt({0.9, 0.04, 1.2}, 0.5, 2);  // 3: track size < 3
+  add_pt({std::numeric_limits<double>::quiet_NaN(), 0.0, 1.2}, 0.1, 3);  // 4: nonfinite xyz
+
+  auto expect_invalid_arg = [](auto&& fn, const std::string& msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    Require(threw, msg);
+  };
+  auto expect_out_of_range = [](auto&& fn, const std::string& msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::out_of_range&) {
+      threw = true;
+    }
+    Require(threw, msg);
+  };
+
+  LasPlaneIndex empty_index;
+  Require(!empty_index, "Default LasPlaneIndex must be empty");
+  expect_invalid_arg([&] { (void)LasPlaneConstraints(empty_index, model, 0.30, 3.0); },
+                     "Querying empty LasPlaneIndex must throw std::invalid_argument");
+  expect_invalid_arg([&] { (void)LasPlaneConstraintsForPoints(empty_index, model, {0}, 0.30); },
+                     "LasPlaneConstraintsForPoints on empty index must throw std::invalid_argument");
+
+  const LasPlaneIndex index = BuildLasPlaneIndex(scene, 0);
+  Require(bool(index), "BuildLasPlaneIndex(workers=0) must clamp to >=1 worker and succeed");
+
+  const double nan_val = std::numeric_limits<double>::quiet_NaN();
+  expect_invalid_arg([&] { (void)LasPlaneConstraintsForPoints(index, model, {0}, -0.10); },
+                     "Negative max_distance must throw std::invalid_argument");
+  expect_invalid_arg([&] { (void)LasPlaneConstraintsForPoints(index, model, {0}, 0.0); },
+                     "Zero max_distance must throw std::invalid_argument");
+  expect_invalid_arg([&] { (void)LasPlaneConstraintsForPoints(index, model, {0}, nan_val); },
+                     "NaN max_distance must throw std::invalid_argument");
+  expect_invalid_arg([&] { (void)LasPlaneConstraints(index, model, 0.30, -1.0); },
+                     "Negative max_error must throw std::invalid_argument");
+  expect_invalid_arg([&] { (void)LasPlaneConstraints(index, model, 0.30, nan_val); },
+                     "NaN max_error must throw std::invalid_argument");
+  expect_out_of_range([&] { (void)LasPlaneConstraintsForPoints(index, model, {999}, 0.30); },
+                      "Out-of-range point id must throw std::out_of_range");
+
+  const auto from_index_30 = LasPlaneConstraints(index, model, 0.30, 3.0);
+  const auto single_shot_30 = LasPlaneConstraints(scene, model, 2, {}, 0.30, 3.0);
+  Require(from_index_30.size() == 2 && single_shot_30.size() == from_index_30.size(),
+          "0.30 m query must match points 0 and 1 and skip nonfinite point 4");
+  for (size_t i = 0; i < from_index_30.size(); ++i) {
+    Require(from_index_30[i].point == single_shot_30[i].point &&
+                from_index_30[i].center == single_shot_30[i].center &&
+                from_index_30[i].normal == single_shot_30[i].normal &&
+                from_index_30[i].sigma == single_shot_30[i].sigma,
+            "Reusable LasPlaneIndex must match single-shot LasPlaneConstraints bit-for-bit");
+  }
+
+  const auto from_index_10 = LasPlaneConstraints(index, model, ShutterPlaneMaxDistance, 3.0);
+  Require(from_index_10.size() == 1 && from_index_10[0].point == 0,
+          "0.10 m shutter radius must keep 4 cm point 0 and exclude 16 cm point 1");
+
+  const auto scoped = LasPlaneConstraintsForPoints(index, model, {0, 1, 3, 4}, 0.30);
+  Require(scoped.size() == 2 && scoped[0].point == 0 && scoped[1].point == 1 &&
+              scoped[0].center == from_index_30[0].center &&
+              scoped[1].center == from_index_30[1].center,
+          "LasPlaneConstraintsForPoints must skip 2-view and nonfinite points while matching full query");
+}
+
+void TestShutterPolishPlaneHysteresisAndMergeGate() {
+  TempDirGuard tmp("polish_plane_hysteresis");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) {
+    return std::array<int32_t, 3>{int32_t(std::llround(p.x() / scale.x())),
+                                  int32_t(std::llround(p.y() / scale.y())),
+                                  int32_t(std::llround(p.z() / scale.z()))};
+  };
+  std::vector<LasPoint> records;
+  // Wall A: y = 0, x in [-1.5, 1.5], z in [0, 2.4] (normal along Y).
+  for (int ix = -60; ix <= 60; ++ix) {
+    for (int iz = 0; iz <= 96; ++iz) {
+      LasPoint p{};
+      p.raw = to_raw({0.025 * ix, 0.0, 0.025 * iz});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  // Wall B: x = 1.9, y in [0.4, 2.4], z in [0, 2.4] (normal along X).
+  for (int iy = 16; iy <= 96; ++iy) {
+    for (int iz = 0; iz <= 96; ++iz) {
+      LasPoint p{};
+      p.raw = to_raw({1.9, 0.025 * iy, 0.025 * iz});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  const fs::path las_path = tmp.path / "two_walls.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const fs::path nav_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "enh.txt";
+  {
+    std::ofstream fn(nav_path), fe(enh_path);
+    fn << std::fixed << std::setprecision(6);
+    fe << std::fixed << std::setprecision(6);
+    const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0.0, 0.0, 0.0),
+                                              Eigen::Vector3d(10.0, 0.0, 0.0),
+                                              Eigen::Vector3d(10.0, 10.0, 0.0),
+                                              Eigen::Vector3d(0.0, 10.0, 5.0)}};
+    for (size_t i = 0; i < pts.size(); ++i) {
+      fn << "2400 " << (100.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' ' << (pts[i].y() + 1e3)
+         << ' ' << (pts[i].z() + 1e3) << '\n';
+      fe << "2400 " << (100.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+         << pts[i].z() << '\n';
+    }
+  }
+  Scene scene;
+  scene.las = las_path;
+  scene.navigation = nav_path;
+  scene.enh = enh_path;
+  scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  const LasPlaneIndex index = BuildLasPlaneIndex(scene, 2);
+
+  Reconstruction model;
+  model.cameras = scene.cameras;
+  model.images.resize(12);
+  for (uint32_t i = 0; i < 12; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+  }
+  auto add_pt = [&](const Eigen::Vector3d& xyz, double err, size_t views = 3) {
+    ModelPoint pt;
+    pt.xyz = xyz;
+    pt.error = err;
+    for (size_t v = 0; v < views; ++v)
+      pt.track.push_back({uint32_t(v), 0});
+    model.points.push_back(std::move(pt));
+  };
+  const double nan_val = std::numeric_limits<double>::quiet_NaN();
+  add_pt({0.0, 0.04, 1.2}, 3.0, 3);      // 0: exact enter boundary (3.0 px)
+  add_pt({0.4, 0.04, 1.2}, 3.2, 3);      // 1: above enter threshold in round 0
+  add_pt({0.8, 0.04, 1.2}, 1.5, 4);      // 2: enters with 4 views, grows to 7 then 12 views
+  add_pt({-0.4, 0.04, 1.2}, 1.0, 3);     // 3: active in round 0, temporarily leaves eligible_tracks
+  add_pt({-0.8, 0.04, 1.2}, nan_val, 3); // 4: NaN error must not enter
+
+  const std::set<uint64_t> all_five{0, 1, 2, 3, 4};
+  PolishPlaneState state;
+
+  // Input validation on empty index, invalid max_distance, and invalid hysteresis thresholds.
+  auto expect_invalid_arg = [](auto&& fn, const std::string& msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    Require(threw, msg);
+  };
+  LasPlaneIndex empty_index;
+  expect_invalid_arg(
+      [&] { (void)UpdatePolishPlanes(empty_index, model, {}, ShutterPlaneMaxDistance, state); },
+      "UpdatePolishPlanes must throw on empty index even with empty eligible_tracks");
+  expect_invalid_arg([&] { (void)UpdatePolishPlanes(index, model, {}, 0.0, state); },
+                     "UpdatePolishPlanes must reject non-positive max_distance");
+  expect_invalid_arg([&] { (void)UpdatePolishPlanes(index, model, {}, 0.10, state, 4.0, 3.0); },
+                     "UpdatePolishPlanes must reject exit_error_px < enter_error_px");
+  expect_invalid_arg([&] { (void)UpdatePolishPlanes(index, model, {}, 0.10, state, 3.0, nan_val); },
+                     "UpdatePolishPlanes must reject NaN hysteresis thresholds");
+
+  // Round 0: points 0, 2, 3 enter on Wall A; point 1 (> 3.0 px) and point 4 (NaN) excluded.
+  const auto r0 = UpdatePolishPlanes(index, model, all_five, ShutterPlaneMaxDistance, state);
+  Require(r0.size() == 3 && r0[0].point == 0 && r0[1].point == 2 && r0[2].point == 3,
+          "Round 0 must activate points 0, 2, and 3 only");
+  Require(std::abs(r0[0].normal.y()) > 0.98 && std::abs(r0[1].normal.y()) > 0.98 &&
+              std::abs(r0[2].normal.y()) > 0.98,
+          "Round 0 planes must bind to Wall A (normal along Y)");
+  const PlaneConstraint pt0_r0 = r0[0];
+  const PlaneConstraint pt2_r0 = r0[1];
+
+  // Round 1:
+  // - Point 0 hits exact exit boundary (4.5 px <= 4.5 px) AND moves next to Wall B:
+  //   must remain active with its frozen Wall A plane (no churn, no wall switch).
+  // - Point 1 error drops to 2.1 px: newly enters on Wall A.
+  // - Point 2 track grows from 4 to 7 views: validates non-unit base_noise_sigma round-trip.
+  // - Point 3 temporarily disappears from eligible_tracks (e.g. momentary non-positive depth):
+  //   must be removed AND recorded in state.dropped.
+  model.points[0].error = 4.5;
+  model.points[0].xyz = {1.86, 1.2, 1.2};
+  model.points[1].error = 2.1;
+  model.points[2].track.clear();
+  for (uint32_t v = 0; v < 7; ++v)
+    model.points[2].track.push_back({v, 0});
+  const std::set<uint64_t> without_three{0, 1, 2, 4};
+  const auto r1 = UpdatePolishPlanes(index, model, without_three, ShutterPlaneMaxDistance, state);
+  Require(r1.size() == 3 && r1[0].point == 0 && r1[1].point == 1 && r1[2].point == 2,
+          "Round 1 must retain point 0, add point 1, keep point 2, and drop point 3");
+  Require(state.dropped.count(3) == 1,
+          "Active point leaving eligible_tracks must be marked dropped to prevent re-entry");
+  Require(r1[0].center == pt0_r0.center && r1[0].normal == pt0_r0.normal &&
+              r1[0].sigma == pt0_r0.sigma,
+          "Active point at exact 4.5 px boundary must keep frozen plane without switching walls");
+  Require(std::abs(r1[1].normal.y()) > 0.98, "Newly entered point 1 must bind to Wall A");
+  Require(r1[2].center == pt2_r0.center && r1[2].normal == pt2_r0.normal &&
+              std::abs(r1[2].sigma - pt2_r0.sigma * std::sqrt(4.0 / 7.0)) < 1e-12,
+          "Growing 4->7 track length must rescale active sigma via PlaneTrackBoost round-trip");
+
+  // Round 2:
+  // - Point 0 exceeds exit threshold (4.8 > 4.5) -> dropped.
+  // - Point 1 gets NaN error -> dropped.
+  // - Point 2 grows to 12 views -> track_boost caps at 9 views (sqrt(4/9) relative to 4 views).
+  // - Point 3 returns to eligible_tracks with error 1.0 px -> MUST remain dropped (monotonic).
+  model.points[0].error = 4.8;
+  model.points[1].error = nan_val;
+  model.points[2].track.clear();
+  for (uint32_t v = 0; v < 12; ++v)
+    model.points[2].track.push_back({v, 0});
+  const auto r2 = UpdatePolishPlanes(index, model, all_five, ShutterPlaneMaxDistance, state);
+  Require(r2.size() == 1 && r2[0].point == 2 && state.dropped.count(0) == 1 &&
+              state.dropped.count(1) == 1 && state.dropped.count(3) == 1,
+          "Round 2 must drop points 0 (>4.5 px) and 1 (NaN), and keep point 3 dropped");
+  Require(std::abs(r2[0].sigma - pt2_r0.sigma * std::sqrt(4.0 / 9.0)) < 1e-12,
+          "12-view track must cap PlaneTrackBoost at 9 views");
+
+  // Round 3: point 0 returns to Wall A with error 1.2 px, but remains monotonically dropped.
+  model.points[0].error = 1.2;
+  model.points[0].xyz = {0.0, 0.04, 1.2};
+  const auto r3 = UpdatePolishPlanes(index, model, all_five, ShutterPlaneMaxDistance, state);
+  Require(r3.size() == 1 && r3[0].point == 2,
+          "Dropped point must not re-enter in subsequent polish rounds");
+
+  // Merge gate scales with scene track count while honoring plane_improved override.
+  Require(PolishMinExtraMerges(10000) == 200, "Small-scene merge floor must be 200");
+  Require(PolishMinExtraMerges(164000) == 410, "164k-track merge threshold must be 410");
+  Require(PolishMinExtraMerges(213000) == 532, "213k-track merge threshold must be 532");
+  Require(PolishMinExtraMerges(305000) == 762, "305k-track merge threshold must be 762");
+  Require(!ShouldRunExtraPolishRound(156, 213000, false),
+          "0.07% merge tail without plane improvement must not trigger extra polish BA");
+  Require(!ShouldRunExtraPolishRound(224, 305000, false),
+          "0.07% merge tail on large scene must not trigger extra polish BA");
+  Require(ShouldRunExtraPolishRound(422, 164000, false),
+          ">=0.25% merge wave must still trigger extra polish BA");
+  Require(!ShouldRunExtraPolishRound(84, 164000, false),
+          "0.05% merge tail must stop polish loop");
+  Require(ShouldRunExtraPolishRound(0, 305000, true),
+          "Significant plane_p90 improvement must override merge threshold");
+
+  Require(PolishPlaneFitImproved(0.045, 0.041),
+          "Same-set >3 mm p90 drop above 2 cm must report plane improvement");
+  Require(!PolishPlaneFitImproved(0.045, 0.042),
+          "<=3 mm p90 drop must not trigger extra polish round");
+  Require(!PolishPlaneFitImproved(0.025, 0.020),
+          "Exact 2 cm plane fit must not trigger extra polish round");
+  Require(!PolishPlaneFitImproved(std::numeric_limits<double>::infinity(), 0.03),
+          "Nonfinite plane p90 must not report improvement");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -7929,6 +8246,10 @@ int main() {
        geosun::TestVerificationHandEyeRejectsPlanarMotionAccepts3D},
       {"Shutter_NativeRollingShutterCleanupWithoutRectification",
        geosun::TestShutterNativeRollingShutterCleanupWithoutRectification},
+      {"Alignment_LasPlaneIndexParityAndDistanceGate",
+       geosun::TestAlignmentLasPlaneIndexParityAndDistanceGate},
+      {"Shutter_PolishPlaneHysteresisAndMergeGate",
+       geosun::TestShutterPolishPlaneHysteresisAndMergeGate},
   };
   for (const auto& c : cases) {
     try {

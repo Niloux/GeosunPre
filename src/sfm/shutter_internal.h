@@ -1,4 +1,5 @@
 #pragma once
+#include "alignment/alignment.h"
 #include "sfm/shutter.h"
 #include "sfm/optimization.h"
 #include "geometry/camera.h"
@@ -8,6 +9,7 @@
 #include <Eigen/Geometry>
 #include <array>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -16,12 +18,27 @@ namespace geosun {
 
 inline constexpr double RotationBound = ShutterRotationBound;
 inline constexpr double ReadoutBound = ShutterReadoutBound;
+inline constexpr double ShutterPlaneMaxDistance = .10;
+inline constexpr double PolishPlaneEnterErrorPx = 3.;
+inline constexpr double PolishPlaneExitErrorPx = 4.5;
+
+struct PolishPlaneEntry {
+  PlaneConstraint plane;
+  double base_noise_sigma = 0.;
+};
+
+struct PolishPlaneState {
+  std::map<uint64_t, PolishPlaneEntry> active;
+  std::set<uint64_t> dropped;
+};
 
 struct ShutterInputs {
   Json source_quality;
   ExposureKinematics kinematics;
   std::vector<Eigen::Vector3d> velocity;
   std::vector<Eigen::Vector3d> navigation;
+  LasPlaneIndex las_surface;
+  double plane_max_distance = ShutterPlaneMaxDistance;
   std::vector<PlaneConstraint> planes, training_planes;
   std::set<uint64_t> training;
   std::vector<uint64_t> validation;
@@ -30,7 +47,6 @@ struct ShutterInputs {
   std::array<double, 2> imu_boresight_median_deg{-1., -1.};
   std::vector<Eigen::Vector3d> imu_omega;
   std::string rig_mode = "none";
-  std::filesystem::path las_sample_cache;
 };
 
 struct EvaluatedAxis {
@@ -45,6 +61,15 @@ Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
                           bool missing_is_right);
 Json MergeShutterTracks(const std::filesystem::path& work, Reconstruction& model,
                         const ShutterMotion& motion, int workers);
+size_t PolishMinExtraMerges(size_t total_tracks);
+bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool plane_improved);
+bool PolishPlaneFitImproved(double before_p90, double after_p90);
+std::vector<PlaneConstraint> UpdatePolishPlanes(const LasPlaneIndex& index,
+                                                const Reconstruction& model,
+                                                const std::set<uint64_t>& eligible_tracks,
+                                                double max_distance, PolishPlaneState& state,
+                                                double enter_error_px = PolishPlaneEnterErrorPx,
+                                                double exit_error_px = PolishPlaneExitErrorPx);
 Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMotion& motion,
                                     int workers, std::vector<double>& shift);
 bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
