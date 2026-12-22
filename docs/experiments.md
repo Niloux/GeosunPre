@@ -1426,7 +1426,7 @@
 
 ---
 
-## 43. `GeosunPre` 架构升级 2A：160° 鱼眼单位射线几何、手眼平面退化守卫、卷帘轴预筛去偏与原像素直通清理导出（2026-12-22）
+## 44. `GeosunPre` 架构升级 2A：160° 鱼眼单位射线几何、手眼平面退化守卫、卷帘轴预筛去偏与原像素直通清理导出（2026-12-22）
 
 - **实施范围与核心改动**（基于 `v2` `6818dbc`；架构升级 2B 的 SfM 早期旋转去卷帘按决策暂缓）：
   1. **全链路球面单位射线替代针孔 `x/z, y/z`**（[sfm_internal.h](../src/sfm/sfm_internal.h)、[verification.cpp](../src/sfm/verification.cpp)、[reconstruction.cpp](../src/sfm/reconstruction.cpp)、[guided.cpp](../src/sfm/guided.cpp)）：
@@ -1463,3 +1463,44 @@
   1. 依用户指示，本轮未运行下游 `GeosunSplat` 3DGS 训练对比（因 `GeosunSplat` 训练端近期已独立大幅改动，跨版本 3DGS 不可直接归因于上游改动）。
   2. `CalibrateHandEye` 平面退化守卫在 3 个手持实景（二轴激励 `3.18°–14.66°`）上确认零误拒，在纯偏航/平面运动上的拒止目前通过单元测试 `Verification_HandEyeRejectsPlanarMotionAccepts3D` 验证，尚无真实车载纯平面采集数据集实测。
   3. 架构升级 2B（SfM 早期基于 200 Hz IMU 的无深度旋转去卷帘）与大场景全量夜间回归（`古建筑原始数据`/`日本`/`生产车间`/`树林`）暂未执行；当前升级 2A 改动位于工作区尚未 `git commit`。
+
+---
+
+## 45. `MoGe-2` 世界重力正向 6×110° 切面重构与 LAS 法向一致性融合修复（`las_surfel_robust_v3`，2026-12-22）
+
+- **问题现象与根因定位**（`output/厦门室内/output/splats.sog` 近距空白白墙内凹 `-0.16..-0.33 m`）：
+  1. **下游协同诱因（已于 `GeosunSplat` 提交 `ed6573efc` 修复）**：`screen_share` 峰值在 `refine_every` 窗口内过期反复压缩 + `MRNF::refine()` 先剪后裂把近距白墙压薄成空壳。
+  2. **上游 `GeosunPre` 五处核心几何/算法缺陷**（经实景 9 布局离线评测与 `Spirula` 源码对照证实，整张 160° 鱼眼直出 MoGe-2 会令正常室内视角墙面崩至 `64°–72°`，正确路线是修正针孔切面几何与 LAS 融合一致性）：
+     - `SolveMogeShiftsKernel` 硬编码 `half_degrees == 45°` 的焦距假设，子图视场角非 90° 时求解 z 偏移失真；
+     - `SampleMogeFacesKernel` 对鱼眼有效域外填纯黑 `0.0`，诱发边缘伪深度与暗影偏置；
+     - 160° 鱼眼采用相机局部系 7 张 90° 切面（1 张正中纯白墙盲视野 + 6 张倾角 50° 倾斜旋转面），贴墙时中心子图失去房间上下文、侧环子图违背 MoGe-2 竖直重力先验，将竖直白墙误判为水平地板（`00242-R` `42.8°`、`00243-R` `40.4°`、`00260-L` `18.2°`）；
+     - `EncodeMogeSsiMaps` 顺序错误：先将所有子面混入 `blended_normals` 再调用 `FitFaceScaleToLas`，且 `blended_normals` 不排除 `las_aligned == false` 的崩坏子面，导致崩坏子面反向污染邻面对齐与最终法线；
+     - `FuseLasNormals` 与 `verified_las` 门控自相矛盾：`verified_las` 放行 `[-0.55, +0.45]` 与 `cos >= 0.50`，但 `FuseLasNormals` 施加 3× 更紧的 `|log_d| < 0.16` 截断、`w_depth` 与倒退的 `w_agree`（`30°→55°` 衰减归零），在 MoGe 恰好出错时反向剥夺 5×5 共面实测 LiDAR 法向纠偏权。
+- **五项第一性原理修复（零启发式补丁）**（涉及 [supervision_kernels.h](../src/gpu/supervision_kernels.h)、[supervision_cuda.cu](../src/gpu/supervision_cuda.cu)、[monocular.h](../src/geometry/monocular.h)、[monocular.cpp](../src/geometry/monocular.cpp)、[supervision.cpp](../src/geometry/supervision.cpp)、[tests/unit_tests.cpp](../tests/unit_tests.cpp)）：
+  1. `SolveMogeShifts` 接入真实双精度 `focal` 参数；
+  2. `SampleMogeFacesKernel` 有效域外改为中灰 `0.5f` 填充；
+  3. 宽视场 160° 鱼眼取消中心盲面，改为 **6 张 110°（`FaceHalfDegrees = 55°`）世界重力正向单环切面**（`world_up_cam = pose.Rotation() * (0, 0, 1)`、倾角 `clamp(0.45 * widest, 25°, safe_half - 10°) ≈ 36°`、方位偏置 `π/6 = 30°`，窄镜头维持单张正视），并优化 `EncodeMogeSsiMaps` 内存布局（直接累加已对齐面至 `float` 缓冲、仅存在未对齐面时按需分配 `fallback_*`、按面数收紧预分配并合并后立即释放、跳过 `face_count <= MaxSamples` 冗余插排与正交旋转二次归一）；
+  4. `FitFaceScaleToLas` 改用每面自身单位法向过滤，拼接 `merged` 与 `blended_normals` 时**严格优先已对齐子面**，仅无对齐覆盖像素回退未对齐子面；
+  5. `FuseLasNormals` 与 `verified_las` 对齐为统一门控（`LasVerifyMinLogRatio/LasVerifyMaxLogRatio` 与 `dot_before > 0.50`，移除 `|log_d| < 0.16`、`w_depth` 与 `w_agree`，权重 `0.90 * w_density * w_coherence * w_inc * w_dist`），法向对齐标识升级为 `las_surfel_robust_v3`（交付态 `p_nalign_v3`）；同步更新 [docs/supervision.md](supervision.md)、[docs/cache.md](cache.md) 与 [docs/output.md](output.md)。
+- **构建、单测与交付审计**：
+  - `.\tools\windows\build.ps1 -Tests`（Dev Release，`/W4` **0 警告**）：CTest **2/2 `[PASS]`**（`3.61 s`，新增 `Monocular_WorldUprightWideFovAndShiftSolve` 与 `Monocular_UnalignedFaceIsolationAndConsistentFusion` 覆盖 110° GPU `SolveMogeShifts`、非法焦距拒止、重力正向切面、`half_degrees=35°` 边界回退、58.1° 方镜 45° 横滚防丢角、LAS 空洞未对齐面隔离、`fallback_*` 回退以及 `build_pixel_cache=false` + 卷帘 `EncodeMogeSsiMaps` 生产路径）。
+  - `.\tools\windows\build.ps1 -Delivery -Tests`（Delivery Release，改动文件 **0 警告**）：CTest **2/2 `[PASS]`**（`3.91 s`）；`gs_pre.exe` 二进制字符串审计确认 `las_surfel_robust_v3: 0`、`p_nalign_v3: 1`。
+  - **独立 Code Review 收口加固**：修复 4K（`--supervision-max-size 4096`）并发内存峰值（按面数收紧 `reserve_per_face = min(pixels, 5*pixels/(2*face_count))`、合并后立即释放 `face_samples` 与 `fallback_*`、按 `6 GiB` 预算对 `write_workers`/`max_in_flight` 限流、`ExportSupervision` 传 `build_pixel_cache=false` 省去 96 B/px 静态表）；修复 `PlanMonocularLens` `safe_half >= 35°` 防 `std::clamp` UB、单环无异常回退多环、单面按 `widest <= safe_half` 防横滚丢角及 `half_degrees ∈ (5, 85)` 校验；修复 `SamplesAtRay` 先转 `float` 再判界及 `SampleFaceFast` 边界守卫、`FuseLasNormals` 统一复用 `LasVerifyMinLogRatio/LasVerifyMaxLogRatio`、`SolveMogeShiftsKernel` 守卫 `focal > 0`。收口版在 [work/小场景-u2a2-moge-fix-rev](../work/小场景-u2a2-moge-fix-rev) 复验 `export` + `check`（`passed: true`，`28.9 s`），`depth_pixels`（`187,149,582`）、`normal_pixels`（`215,107,930`）与 `covered_pixels`（`[785821, 787692]`）均与收口前完全一致。
+- **双实景独立 `export` + `check` 对比验证**（复用升级 2A 工作目录独立导出至 `work/*-moge-fix`，均通过 `geosunpre check` `passed: true`）：
+
+| 场景与对比目录 | 监督耗时 (`GPU / write_wait`) | 全面对齐率 (`af`) | `verified_ratio` (`med / p10`) | `fused_ratio` (`med / min`) | 融合前原 MoGe 法线 (`med / p90`) | 融合后法线 (`med / max`) | 专项指标 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| **`厦门室内` 基线** ([work/厦门室内-u2a](../work/厦门室内-u2a)) | `94.0 s` (`83.9 / 0.37 s`) | `810/878` (`92.3%`, `<full 68`) | `94.3% / 84.8%` | `83.3% / 34.0%` | `3.54° / 7.53°` | `0.60° / 10.78°` | 凹陷墙 `BOT 16.65° (vz +0.218)`、`MID 13.21°`、`TOP 14.72°`；`00242-R 42.8°`、`00243-R 40.4°`、`00260-L 18.2°` |
+| **`厦门室内` 修复** ([work/厦门室内-u2a-moge-fix](../work/厦门室内-u2a-moge-fix)) | **`79.3 s (-15.6%)`** (`71.9 / 0.40 s`) | **`856/878` (`97.5%`, `<full 22`)** | **`95.1% / 87.1%`** | **`86.5% / 58.2%`** | **`2.65°`** / `7.92°` | **`0.29° / 4.24°`** | 凹陷墙 **`BOT 7.06° (vz +0.070)`**、**`MID 4.97°`**、**`TOP 10.01°`**；`00242-R 8.9°`、`00243-R 8.4°`、`00260-L 2.1°` |
+| **`小场景` 室外基线** ([work/小场景-u2a2](../work/小场景-u2a2)) | `33.2 s` (`28.2 / 0.44 s`) | `292/296` (`98.6%`) | `96.0% / 90.4%` (`min 75.6%`) | `85.6% / 67.4%` | `3.66° / 4.82°` | `0.59° / 1.67°` | `solid 65.07% / trans 6.24% / sky_prom 0.00%` |
+| **`小场景` 室外修复** ([work/小场景-u2a2-moge-fix](../work/小场景-u2a2-moge-fix)) | **`28.7 s (-13.6%)`** (`24.3 / 0.46 s`) | `292/296` (`98.6%`) | **`96.2% / 90.5%` (`min 80.9%`)** | **`88.7% / 71.6%`** | **`2.47° / 3.20° (-33%)`** | **`0.26° / 0.45°`** | `solid 65.00% / trans 6.31% / sky_prom 0.00%`（零退化） |
+
+- **下游 `GeosunSplat` 全量 `40,000` 步白墙平整度端到端验真**（RTX 4090，默认 `scene_policy`，产物留存于 [work/厦门室内-u2a-moge-fix/output](../work/厦门室内-u2a-moge-fix/output) 含 `splat_40000.{ply,sog}`，`373.2 s`，`1,988,412` 活跃高斯，零 NaN/越界）：
+
+| 模型版本 | `BOT z=[0.3, 1.0]` 前墙/凹背数 & `d[p10, p50, p90]` | `MID z=[1.0, 1.7]` 前墙/凹背数 & `d[p10, p50, p90]` | `TOP z=[2.2, 2.8]` 前墙/凹背数 & `d[p10, p50, p90]` |
+| --- | :---: | :---: | :---: |
+| 原问题模型 (`output/厦门室内/output/splats.sog`) | `9 / 1,355` · **`[-0.310, -0.239, -0.196] m`** | `839 / 3,160` · **`[-0.206, -0.163, -0.005] m`** | `4,495 / 0` · `[-0.020, -0.011, -0.008] m` |
+| 仅修下游 `screen_share`（仍用旧 7f 90° 法线） | `6 / 1,707` · `[-0.284, -0.252, -0.222] m` | `925 / 2,613` · `[-0.231, -0.171, -0.001] m` | `2,712 / 86` · `[-0.061, -0.016, -0.010] m` |
+| **双侧修复（`GeosunSplat ed6573efc` + `GeosunPre` 本次修复）** | **`1,413 / 32` · `[-0.051, -0.011, -0.001] m`** | **`5,769 / 131` · `[+0.002, +0.009, +0.026] m`** | **`3,263 / 0` · `[-0.012, -0.006, -0.002] m`** |
+
+- **未验证项**：① 尚未对全套夜间回归场景（如 `展厅`、`电力`、`树林`、`古建筑原始数据`）执行 `GeosunEval` 全量夜间基准对比；② 尚未在实机以 `--supervision-max-size 4096` 运行完整压测（4K 内存限流逻辑经代码路径核算验证，`1024` 实景像素与耗时零回归）。

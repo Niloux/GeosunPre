@@ -31,13 +31,13 @@ constexpr const char* SupervisionSource = "p_ssi";
 constexpr const char* DepthSource = "p_depth_v2";
 constexpr const char* DepthAlignment = "p_align_v3";
 constexpr const char* NormalSource = "p_norm";
-constexpr const char* NormalAlignment = "p_nalign_v2";
+constexpr const char* NormalAlignment = "p_nalign_v3";
 #else
 constexpr const char* SupervisionSource = "moge2_ssi";
 constexpr const char* DepthSource = "las_verified_sparse";
 constexpr const char* DepthAlignment = "las_verified_sparse_v1";
 constexpr const char* NormalSource = "moge2_normals";
-constexpr const char* NormalAlignment = "las_surfel_robust_v2";
+constexpr const char* NormalAlignment = "las_surfel_robust_v3";
 #endif
 constexpr const char* PhotoInput = "delivered_images";
 constexpr const char* DepthFormat = "uint16_png_ssi";
@@ -2745,8 +2745,19 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   size_t done = 0;
-  const int write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 4, 4, 16);
-  const size_t max_pending_writes = std::max<size_t>(16, size_t(write_workers) * 2);
+  size_t max_grid_pixels = 0;
+  for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
+    const auto cam = MapCamera(model.cameras[cid], options.max_size);
+    max_grid_pixels = std::max(max_grid_pixels, size_t(cam.width) * size_t(cam.height));
+  }
+  constexpr size_t kWritePoolBudgetBytes = 6ULL << 30;
+  const size_t est_worker_bytes = std::max<size_t>(1, max_grid_pixels) * 140ULL;
+  const int mem_worker_cap =
+      std::max(1, int(kWritePoolBudgetBytes / std::max<size_t>(est_worker_bytes, 1)));
+  const int hw_write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 4, 4, 16);
+  const int write_workers = std::clamp(std::min(hw_write_workers, mem_worker_cap), 1, 16);
+  const size_t max_pending_writes =
+      std::clamp(size_t(write_workers) * 2, size_t(2), size_t(32));
   SupervisionWritePool write_pool(write_workers, max_pending_writes);
   double estimate_seconds = 0, write_wait_seconds = 0, load_wait_seconds = 0;
   auto consume_written = [&](WrittenSupervision&& written) {
@@ -2789,7 +2800,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     const auto camera = MapCamera(model.cameras[cid], options.max_size);
     const int w = camera.width, h = camera.height;
     auto& lens = lens_plans.at(cid);
-    lens = PlanMonocularLens(model.cameras[cid], camera, estimator->FaceSize(), FaceHalfDegrees);
+    // ExportSupervision always passes per-frame world_up_cam, so omit the static 96 B/px sample cache.
+    lens = PlanMonocularLens(model.cameras[cid], camera, estimator->FaceSize(), FaceHalfDegrees,
+                             false);
     lenses.push_back({{"camera", cid}, {"plan", lens->ToJson()}});
 
     struct InputSlot {
@@ -2876,7 +2889,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       std::vector<std::thread> threads_;
     };
 
-    const size_t max_in_flight = std::max<size_t>(8, size_t(load_workers) + 2);
+    const size_t max_in_flight =
+        std::min(std::max<size_t>(8, size_t(load_workers) + 2),
+                 std::max<size_t>(2, size_t(write_workers) * 2));
     BoundedInputLoader loader(
         images.size(), max_in_flight, load_workers,
         [&](size_t k, std::ifstream& las_in, std::vector<uint8_t>& packed_buf) {
@@ -2925,11 +2940,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       auto loaded = loader.Take(idx);
       load_wait_seconds += Seconds(loading);
 
+      const Pose pose = model.images[id].pose;
+      const Eigen::Vector3d world_up_cam = pose.Rotation() * Eigen::Vector3d(0.0, 0.0, 1.0);
       const bool rolling_moge = motion != nullptr;
       const Eigen::Vector3d omega = motion ? motion->rotation[id] : Eigen::Vector3d::Zero();
       const int axis = motion ? motion->axis : 1;
       const auto estimating = Clock::now();
-      auto estimates = estimator->Estimate(*lens, loaded.prefiltered, omega, axis, rolling_moge);
+      auto estimates =
+          estimator->Estimate(*lens, loaded.prefiltered, omega, axis, rolling_moge, &world_up_cam);
       estimate_seconds += Seconds(estimating);
 
       const MonocularLens* plan = &*lens;
@@ -2939,7 +2957,6 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const bool fuse_sky = options.fuse_moge_sky;
       const bool write_mask = fuse_sky || options.ignore_out_of_box;
       const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
-      const Pose pose = model.images[id].pose;
       fs::create_directories(dp.parent_path());
       fs::create_directories(np.parent_path());
       if (write_mask)
@@ -2955,7 +2972,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
-                                         las_norm_ptr, write_mask);
+                                         las_norm_ptr, write_mask, &world_up_cam);
             Image oob_grid;
             const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;

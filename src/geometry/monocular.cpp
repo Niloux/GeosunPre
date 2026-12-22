@@ -22,15 +22,45 @@ constexpr double FeatherBand = .3;
 constexpr size_t MinimumScaleOverlapSamples = 64;
 
 double Radians(double degrees) { return degrees * Pi / 180; }
-void AddRing(std::vector<Eigen::Matrix3d>& rotations, int ring, double tilt) {
-  for (int k = 0; k < ring; ++k) {
-    const double azimuth = 2 * Pi * k / ring;
-    // Rotates the optical axis towards azimuth; a face's rows stay close to the lens rows.
-    const Eigen::Matrix3d face_to_camera =
-        Eigen::AngleAxisd(tilt, Eigen::Vector3d(-std::sin(azimuth), std::cos(azimuth), 0))
-            .toRotationMatrix();
-    rotations.push_back(face_to_camera.transpose());
+// Builds a right-handed camera->face rotation whose optical axis is z_axis and whose image up (-y)
+// aligns as closely as possible with up_cam (gravity up in camera coordinates).
+Eigen::Matrix3d BuildUprightRotation(const Eigen::Vector3d& z_axis, const Eigen::Vector3d& up_cam) {
+  const Eigen::Vector3d az = z_axis.normalized();
+  Eigen::Vector3d u = up_cam - up_cam.dot(az) * az;
+  if (u.norm() < 1e-4) {
+    const Eigen::Vector3d alt =
+        std::abs(az.y()) < 0.9 ? Eigen::Vector3d(0.0, -1.0, 0.0) : Eigen::Vector3d(1.0, 0.0, 0.0);
+    u = alt - alt.dot(az) * az;
   }
+  const Eigen::Vector3d ay = -u.normalized();
+  const Eigen::Vector3d ax = ay.cross(az).normalized();
+  Eigen::Matrix3d cam_to_face;
+  cam_to_face.row(0) = ax.transpose();
+  cam_to_face.row(1) = ay.transpose();
+  cam_to_face.row(2) = az.transpose();
+  return cam_to_face;
+}
+void AddUprightRing(std::vector<Eigen::Matrix3d>& rotations, int ring, double tilt,
+                    const Eigen::Vector3d& up_cam, double azimuth_offset = 0.0) {
+  const Eigen::Matrix3d front = BuildUprightRotation(Eigen::Vector3d(0.0, 0.0, 1.0), up_cam);
+  const Eigen::Vector3d ax0 = front.row(0).transpose();
+  const Eigen::Vector3d ay0 = front.row(1).transpose();
+  const Eigen::Vector3d az0 = front.row(2).transpose();
+  const double st = std::sin(tilt), ct = std::cos(tilt);
+  for (int k = 0; k < ring; ++k) {
+    const double azimuth = azimuth_offset + 2.0 * Pi * double(k) / double(ring);
+    const Eigen::Vector3d z_dir =
+        st * std::cos(azimuth) * ax0 + st * std::sin(azimuth) * ay0 + ct * az0;
+    rotations.push_back(BuildUprightRotation(z_dir, up_cam));
+  }
+}
+double FaceBlendWeight(double max_abs_uv, double half_width) {
+  const double m = max_abs_uv / half_width;
+  if (m >= 1.0)
+    return 0.0;
+  const double t = std::clamp((1.0 - m) / FeatherBand, 0.0, 1.0);
+  // Gentle center preference breaks plateau ties deterministically toward more straight-on views.
+  return t * t * (1.0 - 0.1 * std::clamp(m, 0.0, 1.0));
 }
 }  // namespace
 Image MonocularLens::Prefilter(ImageView rgb) const {
@@ -44,6 +74,24 @@ Image MonocularLens::Prefilter(ImageView rgb) const {
   }
   return Resize(rgb, prefilter_width, prefilter_height, ResizeMode::Area);
 }
+std::vector<Eigen::Matrix3d> MonocularLens::FaceRotationsForUp(
+    const Eigen::Vector3d& up_cam) const {
+  const Eigen::Vector3d eff_up =
+      up_cam.norm() > 0.5 ? up_cam.normalized() : Eigen::Vector3d(0.0, -1.0, 0.0);
+  const Eigen::Matrix3d front = BuildUprightRotation(Eigen::Vector3d(0.0, 0.0, 1.0), eff_up);
+  const Eigen::Vector3d ax0 = front.row(0).transpose();
+  const Eigen::Vector3d ay0 = front.row(1).transpose();
+  const Eigen::Vector3d az0 = front.row(2).transpose();
+  std::vector<Eigen::Matrix3d> out;
+  out.reserve(faces.size());
+  for (const auto& face : faces) {
+    const Eigen::Vector3d z_canon = face.rotation.row(2).transpose();
+    const Eigen::Vector3d z_dir =
+        z_canon.x() * ax0 + z_canon.y() * ay0 + z_canon.z() * az0;
+    out.push_back(BuildUprightRotation(z_dir, eff_up));
+  }
+  return out;
+}
 int MonocularLens::SamplesAtRay(const Eigen::Vector3d& ray_ref,
                                 std::array<FaceSample, MaxSamples>& out) const {
   const double half_width = std::tan(Radians(half_degrees));
@@ -54,13 +102,12 @@ int MonocularLens::SamplesAtRay(const Eigen::Vector3d& ray_ref,
     if (q.z() <= 0)
       continue;
     const double xn = q.x() / q.z(), yn = q.y() / q.z();
-    const double weight = std::pow(
-        std::clamp((1 - std::max(std::abs(xn), std::abs(yn)) / half_width) / FeatherBand, 0., 1.),
-        2);
-    const double x = focal * xn + size / 2. - .5, y = focal * yn + size / 2. - .5;
-    if (weight > 0 && x >= 0 && y >= 0 && x < size - 1 && y < size - 1 &&
+    const double weight = FaceBlendWeight(std::max(std::abs(xn), std::abs(yn)), half_width);
+    const float fx = float(focal * xn + size / 2. - .5);
+    const float fy = float(focal * yn + size / 2. - .5);
+    if (weight > 0 && fx >= 0.f && fy >= 0.f && fx < float(size - 1) && fy < float(size - 1) &&
         count < int(found.size()))
-      found[size_t(count++)] = {float(x), float(y), float(weight), uint8_t(f)};
+      found[size_t(count++)] = {fx, fy, float(weight), uint8_t(f)};
   }
   std::sort(found.begin(), found.begin() + count,
             [](const FaceSample& a, const FaceSample& b) { return a.weight > b.weight; });
@@ -75,9 +122,11 @@ Json MonocularLens::ToJson() const {
     const Eigen::Vector3d axis = face.rotation.transpose().col(2);
     axes.push_back({axis.x(), axis.y(), axis.z()});
   }
-  size_t covered = 0;
-  for (const auto count : counts)
-    covered += count > 0;
+  size_t covered = covered_pixels;
+  if (covered == 0 && !counts.empty()) {
+    for (const auto count : counts)
+      covered += count > 0;
+  }
   return {{"faces", faces.size()},
           {"face_size", size},
           {"face_field_of_view_degrees", 2 * half_degrees},
@@ -92,9 +141,11 @@ Json FaceEstimate::ToJson() const {
   return {{"valid_pixels", valid}, {"shift", shift}, {"metric_scale", metric_scale}};
 }
 MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int size,
-                                double half_degrees) {
+                                double half_degrees, bool build_pixel_cache) {
   if (size < 64)
     throw std::runtime_error("Monocular face size must be at least 64 pixels");
+  if (!std::isfinite(half_degrees) || half_degrees <= FaceMarginDegrees || half_degrees >= 85.0)
+    throw std::runtime_error("Monocular face half-FOV must lie in (5, 85) degrees");
   MonocularLens lens;
   lens.source = source;
   lens.grid = grid;
@@ -135,26 +186,49 @@ MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int si
     }
     return true;
   };
+  const Eigen::Vector3d cam_up(0.0, -1.0, 0.0);
+  const double safe_half = Radians(half_degrees - FaceMarginDegrees);
   std::vector<Eigen::Matrix3d> rotations{Eigen::Matrix3d::Identity()};
-  if (!covered(rotations)) {
-    // The rings overlap the front face and each other, and the last one reaches the lens edge.
-    const double step = RingStep * Radians(2 * (half_degrees - FaceMarginDegrees)),
-                 inside = Radians(half_degrees - OuterRingDegrees),
-                 outer = std::max(widest - inside, inside);
-    std::vector<double> tilts;
-    for (double tilt = step; tilt < outer - step / 2; tilt += step)
-      tilts.push_back(tilt);
-    tilts.push_back(outer);
-    for (const double tilt : tilts)
-      lens.ring_tilts.push_back(tilt * 180 / Pi);
-    for (int extra = 0;; ++extra) {
-      if (extra > 8)
-        throw std::runtime_error("Monocular faces cannot cover the lens field of view");
-      rotations.assign(1, Eigen::Matrix3d::Identity());
+  // Single-face plans must fit inside the roll-invariant inscribed cone so arbitrary camera roll
+  // in FaceRotationsForUp never clips lens corners.
+  if (widest > safe_half || !covered(rotations)) {
+    bool single_ring_ok = false;
+    // When a single wide-FOV upright ring covers from the optical centre to the lens boundary,
+    // omit the centre-only face so every tile retains room/horizon context on close-up walls.
+    if (widest <= 2.0 * safe_half - Radians(10.0) && safe_half >= Radians(35.0)) {
+      const double tilt = std::clamp(0.45 * widest, Radians(25.0), safe_half - Radians(10.0));
+      for (int extra = 0; extra <= 8; ++extra) {
+        const int ring = 6 + extra;
+        rotations.clear();
+        AddUprightRing(rotations, ring, tilt, cam_up, Pi / double(ring));
+        if (covered(rotations)) {
+          lens.ring_tilts.push_back(tilt * 180.0 / Pi);
+          single_ring_ok = true;
+          break;
+        }
+      }
+    }
+    if (!single_ring_ok) {
+      // Fallback for ultra-wide lenses (> 180 deg) or narrow caller-requested face FOVs.
+      const double step = RingStep * Radians(2 * (half_degrees - FaceMarginDegrees)),
+                   inside = Radians(half_degrees - OuterRingDegrees),
+                   outer = std::max(widest - inside, inside);
+      std::vector<double> tilts;
+      for (double tilt = step; tilt < outer - step / 2; tilt += step)
+        tilts.push_back(tilt);
+      tilts.push_back(outer);
       for (const double tilt : tilts)
-        AddRing(rotations, int(std::ceil(2 * Pi * std::sin(tilt) / step)) + extra, tilt);
-      if (covered(rotations))
-        break;
+        lens.ring_tilts.push_back(tilt * 180 / Pi);
+      for (int extra = 0;; ++extra) {
+        if (extra > 8)
+          throw std::runtime_error("Monocular faces cannot cover the lens field of view");
+        rotations.assign(1, Eigen::Matrix3d::Identity());
+        for (const double tilt : tilts)
+          AddUprightRing(rotations, int(std::ceil(2 * Pi * std::sin(tilt) / step)) + extra, tilt,
+                         cam_up, 0.0);
+        if (covered(rotations))
+          break;
+      }
     }
   }
   lens.prefilter = std::min(1., 2 * lens.focal / source.params[0]);
@@ -166,8 +240,10 @@ MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int si
   lens.prefilter_sy = double(lens.prefilter_height) / double(source.height);
   for (const auto& rotation : rotations)
     lens.faces.push_back({rotation});
-  lens.samples.assign(rays.size(), {});
-  lens.counts.assign(rays.size(), 0);
+  if (build_pixel_cache) {
+    lens.samples.assign(rays.size(), {});
+    lens.counts.assign(rays.size(), 0);
+  }
   lens.rays = Image::Create(w, h, 3, PixelType::F32, true);
   for (size_t i = 0; i < rays.size(); ++i) {
     if (rays[i].isZero())
@@ -176,7 +252,12 @@ MonocularLens PlanMonocularLens(const Camera& source, const Camera& grid, int si
     rptr[0] = float(rays[i].x());
     rptr[1] = float(rays[i].y());
     rptr[2] = float(rays[i].z());
-    lens.counts[i] = uint8_t(lens.SamplesAtRay(rays[i], lens.samples[i]));
+    if (build_pixel_cache) {
+      lens.counts[i] = uint8_t(lens.SamplesAtRay(rays[i], lens.samples[i]));
+      lens.covered_pixels += lens.counts[i] > 0;
+    } else {
+      ++lens.covered_pixels;
+    }
   }
   return lens;
 }
@@ -199,6 +280,7 @@ struct MonocularEstimator::Workspace {
   int cached_max_batch = 0;
   size_t prefiltered_capacity = 0;
   const MonocularLens* cached_lens = nullptr;
+  bool cached_default_to_camera = false;
   std::unique_ptr<DeviceBuffer> d_prefiltered, d_source_params, d_points,
       d_normals, d_masks, d_face_valid, d_metric_scales, d_shift_samples, d_shifts, d_shift_ok,
       d_to_camera, d_out_distance, d_out_normal, d_valid_counts;
@@ -259,6 +341,7 @@ struct MonocularEstimator::Workspace {
     faces = count;
     max_batch = batch_cap;
     cached_lens = nullptr;
+    cached_default_to_camera = false;
   }
 };
 MonocularEstimator::MonocularEstimator(Models& models)
@@ -281,7 +364,8 @@ MonocularEstimator::~MonocularEstimator() = default;
 std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens,
                                                        ImageView prefiltered,
                                                        const Eigen::Vector3d& omega, int axis,
-                                                       bool rolling) {
+                                                       bool rolling,
+                                                       const Eigen::Vector3d* world_up_cam) {
   if (lens.size != size_ || prefiltered.Empty() || prefiltered.type != PixelType::U8 ||
       prefiltered.channels != 3 || prefiltered.width != lens.prefilter_width ||
       prefiltered.height != lens.prefilter_height)
@@ -313,18 +397,25 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
   CopyH2DAsync(workspace_->d_prefiltered->data, workspace_->h_prefiltered->data, pref_bytes,
                stream);
   if (workspace_->cached_lens != &lens) {
+    CopyH2DAsync(workspace_->d_source_params->data, lens.source.params.data(), 8 * sizeof(double),
+                 stream);
+    workspace_->cached_lens = &lens;
+    workspace_->cached_default_to_camera = false;
+  }
+  if (world_up_cam != nullptr || !workspace_->cached_default_to_camera) {
+    const std::vector<Eigen::Matrix3d> custom_rots =
+        world_up_cam ? lens.FaceRotationsForUp(*world_up_cam) : std::vector<Eigen::Matrix3d>{};
     auto* to_camera = static_cast<double*>(workspace_->h_to_camera->data);
     for (int f = 0; f < faces; ++f) {
-      const Eigen::Matrix3d tc = lens.faces[f].rotation.transpose();
+      const Eigen::Matrix3d tc =
+          (world_up_cam ? custom_rots[size_t(f)] : lens.faces[size_t(f)].rotation).transpose();
       for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c)
           to_camera[f * 9 + r * 3 + c] = tc(r, c);
     }
     CopyH2DAsync(workspace_->d_to_camera->data, to_camera, size_t(faces) * 9 * sizeof(double),
                  stream);
-    CopyH2DAsync(workspace_->d_source_params->data, lens.source.params.data(), 8 * sizeof(double),
-                 stream);
-    workspace_->cached_lens = &lens;
+    workspace_->cached_default_to_camera = (world_up_cam == nullptr);
   }
   const Vec3d gpu_omega{omega.x(), omega.y(), omega.z()};
   const bool use_rolling = rolling && !omega.isZero();
@@ -391,7 +482,8 @@ std::vector<FaceEstimate> MonocularEstimator::Estimate(const MonocularLens& lens
       static_cast<const uint8_t*>(workspace_->d_face_valid->data), faces, size,
       static_cast<Vec4f*>(workspace_->d_shift_samples->data), stream);
   supervision_gpu::SolveMogeShifts(static_cast<const Vec4f*>(workspace_->d_shift_samples->data),
-                                   faces, size, static_cast<double*>(workspace_->d_shifts->data),
+                                   faces, size, lens.focal,
+                                   static_cast<double*>(workspace_->d_shifts->data),
                                    static_cast<uint8_t*>(workspace_->d_shift_ok->data), stream);
   MemsetDeviceAsync(workspace_->d_valid_counts->data, 0, size_t(faces) * sizeof(uint32_t), stream);
   supervision_gpu::BuildMogeFaceEstimates(
@@ -495,34 +587,42 @@ std::array<double, K> QuantilesInPlace(std::vector<double>& v, std::array<double
   return out;
 }
 
-bool SampleFace(const FaceEstimate& face, const FaceSample& sample, float& distance,
-                Eigen::Vector3f& normal) {
-  const int x = int(sample.x), y = int(sample.y);
-  const float fx = sample.x - float(x), fy = sample.y - float(y);
-  const float corner[4] = {(1.f - fx) * (1.f - fy), fx * (1.f - fy), (1.f - fx) * fy, fx * fy};
-  const ImageView dview = face.DistanceView();
-  const ImageView nview = face.NormalView();
-  distance = 0.f;
-  normal.setZero();
-  for (int c = 0; c < 4; ++c) {
-    const int sy = y + c / 2, sx = x + c % 2;
-    const float d = dview.Row<float>(sy)[sx];
-    if (!(d > 0.f) || !std::isfinite(d))
-      return false;
-    const float* value = nview.Row<float>(sy) + sx * 3;
-    if (!std::isfinite(value[0]) || !std::isfinite(value[1]) || !std::isfinite(value[2]))
-      return false;
-    distance += corner[c] * d;
-    normal[0] += corner[c] * value[0];
-    normal[1] += corner[c] * value[1];
-    normal[2] += corner[c] * value[2];
-  }
+bool SampleFaceFast(const float* d_ptr, const float* n_ptr, int fsize, float fx_f, float fy_f,
+                    float& distance, Eigen::Vector3f& normal) {
+  const int x = int(fx_f), y = int(fy_f);
+  if (x < 0 || y < 0 || x >= fsize - 1 || y >= fsize - 1)
+    return false;
+  const float fx = fx_f - float(x), fy = fy_f - float(y);
+  const float w00 = (1.f - fx) * (1.f - fy);
+  const float w10 = fx * (1.f - fy);
+  const float w01 = (1.f - fx) * fy;
+  const float w11 = fx * fy;
+  const size_t idx00 = size_t(y) * size_t(fsize) + size_t(x);
+  const size_t idx10 = idx00 + 1;
+  const size_t idx01 = idx00 + size_t(fsize);
+  const size_t idx11 = idx01 + 1;
+  const float d00 = d_ptr[idx00], d10 = d_ptr[idx10], d01 = d_ptr[idx01], d11 = d_ptr[idx11];
+  if (!(d00 > 0.f && d10 > 0.f && d01 > 0.f && d11 > 0.f) ||
+      !std::isfinite(d00) || !std::isfinite(d10) || !std::isfinite(d01) || !std::isfinite(d11))
+    return false;
+  const float* n00 = n_ptr + idx00 * 3;
+  const float* n10 = n_ptr + idx10 * 3;
+  const float* n01 = n_ptr + idx01 * 3;
+  const float* n11 = n_ptr + idx11 * 3;
+  const float nx = w00 * n00[0] + w10 * n10[0] + w01 * n01[0] + w11 * n11[0];
+  const float ny = w00 * n00[1] + w10 * n10[1] + w01 * n01[1] + w11 * n11[1];
+  const float nz = w00 * n00[2] + w10 * n10[2] + w01 * n01[2] + w11 * n11[2];
+  if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz))
+    return false;
+  distance = w00 * d00 + w10 * d10 + w01 * d01 + w11 * d11;
+  normal = {nx, ny, nz};
   return std::isfinite(distance) && distance > 0.f;
 }
 struct FacePixelSample {
   uint32_t pixel = 0;
   float distance = 0.f;
   float weight = 0.f;
+  float nx = 0.f, ny = 0.f, nz = 0.f;
 };
 constexpr size_t MinimumFaceLasSamples = 32;
 constexpr float MinimumFaceFitWeight = 0.1f;
@@ -539,9 +639,7 @@ constexpr double MinFrameVerifiedLasRatio = 0.25;
 void FitFaceScaleToLas(const std::vector<FacePixelSample>& list, const uint8_t* allowed_ptr,
                        const float* las_clean_ptr, bool have_las_normals,
                        const std::vector<Eigen::Vector3f>& decoded_las_n,
-                       const std::vector<uint8_t>& decoded_las_n_valid,
-                       const std::vector<uint8_t>& has_normal,
-                       const std::vector<Eigen::Vector3f>& blended_normals, double& out_scale,
+                       const std::vector<uint8_t>& decoded_las_n_valid, double& out_scale,
                        bool& out_aligned) {
   out_scale = 1.0;
   out_aligned = false;
@@ -557,9 +655,11 @@ void FitFaceScaleToLas(const std::vector<FacePixelSample>& list, const uint8_t* 
     const float d_las = las_clean_ptr[item.pixel];
     if (!(d_las > 0.f))
       continue;
-    if (have_las_normals && decoded_las_n_valid[item.pixel] && has_normal[item.pixel] &&
-        decoded_las_n[item.pixel].dot(blended_normals[item.pixel]) < LasNormalAgreeMinCos)
-      continue;
+    if (have_las_normals && decoded_las_n_valid[item.pixel]) {
+      const Eigen::Vector3f fn(item.nx, item.ny, item.nz);
+      if (decoded_las_n[item.pixel].dot(fn) < LasNormalAgreeMinCos)
+        continue;
+    }
     ratios.push_back(double(d_las) / double(item.distance));
   }
   if (ratios.size() < MinimumFaceLasSamples)
@@ -611,8 +711,8 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
                                  const float* las_clean_ptr,
                                  const std::vector<Eigen::Vector3f>& decoded_las_n,
                                  const std::vector<uint8_t>& decoded_las_n_valid,
-                                 const std::vector<double>& merged,
-                                 const std::vector<double>& merged_weight,
+                                 const std::vector<float>& merged,
+                                 const std::vector<float>& merged_weight,
                                  const std::vector<uint8_t>& has_normal,
                                  std::vector<Eigen::Vector3f>& blended_normals) {
   NormalFusionStats stats;
@@ -643,9 +743,6 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
 
   constexpr float RadToDeg = 180.f / float(Pi);
   constexpr float Cos12Deg = 0.9781476f;
-  constexpr float Cos55Deg = 0.57357644f;
-  constexpr float ExpNeg016 = 0.85214378f;
-  constexpr float ExpPos016 = 1.17351087f;
   double weight_sum = 0.0;
   std::vector<double> angles_before;
   std::vector<double> angles_after;
@@ -656,22 +753,21 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
     const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * size_t(w) + size_t(x);
-      if (!allowed_ptr[i] || !has_normal[i] || !las_ok[i] || !(merged_weight[i] > 0.0) ||
-          !(merged[i] > 0.05))
+      if (!allowed_ptr[i] || !has_normal[i] || !las_ok[i] || !(merged_weight[i] > 0.f) ||
+          !(merged[i] > 0.05f))
         continue;
 
       const float d_p = las_clean_ptr[i];
       if (!(d_p < 30.0f))
         continue;
-      const float mf = float(merged[i]);
-      if (d_p <= ExpNeg016 * mf || d_p >= ExpPos016 * mf)
-        continue;
+      const float mf = merged[i];
       const float w_dist = 1.f - SmoothRamp(d_p, 15.0f, 30.0f);
 
-      const float log_d = std::abs(std::log(d_p / mf));
-      if (!(log_d < 0.16f))
+      // Match verified_las glass/ghost log-depth bounds without down-weighting 5x5 coplanar LiDAR
+      // normals when coarse MoGe depth drifts inside the verified band.
+      const float log_r = std::log(d_p / mf);
+      if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
         continue;
-      const float w_depth = 1.f - SmoothRamp(log_d, 0.05f, 0.16f);
 
       const float plane_tol = std::max(0.025f, 0.008f * d_p);
       const float max_dd = 0.25f * d_p;
@@ -712,18 +808,18 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
         continue;
       const float w_inc = SmoothRamp(cos_inc, 0.15f, 0.35f);
 
+      // verified_las already filtered glass see-through and orthogonal normal conflicts; on a
+      // verified 5x5 coplanar LiDAR plane, larger MoGe deviation should be corrected rather than
+      // penalizing LiDAR weight back toward the inaccurate monocular prediction.
       const Eigen::Vector3f nm = blended_normals[i];
       const float dot_before = nm.dot(ns);
-      if (!(dot_before > Cos55Deg))
+      if (!(dot_before > LasNormalAgreeMinCos))
         continue;
       const float angle_before_deg = std::acos(std::clamp(dot_before, -1.f, 1.f)) * RadToDeg;
-      if (!(angle_before_deg < 55.0f))
-        continue;
-      const float w_agree = 1.f - SmoothRamp(angle_before_deg, 30.0f, 55.0f);
 
       const float w_density = SmoothRamp(float(n_in), 12.0f, 20.0f);
       const float w_coherence = 1.f - SmoothRamp(disp_deg, 5.0f, 12.0f);
-      const float w_blend = 0.85f * w_density * w_coherence * w_depth * w_inc * w_dist * w_agree;
+      const float w_blend = 0.90f * w_density * w_coherence * w_inc * w_dist;
       if (!(w_blend > 1e-4f))
         continue;
 
@@ -830,13 +926,16 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 int axis,
                                 const Image* las_depth,
                                 const std::vector<uint32_t>* las_normal_codes,
-                                bool need_moge_invalid) {
+                                bool need_moge_invalid,
+                                const Eigen::Vector3d* world_up_cam) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
       allowed.channels != 1 || allowed.width != w || allowed.height != h)
     throw std::runtime_error("Static mask or face count differs from the lens plan");
 
   const size_t face_count = faces.size();
+  std::vector<const float*> face_d_ptrs(face_count, nullptr);
+  std::vector<const float*> face_n_ptrs(face_count, nullptr);
   for (size_t f = 0; f < face_count; ++f) {
     const auto& face = faces[f];
     const ImageView dview = face.DistanceView();
@@ -845,6 +944,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
         nview.channels != 3 || dview.height != fsize || dview.width != fsize ||
         nview.width != dview.width || nview.height != dview.height)
       throw std::runtime_error("Monocular face estimate differs from the lens plan");
+    face_d_ptrs[f] = dview.TypedData<float>();
+    face_n_ptrs[f] = nview.TypedData<float>();
   }
 
   const uint8_t* allowed_ptr = allowed.TypedData<uint8_t>();
@@ -853,16 +954,24 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const float* las_clean_ptr = las_clean.Empty() ? nullptr : las_clean.Data<float>();
   const size_t pixels = size_t(w) * h;
   const bool rolling = omega && !omega->isZero();
+  const bool custom_rotations = (world_up_cam != nullptr);
+  const std::vector<Eigen::Matrix3d> custom_rots =
+      custom_rotations ? lens.FaceRotationsForUp(*world_up_cam) : std::vector<Eigen::Matrix3d>{};
+  auto face_rot = [&](size_t f) -> const Eigen::Matrix3d& {
+    return custom_rotations ? custom_rots[f] : lens.faces[f].rotation;
+  };
 
   std::vector<std::vector<FacePixelSample>> face_samples(face_count);
+  const size_t reserve_per_face =
+      face_count <= 1 ? pixels : std::min(pixels, (pixels * 5) / (2 * face_count));
   for (auto& list : face_samples)
-    list.reserve(pixels / std::max<size_t>(1, face_count / 2));
+    list.reserve(reserve_per_face);
 
-  std::vector<Eigen::Vector3f> blended_normals(pixels, Eigen::Vector3f::Zero());
-  std::vector<uint8_t> has_normal(pixels, 0);
   Image moge_invalid = Image::Create(w, h, 1, PixelType::U8, true);
 
-  std::vector<Eigen::Matrix3f> r_pos, face_rot_line;
+  const bool have_pixel_cache = lens.samples.size() == pixels && lens.counts.size() == pixels;
+  const bool dynamic_project = rolling || custom_rotations || !have_pixel_cache;
+  std::vector<Eigen::Matrix3f> r_pos, face_rot_line, face_rot_static;
   if (rolling) {
     const int axis_len = axis ? h : w;
     r_pos.resize(size_t(axis_len));
@@ -873,8 +982,12 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       const Eigen::Matrix3d r_neg_c = RodriguesMatrix(-w_rot);
       r_pos[size_t(c)] = RodriguesMatrix(w_rot).cast<float>();
       for (size_t f = 0; f < face_count; ++f)
-        face_rot_line[size_t(c) * face_count + f] = (lens.faces[f].rotation * r_neg_c).cast<float>();
+        face_rot_line[size_t(c) * face_count + f] = (face_rot(f) * r_neg_c).cast<float>();
     }
+  } else if (dynamic_project) {
+    face_rot_static.resize(face_count);
+    for (size_t f = 0; f < face_count; ++f)
+      face_rot_static[f] = face_rot(f).cast<float>();
   }
   const float half_width_f = float(std::tan(Radians(lens.half_degrees)));
   const float inv_half_width_f = 1.f / half_width_f;
@@ -882,22 +995,45 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const float focal_f = float(lens.focal);
   const float half_fsize_f = 0.5f * float(fsize) - 0.5f;
   const float fsize_limit_f = float(fsize - 1);
+  const bool direct_face_loop = dynamic_project && face_count <= size_t(MonocularLens::MaxSamples);
+  const float* rays_ptr = lens.rays.Data<float>();
+  uint8_t* moge_invalid_ptr = moge_invalid.bytes.data();
+
+  auto push_face_sample = [&](size_t f, size_t i, int line, const Eigen::Vector3f& r_exp, float fx,
+                              float fy, float weight, float& w_sum) {
+    float distance = 0.f;
+    Eigen::Vector3f n;
+    if (!SampleFaceFast(face_d_ptrs[f], face_n_ptrs[f], fsize, fx, fy, distance, n) ||
+        !(weight > 0.f))
+      return;
+    const float n_norm = n.norm();
+    if (!(n_norm > 1e-6f) || !std::isfinite(n_norm))
+      return;
+    n *= (1.f / n_norm);
+    if (rolling)
+      n = r_pos[size_t(line)] * n;
+    if (n.dot(r_exp) > 0.f)
+      n = -n;
+    face_samples[f].push_back({uint32_t(i), distance, weight, n[0], n[1], n[2]});
+    w_sum += weight;
+  };
 
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * w + x;
+      const size_t i = size_t(y) * size_t(w) + size_t(x);
       if (!need_moge_invalid && !allowed_ptr[i])
         continue;
-      const float* r_cv = &lens.rays.At<float>(y, x, 0);
+      const float* r_cv = rays_ptr + 3 * i;
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
         continue;
       const Eigen::Vector3f r_exp(r_cv[0], r_cv[1], r_cv[2]);
-
-      std::array<FaceSample, MonocularLens::MaxSamples> samples;
-      int count = 0;
       const int line = axis ? y : x;
-      if (rolling) {
-        const Eigen::Matrix3f* rots = face_rot_line.data() + size_t(line) * face_count;
+
+      int count = 0;
+      float w_sum = 0.f;
+      if (direct_face_loop) {
+        const Eigen::Matrix3f* rots =
+            rolling ? (face_rot_line.data() + size_t(line) * face_count) : face_rot_static.data();
         for (size_t f = 0; f < face_count; ++f) {
           const Eigen::Matrix3f& rm = rots[f];
           const float qz = rm(2, 0) * r_exp[0] + rm(2, 1) * r_exp[1] + rm(2, 2) * r_exp[2];
@@ -910,64 +1046,68 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
             continue;
           const float inv_qz = 1.f / qz;
           const float xn = qx * inv_qz, yn = qy * inv_qz;
-          const float t =
-              std::min(1.f, (1.f - std::max(std::abs(xn), std::abs(yn)) * inv_half_width_f) *
-                                inv_feather_f);
-          const float weight = t * t;
+          const float m = std::max(std::abs(xn), std::abs(yn)) * inv_half_width_f;
+          const float t = std::min(1.f, (1.f - m) * inv_feather_f);
+          const float weight = t * t * (1.f - 0.1f * std::clamp(m, 0.f, 1.f));
           if (!(weight > 0.f))
             continue;
           const float fx = focal_f * xn + half_fsize_f;
           const float fy = focal_f * yn + half_fsize_f;
           if (fx >= 0.f && fy >= 0.f && fx < fsize_limit_f && fy < fsize_limit_f) {
-            if (count < MonocularLens::MaxSamples || weight > samples[MonocularLens::MaxSamples - 1].weight) {
-              int pos = std::min(count, MonocularLens::MaxSamples - 1);
-              while (pos > 0 && samples[size_t(pos - 1)].weight < weight) {
-                samples[size_t(pos)] = samples[size_t(pos - 1)];
-                --pos;
-              }
-              samples[size_t(pos)] = {fx, fy, weight, uint8_t(f)};
-              if (count < MonocularLens::MaxSamples)
-                ++count;
-            }
+            ++count;
+            push_face_sample(f, i, line, r_exp, fx, fy, weight, w_sum);
           }
         }
       } else {
-        samples = lens.samples[i];
-        count = lens.counts[i];
-      }
-
-      float w_sum = 0.f;
-      Eigen::Vector3f n_sum = Eigen::Vector3f::Zero();
-      for (int k = 0; k < count; ++k) {
-        const auto& sample = samples[k];
-        float distance = 0.f;
-        Eigen::Vector3f n;
-        if (!SampleFace(faces[sample.face], sample, distance, n) || !(sample.weight > 0.f))
-          continue;
-        face_samples[sample.face].push_back({uint32_t(i), distance, sample.weight});
-        w_sum += sample.weight;
-        n_sum += sample.weight * n;
+        std::array<FaceSample, MonocularLens::MaxSamples> samples;
+        if (dynamic_project) {
+          const Eigen::Matrix3f* rots =
+              rolling ? (face_rot_line.data() + size_t(line) * face_count) : face_rot_static.data();
+          for (size_t f = 0; f < face_count; ++f) {
+            const Eigen::Matrix3f& rm = rots[f];
+            const float qz = rm(2, 0) * r_exp[0] + rm(2, 1) * r_exp[1] + rm(2, 2) * r_exp[2];
+            if (qz <= 0.f)
+              continue;
+            const float qx = rm(0, 0) * r_exp[0] + rm(0, 1) * r_exp[1] + rm(0, 2) * r_exp[2];
+            const float qy = rm(1, 0) * r_exp[0] + rm(1, 1) * r_exp[1] + rm(1, 2) * r_exp[2];
+            const float max_q = std::max(std::abs(qx), std::abs(qy));
+            if (max_q >= half_width_f * qz)
+              continue;
+            const float inv_qz = 1.f / qz;
+            const float xn = qx * inv_qz, yn = qy * inv_qz;
+            const float m = std::max(std::abs(xn), std::abs(yn)) * inv_half_width_f;
+            const float t = std::min(1.f, (1.f - m) * inv_feather_f);
+            const float weight = t * t * (1.f - 0.1f * std::clamp(m, 0.f, 1.f));
+            if (!(weight > 0.f))
+              continue;
+            const float fx = focal_f * xn + half_fsize_f;
+            const float fy = focal_f * yn + half_fsize_f;
+            if (fx >= 0.f && fy >= 0.f && fx < fsize_limit_f && fy < fsize_limit_f) {
+              if (count < MonocularLens::MaxSamples ||
+                  weight > samples[MonocularLens::MaxSamples - 1].weight) {
+                int pos = std::min(count, MonocularLens::MaxSamples - 1);
+                while (pos > 0 && samples[size_t(pos - 1)].weight < weight) {
+                  samples[size_t(pos)] = samples[size_t(pos - 1)];
+                  --pos;
+                }
+                samples[size_t(pos)] = {fx, fy, weight, uint8_t(f)};
+                if (count < MonocularLens::MaxSamples)
+                  ++count;
+              }
+            }
+          }
+        } else {
+          samples = lens.samples[i];
+          count = lens.counts[i];
+        }
+        for (int k = 0; k < count; ++k) {
+          const auto& sample = samples[size_t(k)];
+          push_face_sample(sample.face, i, line, r_exp, sample.x, sample.y, sample.weight, w_sum);
+        }
       }
 
       if (need_moge_invalid && count > 0 && !(w_sum > 0.f))
-        moge_invalid.At<uint8_t>(y, x) = 255;
-
-      if (!allowed_ptr[i] || !(w_sum > 0.f))
-        continue;
-      const float n_norm = n_sum.norm();
-      if (!(n_norm > 1e-6f) || !std::isfinite(n_norm))
-        continue;
-      Eigen::Vector3f normal = n_sum * (1.f / n_norm);
-      if (rolling) {
-        normal = r_pos[size_t(line)] * normal;
-        const float r_len = normal.norm();
-        if (r_len > 1e-6f)
-          normal *= (1.f / r_len);
-      }
-      if (normal.dot(r_exp) > 0.f)
-        normal = -normal;
-      blended_normals[i] = normal;
-      has_normal[i] = 1;
+        moge_invalid_ptr[i] = 255;
     }
 
   std::vector<Eigen::Vector3f> decoded_las_n;
@@ -990,15 +1130,15 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   const bool have_las_normals =
       decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
 
-  // Coarse 1-scalar-per-face MoGe alignment for internal OOB/sky masks and LAS hole/ghost checks
-  // (never exported into depth_u16).
+  // Coarse 1-scalar-per-face MoGe alignment using each face's own normals (preventing an
+  // unaligned/collapsed face from polluting neighboring faces' alignment or blended normals).
   std::vector<double> face_scale(face_count, 1.0);
   std::vector<uint8_t> face_las_aligned(face_count, 0);
   size_t las_aligned_faces = 0;
   for (size_t f = 0; f < face_count; ++f) {
     bool aligned = false;
     FitFaceScaleToLas(face_samples[f], allowed_ptr, las_clean_ptr, have_las_normals, decoded_las_n,
-                      decoded_las_n_valid, has_normal, blended_normals, face_scale[f], aligned);
+                      decoded_las_n_valid, face_scale[f], aligned);
     if (aligned) {
       face_las_aligned[f] = 1;
       ++las_aligned_faces;
@@ -1025,50 +1165,109 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
     }
   }
 
-  std::vector<double> merged(pixels, 0.0);
-  std::vector<double> merged_weight(pixels, 0.0);
-  auto merge_face = [&](size_t f) {
-    const double a = face_scale[f];
-    for (const auto& item : face_samples[f]) {
-      if (!(item.distance > 0.f) || !std::isfinite(item.distance) || !(item.weight > 0.f))
-        continue;
-      const double d = a * double(item.distance);
-      const double total = merged_weight[item.pixel] + double(item.weight);
-      merged[item.pixel] =
-          (merged[item.pixel] * merged_weight[item.pixel] + d * double(item.weight)) / total;
-      merged_weight[item.pixel] = total;
-    }
-  };
+  // Accumulate LAS-aligned faces directly into merged/blended_normals; allocate fallback
+  // buffers only when at least one face failed LAS alignment, and release face_samples &
+  // fallback_* immediately before FuseLasNormals to keep peak memory bounded.
+  std::vector<float> merged(pixels, 0.f);
+  std::vector<float> merged_weight(pixels, 0.f);
+  std::vector<Eigen::Vector3f> blended_normals(pixels, Eigen::Vector3f::Zero());
+  std::vector<uint8_t> has_normal(pixels, 0);
+  {
+    auto merge_into = [&](size_t f, std::vector<float>& d_sum, std::vector<float>& d_w,
+                          std::vector<Eigen::Vector3f>& n_sum) {
+      const float a = float(face_scale[f]);
+      for (const auto& item : face_samples[f]) {
+        const float w_item = item.weight;
+        const uint32_t px = item.pixel;
+        d_sum[px] += a * item.distance * w_item;
+        d_w[px] += w_item;
+        if (allowed_ptr[px])
+          n_sum[px] += w_item * Eigen::Vector3f(item.nx, item.ny, item.nz);
+      }
+    };
 
-  for (size_t f = 0; f < face_count; ++f)
-    if (face_las_aligned[f])
-      merge_face(f);
+    for (size_t f = 0; f < face_count; ++f)
+      if (face_las_aligned[f])
+        merge_into(f, merged, merged_weight, blended_normals);
 
-  std::vector<float> ratios;
-  for (size_t f = 0; f < face_count; ++f) {
-    if (face_las_aligned[f])
-      continue;
-    const auto& list = face_samples[f];
-    ratios.clear();
-    for (const auto& item : list) {
-      if (allowed_ptr[item.pixel] && merged_weight[item.pixel] > 0.0 && item.distance > 0.f &&
-          std::isfinite(item.distance))
-        ratios.push_back(float(merged[item.pixel] / double(item.distance)));
-    }
-    if (ratios.size() < MinimumScaleOverlapSamples) {
-      ratios.clear();
-      for (const auto& item : list) {
-        if (merged_weight[item.pixel] > 0.0 && item.distance > 0.f &&
-            std::isfinite(item.distance))
-          ratios.push_back(float(merged[item.pixel] / double(item.distance)));
+    const bool has_unaligned = las_aligned_faces < face_count;
+    std::vector<float> fallback_d_sum;
+    std::vector<float> fallback_d_w;
+    std::vector<Eigen::Vector3f> fallback_n_sum;
+    if (has_unaligned) {
+      fallback_d_sum.assign(pixels, 0.f);
+      fallback_d_w.assign(pixels, 0.f);
+      fallback_n_sum.assign(pixels, Eigen::Vector3f::Zero());
+      std::vector<float> ratios;
+      for (size_t f = 0; f < face_count; ++f) {
+        if (face_las_aligned[f])
+          continue;
+        const auto& list = face_samples[f];
+        auto ref_depth = [&](uint32_t px, float& d_ref) -> bool {
+          if (merged_weight[px] > 0.f) {
+            d_ref = merged[px] / merged_weight[px];
+            return true;
+          }
+          if (fallback_d_w[px] > 0.f) {
+            d_ref = fallback_d_sum[px] / fallback_d_w[px];
+            return true;
+          }
+          return false;
+        };
+        ratios.clear();
+        for (const auto& item : list) {
+          float d_ref = 0.f;
+          if (allowed_ptr[item.pixel] && ref_depth(item.pixel, d_ref))
+            ratios.push_back(d_ref / item.distance);
+        }
+        if (ratios.size() < MinimumScaleOverlapSamples) {
+          ratios.clear();
+          for (const auto& item : list) {
+            float d_ref = 0.f;
+            if (ref_depth(item.pixel, d_ref))
+              ratios.push_back(d_ref / item.distance);
+          }
+        }
+        if (ratios.size() >= MinimumScaleOverlapSamples) {
+          const auto mid = ratios.begin() + ptrdiff_t(ratios.size() / 2);
+          std::nth_element(ratios.begin(), mid, ratios.end());
+          face_scale[f] = double(*mid);
+        }
+        merge_into(f, fallback_d_sum, fallback_d_w, fallback_n_sum);
       }
     }
-    if (ratios.size() >= MinimumScaleOverlapSamples) {
-      const auto mid = ratios.begin() + ptrdiff_t(ratios.size() / 2);
-      std::nth_element(ratios.begin(), mid, ratios.end());
-      face_scale[f] = double(*mid);
+    std::vector<std::vector<FacePixelSample>>().swap(face_samples);
+
+    // Finalize internal coarse depth and dense normals: prefer LAS-aligned faces wherever they
+    // cover a pixel, falling back to unaligned faces only where no aligned face overlaps.
+    for (size_t i = 0; i < pixels; ++i) {
+      const bool from_aligned = merged_weight[i] > 0.f;
+      if (from_aligned) {
+        merged[i] /= merged_weight[i];
+      } else if (has_unaligned && fallback_d_w[i] > 0.f) {
+        merged[i] = fallback_d_sum[i] / fallback_d_w[i];
+        merged_weight[i] = fallback_d_w[i];
+        if (allowed_ptr[i])
+          blended_normals[i] = fallback_n_sum[i];
+      } else {
+        continue;
+      }
+      if (!allowed_ptr[i])
+        continue;
+      const Eigen::Vector3f& acc = blended_normals[i];
+      const float n_norm = acc.norm();
+      if (!(n_norm > 1e-6f) || !std::isfinite(n_norm)) {
+        blended_normals[i].setZero();
+        continue;
+      }
+      Eigen::Vector3f normal = acc * (1.f / n_norm);
+      const float* r_cv = rays_ptr + 3 * i;
+      const Eigen::Vector3f r_exp(r_cv[0], r_cv[1], r_cv[2]);
+      if (normal.dot(r_exp) > 0.f)
+        normal = -normal;
+      blended_normals[i] = normal;
+      has_normal[i] = 1;
     }
-    merge_face(f);
   }
 
   // Pixel-wise verification of raw cleaned LAS depths (zero interpolation, zero bilateral fill).
@@ -1087,9 +1286,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
       if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
           decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
         continue;
-      if (las_aligned_faces >= 1 && merged_weight[i] > 0.0 && std::isfinite(merged[i]) &&
-          merged[i] > 0.05) {
-        const float log_r = std::log(d_las / float(merged[i]));
+      if (las_aligned_faces >= 1 && merged_weight[i] > 0.f && std::isfinite(merged[i]) &&
+          merged[i] > 0.05f) {
+        const float log_r = std::log(d_las / merged[i]);
         if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
           continue;
       }
@@ -1120,9 +1319,9 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   for (int y = 0; y < h; ++y) {
     float* md_row = out.metric_depth.Row<float>(y);
     for (int x = 0; x < w; ++x) {
-      const size_t i = size_t(y) * w + x;
-      if (merged_weight[i] > 0.0 && std::isfinite(merged[i]) && merged[i] > 0.0)
-        md_row[x] = float(merged[i]);
+      const size_t i = size_t(y) * size_t(w) + size_t(x);
+      if (merged_weight[i] > 0.f && std::isfinite(merged[i]) && merged[i] > 0.f)
+        md_row[x] = merged[i];
     }
   }
   out.verified_las_depth = std::move(verified_las);

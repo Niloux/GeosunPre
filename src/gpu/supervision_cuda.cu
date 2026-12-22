@@ -882,9 +882,10 @@ __global__ void SampleMogeFacesKernel(const uint8_t* prefiltered, int pre_w, int
   const size_t out_base = size_t(f) * 3 * face_pixels + size_t(idx);
   if (!valid) {
     out_face_valid[size_t(f) * face_pixels + size_t(idx)] = 0;
-    out_chw[out_base] = 0.f;
-    out_chw[out_base + face_pixels] = 0.f;
-    out_chw[out_base + 2 * face_pixels] = 0.f;
+    // Fill out-of-domain pixels with mid-grey so MoGe-2 does not interpret a black border as a real edge.
+    out_chw[out_base] = 0.5f;
+    out_chw[out_base + face_pixels] = 0.5f;
+    out_chw[out_base + 2 * face_pixels] = 0.5f;
     return;
   }
   const float fx = fmaxf(0.f, fminf(float(pre_w - 1), u_src * float(sx) - 0.5f));
@@ -923,7 +924,7 @@ __global__ void SampleMogeShiftGridKernel(const float* points, const float* mask
           : make_float4(0.f, 0.f, 0.f, 0.f);
 }
 
-__global__ void SolveMogeShiftsKernel(const float4* samples, int size, double* shifts,
+__global__ void SolveMogeShiftsKernel(const float4* samples, int size, double focal, double* shifts,
                                       uint8_t* shift_ok) {
   __shared__ int s_count[256];
   __shared__ double s_val[256];
@@ -959,7 +960,7 @@ __global__ void SolveMogeShiftsKernel(const float4* samples, int size, double* s
     }
     __syncthreads();
   }
-  if (s_count[0] < 32) {
+  if (s_count[0] < 32 || !(focal > 0.0) || !isfinite(focal)) {
     if (tid == 0) {
       shifts[f] = 0.0;
       shift_ok[f] = 0;
@@ -974,7 +975,8 @@ __global__ void SolveMogeShiftsKernel(const float4* samples, int size, double* s
   }
   __syncthreads();
 
-  const double inv_size = 1.0 / double(size);
+  const double inv_focal = 1.0 / focal;
+  const double half_size = 0.5 * double(size);
   double local_cost = 0.0;
   if (s_nearest > 1e-6) {
     for (int k = tid; k < 4096; k += 256) {
@@ -983,8 +985,8 @@ __global__ void SolveMogeShiftsKernel(const float4* samples, int size, double* s
         continue;
       const int i = k >> 6, j = k & 63;
       const int row = (i * size) >> 6, column = (j * size) >> 6;
-      const double u = (2.0 * column + 1.0 - size) * inv_size;
-      const double v = (2.0 * row + 1.0 - size) * inv_size;
+      const double u = (double(column) + 0.5 - half_size) * inv_focal;
+      const double v = (double(row) + 0.5 - half_size) * inv_focal;
       const double inv_z = 1.0 / double(sp.z);
       const double ex = double(sp.x) * inv_z - u;
       const double ey = double(sp.y) * inv_z - v;
@@ -1011,8 +1013,8 @@ __global__ void SolveMogeShiftsKernel(const float4* samples, int size, double* s
         continue;
       const int i = k >> 6, j = k & 63;
       const int row = (i * size) >> 6, column = (j * size) >> 6;
-      const double u = (2.0 * column + 1.0 - size) * inv_size;
-      const double v = (2.0 * row + 1.0 - size) * inv_size;
+      const double u = (double(column) + 0.5 - half_size) * inv_focal;
+      const double v = (double(row) + 0.5 - half_size) * inv_focal;
       const double inv_z = 1.0 / (double(sp.z) + cur_s);
       const double inv_z2 = inv_z * inv_z;
       const double jx = -double(sp.x) * inv_z2;
@@ -1051,8 +1053,8 @@ __global__ void SolveMogeShiftsKernel(const float4* samples, int size, double* s
           continue;
         const int i = k >> 6, j = k & 63;
         const int row = (i * size) >> 6, column = (j * size) >> 6;
-        const double u = (2.0 * column + 1.0 - size) * inv_size;
-        const double v = (2.0 * row + 1.0 - size) * inv_size;
+        const double u = (double(column) + 0.5 - half_size) * inv_focal;
+        const double v = (double(row) + 0.5 - half_size) * inv_focal;
         const double inv_z = 1.0 / (double(sp.z) + trial_s);
         const double ex = double(sp.x) * inv_z - u;
         const double ey = double(sp.y) * inv_z - v;
@@ -1183,12 +1185,12 @@ void SampleMogeShiftGrid(const float* points, const float* mask, const uint8_t* 
   CudaCheck(cudaGetLastError());
 }
 
-void SolveMogeShifts(const Vec4f* samples, int faces, int size, double* shifts, uint8_t* shift_ok,
-                     StreamHandle stream_handle) {
+void SolveMogeShifts(const Vec4f* samples, int faces, int size, double focal, double* shifts,
+                     uint8_t* shift_ok, StreamHandle stream_handle) {
   if (faces <= 0)
     return;
   SolveMogeShiftsKernel<<<unsigned(faces), 256, 0, ToCudaStream(stream_handle)>>>(
-      reinterpret_cast<const float4*>(samples), size, shifts, shift_ok);
+      reinterpret_cast<const float4*>(samples), size, focal, shifts, shift_ok);
   CudaCheck(cudaGetLastError());
 }
 

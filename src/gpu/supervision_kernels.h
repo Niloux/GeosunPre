@@ -59,8 +59,8 @@ void SampleMogeFaces(const uint8_t* prefiltered, int pre_w, int pre_h, const dou
                      StreamHandle stream);
 void SampleMogeShiftGrid(const float* points, const float* mask, const uint8_t* face_valid,
                          int faces, int size, Vec4f* samples, StreamHandle stream);
-void SolveMogeShifts(const Vec4f* samples, int faces, int size, double* shifts, uint8_t* shift_ok,
-                     StreamHandle stream);
+void SolveMogeShifts(const Vec4f* samples, int faces, int size, double focal, double* shifts,
+                     uint8_t* shift_ok, StreamHandle stream);
 void BuildMogeFaceEstimates(const float* points, const float* normals, const float* mask,
                             const uint8_t* face_valid, const double* shifts,
                             const uint8_t* shift_ok, const float* metric_scales,
