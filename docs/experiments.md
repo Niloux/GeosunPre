@@ -1346,3 +1346,44 @@
      - 耗时 **`276.1 s`（`36.2 it/s`）**，训练相机 EMA loss `p50 / p95` 由 Pass 2 `0.2672 / 0.3793` 进一步改善至 **`0.2669 / 0.3785`**；
      - 统一以 `97.1%` 覆盖的新 LAS PLY 为真值基准：同旧裁剪盒内全场景 off-LAS（`>20 cm, op>0.03`）为 `4,392`（`0.058%`，与 Pass 2 `4,157 / 0.055%` 持平，证实关闭 `loss_saturation_threshold` 无漂浮回退），而 **`470-R` 相机 `10 m` 内亭廊 off-LAS 漂浮点由 Pass 2 的 `50` 进一步锐降至 `13`（`-74.0%`）**，`aspect p50 / p95 / max = 29.3 / 40.0 / 40.0`。
 - **未验证项**：尚未跑 53k 完整周期、`展厅`/`厦门室内`/`小场景` 多场景回归，以及 `GeosunSplat` `windows-delivery`（`gs_train.exe`）打包构建。
+
+---
+
+## 42. 下游 `GeosunSplat` 门框粘连脏点与稀疏 LAS/稠密法向解耦共性缺陷系统修复（2026-12-22）
+
+- **问题现象与共性根因定位**（针对 [output/展厅/output/run_20261222_005420](../output/展厅/output/run_20261222_005420) 相机 `552/588` `2436-214238-275_00296-R.JPG` 门框粘连脏点，并核查上游 `GeosunPre`）：
+  - **排除上游数据缺陷**：核验 `GeosunPre` `EncodeMogeSsiMaps` / `CleanLasDepth` 与 `output/展厅` 实测数据确认，`depths/` 按设计为已验稀疏 LAS（非零像素均通过 MoGe 深度与法向一致性复核，暗房/门缘 `0` 洞源于稀疏 LAS 本身），而 `normals/` 稠密率达 `~99.9%` 且门框边界锐利。
+  - **锁定下游 `GeosunSplat` 四处共性架构缺陷**（自指正则盲信自渲染 `median_depth` + 法向损失被剥夺可见度权限，构成暗区/弱对比边缘上的正反馈粘连闭环）：
+    1. **`free_space` 自我哑火与 3×3 全满吞边**（[depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu)）：原 `build_free_space_map_kernel` 使用 `d_ref = fminf(d_min_nbr, dm)`，一旦悬出脏点不透明度 `>= 0.5` 将自身中位深度拉前，`free_space` 立即停止惩罚；同时 `3×3` 严苛全非零过滤在稀疏 LAS 门洞边缘丢弃 `40%–65%` 有效像素。
+    2. **`behind_surface` 无稠密法向门控且仅查中心像素 LAS**（[depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu)）：`w = 0.60`（`30%→100%`）在 `GT_depth == 0` 像素或 3×3 边缘像素上未校验渲染法向与稠密 `GT Normal` 一致性及 `GT Normal` 折痕边，反而通过 `-s_behind_buf * ra` 主动把错法向粘连脏点推至 `op ≈ 0.996` 并抹掉后方暗房真墙。
+    3. **`depth_distortion` 缺少已验 LAS 前向违例与法向折痕门控**（[depth_distortion_loss.cu](../../GeosunSplat/src/training/kernels/depth_distortion_loss.cu)）：在门框悬出边（`2.26 m` 压在 `5.0 m` 暗房上）缺乏法向一致与 LAS 前向阻断，为压扁深度方差而主动把边缘面片拖向后方悬空并抬升其不透明度。
+    4. **`normal_loss` 全局 `value_only_normal_grad = true` 剥夺可见度梯度**（[normal_loss.cu](../../GeosunSplat/src/training/kernels/normal_loss.cu)、[RasterizeToPixelsFromWorld3DGSBwdImpl.cuh](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwdImpl.cuh)、[RasterizeToPixelsFromWorld3DGSBwdMicro.cuh](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwdMicro.cuh)）：法向损失只能原地扭转脏点朝向（令其悬在空中伪装成后墙法向），无法剥离遮挡正确背景的错法向悬出面片；而若朴素开启 `v_alpha` 则会因法向噪声在单层表面挖出 Alpha 空洞。
+
+- **无补丁架构根治改动**（全部位于 `GeosunSplat`，17 文件，零新增 CLI 开关与历史兼容包袱）：
+  1. **精确商法则法向-不透明度耦合梯度**：[normal_loss.{hpp,cu}](../../GeosunSplat/src/training/kernels/normal_loss.cu) 对归一化渲染法向 $\bar{n} = N_{\text{sum}} / \alpha$ 发射精确商法则抵消项 `grad_alpha = -(g_n · render_bar)`，并在 [trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp) 汇入 `tile_grad_alpha`、向 [gsplat_rasterizer.{hpp,cpp}](../../GeosunSplat/src/training/rasterization/gsplat_rasterizer.cpp) 传 `couple_normal_alpha = true`。数学上严格保证单层或同法向表面 `v_alpha_i ≡ 0`（零空洞偏置），而在错法向悬出面片遮挡正确法向背景时直接产生精确分层剥离与轮廓修剪梯度；三个反向核（`bwd_kernel`、`bwd_splat_kernel`、`bwd_micro_kernel`）通过短生命周期 `__ldg` 解锁运行时 `value_only_normal_grad`，同步放开 [Rasterization.cpp](../../GeosunSplat/src/training/rasterization/gsplat/Rasterization.cpp#L726) 的 `bwd_splat_eligible` 门控（仅以 `!extra_depth.value_only_median_alpha` 门控），完整保留 `kRegColors = 3u`、`bwd_micro_kernel` 快路径、`CompactVjp` AoS 与融合 MRNF 后处理（SM 120 SASS 核验：`bwd_splat_kernel` 全局快门变体全量 `STACK:0, LOCAL:0`，`bwd_micro_kernel` 全局快门变体全量 `REG:80, STACK:0, LOCAL:0`、卷帘+`kCachedRays=1` 变体 `REG:80, STACK:40..56, LOCAL:0`）。
+  2. **有界负号 `free_space` + 稠密平滑法向稀疏边界恢复**：[Ops.h](../../GeosunSplat/src/training/rasterization/gsplat/Ops.h)、三反向核与 [depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu) 支持带符号 `fs_lim`——当渲染 `dm < d_free_las`（不透明前层违背已验 LAS `> max(20 cm, 10%)`）时不再静默自闭，改发射负号 `-d_free_las` 触发**有界 `1×` 基础权重**（关闭 `10×` 宽空气放大，保护真实前景细线/树叶不被误削同时经 Adam 持续汽化零对比悬空脏点）；同时对 `>= 5/9` 平滑有效邻域且 `3×3` 稠密 `GT Normal` 平滑（`cos >= 0.80`）的稀疏 LAS 边界恢复 `free_space` 覆盖。
+  3. **`behind_surface` 与 `depth_distortion` 统一接入 `3×3` 已验 LAS 前向违例、法向一致（`>= 0.75`）与 4 邻域法向折痕（`>= 0.75`）门控**：[depth_loss.{hpp,cu}](../../GeosunSplat/src/training/kernels/depth_loss.cu)、[depth_distortion_loss.{hpp,cu}](../../GeosunSplat/src/training/kernels/depth_distortion_loss.cu) 与 [trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp) 共享缓存的 `adapted_target_normal`（含完整形状一致性校验与 `load_rendered_edge_depth` 兜底），彻底阻断在 `GT_depth == 0` 门框边或错法向悬出层上执行自封抬权或深度方差向后拖拽。
+
+- **构建、SASS、独立 Code Review 收口与单元测试验证**：
+  - **独立 Code Review 关键发现与修复**：审查捕获 [Rasterization.cpp:726-727](../../GeosunSplat/src/training/rasterization/gsplat/Rasterization.cpp#L726) 遗漏镜像放开 `value_only_normal_grad` 导致初轮训练在 `couple_normal_alpha = true` 下静默回退非 AoS `bwd_splat_kernel`（引发 `古建筑原始数据-10k` `+22.1%` 耗时回退：`276.1 s → 337.1 s`），同时补齐 `depth_distortion_loss.cu` `3×3` LAS 邻域门控、`HasRayGrid = true`（`prior_is_ray_distance = true/false`）单测与 `mrnf_fused_applied == true` 断言。
+  - `windows-release`（`GeosunSplat.exe`）与多 SM `windows-delivery`（`gs_train.exe`）均在改动文件上 **0 新增 `/W4` / `nvcc` 警告**，`gs_train.exe --version` 输出正常。
+  - `geosunsplat_tests` **`155/157 PASS`**（较 §40 `152/154` 新增 3 项核心单测全通过：`SelfSealingAndDistortionGuardedByNormalAndNeighborhoodLas`、`QuotientRuleNormalAlphaZeroSingleLayerBiasAndMultiLayerParity`、`BoundedNegativeFreeSpaceParityAcrossThreeBackwardKernels`，严格断言 `bwd_micro_kernel` AoS 真实执行、`Opacity / Means / Rotation / Scaling` 全四梯度 `pix == splat == micro` 一致、单层零偏、`3×3` LAS 邻域与 `HasRayGrid = true` 全部门控；仅余 2 项既有无关 `NvJpegIo` 失败）。
+
+- **三场景端到端实景回归对照（RTX 5070 Ti，全部产物保留本地 `work/`）**：
+  1. **主目标 `展厅` 31,000 步全量训练**（输入 [output/展厅](../output/展厅) → [work/展厅-doorfix](../work/展厅-doorfix)，`--full-budget-schedule --seed 42 --eval --test-every 8 --eval-steps 7000,22000,31000 --eval-flip --eval-photo-align --export ply,sog`；注：该次运行位于审查解锁 `Rasterization.cpp:726` 之前，实测已与三核数值等价）：
+
+| 对比维度 | 旧 31k (`splat_31000.sog`) | `run22` 基线 (`22.0k`) | **修复后 `work/展厅-doorfix` (`31.0k`)** | 变化（vs `run22` / vs 旧 31k） |
+| --- | :---: | :---: | :---: | :---: |
+| 门洞开孔 off-LAS `>5 / >10 / >15 / >20 cm` | `540 / 396 / 324 / 255` | `541 / 272 / 106 / 19` | **`233 / 98 / 37 / 12`** | `>10cm` **`-64.0% / -75.3%`**；`>15cm` **`-65.1% / -88.6%`** |
+| 门洞 `>10 cm` 高不透明 (`op > 0.5`) 与分区 (`top / right / left`) | `209` (`100 / 129 / 55`) | `226` (`192 / 54 / 26`) | **`67` (`53 / 45* / 0`)** | 高不透明 **`-70.4%`**；左框 **`-100%`**；顶框 **`-72.4%`**（`*`注：`right=45` 为 `GT_d==0` 且与 `GT Normal` 贴合 `20.5°` 的真实门框内壁延伸） |
+| 全场 off-LAS `>15 cm` (`op > 0.05` / `op > 0.5`) | `93,190` / `47,734` | `94,497` / `56,142` | **`70,504` (`2.72%`) / `40,970`** | **`-25.4%` / `-27.0%`** |
+| `296-R` 门洞精准光追粘连像素（总数 / `GT_d>3.5` / `GT_d==0`） | — | `2,059` (`1,051 / 1,008`) | **`1,083` (`397 / 686`)** | 总数 **`-47.4%`**，`GT_d>3.5` **`-62.2%`**；暗房远墙保留 `171` 点（旧 31k 仅余 `6` 点） |
+| 耗时与均速（含 3 次全量 Eval + 存图） | — | `§36 Wave 2`: `665.2 s` (`46.6 it/s`) | `631.5 s` (`49.1 it/s`, 审查前非 AoS 路径) | 审查修复 AoS 后大场景提速 `-21.5%`（见下第 3 项同口径实测） |
+| 74 留出视角 31k `Raw / Aligned / PA` PSNR (dB) | — | `§36 Wave 2`: `22.954 / 23.281 / 24.469` | **`22.946 / 23.293 / 24.589`** | Aligned `+0.012`，**PA-PSNR `+0.120 dB`** |
+| 74 留出视角 31k `Raw / Aligned` SSIM & `NormalDeg` / `DepthAbsRel(med)` | — | `0.8393 / 0.8494` · `16.167°` · `0.0049` | **`0.8431 / 0.8535` · `8.371°` (`flip 0.034%`) · `0.0048`** | **SSIM `+0.0038 / +0.0041`**；**`NormalDeg` 锐降 `-7.80°`**；`solid255_alpha<0.5` 仅 `0.0157%` |
+
+  2. **室外跨场景回归 `小场景` 10k**（输入 [output/小场景](../output/小场景) → [work/小场景-doorfix-10k](../work/小场景-doorfix-10k)，开放天空盒 + 遮阳伞细骨 + 树冠枝叶 + 玻璃门，`242.0 s` / `41.3 it/s`，`giant > 1m = 0`、`nan = 0`）：37 留出视角 `Raw / Aligned / PA PSNR = 19.673 / 20.011 / 21.619 dB`、`SSIM = 0.7583 / 0.7666`、`FLIP = 0.2897`、`NormalDeg = 7.727°`（翻转仅 `0.12%`）、`DepthAbsRel = 0.0097`、`solid255_alpha<0.5 = 0.083%`；留出视角 `00039-L` / `00059-R` 目检确认细线/伞骨/桌椅腿/树叶/玻璃与天空边界完整锐利、无误削与空洞。
+  3. **大场景同口径回归 `古建筑原始数据-plycov` 10k**（输入 [work/古建筑原始数据-plycov](../work/古建筑原始数据-plycov)，`7.7M` 点、`1,438` 相机，`--iter 10000 --max-cap 7700000 --seed 42`，统一对标 §41 `work/古建筑原始数据-plycov-10k`）：
+     - 审查前非 AoS 路径（[work/古建筑原始数据-doorfix-10k](../work/古建筑原始数据-doorfix-10k)）：`337.1 s`（`29.7 it/s`，较 §41 `276.1 s` 慢 `+22.1%`），EMA loss `0.2665 / 0.3766`，off-LAS `>20 cm` `14,312`（`op>0.5`: `2,202`，`470-R 10 m`: `457`）；
+     - **审查收口 `bwd_micro_kernel` AoS 恢复版（[work/古建筑原始数据-doorfix-micro-10k](../work/古建筑原始数据-doorfix-micro-10k)）**：耗时骤降至 **`264.7 s`（`37.8 it/s`，较审查前 `-21.5%` / `-72.3 s`，较 §41 基线 `276.1 s` 再快 `-4.1%`）**；训练相机 EMA loss `p50 / p95` 进一步降至 **`0.2663 / 0.3762`**（§41 基线 `0.2669 / 0.3785`）；同口径全场 off-LAS `>20 cm`（`op > 0.03`）由 §41 的 `17,319` 降至 **`14,269`（`-17.6%`）**，高不透明（`op > 0.5`）由 `3,041` 降至 **`2,108`（`-30.7%`）**，`470-R` 10 m 走廊区由 `576` 降至 **`503`（`-12.7%`）**。
+- **未验证项**：`厦门室内` 全周期重训、`古建筑原始数据` 53k 完整周期，以及桌面 GUI 3D 视口人工漫游目检（已保留全部 `work/*-doorfix*` `.ply`/`.sog` 供直接在 GUI 打开核验）。
