@@ -846,17 +846,16 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
       opt.fixed_rig_and_readout = true;
       opt.imu_omega = inputs.imu_omega;
       opt.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+      opt.shutter_velocities =
+          BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
+      opt.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
       Optimize(model, scene.cameras, "fixed", opt);
-      for (const uint32_t u : active_cands)
-        UpdateImageVelocity(model, inputs, motion, u);
       sanitize_tracks(4.0, false);
       if (!selected_points.empty()) {
         opt.iterations = 30;
         opt.selected_points = selected_points;
         opt.fixed_points = touched_existing;
         Optimize(model, scene.cameras, "fixed", opt);
-        for (const uint32_t u : active_cands)
-          UpdateImageVelocity(model, inputs, motion, u);
         sanitize_tracks(3.0, true);
       }
     }

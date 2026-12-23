@@ -108,8 +108,10 @@ struct BodyRelativePositionPrior {
 struct ShutterVelocityPrior {
   uint32_t image = 0;
   // World-frame lens optical-center velocity prior (m/s), rotated by live R_i inside the cost.
+  // Tight 0.035 m/s core preserves true moving-frame velocity & unbiased readout_s; Cauchy(2.5)
+  // redescends smoothly on 0.10-0.20 m/s stationary GNSS drift.
   Eigen::Vector3d velocity_world = Eigen::Vector3d::Zero();
-  double sigma = 0.06;
+  double sigma = 0.035;
 };
 struct KinematicVelocityPair {
   uint32_t a = 0, b = 0;

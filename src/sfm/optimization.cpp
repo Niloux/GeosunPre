@@ -133,19 +133,17 @@ struct Reprojection : ceres::SizedCostFunction<2, 7, 3, 8> {
   }
 };
 // Reprojection of an observation exposed at readout fraction s; see ShutterMotion. The image
-// parameter block packs [pose(7), readout_rotation(3)] and the camera block packs
+// parameter block packs [pose(7), readout_rotation(3), velocity_cam(3)] and the camera block packs
 // [intrinsics(8), readout_time(1)].
-struct ShutterReprojection : ceres::SizedCostFunction<2, 10, 3, 9> {
+struct ShutterReprojection : ceres::SizedCostFunction<2, 13, 3, 9> {
   Eigen::Vector2d pixel;
-  Eigen::Vector3d velocity;
   double s;
-  ShutterReprojection(const Eigen::Vector2d& measurement, const Eigen::Vector3d& camera_velocity,
-                      double fraction)
-      : pixel(measurement), velocity(camera_velocity), s(fraction) {}
+  ShutterReprojection(const Eigen::Vector2d& measurement, double fraction)
+      : pixel(measurement), s(fraction) {}
   bool Evaluate(double const* const* parameters, double* residual,
                 double** jacobians) const override {
     const auto* pose = parameters[0];
-    const Eigen::Map<const Eigen::Vector3d> point(parameters[1]), w(pose + 7);
+    const Eigen::Map<const Eigen::Vector3d> point(parameters[1]), w(pose + 7), v_cam(pose + 10);
     const double readout = parameters[2][8];
     Eigen::Quaterniond rotation(pose[3], pose[0], pose[1], pose[2]);
     const double norm = rotation.norm();
@@ -155,7 +153,7 @@ struct ShutterReprojection : ceres::SizedCostFunction<2, 10, 3, 9> {
     if (rotated.z() + pose[6] <= 1e-6)
       return false;
     const Eigen::Vector3d b =
-        rotated + Eigen::Map<const Eigen::Vector3d>(pose + 4) - s * readout * velocity;
+        rotated + Eigen::Map<const Eigen::Vector3d>(pose + 4) - s * readout * v_cam;
     const Eigen::Vector3d phi = s * w;
     const Eigen::Matrix3d r_rs = RodriguesMatrix(phi);
     const Eigen::Vector3d v = r_rs * b;
@@ -173,10 +171,11 @@ struct ShutterReprojection : ceres::SizedCostFunction<2, 10, 3, 9> {
     output -= pixel;
     const Eigen::Matrix<double, 2, 3> ja = j * r_rs;
     if (jacobians[0]) {
-      Eigen::Map<Eigen::Matrix<double, 2, 10, Eigen::RowMajor>> pose_j(jacobians[0]);
+      Eigen::Map<Eigen::Matrix<double, 2, 13, Eigen::RowMajor>> pose_j(jacobians[0]);
       pose_j.leftCols<4>() = ja * RotationJacobian(rotation, point, rotated, norm);
       pose_j.middleCols<3>(4) = ja;
-      pose_j.rightCols<3>() = -s * j * SkewSymmetric(v) * LeftJacobianSO3(phi);
+      pose_j.middleCols<3>(7) = -s * j * SkewSymmetric(v) * LeftJacobianSO3(phi);
+      pose_j.rightCols<3>() = (-s * readout) * ja;
     }
     if (jacobians[1]) {
       Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor>> point_j(jacobians[1]);
@@ -185,7 +184,7 @@ struct ShutterReprojection : ceres::SizedCostFunction<2, 10, 3, 9> {
     if (jacobians[2]) {
       Eigen::Map<Eigen::Matrix<double, 2, 9, Eigen::RowMajor>> cam_j(jacobians[2]);
       cam_j.leftCols<8>() = cam_local;
-      cam_j.col(8) = -s * ja * velocity;
+      cam_j.col(8) = -s * ja * v_cam;
     }
     return true;
   }
@@ -370,6 +369,55 @@ struct ImuShutterRotation {
     return true;
   }
 };
+// Probabilistic ENH/INS velocity prior rotated by live camera orientation R(q_i).
+struct ShutterVelocityPriorCost {
+  Eigen::Vector3d velocity_world;
+  double sigma = 0.035;
+  template <class T>
+  bool operator()(const T* image, T* r) const {
+    const T q[] = {image[3], image[0], image[1], image[2]};
+    const T vw[] = {T(velocity_world.x()), T(velocity_world.y()), T(velocity_world.z())};
+    T v_pred[3];
+    ceres::QuaternionRotatePoint(q, vw, v_pred);
+    for (int i = 0; i < 3; ++i)
+      r[i] = (image[10 + i] - v_pred[i]) / T(sigma);
+    return true;
+  }
+};
+// Trapezoidal kinematic consistency between consecutive same-lens poses and camera-frame
+// velocities: 0.5 * (R_a^T v_a + R_b^T v_b) ≈ (C_b - C_a) / dt (exact for constant acceleration).
+struct KinematicTrapezoidCost {
+  double dt;
+  double sigma;
+  template <class T>
+  bool operator()(const T* a, const T* b, T* r) const {
+    T ca[3], cb[3], va_w[3], vb_w[3];
+    Center(a, ca);
+    Center(b, cb);
+    const T qa_inv[] = {a[3], -a[0], -a[1], -a[2]};
+    const T qb_inv[] = {b[3], -b[0], -b[1], -b[2]};
+    ceres::QuaternionRotatePoint(qa_inv, a + 10, va_w);
+    ceres::QuaternionRotatePoint(qb_inv, b + 10, vb_w);
+    for (int i = 0; i < 3; ++i)
+      r[i] = (T(0.5) * (va_w[i] + vb_w[i]) - (cb[i] - ca[i]) / T(dt)) / T(sigma);
+    return true;
+  }
+};
+// Gentle inter-frame world-velocity acceleration smoothness regularizer damping checkerboard modes.
+struct KinematicAccelCost {
+  double sigma;
+  template <class T>
+  bool operator()(const T* a, const T* b, T* r) const {
+    T va_w[3], vb_w[3];
+    const T qa_inv[] = {a[3], -a[0], -a[1], -a[2]};
+    const T qb_inv[] = {b[3], -b[0], -b[1], -b[2]};
+    ceres::QuaternionRotatePoint(qa_inv, a + 10, va_w);
+    ceres::QuaternionRotatePoint(qb_inv, b + 10, vb_w);
+    for (int i = 0; i < 3; ++i)
+      r[i] = (vb_w[i] - va_w[i]) / T(sigma);
+    return true;
+  }
+};
 struct EqualReadoutDuration {
   double sigma = EqualReadoutSigma;
   template <class T>
@@ -550,6 +598,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   const auto& relative_positions = opt.relative_positions;
   const auto& body_relative_positions = opt.body_relative_positions;
   const auto& rig_cfg = opt.rig_config;
+  const auto& shutter_velocities = opt.shutter_velocities;
+  const auto& kinematic_pairs = opt.kinematic_pairs;
   const auto started = Clock::now();
   // Declared before `problem` so C++ reverse destruction destroys all ScaledLoss wrappers first.
   ceres::CauchyLoss plane_loss(PlaneGate / PlaneBaseSigma);
@@ -561,13 +611,29 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   const bool metric = !nav.empty();
   size_t variable_count = 0;
   bool has_variable_points = false;
-  std::vector<std::array<double, 10>> shutter_images;
+  const bool prob_velocity_requested = shutter != nullptr && !shutter_velocities.empty();
+  std::vector<uint8_t> vel_constrained(m.images.size(), 0);
+  if (prob_velocity_requested) {
+    for (const auto& vp : shutter_velocities)
+      if (vp.image < vel_constrained.size() && vp.sigma > 0.0 && vp.velocity_world.allFinite())
+        vel_constrained[vp.image] = 1;
+    for (const auto& kp : kinematic_pairs)
+      if (kp.a < vel_constrained.size() && kp.b < vel_constrained.size() && kp.dt_seconds >= 0.05 &&
+          kp.dt_seconds <= 2.5) {
+        vel_constrained[kp.a] = 1;
+        vel_constrained[kp.b] = 1;
+      }
+  }
+  std::vector<std::array<double, 13>> shutter_images;
   std::array<std::array<double, 9>, 2> shutter_cameras{};
   if (shutter) {
     shutter_images.resize(m.images.size());
     for (size_t id = 0; id < m.images.size(); ++id) {
       std::copy_n(m.images[id].pose.params.data(), 7, shutter_images[id].data());
       std::copy_n(shutter->rotation[id].data(), 3, shutter_images[id].data() + 7);
+      const Eigen::Vector3d v0 =
+          shutter->velocity[id].allFinite() ? shutter->velocity[id] : Eigen::Vector3d::Zero();
+      std::copy_n(v0.data(), 3, shutter_images[id].data() + 10);
     }
     for (size_t cid = 0; cid < m.cameras.size(); ++cid) {
       std::copy_n(m.cameras[cid].params.data(), 8, shutter_cameras[cid].data());
@@ -634,11 +700,11 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           throw std::runtime_error("Shutter BA requires initial exposed depth > 1e-6 (point " +
                                    std::to_string(pid) + ", image " + std::to_string(o.image) +
                                    ")");
-        problem.AddResidualBlock(new ShutterReprojection(pixel, shutter->velocity[o.image], s),
-                                 loss, shutter_images[o.image].data(), p.xyz.data(),
+        problem.AddResidualBlock(new ShutterReprojection(pixel, s), loss,
+                                 shutter_images[o.image].data(), p.xyz.data(),
                                  shutter_cameras[image.camera].data());
         if (need_depth_guard)
-          problem.AddResidualBlock(new Depth<10>(.05 * depth, 1000 / depth), nullptr,
+          problem.AddResidualBlock(new Depth<13>(.05 * depth, 1000 / depth), nullptr,
                                    shutter_images[o.image].data(), p.xyz.data());
       } else {
         problem.AddResidualBlock(new Reprojection(pixel), loss, image.pose.params.data(),
@@ -676,31 +742,67 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       }
     }
   }
+  if (prob_velocity_requested && !variable_images.empty()) {
+    for (const auto& kp : kinematic_pairs) {
+      if (kp.a >= m.images.size() || kp.b >= m.images.size() || kp.dt_seconds < 0.05 ||
+          kp.dt_seconds > 2.5)
+        continue;
+      if (!m.images[kp.a].registered || !m.images[kp.b].registered)
+        continue;
+      if (variable_images.count(kp.a) || variable_images.count(kp.b)) {
+        used_images.insert(kp.a);
+        used_images.insert(kp.b);
+      }
+    }
+  }
   const double observation_build_seconds = Seconds(started);
   if (used_images.size() < 2)
     throw std::runtime_error("Insufficient BA observations");
+  size_t variable_velocity_count = 0;
   for (uint32_t id : used_images) {
     const bool fixed_pose =
         (!metric && id == m.gauge_image) || (!variable_images.empty() && !variable_images.count(id));
     if (shutter) {
       auto* block = shutter_images[id].data();
       if (!problem.HasParameterBlock(block))
-        problem.AddParameterBlock(block, 10);
+        problem.AddParameterBlock(block, 13);
       ordering->AddElementToGroup(block, 1);
+      const bool v_var = prob_velocity_requested && vel_constrained[id] != 0 &&
+                         !(fixed_pose && fixed_rig_and_readout);
       if (fixed_pose && fixed_rig_and_readout) {
         problem.SetParameterBlockConstant(block);
       } else if (fixed_pose) {
-        problem.SetManifold(block, new ceres::SubsetManifold(10, {0, 1, 2, 3, 4, 5, 6}));
+        if (v_var) {
+          problem.SetManifold(block, new ceres::SubsetManifold(13, {0, 1, 2, 3, 4, 5, 6}));
+          ++variable_velocity_count;
+        } else {
+          problem.SetManifold(block,
+                              new ceres::SubsetManifold(13, {0, 1, 2, 3, 4, 5, 6, 10, 11, 12}));
+        }
       } else {
-        problem.SetManifold(
-            block, new ceres::ProductManifold<ceres::EigenQuaternionManifold,
-                                              ceres::EuclideanManifold<6>>());
+        if (v_var) {
+          problem.SetManifold(
+              block, new ceres::ProductManifold<ceres::EigenQuaternionManifold,
+                                                ceres::EuclideanManifold<9>>());
+          ++variable_velocity_count;
+        } else {
+          problem.SetManifold(
+              block,
+              new ceres::ProductManifold<ceres::EigenQuaternionManifold, ceres::SubsetManifold>(
+                  ceres::EigenQuaternionManifold(), ceres::SubsetManifold(9, {6, 7, 8})));
+        }
         ++variable_count;
       }
       if (!(fixed_pose && fixed_rig_and_readout)) {
         for (int i = 7; i < 10; ++i) {
           problem.SetParameterLowerBound(block, i, -ShutterRotationBound);
           problem.SetParameterUpperBound(block, i, ShutterRotationBound);
+        }
+        if (v_var) {
+          for (int i = 10; i < 13; ++i) {
+            problem.SetParameterLowerBound(block, i, -20.0);
+            problem.SetParameterUpperBound(block, i, 20.0);
+          }
         }
       }
     } else {
@@ -720,7 +822,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   if (!metric && used_images.count(m.gauge_image) && used_images.count(m.scale_image)) {
     if (shutter)
       problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<Baseline, 1, 10, 10>(new Baseline{m.gauge_baseline}),
+          new ceres::AutoDiffCostFunction<Baseline, 1, 13, 13>(new Baseline{m.gauge_baseline}),
           nullptr, shutter_images[m.gauge_image].data(), shutter_images[m.scale_image].data());
     else
       problem.AddResidualBlock(
@@ -777,7 +879,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     for (uint32_t id : used_images) {
       if (shutter)
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<Position, 3, 10>(new Position{nav.at(id)}), nav_loss,
+            new ceres::AutoDiffCostFunction<Position, 3, 13>(new Position{nav.at(id)}), nav_loss,
             shutter_images[id].data());
       else
         problem.AddResidualBlock(
@@ -802,7 +904,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         rel_pos_loss = new ceres::CauchyLoss(NavigationRelativeGate / NavigationRelativeSigma);
       if (shutter)
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<RelativePositionCost, 3, 10, 10>(
+            new ceres::AutoDiffCostFunction<RelativePositionCost, 3, 13, 13>(
                 new RelativePositionCost{rp.delta, rp.sigma}),
             rel_pos_loss, shutter_images[rp.a].data(), shutter_images[rp.b].data());
       else
@@ -830,7 +932,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         body_rel_loss = new ceres::CauchyLoss(NavigationRelativeGate / NavigationRelativeSigma);
       if (shutter)
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<BodyRelativePositionCost, 3, 10, 10>(
+            new ceres::AutoDiffCostFunction<BodyRelativePositionCost, 3, 13, 13>(
                 new BodyRelativePositionCost{bp.delta_cam_a, bp.sigma}),
             body_rel_loss, shutter_images[bp.a].data(), shutter_images[bp.b].data());
       else
@@ -839,6 +941,56 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
                 new BodyRelativePositionCost{bp.delta_cam_a, bp.sigma}),
             body_rel_loss, m.images[bp.a].pose.params.data(), m.images[bp.b].pose.params.data());
       ++body_relative_position_count;
+    }
+  }
+  size_t shutter_velocity_prior_count = 0;
+  size_t kinematic_pair_count = 0;
+  if (prob_velocity_requested) {
+    ceres::LossFunction* vel_prior_loss = nullptr;
+    for (const auto& vp : shutter_velocities) {
+      if (!used_images.count(vp.image) || !(vp.sigma > 0.0) || !vp.velocity_world.allFinite())
+        continue;
+      const bool fixed_pose = (!metric && vp.image == m.gauge_image) ||
+                              (!variable_images.empty() && !variable_images.count(vp.image));
+      if (fixed_pose && fixed_rig_and_readout)
+        continue;
+      if (!vel_prior_loss)
+        vel_prior_loss = new ceres::CauchyLoss(2.5);
+      problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<ShutterVelocityPriorCost, 3, 13>(
+              new ShutterVelocityPriorCost{vp.velocity_world, vp.sigma}),
+          vel_prior_loss, shutter_images[vp.image].data());
+      ++shutter_velocity_prior_count;
+    }
+    ceres::LossFunction* trap_loss = nullptr;
+    ceres::LossFunction* acc_loss = nullptr;
+    for (const auto& kp : kinematic_pairs) {
+      if (!used_images.count(kp.a) || !used_images.count(kp.b) || kp.dt_seconds < 0.05 ||
+          kp.dt_seconds > 2.5)
+        continue;
+      const bool const_a = ((!metric && kp.a == m.gauge_image) ||
+                            (!variable_images.empty() && !variable_images.count(kp.a))) &&
+                           fixed_rig_and_readout;
+      const bool const_b = ((!metric && kp.b == m.gauge_image) ||
+                            (!variable_images.empty() && !variable_images.count(kp.b))) &&
+                           fixed_rig_and_readout;
+      if (const_a && const_b)
+        continue;
+      if (!trap_loss)
+        trap_loss = new ceres::HuberLoss(3.0);
+      if (!acc_loss)
+        acc_loss = new ceres::HuberLoss(3.0);
+      const double sigma_trap = std::hypot(0.010, 0.15 * kp.dt_seconds * kp.dt_seconds / 12.0);
+      const double sigma_acc = std::max(0.15, 1.5 * kp.dt_seconds);
+      problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<KinematicTrapezoidCost, 3, 13, 13>(
+              new KinematicTrapezoidCost{kp.dt_seconds, sigma_trap}),
+          trap_loss, shutter_images[kp.a].data(), shutter_images[kp.b].data());
+      problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<KinematicAccelCost, 3, 13, 13>(
+              new KinematicAccelCost{sigma_acc}),
+          acc_loss, shutter_images[kp.a].data(), shutter_images[kp.b].data());
+      ++kinematic_pair_count;
     }
   }
   if (shutter && !imu_omega.empty()) {
@@ -856,7 +1008,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       const double sigma =
           (cid < 2 && imu_shutter_sigma[cid] > 0.0) ? imu_shutter_sigma[cid] : ImuShutterRotationSigma;
       problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<ImuShutterRotation, 3, 10, 9>(
+          new ceres::AutoDiffCostFunction<ImuShutterRotation, 3, 13, 9>(
               new ImuShutterRotation{imu_omega[id], sigma}),
           imu_shutter_loss, shutter_images[id].data(),
           shutter_cameras[cid].data());
@@ -929,7 +1081,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         }
         if (shutter) {
           problem.AddResidualBlock(
-              new ceres::AutoDiffCostFunction<RigLink, 6, 10, 10, 7>(
+              new ceres::AutoDiffCostFunction<RigLink, 6, 13, 13, 7>(
                   new RigLink{f.delta_rotation.normalized(), f.delta_translation, rot_sigma,
                               pos_sigma}),
               rig_loss, shutter_images[f.left].data(), shutter_images[f.right].data(),
@@ -938,7 +1090,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
             if (!rig_shutter_loss)
               rig_shutter_loss = new ceres::HuberLoss(10);
             problem.AddResidualBlock(
-                new ceres::AutoDiffCostFunction<RigShutterRotation, 3, 10, 10, 9, 9, 7>(
+                new ceres::AutoDiffCostFunction<RigShutterRotation, 3, 13, 13, 9, 9, 7>(
                     new RigShutterRotation),
                 rig_shutter_loss, shutter_images[f.left].data(), shutter_images[f.right].data(),
                 shutter_cameras[m.images[f.left].camera].data(),
@@ -972,7 +1124,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   size_t schur_cols = 0;
   bool use_cuda_dense = false;
   if (global_large) {
-    schur_cols = used_images.size() * (shutter ? 9 : 6) +
+    const size_t img_tangent = shutter ? (variable_velocity_count ? 12 : 9) : 6;
+    schur_cols = used_images.size() * img_tangent +
                  used_cameras.size() * (shutter ? 9 : 8) + (rig_frames ? 6 : 0);
     // Mixed-precision CUDA Cholesky holds ~12 B/entry on GPU (FP64 + FP32 lhs plus workspace).
     const size_t dense_bytes = size_t(12) * schur_cols * schur_cols;
@@ -1017,7 +1170,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     std::vector<Eigen::Vector3d> points;
     std::vector<std::array<double, 7>> poses;
     std::array<std::array<double, 8>, 2> cameras{};
-    std::vector<std::array<double, 10>> shutter_images;
+    std::vector<std::array<double, 13>> shutter_images;
     std::array<std::array<double, 9>, 2> shutter_cameras{};
     std::array<double, 7> rig{};
   };
@@ -1135,6 +1288,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     for (uint32_t id : used_images) {
       std::copy_n(shutter_images[id].data(), 7, m.images[id].pose.params.data());
       std::copy_n(shutter_images[id].data() + 7, 3, shutter->rotation[id].data());
+      if (prob_velocity_requested && vel_constrained[id] != 0)
+        std::copy_n(shutter_images[id].data() + 10, 3, shutter->velocity[id].data());
     }
     for (uint32_t cid : used_cameras) {
       std::copy_n(shutter_cameras[cid].data(), 8, m.cameras[cid].params.data());
@@ -1196,6 +1351,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           {"relative_rotation_priors", relative_rotation_count},
           {"relative_position_priors", relative_position_count},
           {"body_relative_position_priors", body_relative_position_count},
+          {"shutter_velocity_priors", shutter_velocity_prior_count},
+          {"kinematic_velocity_pairs", kinematic_pair_count},
           {"rolling_shutter", shutter != nullptr},
           {"observations", observations},
           {"solver", ceres::LinearSolverTypeToString(summary.linear_solver_type_used)},

@@ -79,6 +79,10 @@ size_t ReanchorRigOutliers(const Scene& scene, Reconstruction& model, const Shut
                            int workers);
 void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,
                          ShutterMotion& motion, uint32_t id);
+std::vector<ShutterVelocityPrior> BuildShutterVelocityPriors(
+    const Reconstruction& model, const ExposureKinematics& kinematics, bool imu_attitude_verified);
+std::vector<KinematicVelocityPair> BuildKinematicVelocityPairs(const Scene& scene,
+                                                               const Reconstruction& model);
 void RescueRigFrames(const Scene& scene, const std::filesystem::path& work,
                      const ShutterInputs& inputs, int workers, const AlignmentLimits& limits,
                      int ba_workers, EvaluatedAxis& accepted_axis);

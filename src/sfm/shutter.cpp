@@ -833,6 +833,9 @@ AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& screen_base
   opt_cfg.frames = inputs.frames;
   opt_cfg.imu_omega = inputs.imu_omega;
   opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  opt_cfg.shutter_velocities =
+      BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
+  opt_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
   // Start from the pre-settled global-shutter screen_base so initial_cost -> final_cost measures
   // pure rolling-shutter cost reduction unconfounded by RigLink/plane relaxation.
   const auto opt = Optimize(model, scene.cameras, "fixed", opt_cfg);
@@ -899,6 +902,9 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   opt_cfg.frames = inputs.frames;
   opt_cfg.imu_omega = inputs.imu_omega;
   opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  opt_cfg.shutter_velocities =
+      BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
+  opt_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
   report["optimization"] = Optimize(model, scene.cameras, "principal", opt_cfg);
   RefitExcludedShutterTracks(model, motion, active_training, ba_training, workers);
   // Held-out reprojection with every camera fixed: the source projection against the
@@ -990,9 +996,22 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   result.accepted = FailedChecks(checks).empty();
   report["used"] = result.accepted;
   report["reason"] = result.accepted ? "accepted" : "rolling-shutter candidate failed acceptance";
+  std::vector<double> vel_adjust;
+  for (uint32_t i = 0; i < finalized.images.size(); ++i)
+    if (finalized.images[i].registered && i < inputs.kinematics.velocity.size() &&
+        inputs.kinematics.velocity[i].allFinite()) {
+      Eigen::Vector3d v_w = inputs.kinematics.velocity[i];
+      if (inputs.imu_attitude_verified && i < inputs.kinematics.omega_world.size() &&
+          i < inputs.kinematics.lever_arm.size() && inputs.kinematics.omega_world[i].allFinite() &&
+          inputs.kinematics.lever_arm[i].allFinite())
+        v_w -= inputs.kinematics.omega_world[i].cross(inputs.kinematics.lever_arm[i]);
+      const Eigen::Vector3d v_prior_cam = finalized.images[i].pose.Rotation() * v_w;
+      vel_adjust.push_back((motion.velocity[i] - v_prior_cam).norm());
+    }
   report["readout_s"] = motion.readout;
   report["readout_rotation_deg"] = Statistics(rotation);
   report["readout_translation_m"] = Statistics(translation);
+  report["velocity_adjustment_m_s"] = Statistics(vel_adjust);
   report["readout_consistency"] = consistency;
   report["observation_shift_px"] = Statistics(shift);
   report["validation_before_px"] = validation_before;
@@ -1153,6 +1172,49 @@ void UpdateImageVelocity(const Reconstruction& model, const ExposureKinematics& 
 void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,
                          ShutterMotion& motion, uint32_t id) {
   UpdateImageVelocity(model, inputs.kinematics, motion, id);
+}
+
+std::vector<ShutterVelocityPrior> BuildShutterVelocityPriors(
+    const Reconstruction& model, const ExposureKinematics& kinematics, bool imu_attitude_verified) {
+  std::vector<ShutterVelocityPrior> priors;
+  const size_t n = model.images.size();
+  if (kinematics.velocity.size() != n)
+    return priors;
+  priors.reserve(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!model.images[i].registered || !kinematics.velocity[i].allFinite())
+      continue;
+    Eigen::Vector3d v_world = kinematics.velocity[i];
+    if (imu_attitude_verified && i < kinematics.omega_world.size() &&
+        i < kinematics.lever_arm.size() && kinematics.omega_world[i].allFinite() &&
+        kinematics.lever_arm[i].allFinite())
+      v_world -= kinematics.omega_world[i].cross(kinematics.lever_arm[i]);
+    if (v_world.allFinite())
+      priors.push_back({i, v_world, 0.035});
+  }
+  return priors;
+}
+
+std::vector<KinematicVelocityPair> BuildKinematicVelocityPairs(const Scene& scene,
+                                                               const Reconstruction& model) {
+  std::vector<KinematicVelocityPair> pairs;
+  const size_t n = model.images.size();
+  if (scene.images.size() != n)
+    return pairs;
+  std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
+  for (uint32_t i = 0; i < n; ++i)
+    if (model.images[i].registered && model.images[i].camera < 2)
+      by_lens[model.images[i].camera].emplace_back(ExposureTime(scene.images[i]), i);
+  for (uint32_t cid = 0; cid < 2; ++cid) {
+    auto& seq = by_lens[cid];
+    std::sort(seq.begin(), seq.end());
+    for (size_t k = 1; k < seq.size(); ++k) {
+      const double dt = seq[k].first - seq[k - 1].first;
+      if (dt >= 0.05 && dt <= 2.5)
+        pairs.push_back({seq[k - 1].second, seq[k].second, dt});
+    }
+  }
+  return pairs;
 }
 
 size_t PolishMinExtraMerges(size_t total_tracks) {
@@ -1318,9 +1380,6 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
   };
   bool plane_improved = false;
   for (int round = 0; round < MaxPolishMergeRounds; ++round) {
-    for (uint32_t i = 0; i < model.images.size(); ++i)
-      if (model.images[i].registered)
-        UpdateImageVelocity(model, polish_kinematics, motion, i);
     const Json track_merge =
         MergeShutterTracksWithIndex(matches_path, match_index, model, motion, workers);
     const size_t merged_points = track_merge.at("merged_points").get<size_t>();
@@ -1365,6 +1424,9 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     polish_cfg.imu_omega = polish_omega;
     polish_cfg.imu_shutter_sigma = polish_imu_sigma;
     polish_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+    polish_cfg.shutter_velocities =
+        BuildShutterVelocityPriors(model, polish_kinematics, inputs.imu_attitude_verified);
+    polish_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
     polish_opt = Optimize(model, scene.cameras, "principal", polish_cfg);
     RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
     const double after_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
@@ -1373,9 +1435,6 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
   const Json track_merge = {{"merged_points", total_merged_points},
                             {"merged_components", total_merged_components},
                             {"rounds", track_merge_rounds}};
-  for (uint32_t i = 0; i < model.images.size(); ++i)
-    if (model.images[i].registered)
-      UpdateImageVelocity(model, polish_kinematics, motion, i);
   std::vector<double> shift;
   auto finalized = FinalizeShutterModel(model, motion, workers, shift);
   const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);

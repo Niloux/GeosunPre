@@ -9868,6 +9868,270 @@ void TestOptimizationSoftRigAndBodyRelativePosition() {
   }
 }
 
+void TestShutterProbabilisticVelocityStationaryAndAccel() {
+  Camera cam;
+  cam.width = 1600;
+  cam.height = 1600;
+  cam.params = {520.0, 520.0, 800.0, 800.0, 0.0, 0.0, 0.0, 0.0};
+  const Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+  constexpr double kTrueReadout = 0.025;  // 25 ms along rows
+
+  // Subtest 1: 16 stationary frames over 0.37 m near gravel + 24 moving frames (0.8 m/s).
+  // Inject 0.15 m/s fake GNSS velocity drift on stationary frames; probabilistic 13D BA must
+  // collapse stationary posterior velocity < 0.025 m/s, keep stationary median reproj < 0.5 px,
+  // and recover unbiased global readout within 1.5 ms.
+  {
+    constexpr uint32_t kStill = 16, kMove = 24, kN = kStill + kMove;
+    constexpr double kDt = 0.5;
+    Scene scene;
+    scene.cameras = {cam, cam};
+    scene.images.resize(kN);
+    Reconstruction model;
+    model.cameras = {cam, cam};
+    model.images.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN);
+    std::vector<Eigen::Vector3d> gt_v_world(kN, Eigen::Vector3d::Zero());
+    ShutterMotion gt_motion;
+    gt_motion.axis = 1;
+    gt_motion.readout = {kTrueReadout, kTrueReadout};
+    gt_motion.rotation.assign(kN, Eigen::Vector3d::Zero());
+    gt_motion.velocity.assign(kN, Eigen::Vector3d::Zero());
+
+    // Physically continuous trajectory: stationary i=0..15 (c=0, v=0), smooth accel ramp at i=16
+    // (v=0.4 m/s, c=0.10 m) and i=17..39 (v=0.8 m/s, c advances by 0.4 m/frame), so c(t) = int v dt.
+    double cx = 0.0;
+    for (uint32_t i = 0; i < kN; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].seconds = double(i) * kDt;
+      scene.images[i].pose_seconds = scene.images[i].seconds;
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      double vx = 0.0;
+      if (i == kStill)
+        vx = 0.4;
+      else if (i > kStill)
+        vx = 0.8;
+      if (i > 0) {
+        const double vx_prev = gt_v_world[i - 1].x();
+        cx += 0.5 * (vx_prev + vx) * kDt;
+      }
+      Eigen::Vector3d c(cx, 0.0, 0.0);
+      if (i < kStill)
+        c.x() += 0.0005 * std::sin(double(i));
+      gt_v_world[i] = Eigen::Vector3d(vx, 0.0, 0.0);
+      nav[i] = c;
+      model.images[i].pose.Set(q, -(q * c));
+      gt_motion.velocity[i] = q * gt_v_world[i];
+    }
+
+    // Generate near gravel points (z = 0.37..0.9 m) + mid-range structure (z = 1.5..5.0 m).
+    std::mt19937 rng(31415);
+    std::uniform_real_distribution<double> ux(-0.5, 11.0), uy(-1.5, 1.5), uz_mid(1.5, 5.0);
+    std::uniform_real_distribution<double> ux_near(-0.35, 0.55), uy_near(-0.35, 0.35),
+        uz_near(0.37, 0.65);
+    auto add_pts = [&](int count, bool near_gravel) {
+      for (int k = 0; k < count; ++k) {
+        const Eigen::Vector3d pt = near_gravel ? Eigen::Vector3d(ux_near(rng), uy_near(rng), uz_near(rng))
+                                               : Eigen::Vector3d(ux(rng), uy(rng), uz_mid(rng));
+        ModelPoint mp;
+        mp.xyz = pt;
+        for (uint32_t i = 0; i < kN; ++i) {
+          const Eigen::Vector3d v_ref = model.images[i].pose.Apply(pt);
+          if (v_ref.z() <= 0.25)
+            continue;
+          // Fixed-point solve for rolling-shutter pixel projection.
+          double s = 0.0;
+          Eigen::Vector2d px = Eigen::Vector2d::Zero();
+          bool ok = true;
+          for (int it = 0; it < 5; ++it) {
+            const Eigen::Vector3d v_exp = gt_motion.Apply(i, 0, s, v_ref);
+            if (v_exp.z() <= 0.20) {
+              ok = false;
+              break;
+            }
+            px = cam.Project(v_exp);
+            s = gt_motion.Fraction(cam, px);
+          }
+          if (!ok || px.x() < 40 || px.x() >= cam.width - 40 || px.y() < 40 ||
+              px.y() >= cam.height - 40)
+            continue;
+          const uint32_t fid = uint32_t(model.images[i].pixels.size());
+          model.images[i].pixels.push_back(px);
+          model.images[i].points.push_back(model.points.size());
+          mp.track.push_back({i, fid});
+        }
+        if (mp.track.size() >= 3)
+          model.points.push_back(std::move(mp));
+      }
+    };
+    add_pts(180, true);
+    add_pts(350, false);
+
+    // Build noisy ENH priors: inject 0.15 m/s fake GNSS drift on ALL stationary frames!
+    ShutterMotion solve_motion = gt_motion;
+    solve_motion.readout = {0.0, 0.0};
+    std::vector<ShutterVelocityPrior> vel_priors;
+    std::vector<KinematicVelocityPair> kin_pairs;
+    for (uint32_t i = 0; i < kN; ++i) {
+      Eigen::Vector3d v_enh = gt_v_world[i];
+      if (i < kStill)
+        v_enh = Eigen::Vector3d(-0.15, 0.04, 0.0);  // Fake GNSS drift like Japan 00273-R!
+      solve_motion.velocity[i] = q * v_enh;
+      vel_priors.push_back({i, v_enh, 0.035});
+      if (i + 1 < kN)
+        kin_pairs.push_back({i, i + 1, kDt});
+    }
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.iterations = 80;
+    opt.navigation = nav;
+    opt.shutter = &solve_motion;
+    opt.shutter_velocities = vel_priors;
+    opt.kinematic_pairs = kin_pairs;
+    const Json rep = Optimize(model, {cam, cam}, "fixed", opt);
+    Require(rep.at("converged").get<bool>(), "Probabilistic shutter BA did not converge");
+    RequireNearScalar(solve_motion.readout[0], kTrueReadout, 0.0015,
+                      "Probabilistic shutter BA readout drifted");
+    double max_still_speed = 0.0;
+    std::vector<double> still_errs;
+    for (uint32_t i = 0; i < kStill; ++i) {
+      max_still_speed = std::max(max_still_speed, solve_motion.velocity[i].norm());
+      for (uint32_t f = 0; f < model.images[i].points.size(); ++f) {
+        const uint64_t pid = model.images[i].points[f];
+        if (pid != NoPoint)
+          still_errs.push_back(ShutterError(model, solve_motion, {i, f}, model.points[pid].xyz));
+      }
+    }
+    Require(max_still_speed < 0.025,
+            "Stationary posterior speed must collapse < 0.025 m/s, got " +
+                std::to_string(max_still_speed));
+    Require(!still_errs.empty() && Quantile(still_errs, 0.5) < 0.5,
+            "Stationary near-gravel median reprojection must be < 0.5 px, got " +
+                std::to_string(Quantile(still_errs, 0.5)));
+  }
+
+  // Subtest 2: Constant-acceleration start/stop trajectory (a = +-1.0 m/s^2) + Review Focus #3
+  // degenerate inputs (1 non-finite ENH velocity + 1 isolated frame with dt=10 s).
+  {
+    constexpr uint32_t kN = 32;
+    constexpr double kDt = 0.4;
+    Scene scene;
+    scene.cameras = {cam, cam};
+    scene.images.resize(kN);
+    Reconstruction model;
+    model.cameras = {cam, cam};
+    model.images.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN);
+    std::vector<Eigen::Vector3d> gt_v_world(kN);
+    ShutterMotion gt_motion;
+    gt_motion.axis = 1;
+    gt_motion.readout = {kTrueReadout, kTrueReadout};
+    gt_motion.rotation.assign(kN, Eigen::Vector3d::Zero());
+    gt_motion.velocity.assign(kN, Eigen::Vector3d::Zero());
+
+    // Exact quadratic accel for i in [0..15] (v: 0 -> 1.6 m/s) then brake [16..31] (1.6 -> 0 m/s).
+    double x = 0.0, v = 0.0;
+    for (uint32_t i = 0; i < kN; ++i) {
+      const double a = (i < 16) ? 0.25 : -0.25;
+      if (i > 0) {
+        const double a_prev = (i - 1 < 16) ? 0.25 : -0.25;
+        x += v * kDt + 0.5 * a_prev * kDt * kDt;
+        v += a_prev * kDt;
+      }
+      (void)a;
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].seconds = (i == kN - 1) ? (double(i - 1) * kDt + 10.0) : (double(i) * kDt);
+      scene.images[i].pose_seconds = scene.images[i].seconds;
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      nav[i] = Eigen::Vector3d(x, 0.0, 0.0);
+      gt_v_world[i] = Eigen::Vector3d(v, 0.0, 0.0);
+      model.images[i].pose.Set(q, -(q * nav[i]));
+      gt_motion.velocity[i] = q * gt_v_world[i];
+    }
+
+    std::mt19937 rng(27182);
+    std::uniform_real_distribution<double> ux(-1.0, x + 2.0), uy(-2.0, 2.0), uz(1.5, 5.5);
+    for (int k = 0; k < 420; ++k) {
+      const Eigen::Vector3d pt(ux(rng), uy(rng), uz(rng));
+      ModelPoint mp;
+      mp.xyz = pt;
+      for (uint32_t i = 0; i < kN; ++i) {
+        const Eigen::Vector3d v_ref = model.images[i].pose.Apply(pt);
+        if (v_ref.z() <= 0.3)
+          continue;
+        double s = 0.0;
+        Eigen::Vector2d px = Eigen::Vector2d::Zero();
+        bool ok = true;
+        for (int it = 0; it < 5; ++it) {
+          const Eigen::Vector3d v_exp = gt_motion.Apply(i, 0, s, v_ref);
+          if (v_exp.z() <= 0.2) {
+            ok = false;
+            break;
+          }
+          px = cam.Project(v_exp);
+          s = gt_motion.Fraction(cam, px);
+        }
+        if (!ok || px.x() < 40 || px.x() >= cam.width - 40 || px.y() < 40 ||
+            px.y() >= cam.height - 40)
+          continue;
+        const uint32_t fid = uint32_t(model.images[i].pixels.size());
+        model.images[i].pixels.push_back(px);
+        model.images[i].points.push_back(model.points.size());
+        mp.track.push_back({i, fid});
+      }
+      if (mp.track.size() >= 3)
+        model.points.push_back(std::move(mp));
+    }
+
+    ShutterMotion solve_motion = gt_motion;
+    solve_motion.readout = {0.0, 0.0};
+    std::vector<ShutterVelocityPrior> vel_priors;
+    std::vector<KinematicVelocityPair> kin_pairs;
+    std::normal_distribution<double> vnoise(0.0, 0.025);
+    for (uint32_t i = 0; i < kN; ++i) {
+      Eigen::Vector3d v_enh = gt_v_world[i] + Eigen::Vector3d(vnoise(rng), vnoise(rng), 0.0);
+      if (i == 10) {
+        // Review Focus #3: non-finite ENH velocity must be handled cleanly without NaN.
+        v_enh = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+        solve_motion.velocity[i] = Eigen::Vector3d::Zero();
+      } else {
+        solve_motion.velocity[i] = q * v_enh;
+      }
+      vel_priors.push_back({i, v_enh, 0.035});
+      if (i + 1 < kN) {
+        const double dt = scene.images[i + 1].seconds - scene.images[i].seconds;
+        if (dt >= 0.05 && dt <= 2.5)
+          kin_pairs.push_back({i, i + 1, dt});
+      }
+    }
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.iterations = 80;
+    opt.navigation = nav;
+    opt.shutter = &solve_motion;
+    opt.shutter_velocities = vel_priors;
+    opt.kinematic_pairs = kin_pairs;
+    const Json rep = Optimize(model, {cam, cam}, "fixed", opt);
+    Require(rep.at("converged").get<bool>(), "Accel probabilistic shutter BA did not converge");
+    RequireNearScalar(solve_motion.readout[0], kTrueReadout, 0.0015,
+                      "Accel trajectory readout must stay unbiased within 1.5 ms");
+    double sum_err = 0.0;
+    for (uint32_t i = 0; i < kN; ++i) {
+      Require(solve_motion.velocity[i].allFinite(), "Posterior velocity must be finite");
+      if (i < kN - 1)
+        sum_err += (solve_motion.velocity[i] - gt_motion.velocity[i]).norm();
+    }
+    Require(sum_err / double(kN - 1) < 0.05,
+            "Mean velocity error on constant-accel trajectory must be < 0.05 m/s, got " +
+                std::to_string(sum_err / double(kN - 1)));
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -10025,6 +10289,8 @@ int main() {
        geosun::TestRigHeaderAndVerifiedPairSeamAudit},
       {"Optimization_SoftRigAndBodyRelativePosition",
        geosun::TestOptimizationSoftRigAndBodyRelativePosition},
+      {"Shutter_ProbabilisticVelocityStationaryAndAccel",
+       geosun::TestShutterProbabilisticVelocityStationaryAndAccel},
   };
   for (const auto& c : cases) {
     try {
