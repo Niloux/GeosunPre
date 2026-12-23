@@ -1620,7 +1620,7 @@
 ## 49. Global SfM + 13D 概率卷帘速度 + GPU Bordered Cluster-Jacobi 架构重构与 8 场景全量回归（2026-12-24）
 
 - **重构动机与彻底退役项（零补丁、零历史包袱）**：
-  - 针对旧贪心增量 SfM 的四大底层缺陷（增长顺序敏感与双臂碰撞 `公园 1.15 m` 断缝、SfM 缺失早期软双目 Rig 致背靠背无共视静止段解耦漂开、`shutter` 将带噪 ENH 差分速度锁死为常量并靠规则树 `ZeroStationaryKinematicsVelocities` 硬开关、大场景 `ITERATIVE_SCHUR + SCHUR_JACOBI` 无法处理长环路与共享内参耦合低频模态），按设计规格书 [2026-12-23-geosunpre-clean-sfm-shutter-architecture-design.md](superpowers/specs/2026-12-23-geosunpre-clean-sfm-shutter-architecture-design.md) 完成四项正交架构重构，并**彻底删除** `src/sfm/pose_graph.{h,cpp}`（`SynchronizePoseGraph` / `DetectVisualSeams` / `pose_graph` 钩子）、`ZeroStationaryKinematicsVelocities`、`cache/incremental.bin`、`DiagnoseStallNavigationGate`、`FitImuAnchoredSimilarity` 与 `jump_bridges`。
+  - 针对旧贪心增量 SfM 的四大底层缺陷（增长顺序敏感与双臂碰撞 `公园 1.15 m` 断缝、SfM 缺失早期软双目 Rig 致背靠背无共视静止段解耦漂开、`shutter` 将带噪 ENH 差分速度锁死为常量并靠规则树 `ZeroStationaryKinematicsVelocities` 硬开关、大场景 `ITERATIVE_SCHUR + SCHUR_JACOBI` 无法处理长环路与共享内参耦合低频模态），完成四项正交架构重构，并**彻底删除** `src/sfm/pose_graph.{h,cpp}`（`SynchronizePoseGraph` / `DetectVisualSeams` / `pose_graph` 钩子）、`ZeroStationaryKinematicsVelocities`、`cache/incremental.bin`、`DiagnoseStallNavigationGate`、`FitImuAnchoredSimilarity` 与 `jump_bridges`。
 - **四大正交架构支柱**：
   1. **M1 — 统一双目 Rig、只读断缝审计、抗弯曲 IMU 一致性与 13D 概率卷帘速度**：
      - 抽出 [src/sfm/rig.{h,cpp}](../src/sfm/rig.cpp) 统一 `RigFrame` / `MakeAsyncRigFrame` / `BuildRigFrames` / `PredictCompanionPose` / 紧共识 `RigExtrinsic`；抽出只读审计 `AuditVerifiedPairSeams` 与 `AuditConsecutiveVisualSeams`（[src/sfm/structure.{h,cpp}](../src/sfm/structure.cpp)）。
@@ -1659,4 +1659,8 @@
 - **代表场景 `export` + `geosunpre check` 端到端交付回读校验**：
   - [output/展厅-arch](../output/展厅-arch)（同步室内）：`588/588` 注册、`158,568` 点 / `779,211` 观测、`Diffuse PLY` `72.68%` 重着色、监督 `344.2M` 深度 / `407.6M` 法向像素，`geosunpre check` **`passed: true`**。
   - [output/日本-arch](../output/日本-arch)（异步室外 2.6 m 弯曲 SLAM + 静止砾石）：`2035/2035` 注册、`546,029` 点 / `2,156,542` 观测、`LasDriftWarp active`（`smooth_p90 = 940.8 mm`，`p2p_p90 201.5 → 72.7 mm`）、监督 `687.8M` 深度 / `1,303.9M` 法向像素，`geosunpre check` **`passed: true`**。
-- **未验证项**：尚未将 `output/展厅-arch`、`output/日本-arch` 等交付包送入下游 `GeosunSplat` 执行 3DGS 全量训练对比；其余 6 个 `-arch` 工作目录仅验证至 `cleanup`（已完整留存本地，可随时独立 `export`）。
+- **整支独立代码审查与收口复验（`b3cde71..89d8b1f` → `55c8f7d`）**：
+  - 独立只读审查检出 3 项 Critical、7 项 Important 与 6 项清理型 Minor，已全部一次性修复并补齐 6 组回归单测：Stage 6 `calibrate` 低覆盖复救失败在 `allow_partial=false` 下严格抛 `RegistrationIncomplete`；`EstimateImuTimeOffset` 全程锁定单一可比评分模式（`global` / `relative`）防跨 `2.0°` 悬崖误跳；`SolveGlobalPositions` Path 2 全小步长（`< 5 cm`）自动回退 `path3_visual_fallback` 并在 `m_count == 0` 锁定尺度规范；`RefreshFromNavigationModel` 在弯曲 SLAM 下保留精确相对 `"hand_eye"` 视轴；`BorderedClusterJacobiCore` 异常 Cholesky 回退改特征值钳位严格 SPD 并将 `Erase(this)` 移出 `#ifndef CERES_NO_CUDA`；`GlobalTriangulateTracks` `RefinePoint` 异常隔离与确定性破平；Step 2b 三层覆盖优先采样；`gauge_image != scale_image` 守卫；`RigExtrinsic` 宽共识退火与保底；刷新 `polish` 后 `velocity_adjustment_m_s` 及清理 `LocalNavigationTarget` 死参数与 Delivery `C4189` 警告。
+  - 终态编译与单测：`.\tools\windows\build.ps1 -Tests`（Dev Release，`/W4` 零新增警告，CTest **2/2 `[PASS]`**，`12.97 s`）与 `.\tools\windows\build.ps1 -Delivery`（Delivery Release `gs_pre.exe`，`/W4` 零新增警告）均一次通过。
+  - 审查收口版弯曲 SLAM 独立复测（[work/日本-arch-rev](../work/日本-arch-rev)，`55c8f7d`）：`2035/2035` 全注册，因保留精确 `"hand_eye"` 视轴（`imu_src=['hand_eye','navigation']`），`sfm` 进一步提速至 **`206.4 s`（较 `pgo-fix4` `371.6 s` 提速 `-44.5%`、较审查前 `-31.7%`）**，`sfm` 与 `cl` 断缝均为 `0`，`shutter`（`scoring_mode=relative, 0.0 ms`、`degraded=0`、`val=1.0475 px`、`polish plane_p90=61.82 mm`、`vadj=0.035/0.148 m/s`）与 `cleanup`（`546,943` 点、`0.8128/1.9397 px`）全部一次通过且优于审查前。
+- **未验证项**：尚未将 `output/展厅-arch`、`output/日本-arch` 等交付包送入下游 `GeosunSplat` 执行 3DGS 全量训练对比；其余 6 个 `-arch` 工作目录与 `work/日本-arch-rev` 仅验证至 `cleanup`（均完整留存本地，可随时独立 `export`）。
