@@ -122,8 +122,7 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
                                       const std::vector<Pair>& pairs,
                                       const std::vector<size_t>& neighbors,
                                       const std::vector<Eigen::Vector3d>& positions, uint32_t id,
-                                      Eigen::Vector3d* out_offset = nullptr,
-                                      double* out_spread = nullptr);
+                                      Eigen::Vector3d* out_offset = nullptr);
 
 size_t GuidedRegisterStalled(const std::filesystem::path& work, const Scene& scene,
                              Reconstruction& m, const std::vector<Pair>& pairs,

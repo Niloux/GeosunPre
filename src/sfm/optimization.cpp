@@ -827,7 +827,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         ++variable_count;
     }
   }
-  if (!metric && used_images.count(m.gauge_image) && used_images.count(m.scale_image)) {
+  if (!metric && m.gauge_image != m.scale_image && m.gauge_baseline > 1e-6 &&
+      used_images.count(m.gauge_image) && used_images.count(m.scale_image)) {
     if (shutter)
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<Baseline, 1, 13, 13>(new Baseline{m.gauge_baseline}),
@@ -982,8 +983,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     std::vector<ActiveKinPair> active_kin;
     active_kin.reserve(kinematic_pairs.size());
     for (const auto& kp : kinematic_pairs) {
-      if (!used_images.count(kp.a) || !used_images.count(kp.b) || kp.dt_seconds < 0.05 ||
-          kp.dt_seconds > 2.5)
+      if (kp.a == kp.b || !used_images.count(kp.a) || !used_images.count(kp.b) ||
+          kp.dt_seconds < 0.05 || kp.dt_seconds > 2.5)
         continue;
       const bool const_a = ((!metric && kp.a == m.gauge_image) ||
                             (!variable_images.empty() && !variable_images.count(kp.a))) &&
@@ -998,6 +999,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       // on 1 Hz walking so 1-second chords never override 200 Hz instantaneous ENH velocities.
       const Eigen::Vector3d v_chord =
           (m.images[kp.b].pose.Center() - m.images[kp.a].pose.Center()) / kp.dt_seconds;
+      if (!v_chord.allFinite())
+        continue;
       const double chord_speed = v_chord.norm();
       const double sigma_trap = std::hypot(0.010, 0.35 * chord_speed * kp.dt_seconds);
       const double pair_weight = 0.5 * (obs_weight(kp.a) + obs_weight(kp.b));

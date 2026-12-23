@@ -1106,115 +1106,9 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
     }
   }
 
-  if (has_nav) {
-    init_path = rot.in_enh_rot_frame ? "path1_enh_metric" : "path2_visual_metric";
-    std::vector<LinFactor3> factors;
-    factors.reserve(body_disp_edges.size() + clean_pairs.size() * 2 + active_rigs.size() +
-                    stationary_edges.size());
-    const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
-
-    auto add_disp_factor = [&](uint32_t a, uint32_t b, const Eigen::Vector3d& delta, double sigma,
-                               double huber) {
-      LinFactor3 f;
-      f.vars[0] = cam_var[a];
-      f.A[0] = -I3;
-      f.vars[1] = cam_var[b];
-      f.A[1] = I3;
-      f.rhs = delta;
-      f.base_w = 1.0 / (sigma * sigma);
-      f.huber_delta = huber;
-      f.n_vars = 2;
-      factors.push_back(f);
-    };
-
-    // 1. Drift-free verified IMU vector displacements (Path 1).
-    for (const auto& e : body_disp_edges)
-      add_disp_factor(e.a, e.b, e.delta_true, 0.03, 0.10);
-
-    // 2. Rotation-invariant stationary zero-displacement edges (Path 1 unverified + Path 2).
-    for (const auto& [a, b] : stationary_edges)
-      add_disp_factor(a, b, Eigen::Vector3d::Zero(), 0.02, 0.10);
-
-    // 3. Soft Rig edges: R_r * C_l - R_r * C_r - t_ext = R_r * dt_true (linear in C, t_ext!).
-    if (use_rig) {
-      for (const auto& ar : active_rigs) {
-        LinFactor3 f;
-        f.vars[0] = cam_var[ar.l];
-        f.A[0] = rot.rotations[ar.r];
-        f.vars[1] = cam_var[ar.r];
-        f.A[1] = -rot.rotations[ar.r];
-        f.vars[2] = rig_var;
-        f.A[2] = -I3;
-        f.rhs = rot.rotations[ar.r] * ar.dt_true;
-        f.base_w = 1.0 / (0.03 * 0.03);
-        f.huber_delta = 0.10;
-        f.n_vars = 3;
-        factors.push_back(f);
-      }
-    }
-
-    // 4. Nav-scaled visual direction edges (strictly in Stage-1 frame!) + loop orth-projection.
-    for (const auto& p : clean_pairs) {
-      if (p.a >= n_images || p.b >= n_images || !rot.in_component[p.a] || !rot.in_component[p.b])
-        continue;
-      Eigen::Vector3d d_ab;
-      if (!pair_dir_ab(p, d_ab))
-        continue;
-      const bool need_scaled =
-          !rot.in_enh_rot_frame || !lens_imu[scene.images[p.a].camera] ||
-          !lens_imu[scene.images[p.b].camera];
-      if (need_scaled && navigation[p.a].allFinite() && navigation[p.b].allFinite()) {
-        const double dt = std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
-        const double s_ab = (navigation[p.b] - navigation[p.a]).norm();
-        if (dt <= 5.0 && s_ab >= 0.05 && s_ab <= 8.0) {
-          if (p.angle >= 1.5)
-            add_disp_factor(p.a, p.b, s_ab * d_ab, 0.06, 0.25);
-          else if (p.angle >= 0.3)
-            add_disp_factor(p.a, p.b, s_ab * d_ab, 0.25, 0.50);
-        }
-      }
-      if (p.angle >= 1.5 && p.inliers.size() >= 20) {
-        const double dt_pair =
-            std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
-        const bool same_lens = (scene.images[p.a].camera == scene.images[p.b].camera);
-        // In Path 1, consecutive same-lens pairs already have exact drift-free metric vector
-        // displacements; adding dense homogeneous P_orth = I - d*d^T across 20+ neighbors per
-        // camera shrinks scale toward 0. Restrict P_orth in Path 1 to loop closures (dt > 5 s)
-        // and cross-lens links with bounded weight so true metric scale is strictly preserved.
-        if (!rot.in_enh_rot_frame || !same_lens || dt_pair > 5.0) {
-          const Eigen::Matrix3d P_orth = I3 - d_ab * d_ab.transpose();
-          LinFactor3 f;
-          f.vars[0] = cam_var[p.a];
-          f.A[0] = -P_orth;
-          f.vars[1] = cam_var[p.b];
-          f.A[1] = P_orth;
-          f.rhs = Eigen::Vector3d::Zero();
-          const double w_vis = std::min(std::sqrt(double(p.inliers.size())), 10.0) * 0.2;
-          f.base_w = w_vis * w_vis;
-          f.huber_delta = 0.25;
-          f.n_vars = 2;
-          factors.push_back(f);
-        }
-      }
-    }
-
-    // 5. Weak continuity safeguard on unverified consecutive frames (handles pure-rotation
-    //    turns or low-parallax transitions without distorting metric scale).
-    for (const auto& [a, b] : unverified_consec) {
-      const double step = (navigation[b] - navigation[a]).norm();
-      const double weak_sigma = std::max(0.5, 2.0 * step);
-      add_disp_factor(a, b, Eigen::Vector3d::Zero(), weak_sigma, 0.0);
-    }
-
-    Eigen::VectorXd x = Eigen::VectorXd::Zero(3 * total_lin_vars);
-    SolveLinearIrls3D(total_lin_vars, factors, x, 3);
-    for (uint32_t id : comp_nodes)
-      if (cam_var[id] >= 0)
-        C_init[id] = x.segment<3>(3 * cam_var[id]);
-    if (use_rig)
-      t_ext_init = x.segment<3>(3 * rig_var);
-  } else {
-    // Path 3: Non-metric pure visual initialization (MST along d_ab + 2-round BATA-style refinement).
+  auto run_path3_visual = [&](bool scale_to_nav) {
+    C_init.assign(n_images, Eigen::Vector3d::Zero());
+    t_ext_init.setZero();
     std::vector<size_t> pair_order;
     pair_order.reserve(clean_pairs.size());
     for (size_t i = 0; i < clean_pairs.size(); ++i) {
@@ -1228,7 +1122,9 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
       const bool ga = a.angle >= 1.5, gb = b.angle >= 1.5;
       if (ga != gb)
         return ga > gb;
-      return a.inliers.size() > b.inliers.size();
+      if (a.inliers.size() != b.inliers.size())
+        return a.inliers.size() > b.inliers.size();
+      return ia < ib;
     });
     Dsu dsu(n_images);
     std::vector<std::vector<std::pair<uint32_t, Eigen::Vector3d>>> tree(n_images);
@@ -1319,11 +1215,152 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         t_ext_init = x.segment<3>(3 * rig_var);
     }
     const double base_len = (C_init[scale_pair_b] - C_init[scale_pair_a]).norm();
-    if (base_len > 1e-6) {
-      for (uint32_t id : comp_nodes)
-        C_init[id] /= base_len;
-      t_ext_init /= base_len;
+    double target_len = 1.0;
+    if (scale_to_nav && navigation[scale_pair_a].allFinite() &&
+        navigation[scale_pair_b].allFinite()) {
+      const double nav_bl = (navigation[scale_pair_b] - navigation[scale_pair_a]).norm();
+      if (nav_bl >= 0.05)
+        target_len = nav_bl;
     }
+    if (base_len > 1e-6) {
+      const double s = target_len / base_len;
+      for (uint32_t id : comp_nodes)
+        C_init[id] *= s;
+      t_ext_init *= s;
+    }
+  };
+
+  if (has_nav) {
+    init_path = rot.in_enh_rot_frame ? "path1_enh_metric" : "path2_visual_metric";
+    std::vector<LinFactor3> factors;
+    factors.reserve(body_disp_edges.size() + clean_pairs.size() * 2 + active_rigs.size() +
+                    stationary_edges.size());
+    const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+
+    auto add_disp_factor = [&](uint32_t a, uint32_t b, const Eigen::Vector3d& delta, double sigma,
+                               double huber) {
+      LinFactor3 f;
+      f.vars[0] = cam_var[a];
+      f.A[0] = -I3;
+      f.vars[1] = cam_var[b];
+      f.A[1] = I3;
+      f.rhs = delta;
+      f.base_w = 1.0 / (sigma * sigma);
+      f.huber_delta = huber;
+      f.n_vars = 2;
+      factors.push_back(f);
+    };
+
+    size_t nonzero_scale_edges = 0;
+
+    // 1. Drift-free verified IMU vector displacements (Path 1).
+    for (const auto& e : body_disp_edges) {
+      add_disp_factor(e.a, e.b, e.delta_true, 0.03, 0.10);
+      if (e.delta_true.norm() >= 0.05)
+        ++nonzero_scale_edges;
+    }
+
+    // 2. Rotation-invariant stationary zero-displacement edges (Path 1 unverified + Path 2).
+    for (const auto& [a, b] : stationary_edges)
+      add_disp_factor(a, b, Eigen::Vector3d::Zero(), 0.02, 0.10);
+
+    // 3. Soft Rig edges: R_r * C_l - R_r * C_r - t_ext = R_r * dt_true (linear in C, t_ext!).
+    if (use_rig) {
+      for (const auto& ar : active_rigs) {
+        LinFactor3 f;
+        f.vars[0] = cam_var[ar.l];
+        f.A[0] = rot.rotations[ar.r];
+        f.vars[1] = cam_var[ar.r];
+        f.A[1] = -rot.rotations[ar.r];
+        f.vars[2] = rig_var;
+        f.A[2] = -I3;
+        f.rhs = rot.rotations[ar.r] * ar.dt_true;
+        f.base_w = 1.0 / (0.03 * 0.03);
+        f.huber_delta = 0.10;
+        f.n_vars = 3;
+        factors.push_back(f);
+      }
+    }
+
+    // 4. Nav-scaled visual direction edges (strictly in Stage-1 frame!) + loop orth-projection.
+    for (const auto& p : clean_pairs) {
+      if (p.a >= n_images || p.b >= n_images || !rot.in_component[p.a] || !rot.in_component[p.b])
+        continue;
+      Eigen::Vector3d d_ab;
+      if (!pair_dir_ab(p, d_ab))
+        continue;
+      const bool need_scaled =
+          !rot.in_enh_rot_frame || !lens_imu[scene.images[p.a].camera] ||
+          !lens_imu[scene.images[p.b].camera];
+      if (need_scaled && navigation[p.a].allFinite() && navigation[p.b].allFinite()) {
+        const double dt = std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
+        const double s_ab = (navigation[p.b] - navigation[p.a]).norm();
+        if (dt <= 5.0 && s_ab >= 0.05 && s_ab <= 8.0) {
+          if (p.angle >= 1.5) {
+            add_disp_factor(p.a, p.b, s_ab * d_ab, 0.06, 0.25);
+            ++nonzero_scale_edges;
+          } else if (p.angle >= 0.3) {
+            add_disp_factor(p.a, p.b, s_ab * d_ab, 0.25, 0.50);
+            ++nonzero_scale_edges;
+          }
+        }
+      }
+      if (p.angle >= 1.5 && p.inliers.size() >= 20) {
+        const double dt_pair =
+            std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
+        const bool same_lens = (scene.images[p.a].camera == scene.images[p.b].camera);
+        // In Path 1, consecutive same-lens pairs already have exact drift-free metric vector
+        // displacements; adding dense homogeneous P_orth = I - d*d^T across 20+ neighbors per
+        // camera shrinks scale toward 0. Restrict P_orth in Path 1 to loop closures (dt > 5 s)
+        // and cross-lens links with bounded weight so true metric scale is strictly preserved.
+        if (!rot.in_enh_rot_frame || !same_lens || dt_pair > 5.0) {
+          const Eigen::Matrix3d P_orth = I3 - d_ab * d_ab.transpose();
+          LinFactor3 f;
+          f.vars[0] = cam_var[p.a];
+          f.A[0] = -P_orth;
+          f.vars[1] = cam_var[p.b];
+          f.A[1] = P_orth;
+          f.rhs = Eigen::Vector3d::Zero();
+          const double w_vis = std::min(std::sqrt(double(p.inliers.size())), 10.0) * 0.2;
+          f.base_w = w_vis * w_vis;
+          f.huber_delta = 0.25;
+          f.n_vars = 2;
+          factors.push_back(f);
+        }
+      }
+    }
+
+    // 5. Weak continuity safeguard on unverified consecutive frames (handles pure-rotation
+    //    turns or low-parallax transitions without distorting metric scale).
+    for (const auto& [a, b] : unverified_consec) {
+      const double step = (navigation[b] - navigation[a]).norm();
+      const double weak_sigma = std::max(0.5, 2.0 * step);
+      add_disp_factor(a, b, Eigen::Vector3d::Zero(), weak_sigma, 0.0);
+    }
+
+    bool collapsed = (nonzero_scale_edges == 0);
+    if (!collapsed) {
+      Eigen::VectorXd x = Eigen::VectorXd::Zero(3 * total_lin_vars);
+      SolveLinearIrls3D(total_lin_vars, factors, x, 3);
+      double max_dist = 0.0;
+      for (uint32_t id : comp_nodes)
+        if (cam_var[id] >= 0) {
+          C_init[id] = x.segment<3>(3 * cam_var[id]);
+          max_dist = std::max(max_dist, C_init[id].norm());
+        }
+      if (use_rig)
+        t_ext_init = x.segment<3>(3 * rig_var);
+      if (!(max_dist > 1e-3))
+        collapsed = true;
+    }
+    if (collapsed) {
+      // Degenerate low-step/no-IMU regime: fall back to visual MST + direction propagation so
+      // Step 2b starts with a non-collapsed camera constellation rather than all zeros.
+      init_path = "path3_visual_fallback";
+      run_path3_visual(true);
+    }
+  } else {
+    run_path3_visual(false);
   }
 
   // --- Step 2b: Deduplicate tracks, coverage-first subsample, triangulate, joint Ceres solve ---
@@ -1386,20 +1423,26 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
   });
 
   constexpr int kMaxTracksPerImg = 180;
-  constexpr int kMinTwoViewFill = 48;
+  constexpr int kMinCoverPerImg = 48;
   constexpr size_t kMaxTotalTracks = 80000;
   std::vector<int> img_cov(n_images, 0);
+  std::vector<uint8_t> picked_mask(cands.size(), 0);
   std::vector<size_t> picked_cands;
   picked_cands.reserve(std::min(cands.size(), kMaxTotalTracks));
-  for (int pass = 0; pass < 2; ++pass) {
+  // 3-tier coverage-first subsampling:
+  //   Pass 0: multi-view tracks guaranteeing >= 48 coverage floor across all sparse regions first.
+  //   Pass 1: 2-view tracks filling any image still below the 48 coverage floor.
+  //   Pass 2: remaining multi-view tracks densifying images up to 180 within the 80k track budget.
+  for (int pass = 0; pass < 3; ++pass) {
+    const bool want_multi = (pass != 1);
+    const int limit = (pass == 2) ? kMaxTracksPerImg : kMinCoverPerImg;
     for (size_t ci = 0; ci < cands.size() && picked_cands.size() < kMaxTotalTracks; ++ci) {
+      if (picked_mask[ci])
+        continue;
       const auto& tr = cands[ci].obs;
       const bool is_multi = (tr.size() >= 3);
-      if (pass == 0 && !is_multi)
+      if (is_multi != want_multi)
         continue;
-      if (pass == 1 && is_multi)
-        continue;
-      const int limit = (pass == 0) ? kMaxTracksPerImg : kMinTwoViewFill;
       bool needed = false;
       for (const auto& o : tr)
         if (img_cov[o.image] < limit) {
@@ -1408,6 +1451,7 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         }
       if (!needed)
         continue;
+      picked_mask[ci] = 1;
       picked_cands.push_back(ci);
       for (const auto& o : tr)
         ++img_cov[o.image];
@@ -1556,8 +1600,19 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
           delete step_loss;
         if (stationary_edges.empty())
           delete stat_loss;
-      } else {
-        problem.AddResidualBlock(new GlobalStepLenCost(1.0, 1e-3), nullptr,
+      }
+      // Whenever no metric displacement/step priors were added (pure visual OR degenerate low-step
+      // nav without verified IMU), lock a baseline scale gauge so GlobalRayCost + stationary edges
+      // cannot collapse all cameras toward the pinned root.
+      if (m_count == 0) {
+        double gauge_len = 1.0;
+        if (has_nav && navigation[scale_pair_a].allFinite() &&
+            navigation[scale_pair_b].allFinite()) {
+          const double nav_bl = (navigation[scale_pair_b] - navigation[scale_pair_a]).norm();
+          if (nav_bl >= 0.05)
+            gauge_len = nav_bl;
+        }
+        problem.AddResidualBlock(new GlobalStepLenCost(gauge_len, 1e-3), nullptr,
                                  C_opt[scale_pair_a].data(), C_opt[scale_pair_b].data());
       }
       if (use_rig) {
@@ -1782,10 +1837,14 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
         const double d = world_rays[i].dot(world_rays[j]);
         if (d > cos_min_angle)
           continue;
+        auto pair_cand_less = [](const PairCand& x, const PairCand& y) {
+          if (x.dot != y.dot)
+            return x.dot < y.dot;
+          return x.i != y.i ? x.i < y.i : x.j < y.j;
+        };
         if (widest_pairs.size() < 3 || d < widest_pairs.back().dot) {
           widest_pairs.push_back({d, i, j});
-          std::sort(widest_pairs.begin(), widest_pairs.end(),
-                    [](const PairCand& x, const PairCand& y) { return x.dot < y.dot; });
+          std::sort(widest_pairs.begin(), widest_pairs.end(), pair_cand_less);
           if (widest_pairs.size() > 3)
             widest_pairs.pop_back();
         }
@@ -1794,8 +1853,7 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
           const double score = std::abs(d - 0.97);  // Prefer ~14 deg sweet spot
           if (moderate_pairs.size() < 3 || score < moderate_pairs.back().dot) {
             moderate_pairs.push_back({score, i, j});
-            std::sort(moderate_pairs.begin(), moderate_pairs.end(),
-                      [](const PairCand& x, const PairCand& y) { return x.dot < y.dot; });
+            std::sort(moderate_pairs.begin(), moderate_pairs.end(), pair_cand_less);
             if (moderate_pairs.size() > 3)
               moderate_pairs.pop_back();
           }
@@ -1870,7 +1928,11 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
     if (best_good.size() < 2)
       return;
 
-    RefinePoint(model, best_good, best_pt);
+    try {
+      RefinePoint(model, best_good, best_pt);
+    } catch (const std::runtime_error&) {
+      return;
+    }
     if (!best_pt.allFinite())
       return;
 

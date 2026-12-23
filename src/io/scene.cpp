@@ -1057,7 +1057,8 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
 }
 ImuLensConsistency EvaluateLensImuConsistency(
     const Scene& scene, const Reconstruction& model,
-    const std::vector<Eigen::Quaterniond>& body_rotation, uint32_t cid) {
+    const std::vector<Eigen::Quaterniond>& body_rotation, uint32_t cid,
+    bool always_compute_relative) {
   ImuLensConsistency out;
   if (cid >= 2 || body_rotation.size() != model.images.size() ||
       scene.images.size() != model.images.size())
@@ -1107,11 +1108,13 @@ ImuLensConsistency EvaluateLensImuConsistency(
     errors_deg.push_back(q.angularDistance(q_mean) * 180.0 / Pi);
   out.boresight = q_mean;
   out.global_median_deg = Quantile(errors_deg, .5);
-  if (out.global_median_deg <= 2.0) {
+  const bool global_ok = (out.global_median_deg <= 2.0);
+  if (global_ok) {
     out.verified = true;
-    return out;
+    if (!always_compute_relative)
+      return out;
   }
-  if (out.global_median_deg > 8.0)
+  if (!always_compute_relative && out.global_median_deg > 8.0)
     return out;
 
   // Drift-invariant short-window relative check for globally bent SLAM trajectories:
@@ -1144,7 +1147,8 @@ ImuLensConsistency EvaluateLensImuConsistency(
   if (rel_errs.size() >= 8) {
     out.relative_median_deg = Quantile(rel_errs, .5);
     const double cam_rot_med = Quantile(cam_rots, .5);
-    if (out.relative_median_deg <= 1.0 && out.relative_median_deg <= 0.25 * cam_rot_med) {
+    if (!global_ok && out.global_median_deg <= 8.0 && out.relative_median_deg <= 1.0 &&
+        out.relative_median_deg <= 0.25 * cam_rot_med) {
       out.verified = true;
       out.verified_via_relative = true;
     }
@@ -1181,10 +1185,12 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
     return 0.0;
   }
   struct EvalResult {
-    bool ok = false;
-    bool relative_mode = false;
-    double combined_median = INFINITY;
-    std::array<double, 2> per_lens{-1.0, -1.0};
+    bool global_ok = false;
+    bool rel_ok = false;
+    double global_combined = INFINITY;
+    double rel_combined = INFINITY;
+    std::array<double, 2> per_lens_global{-1.0, -1.0};
+    std::array<double, 2> per_lens_rel{-1.0, -1.0};
   };
   auto evaluate = [&](double dt) -> EvalResult {
     EvalResult res;
@@ -1196,108 +1202,115 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
         body_rot[i] = InterpolateAttitude(rows, t);
       }
     std::array<ImuLensConsistency, 2> lens_res;
-    size_t verified_lenses = 0;
-    bool all_within_gate = true;
+    size_t sufficient_lenses = 0;
+    bool all_global_ok = true;
+    bool all_rel_ok = true;
+    std::vector<double> all_global_errors;
+    std::vector<double> all_rel_scores;
     for (uint32_t cid = 0; cid < 2; ++cid) {
-      lens_res[cid] = EvaluateLensImuConsistency(scene, model, body_rot, cid);
+      lens_res[cid] = EvaluateLensImuConsistency(scene, model, body_rot, cid, true);
       if (!lens_res[cid].sufficient)
         continue;
-      res.per_lens[cid] = lens_res[cid].global_median_deg;
-      if (!lens_res[cid].verified) {
-        all_within_gate = false;
-        continue;
-      }
-      if (lens_res[cid].verified_via_relative)
-        res.relative_mode = true;
-      ++verified_lenses;
-    }
-    if (!res.relative_mode) {
-      std::vector<double> all_errors;
-      for (uint32_t cid = 0; cid < 2; ++cid) {
-        if (!lens_res[cid].sufficient || lens_res[cid].global_median_deg < 0.0)
-          continue;
+      ++sufficient_lenses;
+      res.per_lens_global[cid] = lens_res[cid].global_median_deg;
+      res.per_lens_rel[cid] = lens_res[cid].relative_median_deg;
+      if (!(lens_res[cid].global_median_deg >= 0.0 && lens_res[cid].global_median_deg <= 2.0))
+        all_global_ok = false;
+      if (!(lens_res[cid].verified && lens_res[cid].relative_median_deg >= 0.0))
+        all_rel_ok = false;
+      if (lens_res[cid].global_median_deg >= 0.0) {
         for (uint32_t i = 0; i < model.images.size(); ++i)
           if (model.images[i].registered && model.images[i].camera == cid) {
             const Eigen::Quaterniond q =
                 (model.images[i].pose.Rotation() * body_rot[i]).normalized();
-            all_errors.push_back(q.angularDistance(lens_res[cid].boresight) * 180.0 / Pi);
+            all_global_errors.push_back(q.angularDistance(lens_res[cid].boresight) * 180.0 / Pi);
           }
       }
-      if (!all_errors.empty())
-        res.combined_median = Quantile(all_errors, .5);
-      res.ok = verified_lenses > 0 && all_within_gate && !all_errors.empty();
-    } else {
-      // Globally bent SLAM: score clock offset via drift-invariant consecutive-pair consistency.
-      std::vector<double> rel_scores;
-      for (uint32_t cid = 0; cid < 2; ++cid) {
-        if (!lens_res[cid].sufficient)
-          continue;
-        if (lens_res[cid].relative_median_deg >= 0.0) {
-          res.per_lens[cid] = lens_res[cid].relative_median_deg;
-          rel_scores.push_back(lens_res[cid].relative_median_deg);
-        } else if (lens_res[cid].global_median_deg >= 0.0) {
-          rel_scores.push_back(lens_res[cid].global_median_deg);
-        }
-      }
-      if (!rel_scores.empty())
-        res.combined_median = Quantile(rel_scores, .5);
-      res.ok = verified_lenses > 0 && all_within_gate && !rel_scores.empty();
+      if (lens_res[cid].relative_median_deg >= 0.0)
+        all_rel_scores.push_back(lens_res[cid].relative_median_deg);
     }
+    if (!all_global_errors.empty())
+      res.global_combined = Quantile(all_global_errors, .5);
+    if (all_rel_scores.size() == sufficient_lenses && sufficient_lenses > 0)
+      res.rel_combined = Quantile(all_rel_scores, .5);
+    res.global_ok = sufficient_lenses > 0 && all_global_ok && std::isfinite(res.global_combined);
+    res.rel_ok = sufficient_lenses > 0 && all_rel_ok && std::isfinite(res.rel_combined);
     return res;
   };
   const EvalResult base = evaluate(0.0);
-  double coarse_dt = 0.0;
-  EvalResult coarse_best = base.ok ? base : EvalResult{};
+  double best_global_dt = 0.0;
+  EvalResult best_global = base.global_ok ? base : EvalResult{};
+  double best_rel_dt = 0.0;
+  EvalResult best_rel = base.rel_ok ? base : EvalResult{};
   for (double dt = min_dt; dt <= max_dt + 1e-9; dt += 0.002) {
     const EvalResult r = evaluate(dt);
-    if (r.ok && r.combined_median < coarse_best.combined_median) {
-      coarse_best = r;
-      coarse_dt = dt;
+    if (r.global_ok && r.global_combined < best_global.global_combined) {
+      best_global = r;
+      best_global_dt = dt;
+    }
+    if (r.rel_ok && r.rel_combined < best_rel.rel_combined) {
+      best_rel = r;
+      best_rel_dt = dt;
     }
   }
-  if (!coarse_best.ok) {
+  // Lock a single apples-to-apples scoring metric across all dt candidates (including dt = 0) so
+  // crossing the 2.0 deg global boundary can never mix global scatter with smaller relative deltas.
+  const bool use_relative = !(base.global_ok || best_global.global_ok);
+  if (use_relative && !best_rel.rel_ok) {
     report = {{"used", false},
               {"offset_s", 0.0},
-              {"per_lens_before_deg", base.per_lens},
+              {"per_lens_before_deg", base.per_lens_global},
               {"reason", "attitude_unverified"}};
     return 0.0;
   }
-  double best_dt = coarse_dt;
-  EvalResult best_res = coarse_best;
-  const double fine_lo = std::max(min_dt, coarse_dt - 0.003);
-  const double fine_hi = std::min(max_dt, coarse_dt + 0.003);
+  auto is_ok = [&](const EvalResult& r) { return use_relative ? r.rel_ok : r.global_ok; };
+  auto score_of = [&](const EvalResult& r) {
+    return use_relative ? r.rel_combined : r.global_combined;
+  };
+  auto per_lens_of = [&](const EvalResult& r) {
+    return use_relative ? r.per_lens_rel : r.per_lens_global;
+  };
+
+  double best_dt = use_relative ? best_rel_dt : best_global_dt;
+  EvalResult best_res = use_relative ? best_rel : best_global;
+  const double fine_lo = std::max(min_dt, best_dt - 0.003);
+  const double fine_hi = std::min(max_dt, best_dt + 0.003);
   for (double dt = fine_lo; dt <= fine_hi + 1e-9; dt += 0.0005) {
     const EvalResult r = evaluate(dt);
-    if (r.ok && r.combined_median < best_res.combined_median) {
+    if (is_ok(r) && score_of(r) < score_of(best_res)) {
       best_res = r;
       best_dt = dt;
     }
   }
+  const double base_score = score_of(base);
+  const double best_score = score_of(best_res);
+  const auto base_per_lens = per_lens_of(base);
+  const auto best_per_lens = per_lens_of(best_res);
   const bool interior = best_dt > min_dt + BoundaryMargin && best_dt < max_dt - BoundaryMargin;
-  const bool base_finite = std::isfinite(base.combined_median);
-  const double abs_gain = base_finite ? (base.combined_median - best_res.combined_median) : INFINITY;
-  const double rel_gain =
-      base_finite ? (abs_gain / std::max(base.combined_median, 1e-9)) : INFINITY;
+  const bool base_finite = std::isfinite(base_score);
+  const double abs_gain = base_finite ? (base_score - best_score) : INFINITY;
+  const double rel_gain = base_finite ? (abs_gain / std::max(base_score, 1e-9)) : INFINITY;
   const bool improved =
-      !base.ok || (abs_gain >= 0.015 && (rel_gain >= 0.05 || abs_gain >= 0.03));
+      !is_ok(base) || (abs_gain >= 0.015 && (rel_gain >= 0.05 || abs_gain >= 0.03));
   bool lens_ok = true;
   for (int cid = 0; cid < 2; ++cid)
-    if (base.per_lens[cid] >= 0.0 &&
-        (best_res.per_lens[cid] < 0.0 || best_res.per_lens[cid] > base.per_lens[cid] + 0.01))
+    if (base_per_lens[cid] >= 0.0 &&
+        (best_per_lens[cid] < 0.0 || best_per_lens[cid] > base_per_lens[cid] + 0.01))
       lens_ok = false;
-  const bool used = best_res.ok && interior && improved && lens_ok;
+  const bool used = is_ok(best_res) && interior && improved && lens_ok;
   const double accepted_dt = used ? best_dt : 0.0;
-  const Json before_med = base_finite ? Json(base.combined_median) : Json(nullptr);
+  const Json before_med = base_finite ? Json(base_score) : Json(nullptr);
   report = {{"used", used},
+            {"scoring_mode", use_relative ? "relative" : "global"},
             {"offset_s", accepted_dt},
             {"offset_ms", accepted_dt * 1000.0},
             {"candidate_offset_ms", best_dt * 1000.0},
             {"before_median_deg", before_med},
-            {"after_median_deg", used ? Json(best_res.combined_median) : before_med},
-            {"candidate_median_deg", best_res.combined_median},
-            {"per_lens_before_deg", base.per_lens},
-            {"per_lens_after_deg", used ? best_res.per_lens : base.per_lens},
-            {"per_lens_candidate_deg", best_res.per_lens},
+            {"after_median_deg", used ? Json(best_score) : before_med},
+            {"candidate_median_deg", best_score},
+            {"per_lens_before_deg", base_per_lens},
+            {"per_lens_after_deg", used ? best_per_lens : base_per_lens},
+            {"per_lens_candidate_deg", best_per_lens},
             {"search_bounds_ms", {min_dt * 1000.0, max_dt * 1000.0}}};
   return accepted_dt;
 }

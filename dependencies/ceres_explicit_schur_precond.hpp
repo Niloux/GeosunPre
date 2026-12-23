@@ -328,15 +328,12 @@ class BorderedClusterJacobiCore {
         if (llt_reg.info() == Eigen::Success) {
           inv_S_cc = llt_reg.solve(Eigen::MatrixXd::Identity(m, m));
         } else {
-          // Guaranteed-SPD block-diagonal fallback for this cluster.
+          // Guaranteed-SPD block-diagonal fallback for this cluster (clamped eigendecomposition).
           inv_S_cc = Eigen::MatrixXd::Zero(m, m);
           for (size_t i = 0; i < c.blocks.size(); ++i) {
             const int li = c.local_pos[i];
             const int szi = block_sizes_[c.blocks[i]];
-            Eigen::MatrixXd d = S_cc.block(li, li, szi, szi);
-            const double md = std::max(1.0, d.diagonal().cwiseAbs().maxCoeff());
-            d.diagonal().array() += 1e-8 * md;
-            inv_S_cc.block(li, li, szi, szi) = d.ldlt().solve(Eigen::MatrixXd::Identity(szi, szi));
+            inv_S_cc.block(li, li, szi, szi) = InvertSmallSpdSafe(S_cc.block(li, li, szi, szi));
           }
         }
       }
@@ -405,16 +402,12 @@ class BorderedClusterJacobiCore {
     }
     S_gg = 0.5 * (S_gg + S_gg.transpose());
 
-    Eigen::LLT<Eigen::MatrixXd> llt_gg(S_gg);
-    if (llt_gg.info() != Eigen::Success) {
-      const double md = std::max(1.0, S_gg.diagonal().cwiseAbs().maxCoeff());
-      S_gg.diagonal().array() += 1e-8 * md;
-      llt_gg.compute(S_gg);
-    }
+    // Guarantee strict SPD of S_gg before spectral damping (eigenvalue clamp on rare degeneracy).
+    const Eigen::MatrixXd L_s = FactorSmallSpdSafe(S_gg);
+    const Eigen::MatrixXd S_gg_spd = 0.5 * (L_s * L_s.transpose() + (L_s * L_s.transpose()).transpose());
 
     // Generalized spectral radius rho = lambda_max(L_S^{-1} H L_S^{-T}) guarantees strict SPD of
-    // Sigma_G = S_GG - alpha^2 H when alpha^2 * rho <= 0.95.
-    Eigen::MatrixXd L_s = llt_gg.matrixL();
+    // Sigma_G = S_GG_spd - alpha^2 H when alpha^2 * rho <= 0.95.
     Eigen::MatrixXd tmp_h = L_s.triangularView<Eigen::Lower>().solve(H);
     Eigen::MatrixXd A = L_s.triangularView<Eigen::Lower>().solve(tmp_h.transpose());
     A = 0.5 * (A + A.transpose());
@@ -427,16 +420,11 @@ class BorderedClusterJacobiCore {
         (rho <= kMaxSpectralRatio) ? 1.0 : std::sqrt(kMaxSpectralRatio / std::max(rho, 1e-12));
     last_alpha_ = alpha;
 
-    Eigen::MatrixXd Sigma_g = S_gg - (alpha * alpha) * H;
+    Eigen::MatrixXd Sigma_g = S_gg_spd - (alpha * alpha) * H;
     Sigma_g = 0.5 * (Sigma_g + Sigma_g.transpose());
-    Eigen::LLT<Eigen::MatrixXd> llt_sig(Sigma_g);
-    if (llt_sig.info() != Eigen::Success) {
-      const double md = std::max(1.0, S_gg.diagonal().cwiseAbs().maxCoeff());
-      Sigma_g.diagonal().array() += 1e-6 * md;
-      llt_sig.compute(Sigma_g);
-    }
+    const Eigen::MatrixXd L_sig = FactorSmallSpdSafe(Sigma_g);
     const Eigen::MatrixXd inv_Lt =
-        llt_sig.matrixU().solve(Eigen::MatrixXd::Identity(g, g));  // L_G^{-T}
+        L_sig.transpose().triangularView<Eigen::Upper>().solve(Eigen::MatrixXd::Identity(g, g));  // L_G^{-T}
 
     // Populate column-major N x g factor V = [-alpha W ; I_g] * L_G^{-T}.
     std::fill(border_V_.begin(), border_V_.end(), 0.0);
@@ -489,6 +477,39 @@ class BorderedClusterJacobiCore {
   }
 
  private:
+  static Eigen::MatrixXd InvertSmallSpdSafe(const Eigen::MatrixXd& mat) {
+    const int n = static_cast<int>(mat.rows());
+    const Eigen::MatrixXd sym = 0.5 * (mat + mat.transpose());
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(sym);
+    if (es.info() != Eigen::Success)
+      return Eigen::MatrixXd::Identity(n, n);
+    const Eigen::VectorXd& ev = es.eigenvalues();
+    const double floor_ev = 1e-8 * std::max(1.0, ev.cwiseAbs().maxCoeff());
+    const Eigen::VectorXd inv_ev = ev.cwiseMax(floor_ev).cwiseInverse();
+    Eigen::MatrixXd inv = es.eigenvectors() * inv_ev.asDiagonal() * es.eigenvectors().transpose();
+    return 0.5 * (inv + inv.transpose());
+  }
+
+  static Eigen::MatrixXd FactorSmallSpdSafe(const Eigen::MatrixXd& mat) {
+    const int n = static_cast<int>(mat.rows());
+    const Eigen::MatrixXd sym = 0.5 * (mat + mat.transpose());
+    Eigen::LLT<Eigen::MatrixXd> llt(sym);
+    if (llt.info() == Eigen::Success)
+      return llt.matrixL();
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(sym);
+    if (es.info() != Eigen::Success)
+      return Eigen::MatrixXd::Identity(n, n);
+    const Eigen::VectorXd& ev = es.eigenvalues();
+    const double floor_ev = 1e-8 * std::max(1.0, ev.cwiseAbs().maxCoeff());
+    const Eigen::VectorXd clamped = ev.cwiseMax(floor_ev);
+    Eigen::MatrixXd spd = es.eigenvectors() * clamped.asDiagonal() * es.eigenvectors().transpose();
+    spd = 0.5 * (spd + spd.transpose());
+    Eigen::LLT<Eigen::MatrixXd> llt2(spd);
+    if (llt2.info() == Eigen::Success)
+      return llt2.matrixL();
+    return Eigen::MatrixXd::Identity(n, n);
+  }
+
   int num_rows_ = 0;
   int global_dim_ = 0;
   double last_alpha_ = 1.0;

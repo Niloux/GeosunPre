@@ -348,6 +348,33 @@ void TestRigExtrinsicSyncAndAsyncWithOutliers() {
                     "RigExtrinsic rotation recovery error");
   RequireNear(solved.Translation(), gt_rig.Translation(), 1e-6,
               "RigExtrinsic translation recovery error");
+
+  // Wide-scatter consensus annealing (Review Important #6): 8 symmetric frames spaced by 3.5 cm
+  // and 0.65 deg around gt_rig have at most 3 frames inside any 5 cm ball (< 4, forcing wide_init)
+  // and only 2 frames inside the final 5 cm gate (< 4, exercising the have_valid retention guard).
+  Reconstruction wide_model = model;
+  std::vector<RigFrame> wide_frames;
+  for (size_t f = 0; f < 8; ++f) {
+    const uint32_t l = uint32_t(2 * f), r = uint32_t(2 * f + 1);
+    const double s = double(f) - 3.5;
+    const Eigen::Quaterniond ql = wide_model.images[l].pose.Rotation();
+    const Eigen::Quaterniond q_pert(
+        Eigen::AngleAxisd(s * 0.65 * Pi / 180.0, Eigen::Vector3d::UnitY()));
+    const Eigen::Quaterniond q_r = (q_pert * gt_rig.Rotation() * ql).normalized();
+    const Eigen::Vector3d t_off(s * 0.035, 0.0, 0.0);
+    const Eigen::Vector3d c_r =
+        wide_model.images[l].pose.Center() - q_r.conjugate() * (gt_rig.Translation() + t_off);
+    wide_model.images[r].pose.Set(q_r, -(q_r * c_r));
+    wide_frames.push_back(
+        {l, r, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+  }
+  Pose wide_solved;
+  Require(RigExtrinsic(wide_model, wide_frames, wide_solved),
+          "RigExtrinsic must retain annealed wide consensus instead of dropping to false");
+  Require(wide_solved.Rotation().angularDistance(gt_rig.Rotation()) * 180.0 / Pi < 0.2,
+          "Wide-consensus RigExtrinsic rotation error too large");
+  Require((wide_solved.Translation() - gt_rig.Translation()).norm() < 0.01,
+          "Wide-consensus RigExtrinsic translation error too large");
 }
 
 void TestShutterMotionJsonRoundtrip() {
@@ -6784,6 +6811,8 @@ void TestEstimateImuTimeOffsetRecoversLargeOffset() {
   Require(report.at("used").get<bool>(),
           "EstimateImuTimeOffset must recover large offset even when dt=0 exceeds 2 deg, report=" +
               report.dump());
+  Require(report.at("scoring_mode").get<std::string>() == "global",
+          "Recoverable offset must lock global scoring mode");
   RequireNearScalar(est_dt, kTrueOffsetS, 0.001, "Estimated IMU time offset mismatch");
   Require(report.at("after_median_deg").get<double>() < 0.2,
           "Post-offset boresight median should drop near zero");
@@ -6877,6 +6906,71 @@ void TestEstimateImuTimeOffsetRecoversLargeOffset() {
     Require(!r_static.verified, "Static-identity IMU must be rejected");
     const auto r_wrong = EvaluateLensImuConsistency(b_scene, b_model, body_wrong, 0);
     Require(!r_wrong.verified, "Sign-inverted/wrong-convention IMU must be rejected");
+
+    // Review Important #1: RefreshFromNavigationModel must NOT overwrite a verified drift-free
+    // relative hand-eye boresight with a globally bent Markley mean when verified_via_relative.
+    ImuPriorContext ctx;
+    ctx.available = true;
+    ctx.body_rotation = body_bent;
+    ctx.boresight[0] = boresights[0].toRotationMatrix();
+    ctx.verified[0] = true;
+    ctx.boresight_median_deg[0] = 0.2;
+    ctx.source[0] = "hand_eye";
+    ctx.RefreshFromNavigationModel(b_scene, b_model);
+    Require(ctx.source[0] == "hand_eye",
+            "Bent SLAM refresh must keep drift-free hand_eye boresight source, got " +
+                ctx.source[0]);
+    Require((ctx.boresight[0] - boresights[0].toRotationMatrix()).norm() < 1e-12,
+            "Bent SLAM refresh must not contaminate exact hand_eye boresight matrix");
+  }
+
+  // Review Critical #2: EstimateImuTimeOffset must lock a single scoring mode across all dt
+  // candidates so crossing the 2.0 deg global threshold cannot jump to a smaller relative score
+  // and adopt a wrong clock offset. Here dt=0 has ~1.80 deg global bend (<= 2.0 deg), while any
+  // non-zero dt increases global scatter > 2.0 deg (with small relative delta).
+  {
+    Scene cliff_scene;
+    cliff_scene.navigation = pos_path;
+    cliff_scene.enh = enh_path;
+    cliff_scene.cameras = scene.cameras;
+    Reconstruction cliff_model;
+    cliff_model.cameras = scene.cameras;
+    constexpr int kN = 24;
+    for (int i = 0; i < kN; ++i) {
+      // Sample 2 exact periods of yaw(u) = 70*sin(2u) (period = Pi): halves i=0..11 (-1.80 deg)
+      // and i=12..23 (+1.80 deg) have identical yaw-rate distributions, so dt = 0 is the exact
+      // global minimum (1.80 deg <= 2.0 deg) while any large |dt| crosses the 2.0 deg cliff.
+      const double t_true = 100.5 + (Pi / 12.0) * i;
+      const auto [q_b2w, p_d, r_d, y_d] = body_rot_at(t_true);
+      (void)p_d;
+      (void)r_d;
+      (void)y_d;
+      const double bend_rad = (i < kN / 2 ? -1.80 : 1.80) * Pi / 180.0;
+      const Eigen::Quaterniond q_bend(Eigen::AngleAxisd(bend_rad, Eigen::Vector3d::UnitZ()));
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        Exposure exp;
+        exp.id = uint32_t(cliff_scene.images.size());
+        exp.camera = cid;
+        exp.frame = i;
+        exp.week = 2400;
+        exp.seconds = t_true;
+        exp.pose_seconds = t_true;
+        cliff_scene.images.push_back(exp);
+        ModelImage im;
+        im.camera = cid;
+        im.registered = true;
+        im.pose.Set((boresights[cid] * (q_bend * q_b2w).conjugate()).normalized(),
+                    Eigen::Vector3d::Zero());
+        cliff_model.images.push_back(im);
+      }
+    }
+    Json cliff_report;
+    const double cliff_dt = EstimateImuTimeOffset(cliff_scene, cliff_model, cliff_report);
+    Require(cliff_report.at("scoring_mode").get<std::string>() == "global",
+            "Near-2deg scene must lock global scoring mode, got " + cliff_report.dump());
+    Require(std::abs(cliff_dt) < 0.005,
+            "Near-2deg scene must NOT jump across 2 deg cliff to bogus offset, got " +
+                std::to_string(cliff_dt));
   }
 }
 
@@ -9659,12 +9753,7 @@ void TestOptimizationSoftRigAndBodyRelativePosition() {
     opt.iterations = 80;
     opt.navigation = nav;
     opt.frames = frames;
-    opt.rig_config.sync_rot_sigma = 0.5 * Pi / 180.0;
-    opt.rig_config.sync_pos_sigma = 0.02;
-    opt.rig_config.sync_huber_scale = 2.5;
-    opt.rig_config.async_rot_sigma = 0.5 * Pi / 180.0;
-    opt.rig_config.async_pos_sigma = 0.02;
-    opt.rig_config.async_huber_scale = 2.5;
+    opt.rig_config = SoftSfMRigConfig();
     const Json rep = Optimize(m, {cam, cam}, "fixed", opt);
     Require(rep.at("converged").get<bool>(), "Soft-rig BA did not converge");
     Require(rep.at("rig_frames").get<size_t>() == kFrames,
@@ -10319,6 +10408,47 @@ void TestExplicitSchurBorderedClusterPrecondSpdAndParity() {
     Require(pc.LastAlpha() > 0.0 && pc.LastAlpha() < 1.0,
             "Case 3 must engage spectral damping alpha < 1.0, got alpha=" +
                 std::to_string(pc.LastAlpha()));
+    check_precond_spd(pc, N);
+  }
+
+  // Case 4 (Review Important #2): Slightly indefinite and rank-deficient cluster/global blocks
+  // must still yield a strictly finite, strictly SPD preconditioner via eigenvalue clamping.
+  {
+    const int n_pose = 8, n_glob = 1;
+    const int n_blocks = n_pose + n_glob;
+    std::vector<int> sizes(n_blocks, 6), pos(n_blocks, 0);
+    for (int i = 0; i < n_blocks; ++i)
+      pos[i] = i * 6;
+    const int N = n_blocks * 6;
+    Eigen::MatrixXd S = Eigen::MatrixXd::Zero(N, N);
+    for (int i = 0; i < n_blocks; ++i) {
+      Eigen::MatrixXd blk = Eigen::MatrixXd::Identity(6, 6);
+      // Inject a negative eigenvalue (-0.05) and a zero eigenvalue on pose & global blocks.
+      blk(0, 0) = -0.05;
+      blk(1, 1) = 0.0;
+      S.block(pos[i], pos[i], 6, 6) = blk;
+    }
+    const int gpos = n_pose * 6;
+    for (int i = 0; i < n_pose; ++i) {
+      const Eigen::MatrixXd c = 0.2 * Eigen::MatrixXd::Identity(6, 6);
+      S.block(pos[i], gpos, 6, 6) = c;
+      S.block(gpos, pos[i], 6, 6) = c.transpose();
+    }
+    std::vector<BlockEntry> entries;
+    for (int rb = 0; rb < n_blocks; ++rb) {
+      for (int cb = rb; cb < n_blocks; ++cb) {
+        const Eigen::MatrixXd blk = S.block(pos[rb], pos[cb], 6, 6);
+        if (rb == cb || blk.norm() > 1e-12)
+          entries.push_back({rb, cb, blk});
+      }
+    }
+    BorderedClusterJacobiCore pc;
+    pc.BuildStructure(sizes, pos, entries, 24);
+    pc.UpdateValues(entries, 2);
+    for (double v : pc.CsrValues())
+      Require(std::isfinite(v), "Case 4 BCJ CSR value must be finite");
+    for (double v : pc.BorderFactorV())
+      Require(std::isfinite(v), "Case 4 BCJ border factor V must be finite");
     check_precond_spd(pc, N);
   }
 }
@@ -11125,6 +11255,64 @@ void TestGlobalPositioningAllSevenRegimes() {
             "Regime 7 dup-obs + pure-rotation turn err must be < 3 cm, got " +
                 std::to_string(max_pos_err));
   }
+
+  // Regime 8 (Review Critical #3): Path 2 (has_nav == true, no verified IMU) with ALL pairwise
+  // nav baselines < 5 cm (0.01 m step, max pair 0.03 m, stationary_edges > 0, m_count == 0) ->
+  // must trigger Step 2a path3_visual_fallback AND Step 2b m_count==0 scale gauge, recovering
+  // accurate metric positions without collapsing toward C_root = 0!
+  {
+    constexpr int kF = 16;
+    std::vector<Eigen::Matrix3d> gt_R(kF);
+    std::vector<Eigen::Vector3d> gt_C(kF);
+    std::vector<uint32_t> cams(kF, 0);
+    std::vector<int> frames(kF);
+    std::vector<double> times(kF);
+    for (int f = 0; f < kF; ++f) {
+      frames[f] = f;
+      times[f] = double(f) * 0.5;
+      const double a = 0.12 * double(f);
+      gt_C[size_t(f)] = Eigen::Vector3d(0.01 * double(f), 0.006 * std::sin(a * 3.0), 0.0);
+      gt_R[size_t(f)] =
+          Eigen::AngleAxisd(0.02 * double(f), Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    }
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<double> ux(-0.2, 0.35), uy(-0.25, 0.25), uz(0.3, 0.8);
+    std::vector<Eigen::Vector3d> pts(220);
+    for (auto& p : pts)
+      p = Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    for (int i = 0; i < kF; ++i)
+      for (int j = i + 1; j < kF && j <= i + 3; ++j)
+        edges.emplace_back(uint32_t(i), uint32_t(j));
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, edges, 0.05, scene, model, pairs,
+                           graph);
+    const Eigen::Matrix3d R_vis =
+        Eigen::AngleAxisd(55.0 * Pi / 180.0, Eigen::Vector3d(0.2, 0.7, 0.6).normalized())
+            .toRotationMatrix();
+    std::vector<Eigen::Matrix3d> vis_R(kF);
+    for (int i = 0; i < kF; ++i)
+      vis_R[size_t(i)] = gt_R[size_t(i)] * R_vis.transpose();
+    ImuPriorContext imu;  // verified = {false, false}
+    auto rot = make_rot_result(vis_R, 0, false, std::nullopt);
+    const auto pos =
+        SolveGlobalPositions(scene, model, pairs, graph, gt_C, imu, {}, rot, 4);
+    Require(pos.report.at("init_path").get<std::string>() == "path3_visual_fallback",
+            "Regime 8 low-step Path 2 must trigger path3_visual_fallback, got " +
+                pos.report.dump());
+    Require(pos.aligned_to_nav, "Regime 8 must align recovered visual constellation to ENH nav");
+    double max_pos_err = 0.0;
+    for (int i = 0; i < kF; ++i) {
+      Require(pos.centers[size_t(i)].allFinite(), "Regime 8 centers must be finite");
+      max_pos_err = std::max(max_pos_err, (pos.centers[size_t(i)] - gt_C[size_t(i)]).norm());
+    }
+    Require(max_pos_err < 0.01,
+            "Regime 8 low-step Path 2 pos err must be < 1 cm, got " +
+                std::to_string(max_pos_err));
+  }
 }
 
 void TestGlobalSfmEndToEndSyncAndAsyncRig() {
@@ -11446,6 +11634,184 @@ void TestGlobalSfmEndToEndSyncAndAsyncRig() {
             "Must reject 5.5 px noisy view and extreme outlier endpoint");
     Require((tm.points[pts[0]].xyz - gt_pt).norm() < 1e-3,
             "Recovered 3D point must match ground truth within 1 mm");
+  }
+
+  // Subtest 5 (Review Critical #1): Stage 6 calibrate retryable PnP rescue failure under
+  // allow_partial == false MUST throw RegistrationIncomplete instead of silently dropping the
+  // image and returning a partial model.
+  {
+    TempDirGuard tmp("global_sfm_stage6_rescue_fail");
+    fs::create_directories(tmp.path / "cache/features");
+    constexpr int kF = 16;
+    const int n_main = 2 * kF;
+    const uint32_t bad_id = uint32_t(n_main);
+    const int n_imgs = n_main + 1;
+
+    Camera cam0, cam1;
+    cam0.width = 1600;
+    cam0.height = 1600;
+    cam0.params = {520.0, 520.0, 800.0, 800.0, 0.02, -0.01, 0.0, 0.0};
+    cam1 = cam0;
+    const double radius = 3.5;
+
+    const fs::path pos_path = tmp.path / "pos.txt";
+    const fs::path enh_path = tmp.path / "pos_enh.txt";
+    {
+      std::ofstream fp(pos_path), fe(enh_path);
+      fp.precision(9);
+      fe.precision(9);
+      for (int r = 0; r <= 1000; ++r) {
+        const double t = -0.5 + 0.01 * double(r);
+        const double yaw = 2.0 * Pi * (t / (double(kF) * 0.5));
+        const Eigen::Vector3d p(radius * std::cos(yaw), radius * std::sin(yaw), 0.1 * std::sin(yaw));
+        fp << "2400 " << std::fixed << t << " " << p.x() << " " << p.y() << " " << p.z() << "\n";
+        fe << "2400 " << std::fixed << t << " " << p.x() << " " << p.y() << " " << p.z() << "\n";
+      }
+    }
+
+    Scene scene;
+    scene.navigation = pos_path;
+    scene.enh = enh_path;
+    scene.cameras = {cam0, cam1};
+    scene.images.resize(size_t(n_imgs));
+    std::vector<Pose> gt_poses(static_cast<size_t>(n_imgs));
+    const Eigen::Matrix3d R_look_out =
+        Eigen::AngleAxisd(0.5 * Pi, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Matrix3d bore0 =
+        Eigen::AngleAxisd(0.25, Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_look_out;
+    const Eigen::Matrix3d bore1 =
+        Eigen::AngleAxisd(-0.25, Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_look_out;
+
+    for (int f = 0; f < kF; ++f) {
+      const double u = double(f) / double(kF);
+      const double yaw = 2.0 * Pi * u;
+      const Eigen::Vector3d p(radius * std::cos(yaw), radius * std::sin(yaw), 0.1 * std::sin(yaw));
+      const Eigen::Matrix3d qb =
+          Eigen::AngleAxisd(yaw + 0.5 * Pi, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      for (int c = 0; c < 2; ++c) {
+        const uint32_t id = uint32_t(2 * f + c);
+        const Eigen::Vector3d cc = p + qb * Eigen::Vector3d(c == 0 ? -0.05 : 0.05, 0.0, 0.0);
+        const Eigen::Matrix3d R = (c == 0 ? bore0 : bore1) * qb.transpose();
+        gt_poses[id].Set(Eigen::Quaterniond(R).normalized(), -(R * cc));
+        scene.images[id].id = id;
+        scene.images[id].camera = uint32_t(c);
+        scene.images[id].name = (c == 0 ? "L/m_" : "R/m_") + std::to_string(f) + ".JPG";
+        scene.images[id].frame = f;
+        scene.images[id].week = 2400;
+        scene.images[id].seconds = double(f) * 0.5;
+        scene.images[id].pose_seconds = double(f) * 0.5;
+        scene.images[id].navigation_raw = cc;
+      }
+    }
+    // bad_id sits next to image 0 with clean baseline, observing ONLY 2-view points shared with
+    // image 0 (48 features across >= 12 cells, zero 3-view tracks!): passes Stages 1-5 cleanly,
+    // triggers CalibrationCoverageIncomplete in Stage 6, and after unregister({bad_id}) its 2-view
+    // points are deleted so PnP rescue fails -> MUST throw RegistrationIncomplete!
+    {
+      const Eigen::Matrix3d R0 = gt_poses[0].Rotation().toRotationMatrix();
+      const Eigen::Vector3d c_bad = gt_poses[0].Center() + Eigen::Vector3d(0.0, 0.0, 0.35);
+      gt_poses[bad_id].Set(Eigen::Quaterniond(R0).normalized(), -(R0 * c_bad));
+      scene.images[bad_id].id = bad_id;
+      scene.images[bad_id].camera = 0;
+      scene.images[bad_id].name = "L/bad_2view_only.JPG";
+      scene.images[bad_id].frame = kF + 1;
+      scene.images[bad_id].week = 2400;
+      scene.images[bad_id].seconds = double(kF) * 0.5 + 0.5;
+      scene.images[bad_id].pose_seconds = double(kF) * 0.5 + 0.5;
+      scene.images[bad_id].navigation_raw = c_bad;
+    }
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<double> ua(0.0, 2.0 * Pi), uz(-2.5, 2.5), ur(6.0, 10.0);
+    std::vector<Eigen::Vector3d> pts;
+    for (int k = 0; k < 1400; ++k) {
+      const double a = ua(rng), r = ur(rng);
+      pts.emplace_back(r * std::cos(a), r * std::sin(a), uz(rng));
+    }
+    // Add 60 dedicated 2-view-only points distributed across image 0 & bad_id's full FOV grid.
+    const size_t dedicated_start = pts.size();
+    for (int gx = 0; gx < 6; ++gx) {
+      for (int gy = 0; gy < 6; ++gy) {
+        const Eigen::Vector2d px(250.0 + gx * 220.0, 250.0 + gy * 220.0);
+        const Eigen::Vector3d ray = cam0.Ray(px).normalized();
+        const Eigen::Vector3d pt = gt_poses[0].Center() + gt_poses[0].Rotation().conjugate() * (ray * 5.0);
+        pts.push_back(pt);
+      }
+    }
+
+    std::vector<std::map<size_t, uint32_t>> img_pt_feat(static_cast<size_t>(n_imgs));
+    for (int id = 0; id < n_imgs; ++id) {
+      FeatureSet fset;
+      fset.image = uint32_t(id);
+      fset.dimension = 256;
+      fset.retrieval.fill(0.0f);
+      fset.retrieval[0] = 1.0f;
+      const auto& cam = scene.cameras[scene.images[size_t(id)].camera];
+      const size_t p_lo = (id == int(bad_id)) ? dedicated_start : 0;
+      const size_t p_hi = (id == 0 || id == int(bad_id)) ? pts.size() : dedicated_start;
+      for (size_t k = p_lo; k < p_hi; ++k) {
+        const Eigen::Vector3d v = gt_poses[size_t(id)].Apply(pts[k]);
+        if (v.z() <= 0.3)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if (px.x() < 80 || px.x() >= cam.width - 80 || px.y() < 80 || px.y() >= cam.height - 80)
+          continue;
+        const uint32_t fid = uint32_t(fset.pixels.size());
+        img_pt_feat[size_t(id)][k] = fid;
+        fset.pixels.push_back({float(px.x()), float(px.y())});
+        fset.normalized.push_back({float(px.x() / cam.width * 2 - 1), float(px.y() / cam.height * 2 - 1)});
+        fset.scores.push_back(1.0f);
+        fset.colors.push_back({128, 128, 128});
+        for (int d = 0; d < 256; ++d)
+          fset.descriptors.push_back(d == int(k % 256) ? 1.0f : 0.0f);
+      }
+      WriteFeatures(FeaturePath(tmp.path, uint32_t(id)), fset);
+    }
+
+    Json pairs_json = {{"pairs", Json::array()}};
+    {
+      MatchArchiveWriter writer(MatchesPath(tmp.path));
+      auto emit = [&](uint32_t a, uint32_t b) {
+        if (a > b)
+          std::swap(a, b);
+        MatchSet ms;
+        ms.a = a;
+        ms.b = b;
+        for (const auto& [pt_id, fa] : img_pt_feat[a]) {
+          const auto it = img_pt_feat[b].find(pt_id);
+          if (it != img_pt_feat[b].end())
+            ms.matches.push_back({fa, it->second, 0.95f});
+        }
+        if (ms.matches.size() >= 24) {
+          writer.Append(ms);
+          pairs_json["pairs"].push_back({a, b});
+        }
+      };
+      for (int f = 0; f < kF; ++f) {
+        for (int s : {1, 2}) {
+          const int fn = (f + s) % kF;
+          emit(uint32_t(2 * f), uint32_t(2 * fn));
+          emit(uint32_t(2 * f + 1), uint32_t(2 * fn + 1));
+        }
+        emit(uint32_t(2 * f), uint32_t(2 * f + 1));
+      }
+      emit(0, bad_id);
+      writer.Flush();
+    }
+    WriteJson(tmp.path / "cache/pairs.json", pairs_json);
+
+    Json rep;
+    bool threw_incomplete = false;
+    try {
+      Reconstruct(scene, tmp.path, 4, rep, false, false, 4);
+    } catch (const RegistrationIncomplete& ex) {
+      threw_incomplete = true;
+      Require(std::find(ex.images.begin(), ex.images.end(), bad_id) != ex.images.end(),
+              "RegistrationIncomplete must report bad_id after Stage 6 PnP rescue fails");
+    }
+    Require(threw_incomplete,
+            "Stage 6 calibration rescue failure with allow_partial=false must throw "
+            "RegistrationIncomplete instead of silently dropping bad_id");
   }
 }
 

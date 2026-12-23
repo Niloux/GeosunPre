@@ -911,6 +911,23 @@ AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& screen_base
   screen.seconds = Seconds(started);
   return screen;
 }
+Json ComputeVelocityAdjustmentStats(const Reconstruction& finalized, const ShutterInputs& inputs,
+                                    const ShutterMotion& motion) {
+  std::vector<double> vel_adjust;
+  for (uint32_t i = 0; i < finalized.images.size(); ++i)
+    if (finalized.images[i].registered && i < inputs.kinematics.velocity.size() &&
+        inputs.kinematics.velocity[i].allFinite() && i < motion.velocity.size() &&
+        motion.velocity[i].allFinite()) {
+      Eigen::Vector3d v_w = inputs.kinematics.velocity[i];
+      if (inputs.imu_attitude_verified && i < inputs.kinematics.omega_world.size() &&
+          i < inputs.kinematics.lever_arm.size() && inputs.kinematics.omega_world[i].allFinite() &&
+          inputs.kinematics.lever_arm[i].allFinite())
+        v_w -= inputs.kinematics.omega_world[i].cross(inputs.kinematics.lever_arm[i]);
+      const Eigen::Vector3d v_prior_cam = finalized.images[i].pose.Rotation() * v_w;
+      vel_adjust.push_back((motion.velocity[i] - v_prior_cam).norm());
+    }
+  return Statistics(vel_adjust);
+}
 EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
                                const ShutterInputs& inputs, int axis,
                                std::array<double, 2> initial_readout, int workers,
@@ -1068,22 +1085,10 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   result.accepted = FailedChecks(checks).empty();
   report["used"] = result.accepted;
   report["reason"] = result.accepted ? "accepted" : "rolling-shutter candidate failed acceptance";
-  std::vector<double> vel_adjust;
-  for (uint32_t i = 0; i < finalized.images.size(); ++i)
-    if (finalized.images[i].registered && i < inputs.kinematics.velocity.size() &&
-        inputs.kinematics.velocity[i].allFinite()) {
-      Eigen::Vector3d v_w = inputs.kinematics.velocity[i];
-      if (inputs.imu_attitude_verified && i < inputs.kinematics.omega_world.size() &&
-          i < inputs.kinematics.lever_arm.size() && inputs.kinematics.omega_world[i].allFinite() &&
-          inputs.kinematics.lever_arm[i].allFinite())
-        v_w -= inputs.kinematics.omega_world[i].cross(inputs.kinematics.lever_arm[i]);
-      const Eigen::Vector3d v_prior_cam = finalized.images[i].pose.Rotation() * v_w;
-      vel_adjust.push_back((motion.velocity[i] - v_prior_cam).norm());
-    }
   report["readout_s"] = motion.readout;
   report["readout_rotation_deg"] = Statistics(rotation);
   report["readout_translation_m"] = Statistics(translation);
-  report["velocity_adjustment_m_s"] = Statistics(vel_adjust);
+  report["velocity_adjustment_m_s"] = ComputeVelocityAdjustmentStats(finalized, inputs, motion);
   report["readout_consistency"] = consistency;
   report["observation_shift_px"] = Statistics(shift);
   report["validation_before_px"] = validation_before;
@@ -1566,6 +1571,8 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
   report["readout_s"] = accepted_axis.correction.motion.readout;
   report["readout_rotation_deg"] = Statistics(rotation);
   report["readout_translation_m"] = Statistics(translation);
+  report["velocity_adjustment_m_s"] = ComputeVelocityAdjustmentStats(
+      accepted_axis.correction.candidate, inputs, accepted_axis.correction.motion);
   report["readout_consistency"] = consistency;
   report["observation_shift_px"] = Statistics(shift);
   report["plane_after_m"] = plane_after;

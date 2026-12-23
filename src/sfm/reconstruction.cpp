@@ -807,18 +807,15 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
                                       const std::vector<Pair>& pairs,
                                       const std::vector<size_t>& neighbors,
                                       const std::vector<Eigen::Vector3d>& positions, uint32_t id,
-                                      Eigen::Vector3d* out_offset, double* out_spread) {
+                                      Eigen::Vector3d* out_offset) {
   if (out_offset)
     out_offset->setZero();
-  if (out_spread)
-    *out_spread = 0.0;
   if (id >= positions.size() || !positions[id].allFinite())
     return Eigen::Vector3d::Zero();
   constexpr double kMaxSaneDriftM = 5.0;
   std::array<std::vector<double>, 3> axes;
-  std::vector<Eigen::Vector3d> pair_dvs;
   std::set<uint32_t> used;
-  auto push_neighbor = [&](uint32_t v, bool from_pair) {
+  auto push_neighbor = [&](uint32_t v) {
     if (v >= model.images.size() || v >= positions.size() || !model.images[v].registered ||
         !positions[v].allFinite() || !used.insert(v).second)
       return;
@@ -827,12 +824,10 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
       return;
     for (int k = 0; k < 3; ++k)
       axes[size_t(k)].push_back(dv[k]);
-    if (from_pair)
-      pair_dvs.push_back(dv);
   };
   for (const size_t pidx : neighbors) {
     const auto& pr = pairs[pidx];
-    push_neighbor(pr.a == id ? pr.b : pr.a, true);
+    push_neighbor(pr.a == id ? pr.b : pr.a);
   }
   if (axes[0].size() < 2 && id < scene.images.size()) {
     const double t_id = ExposureTime(scene.images[id]);
@@ -841,25 +836,13 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
         continue;
       if ((positions[v] - positions[id]).squaredNorm() <= 144.0 ||
           std::abs(ExposureTime(scene.images[v]) - t_id) <= 12.0)
-        push_neighbor(v, false);
+        push_neighbor(v);
     }
   }
   Eigen::Vector3d offset = Eigen::Vector3d::Zero();
   if (!axes[0].empty()) {
     for (int k = 0; k < 3; ++k)
       offset[k] = Quantile(axes[size_t(k)], 0.5);
-  }
-  if (out_spread && pair_dvs.size() >= 2) {
-    // Robust arm-collision spread over visual pair neighbors: on smooth bent SLAM all visual
-    // neighbors share nearly the same drift (spread < 0.15 m); when two drifted arms meet,
-    // neighbors split into two clusters with large deviation from the median. Taking the
-    // 2nd-largest deviation when >= 4 neighbors exist ignores any single outlier neighbor.
-    std::vector<double> devs;
-    devs.reserve(pair_dvs.size());
-    for (const auto& dv : pair_dvs)
-      devs.push_back((dv - offset).norm());
-    std::sort(devs.rbegin(), devs.rend());
-    *out_spread = devs.size() >= 4 ? devs[1] : devs[0];
   }
   if (out_offset)
     *out_offset = offset;
@@ -1071,13 +1054,13 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   if (m.Registered() < 2)
     throw std::runtime_error("Global SfM recovered fewer than 2 connected images");
 
-  // Select two farthest registered images as gauge/scale reference pair.
-  auto farthest_registered = [&](uint32_t ref) -> uint32_t {
+  // Select two farthest distinct registered images as gauge/scale reference pair.
+  auto farthest_registered = [&](uint32_t ref, bool exclude_ref) -> uint32_t {
     uint32_t best_id = ref;
     double best_d2 = -1.0;
     const Eigen::Vector3d cref = m.images[ref].pose.Center();
     for (uint32_t id = 0; id < m.images.size(); ++id) {
-      if (!m.images[id].registered)
+      if (!m.images[id].registered || (exclude_ref && id == ref))
         continue;
       const double d2 = (m.images[id].pose.Center() - cref).squaredNorm();
       if (d2 > best_d2) {
@@ -1088,9 +1071,9 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     return best_id;
   };
   const uint32_t seed_ref =
-      m.images[rot.root_image].registered ? rot.root_image : farthest_registered(0);
-  m.gauge_image = farthest_registered(seed_ref);
-  m.scale_image = farthest_registered(m.gauge_image);
+      m.images[rot.root_image].registered ? rot.root_image : farthest_registered(0, false);
+  m.gauge_image = farthest_registered(seed_ref, false);
+  m.scale_image = farthest_registered(m.gauge_image, true);
   m.gauge_baseline =
       (m.images[m.gauge_image].pose.Center() - m.images[m.scale_image].pose.Center()).norm();
 
@@ -1119,7 +1102,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   triangulation_seconds += tri_report.value("seconds", 0.0);
   filter();
 
-  // Unified SfM BA helper: early soft stereo Rig (0.5 deg / 2 cm / Huber 2.5), drift-free
+  // Unified SfM BA helper: early soft stereo Rig (1.0 deg / 4 cm / Huber 2.0), drift-free
   // BodyRelativePositionPrior on verified IMU lenses, world RelativePositionPrior on unverified
   // lenses, RelativeRotationPrior, and weak Cauchy global navigation anchor.
   auto ba = [&](const std::string& stage, int iterations, const std::set<uint32_t>& variable = {},
@@ -1215,6 +1198,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           if (Correspondences(m, pairs, full_adjacency[id], id, &xyz, &feats, &ids) >= 48) {
             const PoseEstimate est = EstimateImagePose(scene, m, pairs, full_adjacency[id], id, xyz,
                                                        feats, nullptr, imu, true);
+            if (est.imu_action == PoseEstimate::ImuAction::Rescued)
+              ++imu.pnp_rescued;
+            else if (est.imu_action == PoseEstimate::ImuAction::Overruled)
+              ++imu.pnp_overruled;
+            else if (est.imu_action == PoseEstimate::ImuAction::Rejected)
+              ++imu.pnp_rejected;
             if (est.ok && est.inliers >= 48 && est.occupied_cells >= 10) {
               const auto& cam = m.cameras[m.images[id].camera];
               std::vector<double> errs;
@@ -1371,6 +1360,23 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           if (rescue_unregistered() > 0) {
             completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
             optimization.push_back(ba("fixed", 60, {}, {}, 1e-5));
+          }
+          std::vector<uint32_t> still_missing;
+          for (uint32_t id : retryable)
+            if (!m.images[id].registered)
+              still_missing.push_back(id);
+          if (!still_missing.empty()) {
+            if (!allow_partial) {
+              std::vector<uint32_t> all_missing;
+              for (uint32_t id = 0; id < m.images.size(); ++id)
+                if (!m.images[id].registered)
+                  all_missing.push_back(id);
+              WriteJson(work / "cache/unregistered.json", Json(all_missing));
+              throw RegistrationIncomplete(all_missing);
+            }
+            for (uint32_t id : still_missing)
+              Log("Omit from final calibration: " + scene.images[id].name +
+                  " (visual PnP rescue failed)");
           }
           dropped_any = true;
           continue;

@@ -134,13 +134,6 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
   }
   if (rotations.size() < 4)
     return false;
-  Eigen::Vector3d t;
-  for (int k = 0; k < 3; ++k) {
-    std::vector<double> values;
-    for (const auto& x : translations)
-      values.push_back(x[k]);
-    t[k] = Quantile(values, .5);
-  }
   // Find the highest-consensus sample starting at tight (1.5 deg, 5 cm) so a 25-35% outlier block
   // at 3-5 deg cannot pull the initial Markley mean past the 1 deg inlier gate; fall back to
   // (5 deg, 25 cm) only when no tight consensus exists.
@@ -167,11 +160,15 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
     return best_support;
   };
   std::vector<uint8_t> inlier;
+  bool wide_init = false;
   if (find_consensus(1.5 * Pi / 180.0, .05, inlier) < 4) {
+    wide_init = true;
     if (find_consensus(5.0 * Pi / 180.0, .25, inlier) < 4)
       inlier.assign(rotations.size(), 1);
   }
   Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+  Eigen::Vector3d t = Eigen::Vector3d::Zero();
+  bool have_valid = false;
   for (int pass = 0; pass < 3; ++pass) {
     Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
     Eigen::Vector3d total = Eigen::Vector3d::Zero();
@@ -182,15 +179,21 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
         total += translations[i];
         ++count;
       }
-    if (count < 4)
+    if (count < 4) {
+      if (have_valid)
+        break;
       return false;
+    }
     const Eigen::Vector4d mean =
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
     q = Eigen::Quaterniond(mean[3], mean[0], mean[1], mean[2]).normalized();
     t = total / double(count);
+    have_valid = true;
+    const double rot_gate = (wide_init && pass == 0) ? (3.0 * Pi / 180.0) : (Pi / 180.0);
+    const double pos_gate = (wide_init && pass == 0) ? 0.12 : 0.05;
     for (size_t i = 0; i < rotations.size(); ++i)
-      inlier[i] =
-          rotations[i].angularDistance(q) <= Pi / 180 && (translations[i] - t).norm() <= .05;
+      inlier[i] = rotations[i].angularDistance(q) <= rot_gate &&
+                  (translations[i] - t).norm() <= pos_gate;
   }
   rig.Set(q, t);
   return true;

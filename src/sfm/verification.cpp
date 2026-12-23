@@ -525,6 +525,11 @@ void ImuPriorContext::RefreshFromNavigationModel(const Scene& scene, const Recon
   for (uint32_t cid = 0; cid < 2; ++cid) {
     const auto res = EvaluateLensImuConsistency(scene, model, body_rotation, cid);
     if (res.verified) {
+      // On globally bent SLAM trajectories (verified_via_relative), the global Markley mean
+      // absorbs the world-frame yaw bend; preserve a verified drift-free relative hand-eye
+      // boresight instead of contaminating BodyRelativePositionPrior and RelativeRotationPrior.
+      if (verified[cid] && source[cid] == "hand_eye" && res.verified_via_relative)
+        continue;
       boresight[cid] = res.boresight.toRotationMatrix();
       verified[cid] = true;
       boresight_median_deg[cid] =

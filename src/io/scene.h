@@ -67,7 +67,8 @@ struct ImuLensConsistency {
 // and <= 25% of camera rotation median (strictly rejecting corrupted or static-identity IMUs).
 ImuLensConsistency EvaluateLensImuConsistency(
     const Scene& scene, const Reconstruction& model,
-    const std::vector<Eigen::Quaterniond>& body_rotation, uint32_t cid);
+    const std::vector<Eigen::Quaterniond>& body_rotation, uint32_t cid,
+    bool always_compute_relative = false);
 // Self-calibrates a shared exposure-to-IMU clock offset (s) by minimizing per-lens boresight
 // attitude scatter across registered images. Returns 0.0 when unavailable or improvement is minor.
 double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Json& report);

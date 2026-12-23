@@ -1054,7 +1054,6 @@ struct BorderedClusterCgState {
   geosun_ceres::BorderedClusterJacobiCore bcj;
   std::unique_ptr<CompressedRowSparseMatrix> bcj_crs;
 #ifndef CERES_NO_CUDA
-  bool gpu_attempted = false;
   bool gpu_enabled = false;
   std::unique_ptr<CudaSparseMatrix> gpu_bcj_diag;
   std::unique_ptr<CudaBuffer<double>> gpu_bcj_V;
@@ -1095,8 +1094,12 @@ class BlockRandomAccessDiagonalMatrixAdapter final")
   string(REPLACE "${_ceres_bcj_adapter_target}" "${_ceres_bcj_adapter_prefix}"
     _ceres_schur_cc_src "${_ceres_schur_cc_src}")
 
-  set(_ceres_bcj_dtor_target "GetCudaExplicitCgRegistry().Erase(this);")
-  set(_ceres_bcj_dtor_replacement "GetCudaExplicitCgRegistry().Erase(this);
+  set(_ceres_bcj_dtor_target "#ifndef CERES_NO_CUDA
+  GetCudaExplicitCgRegistry().Erase(this);
+#endif")
+  set(_ceres_bcj_dtor_replacement "#ifndef CERES_NO_CUDA
+  GetCudaExplicitCgRegistry().Erase(this);
+#endif
   GetBorderedClusterCgRegistry().Erase(this);")
   string(FIND "${_ceres_schur_cc_src}" "${_ceres_bcj_dtor_target}" _ceres_bcj_dtor_match)
   if(_ceres_bcj_dtor_match EQUAL -1)
