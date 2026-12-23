@@ -32,6 +32,7 @@
 #include <ceres/ceres.h>
 #include "sfm/shutter.h"
 #include "sfm/shutter_internal.h"
+#include "../dependencies/ceres_explicit_schur_precond.hpp"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -10132,6 +10133,231 @@ void TestShutterProbabilisticVelocityStationaryAndAccel() {
   }
 }
 
+void TestExplicitSchurBorderedClusterPrecondSpdAndParity() {
+  using namespace geosun_ceres;
+
+  // Helper: build an SPD block matrix with n_pose blocks of size d_pose + n_glob blocks of size
+  // d_glob, chain-coupled along poses and globally coupled to G with strength `couple_scale`.
+  auto build_block_spd = [](int n_pose, int d_pose, int n_glob, int d_glob, double couple_scale,
+                            double diag_reg, double chain_scale,
+                            std::vector<int>& block_sizes, std::vector<int>& block_pos,
+                            std::vector<BlockEntry>& upper_entries, Eigen::MatrixXd& dense_S) {
+    const int n_blocks = n_pose + n_glob;
+    block_sizes.resize(n_blocks);
+    block_pos.resize(n_blocks);
+    int N = 0;
+    for (int i = 0; i < n_blocks; ++i) {
+      block_sizes[i] = (i < n_pose) ? d_pose : d_glob;
+      block_pos[i] = N;
+      N += block_sizes[i];
+    }
+    dense_S = Eigen::MatrixXd::Zero(N, N);
+    // Construct SPD via sum of local factor Gram matrices (chain pairs + global coupling).
+    std::mt19937 rng(424242);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    // Weak LM damping on all blocks, plus gauge pin on pose block 0 (like real BA).
+    for (int i = 0; i < n_blocks; ++i) {
+      const int s = block_sizes[i], p = block_pos[i];
+      const double d = (i == 0) ? 10.0 : diag_reg;
+      dense_S.block(p, p, s, s) += d * Eigen::MatrixXd::Identity(s, s);
+    }
+    // Strong differential chain + loop edges among pose blocks (low-frequency ring modes)
+    for (int i = 0; i < n_pose; ++i) {
+      const int j = (i + 1) % n_pose;
+      const int lo = std::min(i, j), hi = std::max(i, j);
+      Eigen::MatrixXd J(d_pose, 2 * d_pose);
+      J.leftCols(d_pose) = Eigen::MatrixXd::Identity(d_pose, d_pose) * chain_scale;
+      J.rightCols(d_pose) = -Eigen::MatrixXd::Identity(d_pose, d_pose) * chain_scale;
+      for (int r = 0; r < d_pose; ++r)
+        for (int c = 0; c < 2 * d_pose; ++c)
+          J(r, c) += nd(rng) * (0.05 * chain_scale);
+      const Eigen::MatrixXd G = J.transpose() * J;
+      dense_S.block(block_pos[lo], block_pos[lo], d_pose, d_pose) += G.topLeftCorner(d_pose, d_pose);
+      dense_S.block(block_pos[hi], block_pos[hi], d_pose, d_pose) +=
+          G.bottomRightCorner(d_pose, d_pose);
+      dense_S.block(block_pos[lo], block_pos[hi], d_pose, d_pose) += G.topRightCorner(d_pose, d_pose);
+      dense_S.block(block_pos[hi], block_pos[lo], d_pose, d_pose) +=
+          G.bottomLeftCorner(d_pose, d_pose);
+    }
+    // Consistent low-rank global block coupling (shared intrinsics coupling across all poses)
+    if (n_glob > 0 && couple_scale > 0.0) {
+      for (int gi = 0; gi < n_glob; ++gi) {
+        const int gblk = n_pose + gi;
+        const int rdim = 2;
+        Eigen::MatrixXd Jp_base(rdim, d_pose), Jg_base(rdim, d_glob);
+        for (int r = 0; r < rdim; ++r) {
+          for (int c = 0; c < d_pose; ++c)
+            Jp_base(r, c) = nd(rng) * couple_scale;
+          for (int c = 0; c < d_glob; ++c)
+            Jg_base(r, c) = nd(rng) * couple_scale;
+        }
+        for (int i = 0; i < n_pose; ++i) {
+          Eigen::MatrixXd Jp = Jp_base, Jg = Jg_base;
+          for (int r = 0; r < rdim; ++r)
+            for (int c = 0; c < d_glob; ++c)
+              Jg(r, c) += nd(rng) * (0.1 * couple_scale);
+          dense_S.block(block_pos[i], block_pos[i], d_pose, d_pose) += Jp.transpose() * Jp;
+          dense_S.block(block_pos[gblk], block_pos[gblk], d_glob, d_glob) += Jg.transpose() * Jg;
+          dense_S.block(block_pos[i], block_pos[gblk], d_pose, d_glob) += Jp.transpose() * Jg;
+          dense_S.block(block_pos[gblk], block_pos[i], d_glob, d_pose) += Jg.transpose() * Jp;
+        }
+      }
+    }
+    upper_entries.clear();
+    for (int rb = 0; rb < n_blocks; ++rb) {
+      for (int cb = rb; cb < n_blocks; ++cb) {
+        const Eigen::MatrixXd blk =
+            dense_S.block(block_pos[rb], block_pos[cb], block_sizes[rb], block_sizes[cb]);
+        if (rb == cb || blk.norm() > 1e-12)
+          upper_entries.push_back({rb, cb, blk});
+      }
+    }
+  };
+
+  auto check_precond_spd = [](const BorderedClusterJacobiCore& pc, int N) {
+    std::mt19937 rng(9876);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    for (int t = 0; t < 20; ++t) {
+      Eigen::VectorXd r(N);
+      for (int i = 0; i < N; ++i)
+        r[i] = nd(rng);
+      Eigen::VectorXd z = Eigen::VectorXd::Zero(N);
+      pc.ApplyCpu(r.data(), z.data());
+      Require(z.allFinite(), "Preconditioner output must be finite");
+      const double qf = r.dot(z);
+      Require(qf > 0.0, "Preconditioner M^{-1} must be strictly SPD, got r^T z = " +
+                            std::to_string(qf));
+      // Symmetry check: y^T M^{-1} x == x^T M^{-1} y
+      Eigen::VectorXd r2(N), z2 = Eigen::VectorXd::Zero(N);
+      for (int i = 0; i < N; ++i)
+        r2[i] = nd(rng);
+      pc.ApplyCpu(r2.data(), z2.data());
+      Require(std::abs(r2.dot(z) - r.dot(z2)) <= 1e-10 * std::max(1.0, r.norm() * z2.norm()),
+              "Preconditioner M^{-1} must be symmetric");
+    }
+  };
+
+  // Case 1 (Review Focus #4): g = 0 (BA fixed, no global blocks) -> pure cluster-Jacobi, SPD.
+  {
+    std::vector<int> sizes, pos;
+    std::vector<BlockEntry> entries;
+    Eigen::MatrixXd S;
+    build_block_spd(40, 6, 0, 0, 0.0, 0.2, 2.0, sizes, pos, entries, S);
+    BorderedClusterJacobiCore pc;
+    pc.BuildStructure(sizes, pos, entries, 96);
+    Require(pc.GlobalDim() == 0, "BA fixed case must detect 0 global dim");
+    Require(pc.NumClusters() >= 2, "40 pose blocks must partition into >=2 clusters");
+    pc.UpdateValues(entries, 2);
+    check_precond_spd(pc, int(S.rows()));
+  }
+
+  // Case 2: Realistic ill-conditioned BA loop + global intrinsics (g = 16) -> detects G,
+  // strictly SPD, and cuts PCG iterations >= 3x vs plain block-diagonal Jacobi!
+  {
+    std::vector<int> sizes, pos;
+    std::vector<BlockEntry> entries;
+    Eigen::MatrixXd S;
+    build_block_spd(80, 6, 2, 8, 1.0, 1e-3, 10.0, sizes, pos, entries, S);
+    BorderedClusterJacobiCore pc;
+    pc.BuildStructure(sizes, pos, entries, 96);
+    Require(pc.GlobalDim() == 16, "Must detect 16 global dims (2 x 8 intrinsics)");
+    pc.UpdateValues(entries, 2);
+    check_precond_spd(pc, int(S.rows()));
+
+    // Compare PCG iterations: Bordered Cluster-Jacobi vs plain 6x6 block-Jacobi.
+    const int N = int(S.rows());
+    Eigen::VectorXd rhs = Eigen::VectorXd::LinSpaced(N, -1.0, 1.0);
+    auto run_pcg = [&](auto apply_m_inv) {
+      Eigen::VectorXd x = Eigen::VectorXd::Zero(N);
+      Eigen::VectorXd r = rhs, z = Eigen::VectorXd::Zero(N);
+      apply_m_inv(r, z);
+      Eigen::VectorXd p = z;
+      double rz = r.dot(z);
+      const double tol = 1e-8 * rhs.norm();
+      int it = 0;
+      for (; it < 1000; ++it) {
+        if (r.norm() <= tol)
+          break;
+        const Eigen::VectorXd Ap = S * p;
+        const double alpha = rz / p.dot(Ap);
+        x += alpha * p;
+        r -= alpha * Ap;
+        z.setZero();
+        apply_m_inv(r, z);
+        const double rz_new = r.dot(z);
+        p = z + (rz_new / rz) * p;
+        rz = rz_new;
+      }
+      return it;
+    };
+    const int it_bcj = run_pcg([&](const Eigen::VectorXd& r, Eigen::VectorXd& z) {
+      pc.ApplyCpu(r.data(), z.data());
+    });
+    // Build plain block-diagonal Jacobi inverse for comparison
+    std::vector<Eigen::MatrixXd> diag_inv(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i)
+      diag_inv[i] = S.block(pos[i], pos[i], sizes[i], sizes[i]).inverse();
+    const int it_jac = run_pcg([&](const Eigen::VectorXd& r, Eigen::VectorXd& z) {
+      for (size_t i = 0; i < sizes.size(); ++i)
+        z.segment(pos[i], sizes[i]) = diag_inv[i] * r.segment(pos[i], sizes[i]);
+    });
+    Require(it_bcj * 3 <= it_jac,
+            "Bordered Cluster-Jacobi must cut PCG iterations >= 3x vs block Jacobi (bcj=" +
+                std::to_string(it_bcj) + ", jac=" + std::to_string(it_jac) + ")");
+  }
+
+  // Case 3 (Review Focus #4): Cross-cluster additive global factors force generalized spectral
+  // radius rho > 1.0, exercising alpha = sqrt(0.95 / rho) < 1.0 damping while keeping M^{-1} SPD!
+  {
+    const int n_pose = 16, n_glob = 1;
+    const int n_blocks = n_pose + n_glob;
+    std::vector<int> sizes(n_blocks, 6), pos(n_blocks, 0);
+    for (int i = 0; i < n_blocks; ++i)
+      pos[i] = i * 6;
+    const int N = n_blocks * 6;
+    Eigen::MatrixXd S = 0.05 * Eigen::MatrixXd::Identity(N, N);
+    // Two disjoint dense clusters {0..7} and {8..15} coupled weakly within each cluster, plus
+    // strong additive cross-cluster+global factors (x_i + x_{i+8} + g) so dropping cross-cluster
+    // off-diagonals in M_PP makes S_PG^T M_PP^{-1} S_PG ~= 2 * S_GG (rho > 1.5)!
+    const int gpos = n_pose * 6;
+    for (int i = 0; i < 8; ++i) {
+      Eigen::MatrixXd J = Eigen::MatrixXd::Zero(6, N);
+      J.block(0, pos[i], 6, 6) = 4.0 * Eigen::MatrixXd::Identity(6, 6);
+      J.block(0, pos[i + 8], 6, 6) = 4.0 * Eigen::MatrixXd::Identity(6, 6);
+      J.block(0, gpos, 6, 6) = 4.0 * Eigen::MatrixXd::Identity(6, 6);
+      S += J.transpose() * J;
+    }
+    // Strong intra-cluster chain so {0..7} and {8..15} cluster cleanly at max_cluster_dim = 48.
+    for (int c = 0; c < 2; ++c) {
+      for (int i = 0; i < 7; ++i) {
+        const int a = c * 8 + i, b = a + 1;
+        Eigen::MatrixXd J = Eigen::MatrixXd::Zero(6, N);
+        J.block(0, pos[a], 6, 6) = 10.0 * Eigen::MatrixXd::Identity(6, 6);
+        J.block(0, pos[b], 6, 6) = -10.0 * Eigen::MatrixXd::Identity(6, 6);
+        S += J.transpose() * J;
+      }
+    }
+    std::vector<BlockEntry> entries;
+    for (int rb = 0; rb < n_blocks; ++rb) {
+      for (int cb = rb; cb < n_blocks; ++cb) {
+        const Eigen::MatrixXd blk = S.block(pos[rb], pos[cb], 6, 6);
+        if (rb == cb || blk.norm() > 1e-12)
+          entries.push_back({rb, cb, blk});
+      }
+    }
+    BorderedClusterJacobiCore pc;
+    pc.BuildStructure(sizes, pos, entries, 48);
+    Require(pc.GlobalDim() == 6, "Case 3 must detect 6-dim global block");
+    pc.UpdateValues(entries, 2);
+    Require(pc.LastRho() > 0.95,
+            "Case 3 must genuinely trigger rho > 0.95, got rho=" + std::to_string(pc.LastRho()));
+    Require(pc.LastAlpha() > 0.0 && pc.LastAlpha() < 1.0,
+            "Case 3 must engage spectral damping alpha < 1.0, got alpha=" +
+                std::to_string(pc.LastAlpha()));
+    check_precond_spd(pc, N);
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -10291,6 +10517,8 @@ int main() {
        geosun::TestOptimizationSoftRigAndBodyRelativePosition},
       {"Shutter_ProbabilisticVelocityStationaryAndAccel",
        geosun::TestShutterProbabilisticVelocityStationaryAndAccel},
+      {"Ceres_ExplicitSchurBorderedClusterPrecondSpdAndParity",
+       geosun::TestExplicitSchurBorderedClusterPrecondSpdAndParity},
   };
   for (const auto& c : cases) {
     try {

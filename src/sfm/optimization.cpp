@@ -1145,10 +1145,10 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     options.use_mixed_precision_solves = (schur_cols > 6000);
   } else if (iterative) {
     options.preconditioner_type = ceres::SCHUR_JACOBI;
-    // Scale GPU explicit Schur CG budget with problem size so low-frequency chain modes converge
-    // instead of truncating at Ceres's 500-iteration CPU default and faking |dcost|/cost exit.
+    // Explicit Schur CG uses our Bordered Cluster-Jacobi preconditioner (dependencies/ceres-schur.cmake);
+    // cap generously above real-scene convergence (< 600 iters) so low-frequency modes never truncate.
     options.max_linear_solver_iterations =
-        std::clamp(int(used_images.size() / 2), 1000, 3000);
+        std::clamp(int(used_images.size() / 2), 1000, 1500);
   }
   options.use_explicit_schur_complement = iterative;
   options.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
@@ -1278,7 +1278,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     options.preconditioner_type = ceres::SCHUR_JACOBI;
     options.use_explicit_schur_complement = true;
     options.max_linear_solver_iterations =
-        std::clamp(int(used_images.size() / 2), 1000, 3000);
+        std::clamp(int(used_images.size() / 2), 1000, 1500);
     summary = ceres::Solver::Summary();
     ceres::Solve(options, &problem, &summary);
   }

@@ -954,3 +954,603 @@ endif()
 if(_ceres_elim_dirty)
   file(WRITE "${_ceres_elim_impl}" "${_ceres_elim_src}")
 endif()
+
+# Patch 5: Strictly SPD Bordered Cluster-Jacobi preconditioner for explicit Schur CG (CPU + GPU)
+file(READ "${_ceres_schur_cc}" _ceres_schur_cc_src)
+set(_ceres_bcj_dirty FALSE)
+set(_ceres_bcj_marker "GEOSUN_BORDERED_CLUSTER_PRECOND")
+string(FIND "${_ceres_schur_cc_src}" "${_ceres_bcj_marker}" _ceres_bcj_patched)
+if(_ceres_bcj_patched EQUAL -1)
+  set(_ceres_bcj_inc_target "#include \"ceres/parallel_for.h\"")
+  set(_ceres_bcj_inc_replacement "#include \"ceres/parallel_for.h\"
+#include <cstring>
+#include \"${CMAKE_SOURCE_DIR}/dependencies/ceres_explicit_schur_precond.hpp\"")
+  string(FIND "${_ceres_schur_cc_src}" "${_ceres_bcj_inc_target}" _ceres_bcj_inc_match)
+  if(_ceres_bcj_inc_match EQUAL -1)
+    message(FATAL_ERROR "Cannot apply Bordered Cluster-Jacobi include patch: source changed")
+  endif()
+  string(REPLACE "${_ceres_bcj_inc_target}" "${_ceres_bcj_inc_replacement}"
+    _ceres_schur_cc_src "${_ceres_schur_cc_src}")
+
+  set(_ceres_bcj_adapter_target "class BlockRandomAccessDiagonalMatrixAdapter final")
+  set(_ceres_bcj_adapter_prefix "// GEOSUN_BORDERED_CLUSTER_PRECOND
+class CpuBorderedClusterAdapter final
+    : public ConjugateGradientsLinearOperator<Vector> {
+ public:
+  explicit CpuBorderedClusterAdapter(
+      const geosun_ceres::BorderedClusterJacobiCore& pc)
+      : pc_(pc) {}
+  void RightMultiplyAndAccumulate(const Vector& x, Vector& y) final {
+    pc_.ApplyCpu(x.data(), y.data());
+  }
+ private:
+  const geosun_ceres::BorderedClusterJacobiCore& pc_;
+};
+
+#ifndef CERES_NO_CUDA
+class CudaBorderedClusterAdapter final
+    : public ConjugateGradientsLinearOperator<CudaVector> {
+ public:
+  CudaBorderedClusterAdapter(ContextImpl* ctx,
+                             const CudaSparseMatrix& diag_inv,
+                             const double* V_gpu,
+                             double* tmp_g_gpu,
+                             int num_rows,
+                             int global_dim)
+      : ctx_(ctx),
+        diag_inv_(diag_inv),
+        V_gpu_(V_gpu),
+        tmp_g_gpu_(tmp_g_gpu),
+        num_rows_(num_rows),
+        global_dim_(global_dim) {}
+
+  void RightMultiplyAndAccumulate(const CudaVector& x, CudaVector& y) final {
+    diag_inv_.RightMultiplyAndAccumulate(x, &y);
+    if (global_dim_ > 0) {
+      const double one = 1.0;
+      const double zero = 0.0;
+      CHECK_EQ(cublasDgemv(ctx_->cublas_handle_,
+                           CUBLAS_OP_T,
+                           num_rows_,
+                           global_dim_,
+                           &one,
+                           V_gpu_,
+                           num_rows_,
+                           x.data(),
+                           1,
+                           &zero,
+                           tmp_g_gpu_,
+                           1),
+               CUBLAS_STATUS_SUCCESS);
+      CHECK_EQ(cublasDgemv(ctx_->cublas_handle_,
+                           CUBLAS_OP_N,
+                           num_rows_,
+                           global_dim_,
+                           &one,
+                           V_gpu_,
+                           num_rows_,
+                           tmp_g_gpu_,
+                           1,
+                           &one,
+                           y.mutable_data(),
+                           1),
+               CUBLAS_STATUS_SUCCESS);
+    }
+  }
+
+ private:
+  ContextImpl* ctx_;
+  const CudaSparseMatrix& diag_inv_;
+  const double* V_gpu_;
+  double* tmp_g_gpu_;
+  int num_rows_;
+  int global_dim_;
+};
+#endif
+
+struct BorderedClusterCgState {
+  bool structure_built = false;
+  int cached_rows = 0;
+  geosun_ceres::BorderedClusterJacobiCore bcj;
+  std::unique_ptr<CompressedRowSparseMatrix> bcj_crs;
+#ifndef CERES_NO_CUDA
+  bool gpu_attempted = false;
+  bool gpu_enabled = false;
+  std::unique_ptr<CudaSparseMatrix> gpu_bcj_diag;
+  std::unique_ptr<CudaBuffer<double>> gpu_bcj_V;
+  std::unique_ptr<CudaBuffer<double>> gpu_bcj_tmp_g;
+#endif
+};
+
+struct BorderedClusterCgRegistry {
+  std::mutex mu;
+  std::unordered_map<const SparseSchurComplementSolver*,
+                     std::unique_ptr<BorderedClusterCgState>> map;
+
+  BorderedClusterCgState& Get(const SparseSchurComplementSolver* key) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = map[key];
+    if (!slot) {
+      slot = std::make_unique<BorderedClusterCgState>();
+    }
+    return *slot;
+  }
+
+  void Erase(const SparseSchurComplementSolver* key) {
+    std::lock_guard<std::mutex> lock(mu);
+    map.erase(key);
+  }
+};
+
+BorderedClusterCgRegistry& GetBorderedClusterCgRegistry() {
+  static auto* registry = new BorderedClusterCgRegistry();
+  return *registry;
+}
+
+class BlockRandomAccessDiagonalMatrixAdapter final")
+  string(FIND "${_ceres_schur_cc_src}" "${_ceres_bcj_adapter_target}" _ceres_bcj_adapter_match)
+  if(_ceres_bcj_adapter_match EQUAL -1)
+    message(FATAL_ERROR "Cannot apply Bordered Cluster-Jacobi adapter patch: source changed")
+  endif()
+  string(REPLACE "${_ceres_bcj_adapter_target}" "${_ceres_bcj_adapter_prefix}"
+    _ceres_schur_cc_src "${_ceres_schur_cc_src}")
+
+  set(_ceres_bcj_dtor_target "GetCudaExplicitCgRegistry().Erase(this);")
+  set(_ceres_bcj_dtor_replacement "GetCudaExplicitCgRegistry().Erase(this);
+  GetBorderedClusterCgRegistry().Erase(this);")
+  string(FIND "${_ceres_schur_cc_src}" "${_ceres_bcj_dtor_target}" _ceres_bcj_dtor_match)
+  if(_ceres_bcj_dtor_match EQUAL -1)
+    message(FATAL_ERROR "Cannot apply Bordered Cluster-Jacobi dtor patch: source changed")
+  endif()
+  string(REPLACE "${_ceres_bcj_dtor_target}" "${_ceres_bcj_dtor_replacement}"
+    _ceres_schur_cc_src "${_ceres_schur_cc_src}")
+
+  set(_ceres_bcj_solve_target [=[  if (preconditioner_ == nullptr) {
+    preconditioner_ = std::make_unique<BlockRandomAccessDiagonalMatrix>(
+        blocks_, options().context, options().num_threads);
+  }
+
+  auto* sc = down_cast<BlockRandomAccessSparseMatrix*>(mutable_lhs());
+
+  // Extract block diagonal from the Schur complement to construct the
+  // schur_jacobi preconditioner. (GEOSUN_PARALLEL_SCHUR_JACOBI_COPY)
+  ParallelFor(
+      options().context,
+      0,
+      static_cast<int>(blocks_.size()),
+      options().num_threads,
+      [&](int i) {
+        const int block_size = blocks_[i].size;
+
+        int sc_r, sc_c, sc_row_stride, sc_col_stride;
+        CellInfo* sc_cell_info =
+            sc->GetCell(i, i, &sc_r, &sc_c, &sc_row_stride, &sc_col_stride);
+        CHECK(sc_cell_info != nullptr);
+        MatrixRef sc_m(sc_cell_info->values, sc_row_stride, sc_col_stride);
+
+        int pre_r, pre_c, pre_row_stride, pre_col_stride;
+        CellInfo* pre_cell_info = preconditioner_->GetCell(
+            i, i, &pre_r, &pre_c, &pre_row_stride, &pre_col_stride);
+        CHECK(pre_cell_info != nullptr);
+        MatrixRef pre_m(pre_cell_info->values, pre_row_stride, pre_col_stride);
+
+        pre_m.block(pre_r, pre_c, block_size, block_size) =
+            sc_m.block(sc_r, sc_c, block_size, block_size);
+      });
+  preconditioner_->Invert();
+
+  VectorRef(solution, num_rows).setZero();
+
+#ifndef CERES_NO_CUDA
+  if (num_rows >= 512) {
+    auto& st = GetCudaExplicitCgRegistry().Get(this);
+    if (!st.attempted) {
+      st.attempted = true;
+      std::string cuda_error;
+      if (options().context && options().context->InitCuda(&cuda_error)) {
+        const BlockSparseMatrix* bsm = sc->matrix();
+        const auto* bs = bsm->block_structure();
+        const int num_blocks = static_cast<int>(blocks_.size());
+        std::vector<int> row_counts(num_rows, 0);
+        int64_t total_nnz = 0;
+        for (int rb = 0; rb < num_blocks; ++rb) {
+          const auto& row_block = bs->rows[rb];
+          const int r_sz = row_block.block.size;
+          const int r_pos = row_block.block.position;
+          for (const auto& c : row_block.cells) {
+            const int cb = c.block_id;
+            const int c_sz = blocks_[cb].size;
+            const int c_pos = blocks_[cb].position;
+            for (int r = 0; r < r_sz; ++r) {
+              row_counts[r_pos + r] += c_sz;
+            }
+            total_nnz += int64_t(r_sz) * int64_t(c_sz);
+            if (cb != rb) {
+              for (int k = 0; k < c_sz; ++k) {
+                row_counts[c_pos + k] += r_sz;
+              }
+              total_nnz += int64_t(r_sz) * int64_t(c_sz);
+            }
+          }
+        }
+        // Conservative VRAM guard: CSR cols (4B) + vals (8B) + cuSPARSE SpMV non-transpose/
+        // transpose workspace (up to ~16B/nnz) for both LHS and preconditioner + 384 MiB margin.
+        const size_t approx_vram =
+            size_t(total_nnz) * 32 +
+            size_t(preconditioner_->matrix()->num_nonzeros()) * 32 +
+            size_t(num_rows) * 128 + (size_t(384) << 20);
+        if (total_nnz > 0 && total_nnz <= std::numeric_limits<int>::max() &&
+            options().context->GpuMemoryAvailable() >= approx_vram) {
+          st.full_crs = std::make_unique<CompressedRowSparseMatrix>(
+              num_rows, num_rows, static_cast<int>(total_nnz));
+          int* crs_rows = st.full_crs->mutable_rows();
+          int* crs_cols = st.full_crs->mutable_cols();
+          crs_rows[0] = 0;
+          for (int i = 0; i < num_rows; ++i) {
+            crs_rows[i + 1] = crs_rows[i] + row_counts[i];
+          }
+          std::vector<int> write_pos(crs_rows, crs_rows + num_rows);
+          st.src_offsets.resize(static_cast<size_t>(total_nnz));
+          for (int rb = 0; rb < num_blocks; ++rb) {
+            const auto& row_block = bs->rows[rb];
+            const int r_sz = row_block.block.size;
+            const int r_pos = row_block.block.position;
+            for (const auto& c : row_block.cells) {
+              const int cb = c.block_id;
+              const int c_sz = blocks_[cb].size;
+              const int c_pos = blocks_[cb].position;
+              for (int r = 0; r < r_sz; ++r) {
+                int dst = write_pos[r_pos + r];
+                for (int k = 0; k < c_sz; ++k) {
+                  crs_cols[dst] = c_pos + k;
+                  st.src_offsets[dst] = c.position + r * c_sz + k;
+                  ++dst;
+                }
+                write_pos[r_pos + r] = dst;
+              }
+              if (cb != rb) {
+                for (int k = 0; k < c_sz; ++k) {
+                  int dst = write_pos[c_pos + k];
+                  for (int r = 0; r < r_sz; ++r) {
+                    crs_cols[dst] = r_pos + r;
+                    st.src_offsets[dst] = c.position + r * c_sz + k;
+                    ++dst;
+                  }
+                  write_pos[c_pos + k] = dst;
+                }
+              }
+            }
+          }
+          const double* bsm_vals = bsm->values();
+          double* crs_vals = st.full_crs->mutable_values();
+          const int nnz_int = static_cast<int>(total_nnz);
+          ParallelFor(options().context, 0, nnz_int, options().num_threads,
+                      [&](int idx) { crs_vals[idx] = bsm_vals[st.src_offsets[idx]]; }, 4096);
+          st.gpu_lhs = std::make_unique<CudaSparseMatrix>(options().context, *st.full_crs);
+          st.gpu_precond = std::make_unique<CudaSparseMatrix>(
+              options().context, *preconditioner_->matrix());
+          st.gpu_rhs = std::make_unique<CudaVector>(options().context, num_rows);
+          st.gpu_sol = std::make_unique<CudaVector>(options().context, num_rows);
+          for (int i = 0; i < 4; ++i) {
+            st.gpu_scratch[i] = new CudaVector(options().context, num_rows);
+          }
+          st.cached_rows = num_rows;
+          st.enabled = true;
+        }
+      }
+    } else if (st.enabled && st.cached_rows == num_rows) {
+      const double* bsm_vals = sc->matrix()->values();
+      double* crs_vals = st.full_crs->mutable_values();
+      const int nnz_int = st.full_crs->num_nonzeros();
+      ParallelFor(options().context, 0, nnz_int, options().num_threads,
+                  [&](int idx) { crs_vals[idx] = bsm_vals[st.src_offsets[idx]]; }, 4096);
+      st.gpu_lhs->CopyValuesFromCpu(*st.full_crs);
+      st.gpu_precond->CopyValuesFromCpu(*preconditioner_->matrix());
+    }
+    if (st.enabled && st.cached_rows == num_rows) {
+      ConjugateGradientsSolverOptions cg_options;
+      cg_options.min_num_iterations = options().min_num_iterations;
+      cg_options.max_num_iterations = options().max_num_iterations;
+      cg_options.residual_reset_period = options().residual_reset_period;
+      cg_options.q_tolerance = per_solve_options.q_tolerance;
+      cg_options.r_tolerance = per_solve_options.r_tolerance;
+      st.gpu_rhs->CopyFromCpu(rhs());
+      st.gpu_sol->SetZero();
+      CudaExplicitSparseAdapter gpu_lhs(*st.gpu_lhs);
+      CudaExplicitSparseAdapter gpu_precond(*st.gpu_precond);
+      auto summary = ConjugateGradientsSolver<CudaVector>(
+          cg_options, gpu_lhs, *st.gpu_rhs, gpu_precond, st.gpu_scratch, *st.gpu_sol);
+      st.gpu_sol->CopyTo(solution);
+      return summary;
+    }
+  }
+#endif
+
+  auto lhs = std::make_unique<BlockRandomAccessSparseMatrixAdapter>(*sc);
+  auto preconditioner =
+      std::make_unique<BlockRandomAccessDiagonalMatrixAdapter>(
+          *preconditioner_);]=])
+
+  set(_ceres_bcj_solve_replacement [=[  auto* sc = down_cast<BlockRandomAccessSparseMatrix*>(mutable_lhs());
+  const bool use_bcj = (num_rows >= 128 && blocks_.size() >= 8);
+  BorderedClusterCgState* bcj_st = nullptr;
+  if (use_bcj) {
+    bcj_st = &GetBorderedClusterCgRegistry().Get(this);
+    const BlockSparseMatrix* bsm = sc->matrix();
+    const auto* bs = bsm->block_structure();
+    const int num_blocks = static_cast<int>(blocks_.size());
+    if (!bcj_st->structure_built || bcj_st->cached_rows != num_rows) {
+      std::vector<int> blk_sizes(num_blocks), blk_pos(num_blocks);
+      std::vector<double> diag_norm(num_blocks, 0.0);
+      for (int rb = 0; rb < num_blocks; ++rb) {
+        blk_sizes[rb] = blocks_[rb].size;
+        blk_pos[rb] = blocks_[rb].position;
+        int r, c, rs, cs;
+        CellInfo* ci = sc->GetCell(rb, rb, &r, &c, &rs, &cs);
+        if (ci) {
+          ConstMatrixRef m(ci->values, rs, cs);
+          diag_norm[rb] = m.block(r, c, blk_sizes[rb], blk_sizes[rb]).norm();
+        }
+      }
+      std::vector<std::tuple<int, int, double>> edges;
+      edges.reserve(static_cast<size_t>(num_blocks) * 8);
+      for (int rb = 0; rb < num_blocks; ++rb) {
+        for (const auto& cell : bs->rows[rb].cells) {
+          const int cb = cell.block_id;
+          if (cb <= rb)
+            continue;
+          int r, c, rs, cs;
+          CellInfo* ci = sc->GetCell(rb, cb, &r, &c, &rs, &cs);
+          if (!ci)
+            continue;
+          ConstMatrixRef m(ci->values, rs, cs);
+          const double nrm = m.block(r, c, blk_sizes[rb], blk_sizes[cb]).norm();
+          const double denom = std::sqrt(std::max(diag_norm[rb] * diag_norm[cb], 1e-24));
+          edges.emplace_back(rb, cb, nrm / denom);
+        }
+      }
+      bcj_st->bcj.BuildStructureFromEdges(blk_sizes, blk_pos, edges, 192, 48);
+      bcj_st->bcj_crs = std::make_unique<CompressedRowSparseMatrix>(
+          num_rows, num_rows, std::max(1, bcj_st->bcj.CsrNnz()));
+      std::memcpy(bcj_st->bcj_crs->mutable_rows(), bcj_st->bcj.CsrRows().data(),
+                  sizeof(int) * static_cast<size_t>(num_rows + 1));
+      if (bcj_st->bcj.CsrNnz() > 0) {
+        std::memcpy(bcj_st->bcj_crs->mutable_cols(), bcj_st->bcj.CsrCols().data(),
+                    sizeof(int) * static_cast<size_t>(bcj_st->bcj.CsrNnz()));
+      }
+      bcj_st->cached_rows = num_rows;
+      bcj_st->structure_built = true;
+    }
+    auto fetch_upper = [&](int rb, int cb, Eigen::Block<Eigen::MatrixXd> dst) -> bool {
+      int r, c, rs, cs;
+      CellInfo* ci = sc->GetCell(rb, cb, &r, &c, &rs, &cs);
+      if (!ci)
+        return false;
+      ConstMatrixRef m(ci->values, rs, cs);
+      dst = m.block(r, c, blocks_[rb].size, blocks_[cb].size);
+      return true;
+    };
+    auto parallel_runner = [&](int count, auto&& fn) {
+      ParallelFor(options().context, 0, count, options().num_threads, fn);
+    };
+    bcj_st->bcj.UpdateValuesFromCallback(fetch_upper, parallel_runner);
+    if (bcj_st->bcj.CsrNnz() > 0) {
+      std::memcpy(bcj_st->bcj_crs->mutable_values(), bcj_st->bcj.CsrValues().data(),
+                  sizeof(double) * static_cast<size_t>(bcj_st->bcj.CsrNnz()));
+    }
+  } else {
+    if (preconditioner_ == nullptr) {
+      preconditioner_ = std::make_unique<BlockRandomAccessDiagonalMatrix>(
+          blocks_, options().context, options().num_threads);
+    }
+    // Extract block diagonal from the Schur complement to construct the
+    // schur_jacobi preconditioner. (GEOSUN_PARALLEL_SCHUR_JACOBI_COPY)
+    ParallelFor(
+        options().context,
+        0,
+        static_cast<int>(blocks_.size()),
+        options().num_threads,
+        [&](int i) {
+          const int block_size = blocks_[i].size;
+
+          int sc_r, sc_c, sc_row_stride, sc_col_stride;
+          CellInfo* sc_cell_info =
+              sc->GetCell(i, i, &sc_r, &sc_c, &sc_row_stride, &sc_col_stride);
+          CHECK(sc_cell_info != nullptr);
+          MatrixRef sc_m(sc_cell_info->values, sc_row_stride, sc_col_stride);
+
+          int pre_r, pre_c, pre_row_stride, pre_col_stride;
+          CellInfo* pre_cell_info = preconditioner_->GetCell(
+              i, i, &pre_r, &pre_c, &pre_row_stride, &pre_col_stride);
+          CHECK(pre_cell_info != nullptr);
+          MatrixRef pre_m(pre_cell_info->values, pre_row_stride, pre_col_stride);
+
+          pre_m.block(pre_r, pre_c, block_size, block_size) =
+              sc_m.block(sc_r, sc_c, block_size, block_size);
+        });
+    preconditioner_->Invert();
+  }
+
+  VectorRef(solution, num_rows).setZero();
+
+#ifndef CERES_NO_CUDA
+  if (num_rows >= 512) {
+    auto& st = GetCudaExplicitCgRegistry().Get(this);
+    if (!st.attempted) {
+      st.attempted = true;
+      std::string cuda_error;
+      if (options().context && options().context->InitCuda(&cuda_error)) {
+        const BlockSparseMatrix* bsm = sc->matrix();
+        const auto* bs = bsm->block_structure();
+        const int num_blocks = static_cast<int>(blocks_.size());
+        std::vector<int> row_counts(num_rows, 0);
+        int64_t total_nnz = 0;
+        for (int rb = 0; rb < num_blocks; ++rb) {
+          const auto& row_block = bs->rows[rb];
+          const int r_sz = row_block.block.size;
+          const int r_pos = row_block.block.position;
+          for (const auto& c : row_block.cells) {
+            const int cb = c.block_id;
+            const int c_sz = blocks_[cb].size;
+            const int c_pos = blocks_[cb].position;
+            for (int r = 0; r < r_sz; ++r) {
+              row_counts[r_pos + r] += c_sz;
+            }
+            total_nnz += int64_t(r_sz) * int64_t(c_sz);
+            if (cb != rb) {
+              for (int k = 0; k < c_sz; ++k) {
+                row_counts[c_pos + k] += r_sz;
+              }
+              total_nnz += int64_t(r_sz) * int64_t(c_sz);
+            }
+          }
+        }
+        const size_t precond_vram =
+            use_bcj
+                ? (size_t(bcj_st->bcj.CsrNnz()) * 32 +
+                   size_t(bcj_st->bcj.BorderFactorV().size()) * sizeof(double))
+                : size_t(preconditioner_->matrix()->num_nonzeros()) * 32;
+        const size_t approx_vram =
+            size_t(total_nnz) * 32 + precond_vram + size_t(num_rows) * 128 + (size_t(384) << 20);
+        if (total_nnz > 0 && total_nnz <= std::numeric_limits<int>::max() &&
+            options().context->GpuMemoryAvailable() >= approx_vram) {
+          st.full_crs = std::make_unique<CompressedRowSparseMatrix>(
+              num_rows, num_rows, static_cast<int>(total_nnz));
+          int* crs_rows = st.full_crs->mutable_rows();
+          int* crs_cols = st.full_crs->mutable_cols();
+          crs_rows[0] = 0;
+          for (int i = 0; i < num_rows; ++i) {
+            crs_rows[i + 1] = crs_rows[i] + row_counts[i];
+          }
+          std::vector<int> write_pos(crs_rows, crs_rows + num_rows);
+          st.src_offsets.resize(static_cast<size_t>(total_nnz));
+          for (int rb = 0; rb < num_blocks; ++rb) {
+            const auto& row_block = bs->rows[rb];
+            const int r_sz = row_block.block.size;
+            const int r_pos = row_block.block.position;
+            for (const auto& c : row_block.cells) {
+              const int cb = c.block_id;
+              const int c_sz = blocks_[cb].size;
+              const int c_pos = blocks_[cb].position;
+              for (int r = 0; r < r_sz; ++r) {
+                int dst = write_pos[r_pos + r];
+                for (int k = 0; k < c_sz; ++k) {
+                  crs_cols[dst] = c_pos + k;
+                  st.src_offsets[dst] = c.position + r * c_sz + k;
+                  ++dst;
+                }
+                write_pos[r_pos + r] = dst;
+              }
+              if (cb != rb) {
+                for (int k = 0; k < c_sz; ++k) {
+                  int dst = write_pos[c_pos + k];
+                  for (int r = 0; r < r_sz; ++r) {
+                    crs_cols[dst] = r_pos + r;
+                    st.src_offsets[dst] = c.position + r * c_sz + k;
+                    ++dst;
+                  }
+                  write_pos[c_pos + k] = dst;
+                }
+              }
+            }
+          }
+          const double* bsm_vals = bsm->values();
+          double* crs_vals = st.full_crs->mutable_values();
+          const int nnz_int = static_cast<int>(total_nnz);
+          ParallelFor(options().context, 0, nnz_int, options().num_threads,
+                      [&](int idx) { crs_vals[idx] = bsm_vals[st.src_offsets[idx]]; }, 4096);
+          st.gpu_lhs = std::make_unique<CudaSparseMatrix>(options().context, *st.full_crs);
+          if (use_bcj) {
+            bcj_st->gpu_bcj_diag =
+                std::make_unique<CudaSparseMatrix>(options().context, *bcj_st->bcj_crs);
+            if (bcj_st->bcj.GlobalDim() > 0) {
+              bcj_st->gpu_bcj_V = std::make_unique<CudaBuffer<double>>(options().context);
+              bcj_st->gpu_bcj_V->CopyFromCpu(bcj_st->bcj.BorderFactorV().data(),
+                                             bcj_st->bcj.BorderFactorV().size());
+              bcj_st->gpu_bcj_tmp_g = std::make_unique<CudaBuffer<double>>(
+                  options().context, bcj_st->bcj.GlobalDim());
+            }
+            bcj_st->gpu_enabled = true;
+          } else {
+            st.gpu_precond = std::make_unique<CudaSparseMatrix>(
+                options().context, *preconditioner_->matrix());
+          }
+          st.gpu_rhs = std::make_unique<CudaVector>(options().context, num_rows);
+          st.gpu_sol = std::make_unique<CudaVector>(options().context, num_rows);
+          for (int i = 0; i < 4; ++i) {
+            st.gpu_scratch[i] = new CudaVector(options().context, num_rows);
+          }
+          st.cached_rows = num_rows;
+          st.enabled = true;
+        }
+      }
+    } else if (st.enabled && st.cached_rows == num_rows) {
+      const double* bsm_vals = sc->matrix()->values();
+      double* crs_vals = st.full_crs->mutable_values();
+      const int nnz_int = st.full_crs->num_nonzeros();
+      ParallelFor(options().context, 0, nnz_int, options().num_threads,
+                  [&](int idx) { crs_vals[idx] = bsm_vals[st.src_offsets[idx]]; }, 4096);
+      st.gpu_lhs->CopyValuesFromCpu(*st.full_crs);
+      if (use_bcj && bcj_st->gpu_enabled) {
+        bcj_st->gpu_bcj_diag->CopyValuesFromCpu(*bcj_st->bcj_crs);
+        if (bcj_st->bcj.GlobalDim() > 0) {
+          bcj_st->gpu_bcj_V->CopyFromCpu(bcj_st->bcj.BorderFactorV().data(),
+                                         bcj_st->bcj.BorderFactorV().size());
+        }
+      } else {
+        st.gpu_precond->CopyValuesFromCpu(*preconditioner_->matrix());
+      }
+    }
+    if (st.enabled && st.cached_rows == num_rows) {
+      ConjugateGradientsSolverOptions cg_options;
+      cg_options.min_num_iterations = options().min_num_iterations;
+      cg_options.max_num_iterations = options().max_num_iterations;
+      cg_options.residual_reset_period = options().residual_reset_period;
+      cg_options.q_tolerance = per_solve_options.q_tolerance;
+      cg_options.r_tolerance = per_solve_options.r_tolerance;
+      st.gpu_rhs->CopyFromCpu(rhs());
+      st.gpu_sol->SetZero();
+      CudaExplicitSparseAdapter gpu_lhs(*st.gpu_lhs);
+      if (use_bcj && bcj_st->gpu_enabled) {
+        CudaBorderedClusterAdapter gpu_precond(
+            options().context,
+            *bcj_st->gpu_bcj_diag,
+            bcj_st->gpu_bcj_V ? bcj_st->gpu_bcj_V->data() : nullptr,
+            bcj_st->gpu_bcj_tmp_g ? bcj_st->gpu_bcj_tmp_g->data() : nullptr,
+            num_rows,
+            bcj_st->bcj.GlobalDim());
+        auto summary = ConjugateGradientsSolver<CudaVector>(
+            cg_options, gpu_lhs, *st.gpu_rhs, gpu_precond, st.gpu_scratch, *st.gpu_sol);
+        st.gpu_sol->CopyTo(solution);
+        return summary;
+      }
+      CudaExplicitSparseAdapter gpu_precond(*st.gpu_precond);
+      auto summary = ConjugateGradientsSolver<CudaVector>(
+          cg_options, gpu_lhs, *st.gpu_rhs, gpu_precond, st.gpu_scratch, *st.gpu_sol);
+      st.gpu_sol->CopyTo(solution);
+      return summary;
+    }
+  }
+#endif
+
+  auto lhs = std::make_unique<BlockRandomAccessSparseMatrixAdapter>(*sc);
+  std::unique_ptr<ConjugateGradientsLinearOperator<Vector>> preconditioner;
+  if (use_bcj) {
+    preconditioner = std::make_unique<CpuBorderedClusterAdapter>(bcj_st->bcj);
+  } else {
+    preconditioner =
+        std::make_unique<BlockRandomAccessDiagonalMatrixAdapter>(*preconditioner_);
+  }]=])
+
+  string(FIND "${_ceres_schur_cc_src}" "${_ceres_bcj_solve_target}" _ceres_bcj_solve_match)
+  if(_ceres_bcj_solve_match EQUAL -1)
+    message(FATAL_ERROR "Cannot apply Bordered Cluster-Jacobi solve patch: source changed")
+  endif()
+  string(REPLACE "${_ceres_bcj_solve_target}" "${_ceres_bcj_solve_replacement}"
+    _ceres_schur_cc_src "${_ceres_schur_cc_src}")
+  set(_ceres_bcj_dirty TRUE)
+endif()
+
+if(_ceres_bcj_dirty)
+  file(WRITE "${_ceres_schur_cc}" "${_ceres_schur_cc_src}")
+endif()
