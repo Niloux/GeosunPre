@@ -22,6 +22,7 @@
 #include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
+#include "sfm/global_sfm.h"
 #include "sfm/optimization.h"
 #include "sfm/rig.h"
 #include "sfm/sfm_internal.h"
@@ -10358,6 +10359,279 @@ void TestExplicitSchurBorderedClusterPrecondSpdAndParity() {
   }
 }
 
+void TestGlobalRotationAveragingLoopOutliersImuAndRig() {
+  constexpr int kFrames = 60;
+  std::mt19937 rng(20261224);
+  std::normal_distribution<double> noise_rad(0.0, 0.08 * Pi / 180.0);
+
+  auto make_gt_loop = [&](bool stereo, bool async_rig,
+                          Scene& scene,
+                          std::vector<Eigen::Matrix3d>& gt_R,
+                          std::vector<Eigen::Quaterniond>& gt_body,
+                          Eigen::Matrix3d& gt_R_ext,
+                          std::array<Eigen::Matrix3d, 2>& gt_bore,
+                          std::vector<RigFrame>& rig_frames) {
+    const int n_imgs = stereo ? (2 * kFrames) : kFrames;
+    scene = Scene{};
+    scene.images.resize(size_t(n_imgs));
+    gt_R.resize(size_t(n_imgs));
+    gt_body.resize(size_t(n_imgs));
+    gt_bore[0] =
+        (Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitX()) *
+         Eigen::AngleAxisd(-0.3, Eigen::Vector3d::UnitZ()))
+            .toRotationMatrix();
+    gt_bore[1] =
+        (Eigen::AngleAxisd(-0.5, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(2.35, Eigen::Vector3d::UnitZ()))
+            .toRotationMatrix();
+    gt_R_ext = gt_bore[1] * gt_bore[0].transpose();
+    rig_frames.clear();
+
+    auto body_at = [kFrames](double t) -> Eigen::Quaterniond {
+      const double yaw = 2.0 * Pi * (t / double(kFrames));
+      const double pitch = 0.08 * std::sin(3.0 * yaw);
+      const double roll = 0.06 * std::cos(2.0 * yaw);
+      return (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+              Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+              Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX()))
+          .normalized();
+    };
+
+    for (int f = 0; f < kFrames; ++f) {
+      const double t_l = double(f);
+      const double t_r = async_rig ? (double(f) + 0.04) : double(f);
+      const uint32_t id_l = uint32_t(stereo ? (2 * f) : f);
+      scene.images[id_l].id = id_l;
+      scene.images[id_l].camera = 0;
+      scene.images[id_l].frame = f;
+      scene.images[id_l].seconds = t_l;
+      scene.images[id_l].pose_seconds = t_l;
+      gt_body[id_l] = body_at(t_l);
+      gt_R[id_l] = gt_bore[0] * gt_body[id_l].toRotationMatrix().transpose();
+      if (stereo) {
+        const uint32_t id_r = uint32_t(2 * f + 1);
+        scene.images[id_r].id = id_r;
+        scene.images[id_r].camera = 1;
+        scene.images[id_r].frame = f;
+        scene.images[id_r].seconds = t_r;
+        scene.images[id_r].pose_seconds = t_r;
+        gt_body[id_r] = body_at(t_r);
+        gt_R[id_r] = gt_bore[1] * gt_body[id_r].toRotationMatrix().transpose();
+        RigFrame rf;
+        rf.left = id_l;
+        rf.right = id_r;
+        rf.dt_seconds = t_l - t_r;
+        rf.synchronous = !async_rig;
+        if (async_rig)
+          rf.delta_rotation = (gt_body[id_l] * gt_body[id_r].conjugate()).normalized();
+        rig_frames.push_back(rf);
+      }
+    }
+  };
+
+  auto make_pair = [&](uint32_t a, uint32_t b, const Eigen::Matrix3d& R_ba, size_t n_inliers) {
+    Pair p;
+    p.a = a;
+    p.b = b;
+    p.relative.Set(Eigen::Quaterniond(R_ba).normalized(), Eigen::Vector3d(1, 0, 0));
+    p.inliers.resize(n_inliers);
+    p.angle = 5.0;
+    return p;
+  };
+
+  auto perturb_R = [&](const Eigen::Matrix3d& R) {
+    const Eigen::Vector3d w(noise_rad(rng), noise_rad(rng), noise_rad(rng));
+    return RodriguesMatrix(w) * R;
+  };
+
+  auto max_gauge_invariant_rot_err_deg = [](const std::vector<Eigen::Matrix3d>& est,
+                                          const std::vector<Eigen::Matrix3d>& gt) {
+    // Find best global right-rotation R_align minimizing sum ||est[i] * R_align^T - gt[i]||_F^2.
+    Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
+    for (size_t i = 0; i < est.size(); ++i) {
+      const Eigen::Quaterniond q(gt[i].transpose() * est[i]);
+      sum += q.coeffs() * q.coeffs().transpose();
+    }
+    const Eigen::Vector4d eig =
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
+    const Eigen::Matrix3d R_align =
+        Eigen::Quaterniond(eig[3], eig[0], eig[1], eig[2]).normalized().toRotationMatrix();
+    double max_err = 0.0;
+    for (size_t i = 0; i < est.size(); ++i)
+      max_err = std::max(max_err, RotationAngleDeg(est[i] * R_align.transpose() * gt[i].transpose()));
+    return max_err;
+  };
+
+  // Regime 1: Pure visual 60-camera loop + 20% gross 60..150 deg outlier pairs (some high inlier).
+  {
+    Scene scene;
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Quaterniond> gt_body;
+    Eigen::Matrix3d gt_R_ext;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    std::vector<RigFrame> rig_frames;
+    make_gt_loop(false, false, scene, gt_R, gt_body, gt_R_ext, gt_bore, rig_frames);
+
+    std::vector<Pair> pairs;
+    std::vector<uint8_t> is_outlier;
+    // Dense true loop edges: stride 1, 2, 3 (180 true pairs -> strong consistent triangles).
+    for (int f = 0; f < kFrames; ++f) {
+      for (int stride : {1, 2, 3}) {
+        const uint32_t a = uint32_t(f);
+        const uint32_t b = uint32_t((f + stride) % kFrames);
+        const Eigen::Matrix3d R_ba = perturb_R(gt_R[b] * gt_R[a].transpose());
+        pairs.push_back(make_pair(a, b, R_ba, 120));
+        is_outlier.push_back(0);
+      }
+    }
+    // Inject 45 gross outlier pairs (20% of total 225), spanning 60..150 deg error!
+    std::uniform_real_distribution<double> out_deg(60.0, 150.0);
+    std::normal_distribution<double> unit_d(0.0, 1.0);
+    for (int k = 0; k < 45; ++k) {
+      const uint32_t a = uint32_t((k * 7) % kFrames);
+      const uint32_t b = uint32_t((a + 10 + (k % 20)) % kFrames);
+      Eigen::Vector3d axis(unit_d(rng), unit_d(rng), unit_d(rng));
+      axis.normalize();
+      const Eigen::Matrix3d R_err =
+          Eigen::AngleAxisd(out_deg(rng) * Pi / 180.0, axis).toRotationMatrix();
+      const Eigen::Matrix3d R_ba = R_err * gt_R[b] * gt_R[a].transpose();
+      pairs.push_back(make_pair(a, b, R_ba, (k % 5 == 0) ? 200 : 50));
+      is_outlier.push_back(1);
+    }
+
+    ImuPriorContext imu;
+    const auto res = SolveGlobalRotations(scene, pairs, imu, {});
+    Require(!res.in_enh_rot_frame, "Pure visual must have in_enh_rot_frame == false");
+    for (int i = 0; i < kFrames; ++i)
+      Require(res.in_component[size_t(i)] != 0, "All 60 loop frames must be in main component");
+    const double max_err = max_gauge_invariant_rot_err_deg(res.rotations, gt_R);
+    Require(max_err < 0.5, "Pure visual max rotation err must be < 0.5 deg, got " +
+                               std::to_string(max_err));
+    Require(res.clean_pair_mask.size() == pairs.size(), "clean_pair_mask size mismatch");
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      if (is_outlier[i])
+        Require(res.clean_pair_mask[i] == 0, "100% of gross outlier pairs must be pruned");
+      else
+        Require(res.clean_pair_mask[i] == 1, "100% of clean pairs must be retained");
+    }
+  }
+
+  // Regime 2: Dual-lens verified IMU + async rig with sh_LR == 0 on frames 20..30 and broken R
+  // visual chain inside frames 22..28 so only IMU+Rig bridges that block cleanly in ENH frame.
+  {
+    Scene scene;
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Quaterniond> gt_body;
+    Eigen::Matrix3d gt_R_ext;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    std::vector<RigFrame> rig_frames;
+    make_gt_loop(true, true, scene, gt_R, gt_body, gt_R_ext, gt_bore, rig_frames);
+
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = gt_body;
+    imu.boresight = gt_bore;
+    imu.verified = {true, true};
+
+    std::vector<Pair> pairs;
+    for (int f = 0; f < kFrames; ++f) {
+      const int fn = (f + 1) % kFrames;
+      const uint32_t l0 = uint32_t(2 * f), l1 = uint32_t(2 * fn);
+      const uint32_t r0 = uint32_t(2 * f + 1), r1 = uint32_t(2 * fn + 1);
+      pairs.push_back(make_pair(l0, l1, perturb_R(gt_R[l1] * gt_R[l0].transpose()), 100));
+      if (f != 22 && f != 28)  // sever R visual chain around frames 23..28
+        pairs.push_back(make_pair(r0, r1, perturb_R(gt_R[r1] * gt_R[r0].transpose()), 100));
+      if (f < 20 || f > 30)  // zero L-R covisibility on stationary block 20..30
+        pairs.push_back(make_pair(l0, r0, perturb_R(gt_R[r0] * gt_R[l0].transpose()), 60));
+    }
+
+    const auto res = SolveGlobalRotations(scene, pairs, imu, rig_frames);
+    Require(res.in_enh_rot_frame, "Dual-lens verified IMU must output in ENH frame");
+    double max_err = 0.0;
+    for (size_t i = 0; i < gt_R.size(); ++i) {
+      Require(res.in_component[i] != 0, "All 120 stereo images must be connected in Regime 2");
+      max_err = std::max(max_err, RotationAngleDeg(res.rotations[i] * gt_R[i].transpose()));
+    }
+    Require(max_err < 0.5, "Regime 2 ENH rotation error must be < 0.5 deg, got " +
+                               std::to_string(max_err));
+  }
+
+  // Regime 3: Single-lens verified IMU ({true, false}) + sync rig -> root in verified lens 0,
+  // in_enh_rot_frame == true, both lenses accurate < 0.5 deg directly in ENH frame.
+  {
+    Scene scene;
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Quaterniond> gt_body;
+    Eigen::Matrix3d gt_R_ext;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    std::vector<RigFrame> rig_frames;
+    make_gt_loop(true, false, scene, gt_R, gt_body, gt_R_ext, gt_bore, rig_frames);
+
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = gt_body;
+    imu.boresight = gt_bore;
+    imu.verified = {true, false};
+
+    std::vector<Pair> pairs;
+    for (int f = 0; f < kFrames; ++f) {
+      const int fn = (f + 1) % kFrames;
+      const uint32_t l0 = uint32_t(2 * f), l1 = uint32_t(2 * fn);
+      const uint32_t r0 = uint32_t(2 * f + 1), r1 = uint32_t(2 * fn + 1);
+      pairs.push_back(make_pair(l0, l1, perturb_R(gt_R[l1] * gt_R[l0].transpose()), 100));
+      if (f != 22 && f != 28)
+        pairs.push_back(make_pair(r0, r1, perturb_R(gt_R[r1] * gt_R[r0].transpose()), 100));
+      if (f < 20 || f > 30)
+        pairs.push_back(make_pair(l0, r0, perturb_R(gt_R[r0] * gt_R[l0].transpose()), 60));
+    }
+
+    const auto res = SolveGlobalRotations(scene, pairs, imu, rig_frames);
+    Require(res.in_enh_rot_frame, "Single-lens verified IMU must anchor ENH frame");
+    Require(scene.images[res.root_image].camera == 0, "Root must be picked from verified lens 0");
+    Require(res.rig_rotation.has_value(), "Regime 3 must estimate visual rig_rotation");
+    double max_err = 0.0;
+    for (size_t i = 0; i < gt_R.size(); ++i) {
+      Require(res.in_component[i] != 0, "All 120 images must connect via 2-pass sync Rig");
+      max_err = std::max(max_err, RotationAngleDeg(res.rotations[i] * gt_R[i].transpose()));
+    }
+    Require(max_err < 0.5, "Regime 3 ENH rotation error must be < 0.5 deg, got " +
+                               std::to_string(max_err));
+  }
+
+  // Regime 4: Sync rig without IMU -> 2-pass visual rig_rotation bridges isolated R block 23..28.
+  {
+    Scene scene;
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Quaterniond> gt_body;
+    Eigen::Matrix3d gt_R_ext;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    std::vector<RigFrame> rig_frames;
+    make_gt_loop(true, false, scene, gt_R, gt_body, gt_R_ext, gt_bore, rig_frames);
+
+    ImuPriorContext imu;  // unavailable
+    std::vector<Pair> pairs;
+    for (int f = 0; f < kFrames; ++f) {
+      const int fn = (f + 1) % kFrames;
+      const uint32_t l0 = uint32_t(2 * f), l1 = uint32_t(2 * fn);
+      const uint32_t r0 = uint32_t(2 * f + 1), r1 = uint32_t(2 * fn + 1);
+      pairs.push_back(make_pair(l0, l1, perturb_R(gt_R[l1] * gt_R[l0].transpose()), 100));
+      if (f != 22 && f != 28)
+        pairs.push_back(make_pair(r0, r1, perturb_R(gt_R[r1] * gt_R[r0].transpose()), 100));
+      if (f < 20 || f > 30)
+        pairs.push_back(make_pair(l0, r0, perturb_R(gt_R[r0] * gt_R[l0].transpose()), 60));
+    }
+
+    const auto res = SolveGlobalRotations(scene, pairs, imu, rig_frames);
+    Require(!res.in_enh_rot_frame, "No-IMU sync rig must have in_enh_rot_frame == false");
+    Require(res.rig_rotation.has_value(), "No-IMU sync rig must recover rig_rotation in 2-pass");
+    for (size_t i = 0; i < gt_R.size(); ++i)
+      Require(res.in_component[i] != 0, "All 120 images must connect in Regime 4 via 2-pass Rig");
+    const double max_err = max_gauge_invariant_rot_err_deg(res.rotations, gt_R);
+    Require(max_err < 0.5, "Regime 4 relative rotation error must be < 0.5 deg, got " +
+                               std::to_string(max_err));
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -10519,6 +10793,8 @@ int main() {
        geosun::TestShutterProbabilisticVelocityStationaryAndAccel},
       {"Ceres_ExplicitSchurBorderedClusterPrecondSpdAndParity",
        geosun::TestExplicitSchurBorderedClusterPrecondSpdAndParity},
+      {"GlobalSfm_RotationAveragingLoopOutliersImuAndRig",
+       geosun::TestGlobalRotationAveragingLoopOutliersImuAndRig},
   };
   for (const auto& c : cases) {
     try {
