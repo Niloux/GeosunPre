@@ -848,3 +848,15 @@
 - **清理**：成功/失败/取消均删除 `_partition_tmp_*`（数据集根下，`running.lock` 判活）；宿主被强杀时由 SDK 失败路径删除整个 `.dataset.pending` 一并收掉；两者同时被强杀或断电时靠下次同目录运行的启动扫描兜底，不接受为此增加常驻看守进程。
 - **阈值**：测试期 `kAutoPartitionCameraThreshold = 500`，全流程通过后按计划改回 `1500`，重打 `GeosunSplat-1.2.4-delivery-20261222c` 与 `Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222c`（536 相机因此走单次训练，强制分块需显式 `partition-train`）。
 - **未做**：块级 checkpoint 复用（中断即所有块重训）、SDK 侧显式「允许分块」开关、单次训练与 2 块的同场景 A/B（时间/显存/接缝）。
+
+---
+
+## 28. 公园场景：阈值 1500 下的分块训练、mesh 挂起排查与单次路径回归（`公园场景`，2026-12-23）
+
+- **分块训练**（`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222c` + `pipeline-mesh`，输入 `公园场景` 的 `.pro`/`Image`/`pos`/`pos_ENH`/`las`）：
+  - 预处理注册 **1841** 相机，命中 `1841 cameras > auto-partition threshold 1500`，切 **5 块**（`max_images=500`），迭代 34250 / 29900 / 27750 / 28950 / 24050，合计 **144900**（≈ 整场景基准 × 含环帧数占比）。
+  - 训练 18:33:02→19:43:37（**70 分 35 秒**，exit 0），产物 `splats.ply` 1656.2 MB / **25,539,664** 高斯、`splats_with_background.ply` 1656.7 MB / **25,547,453** 高斯（天空壳 +7,789），scratch 自动清理。
+- **mesh 挂起（未复现）**：该次 mesh 阶段在 `Unwrapping` 起点停死 13 小时——CPU 增量 0、33 线程全等待（27 `Wait,UserRequest` + 5 `Wait,Unknown`）、GPU 13%、显存 12.7 GB。用同一份 `splats.ply`、同一份数据集、同一组 SDK 参数复跑，网格在 **1 小时 40 分 45 秒**内正常完成（四面体化 10 s、采样 12m34s、上色 1m08s、减面 4m46s、读照片 13m47s、解包 42m54s、烘焙 25m25s），退出码 0。**结论：不是数据必然触发，也不是确定性死锁，属不可复现的瞬时阻塞**；交付上按「允许失败、不允许无限挂起」处理（无进展超时方案待定，本次未实现）。
+- **排查中发现的交付缺陷（未修，仅记录）**：交付构建把 `LOG_INFO` 编译为空（`logger.hpp` 中 `GSPLAT_DELIVERY_MODE` 只保留 `LOG_ERROR`/`LOG_CRITICAL`/`LOG_DELIVERY`），网格链路的每块/每级解包耗时、`log_phase_mem` 内存快照、xatlas 危险输入告警（非数值顶点、重复顶点面）在交付包中**全部不可见**，导致现场只能看到阶段标签。
+- **单次路径回归**：同一包里对 536 相机的篮球场跑 `train --format both`，**不触发分块**，直接 `Training started (30000 iterations)`，产出四件套（`splats.ply` 410.6 MB、`splats.sog` 74.3 MB、`splats_with_background.ply` 411.1 MB、`splats_with_background.sog` 73.4 MB），`completed_iterations=30000`、`has_background=true`、无 pending/scratch 残留。结论：阈值 1500 下 ≤1500 相机与改动前行为一致。
+- **资源峰值（下一步治理的起点）**：`Sampling views` 阶段显存峰值 **22.4 / 24.5 GB**、进程 RSS 24 GB、系统提交 43 GB；`Baking texture` 显存 17.2 GB、RSS 12.6 GB；`Unwrapping` RSS 5–13 GB。目标交付基线为 **12 GB 显存 / 24 GB 内存**，当前采样阶段直接超出，需要在采样与烘焙两处降低峰值。
