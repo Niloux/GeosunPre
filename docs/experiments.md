@@ -1036,7 +1036,7 @@
     1. `nodepth`（关闭深度/自由空间/背面封孔）：`PA-PSNR 23.725 -> 24.065 dB`、`Hole<95% 1.371% -> 0.684%`，证实稀疏脏 LAS 深度确实拖累画质，但无深度约束下漂浮雾团与错位仍残留；
     2. `plasticity`（激进调大 `means_lr` / 降 `init_opacity` 强塑性）：虽然 `Raw PSNR` 略升，但 `PA-PSNR` 回落至 `23.945 dB`（`uid=0` 跌 `-1.55 dB`、`Hole<95%` 升至 `3.43%`），证明“光靠提位置学习率治不住脏初始化”；
     3. `sfminit`（放弃 LAS 仅用视觉 SfM 点云初始化）：`PA-PSNR` 跌至 `23.459 dB`、`LPIPS` 恶化至 `0.4521`，且低纹理走廊地板抬升形成 `44 cm` 漂浮地面；
-    4. 结合对 LFS `--profile sfm` 的调研，最终收敛到三支柱无补丁方案：**上游稠密锚定单目深度（SfM 主锚 + LAS 兜底）+ 上游 `points3D.ply` 多视角可见性净化与 SfM 优先合并 + 下游原生鱼眼 `DepthAnchor` 锚定 SSI 深度监督与单向面积压雾**（详见 [设计规格](superpowers/specs/2026-12-19-anchored-mono-depth-and-clean-init-design.md)）。
+    4. 结合对 LFS `--profile sfm` 的调研，最终收敛到三支柱无补丁方案：**上游稠密锚定单目深度（SfM 主锚 + LAS 兜底）+ 上游 `points3D.ply` 多视角可见性净化与 SfM 优先合并 + 下游原生鱼眼 `DepthAnchor` 锚定 SSI 深度监督与单向面积压雾**（详见已归档至 Git 历史的设计规格 `docs/superpowers/specs/2026-12-19-anchored-mono-depth-and-clean-init-design.md`）。
 
 - **双仓核心改动与全预设编译/单测验证**：
   1. **支柱 1（`GeosunPre` 稠密锚定 MoGe-2 深度与保守法向融合）**：
@@ -1132,7 +1132,7 @@
 - **归档原因与基线重置（Stage 0）**：
   - §24–§34 共 11 轮实验及 `v124fix` 补丁后，旧 `v2`（已在双仓打本地注解标签 `archive/v2-cleanroom` 存档：`GeosunPre` `9403c79` / 标签对象 `059b051`、`GeosunSplat` `20aa080cc` / 标签对象 `3687354`）在 2D 清晰度/纹理细节、3D 几何平整度/干净度及新视角稳定性上仍全面落后于 `v1.2.4`。根因在于同时进行了 `GeosunSplat` 洁净室重写（丢失 `CalibrationCorrection`、`GrazingSurfelPrior`、`behind_surface`/`free_space`、blur-tolerant SSIM、解耦外观链与完整 `MRNF` 调度）及 `GeosunPre` 三轮上游方案切换。
   - 双仓本地 `v2` 已重置回 `v1.2.4`（`main`：`GeosunPre` `4334576`、`GeosunSplat` `a42084520`），远端 `origin/v2` 保持原位未推送（`GeosunPre` `940640c`、`GeosunSplat` `d865d43d2`），双仓 `v2` 的 `PROJECT_VERSION` 均升为 `2.0.0`（`main` 保持 `1.2.4`）。`GeosunPre` 已通过 `e9dc27a`（恢复 §24–§34 并建立 §35）与 `af11992`（保留 `main` 的 SDK `1.2.4` 堆损坏修复记录为 `§23.5`）留存全部历史实验记录。
-  - 设计文档：[docs/superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md](superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md)；执行计划：[docs/superpowers/plans/2026-12-19-v124-controlled-subtraction.md](superpowers/plans/2026-12-19-v124-controlled-subtraction.md)。
+  - 设计文档与执行计划（已归档至 Git 历史）：`docs/superpowers/specs/2026-12-19-v124-controlled-subtraction-design.md`、`docs/superpowers/plans/2026-12-19-v124-controlled-subtraction.md`。
 
 - **上游 `GeosunPre` Stage 1 回迁（`af11992..f270002`，5 个已验证提交，`29 files changed, +2238 / -340`，`src/` `71 -> 71`）**：
   - 保持 `SceneBundle v2`（`kVersion = 2u`）散文件 PNG 交付契约与 `v1.2.4` SDK 边界，零 `supervision.pack` / `normal_oct16` 耦合：

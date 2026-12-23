@@ -1,6 +1,6 @@
 # GeosunPre 协作约定
 
-原生 C++17/CUDA 双鱼眼 + LAS 预处理工程，直接产出交付包服务下游 `GeosunSplat` 3DGS 训练（训练参数由 `GeosunSplat` 内置默认值经运行时 `scene_policy` 读取 `scene.dat` 自适应推导），并由 `GeosunEval` 执行夜间基准验真。保持主线单一、简洁可改，算力与产物规模匹配训练器实际需求。
+原生 C++17/CUDA 双鱼眼 + LAS 预处理工程，直接产出交付包服务下游 `GeosunSplat` 3DGS 训练（训练参数由 `GeosunSplat` 内置默认值经运行时 `scene_policy` 读取 `scene.dat` 自适应推导）。保持主线单一、简洁可改，算力与产物规模匹配训练器实际需求。
 
 ## 构建、运行与打包
 - 编译：`tools/windows/build.ps1`（Ninja Release，保持 `/W4` 无新增警告；支持 `-Tests`、`-Delivery`、`-Configure`）。
