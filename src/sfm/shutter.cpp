@@ -120,7 +120,7 @@ struct HoldoutErrors {
 }  // namespace
 
 namespace {
-std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
+std::array<double, 2> VerifyImuAttitude(const Scene& scene, const Reconstruction& model,
                                         const ExposureKinematics& kinematics, bool& verified) {
   std::array<double, 2> medians{-1., -1.};
   verified = false;
@@ -128,37 +128,11 @@ std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
     return medians;
   size_t verified_lenses = 0;
   for (uint32_t cid = 0; cid < 2; ++cid) {
-    std::vector<Eigen::Quaterniond> samples;
-    for (uint32_t i = 0; i < model.images.size(); ++i)
-      if (model.images[i].registered && model.images[i].camera == cid)
-        samples.push_back(
-            (model.images[i].pose.Rotation() * kinematics.body_rotation[i]).normalized());
-    if (samples.size() < 8)
+    const auto res = EvaluateLensImuConsistency(scene, model, kinematics.body_rotation, cid);
+    if (!res.sufficient)
       continue;
-    std::vector<uint8_t> inlier(samples.size(), 1);
-    Eigen::Quaterniond q_mean = Eigen::Quaterniond::Identity();
-    for (int pass = 0; pass < 3; ++pass) {
-      Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
-      size_t count = 0;
-      for (size_t k = 0; k < samples.size(); ++k)
-        if (inlier[k]) {
-          sum += samples[k].coeffs() * samples[k].coeffs().transpose();
-          ++count;
-        }
-      if (count < 4)
-        return medians;
-      const Eigen::Vector4d eig =
-          Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
-      q_mean = Eigen::Quaterniond(eig[3], eig[0], eig[1], eig[2]).normalized();
-      for (size_t k = 0; k < samples.size(); ++k)
-        inlier[k] = samples[k].angularDistance(q_mean) <= 5.0 * Pi / 180.0;
-    }
-    std::vector<double> errors_deg;
-    errors_deg.reserve(samples.size());
-    for (const auto& q : samples)
-      errors_deg.push_back(q.angularDistance(q_mean) * 180.0 / Pi);
-    medians[cid] = Quantile(errors_deg, .5);
-    if (medians[cid] > 2.0)
+    medians[cid] = res.global_median_deg;
+    if (!res.verified)
       return medians;
     ++verified_lenses;
   }
@@ -1315,7 +1289,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     ExposureKinematics candidate_kin = ReadExposureKinematics(
         scene, polish_offset_s, polish_half_window, polish_omega_offset_s);
     bool polish_imu_ok = false;
-    VerifyImuAttitude(model, candidate_kin, polish_imu_ok);
+    VerifyImuAttitude(scene, model, candidate_kin, polish_imu_ok);
     if (polish_imu_ok) {
       refreshed_kinematics = true;
       polish_kinematics = std::move(candidate_kin);
@@ -1525,7 +1499,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   const double time_offset_s = EstimateImuTimeOffset(scene, source, time_offset_report);
   inputs.kinematics = ReadExposureKinematics(scene, time_offset_s);
   inputs.imu_boresight_median_deg =
-      VerifyImuAttitude(source, inputs.kinematics, inputs.imu_attitude_verified);
+      VerifyImuAttitude(scene, source, inputs.kinematics, inputs.imu_attitude_verified);
   if (time_offset_report.value("used", false))
     Log("IMU clock offset: " + std::to_string(time_offset_s * 1000.0) + " ms (boresight median " +
         std::to_string(time_offset_report.at("before_median_deg").get<double>()) + " -> " +

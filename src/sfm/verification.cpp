@@ -519,49 +519,17 @@ void ImuPriorContext::CalibrateHandEye(const Scene& scene, const std::vector<Pai
       (verified[1] ? std::to_string(boresight_median_deg[1]) + " deg" : std::string("unverified")));
 }
 
-void ImuPriorContext::RefreshFromNavigationModel(const Reconstruction& model) {
+void ImuPriorContext::RefreshFromNavigationModel(const Scene& scene, const Reconstruction& model) {
   if (!available)
     return;
   for (uint32_t cid = 0; cid < 2; ++cid) {
-    std::vector<Eigen::Quaterniond> samples;
-    for (uint32_t i = 0; i < model.images.size(); ++i)
-      if (model.images[i].registered && model.images[i].camera == cid)
-        samples.push_back((model.images[i].pose.Rotation() * body_rotation[i]).normalized());
-    if (samples.size() < 8)
-      continue;
-    std::vector<uint8_t> inlier(samples.size(), 1);
-    Eigen::Quaterniond q_mean = Eigen::Quaterniond::Identity();
-    bool ok = true;
-    for (int pass = 0; pass < 3; ++pass) {
-      Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
-      size_t count = 0;
-      for (size_t k = 0; k < samples.size(); ++k)
-        if (inlier[k]) {
-          sum += samples[k].coeffs() * samples[k].coeffs().transpose();
-          ++count;
-        }
-      if (count < 4) {
-        ok = false;
-        break;
-      }
-      const Eigen::Vector4d eig =
-          Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
-      q_mean = Eigen::Quaterniond(eig[3], eig[0], eig[1], eig[2]).normalized();
-      for (size_t k = 0; k < samples.size(); ++k)
-        inlier[k] = samples[k].angularDistance(q_mean) <= 5.0 * Pi / 180.0;
-    }
-    if (!ok)
-      continue;
-    std::vector<double> errors_deg;
-    errors_deg.reserve(samples.size());
-    for (const auto& q : samples)
-      errors_deg.push_back(q.angularDistance(q_mean) * 180.0 / Pi);
-    const double median = Quantile(errors_deg, .5);
-    if (median <= 2.0) {
-      boresight[cid] = q_mean.toRotationMatrix();
+    const auto res = EvaluateLensImuConsistency(scene, model, body_rotation, cid);
+    if (res.verified) {
+      boresight[cid] = res.boresight.toRotationMatrix();
       verified[cid] = true;
-      boresight_median_deg[cid] = median;
-      source[cid] = "navigation";
+      boresight_median_deg[cid] =
+          res.verified_via_relative ? res.relative_median_deg : res.global_median_deg;
+      source[cid] = res.verified_via_relative ? "navigation_relative" : "navigation";
     }
   }
   Log("IMU navigation boresight: L=" +

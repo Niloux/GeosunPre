@@ -6831,6 +6831,53 @@ void TestEstimateImuTimeOffsetRecoversLargeOffset() {
           "base median, report=" +
               asym_report.dump());
   RequireNearScalar(asym_dt, kTrueOffsetS, 0.001, "Asymmetric IMU time offset mismatch");
+
+  // Bent-SLAM relative IMU consistency check: a 6 deg global yaw bend pushes global boresight
+  // scatter to ~3 deg (> 2 deg cliff), yet consecutive excited frames remain < 0.3 deg consistent;
+  // meanwhile a static-identity or sign-inverted IMU must still be strictly rejected.
+  {
+    Scene b_scene;
+    b_scene.cameras = scene.cameras;
+    Reconstruction b_model;
+    b_model.cameras = scene.cameras;
+    std::vector<Eigen::Quaterniond> body_bent, body_static, body_wrong;
+    constexpr int kFrames = 30;
+    for (int i = 0; i < kFrames; ++i) {
+      const double t = 100.0 + 0.5 * i;
+      const double yaw_true = 0.25 * i;
+      const double pitch_true = 0.12 * std::sin(0.5 * i);
+      const Eigen::Quaterniond q_true(
+          Eigen::AngleAxisd(yaw_true, Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(pitch_true, Eigen::Vector3d::UnitX()));
+      // Smooth world-frame SLAM heading bend spanning [-4.5, +4.5] deg (~2.5 deg median scatter).
+      const double bend_rad = (-4.5 + 9.0 * double(i) / double(kFrames - 1)) * Pi / 180.0;
+      const Eigen::Quaterniond q_bend(Eigen::AngleAxisd(bend_rad, Eigen::Vector3d::UnitZ()));
+      Exposure exp;
+      exp.id = uint32_t(i);
+      exp.camera = 0;
+      exp.frame = i;
+      exp.week = 2400;
+      exp.seconds = t;
+      exp.pose_seconds = t;
+      b_scene.images.push_back(exp);
+      ModelImage im;
+      im.camera = 0;
+      im.registered = true;
+      im.pose.Set((boresights[0] * q_true.conjugate()).normalized(), Eigen::Vector3d::Zero());
+      b_model.images.push_back(im);
+      body_bent.push_back((q_bend * q_true).normalized());
+      body_static.push_back(Eigen::Quaterniond::Identity());
+      body_wrong.push_back(q_true.conjugate().normalized());
+    }
+    const auto r_bent = EvaluateLensImuConsistency(b_scene, b_model, body_bent, 0);
+    Require(r_bent.global_median_deg > 2.0 && r_bent.verified && r_bent.verified_via_relative &&
+                r_bent.relative_median_deg < 0.6,
+            "Bent-SLAM trajectory must verify via drift-invariant relative consistency");
+    const auto r_static = EvaluateLensImuConsistency(b_scene, b_model, body_static, 0);
+    Require(!r_static.verified, "Static-identity IMU must be rejected");
+    const auto r_wrong = EvaluateLensImuConsistency(b_scene, b_model, body_wrong, 0);
+    Require(!r_wrong.verified, "Sign-inverted/wrong-convention IMU must be rejected");
+  }
 }
 
 void TestBuildRigFramesGlitchFilteringAndMotionStats() {

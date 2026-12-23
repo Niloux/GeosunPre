@@ -53,6 +53,21 @@ ExposureKinematics ReadExposureKinematics(
     const Scene& scene, double time_offset_s = 0.,
     std::array<double, 2> half_window_s = {0.02, 0.02},
     std::optional<double> omega_time_offset_s = std::nullopt);
+struct ImuLensConsistency {
+  bool sufficient = false;
+  bool verified = false;
+  bool verified_via_relative = false;
+  Eigen::Quaterniond boresight = Eigen::Quaterniond::Identity();
+  double global_median_deg = -1.0;
+  double relative_median_deg = -1.0;
+};
+// Evaluates camera-to-IMU boresight consistency for lens `cid`. Accepts unbent scenes when global
+// boresight scatter <= 2.0 deg, or globally bent SLAM trajectories (global <= 8.0 deg) when
+// consecutive excited same-lens pairs (dt <= 5 s, camera turn >= 2 deg) match within <= 1.0 deg
+// and <= 25% of camera rotation median (strictly rejecting corrupted or static-identity IMUs).
+ImuLensConsistency EvaluateLensImuConsistency(
+    const Scene& scene, const Reconstruction& model,
+    const std::vector<Eigen::Quaterniond>& body_rotation, uint32_t cid);
 // Self-calibrates a shared exposure-to-IMU clock offset (s) by minimizing per-lens boresight
 // attitude scatter across registered images. Returns 0.0 when unavailable or improvement is minor.
 double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Json& report);

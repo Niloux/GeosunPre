@@ -43,7 +43,7 @@ struct ImuPriorContext {
   void Initialize(const Scene& scene);
   bool RelativeRotation(const Scene& scene, uint32_t a, uint32_t b, Eigen::Matrix3d& R_ba) const;
   void CalibrateHandEye(const Scene& scene, const std::vector<Pair>& pairs);
-  void RefreshFromNavigationModel(const Reconstruction& model);
+  void RefreshFromNavigationModel(const Scene& scene, const Reconstruction& model);
   std::vector<RelativeRotationPrior> BuildRelativeRotationPriors(const Scene& scene) const;
 };
 

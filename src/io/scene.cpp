@@ -1055,6 +1055,103 @@ ExposureKinematics ReadExposureKinematics(const Scene& scene, double time_offset
   }
   return result;
 }
+ImuLensConsistency EvaluateLensImuConsistency(
+    const Scene& scene, const Reconstruction& model,
+    const std::vector<Eigen::Quaterniond>& body_rotation, uint32_t cid) {
+  ImuLensConsistency out;
+  if (cid >= 2 || body_rotation.size() != model.images.size() ||
+      scene.images.size() != model.images.size())
+    return out;
+  std::vector<uint32_t> ids;
+  std::vector<Eigen::Quaterniond> samples;
+  for (uint32_t i = 0; i < model.images.size(); ++i) {
+    if (model.images[i].registered && model.images[i].camera == cid &&
+        body_rotation[i].coeffs().allFinite()) {
+      ids.push_back(i);
+      samples.push_back((model.images[i].pose.Rotation() * body_rotation[i]).normalized());
+    }
+  }
+  if (samples.size() < 8)
+    return out;
+  out.sufficient = true;
+
+  auto fit_markley = [&](double gate_deg, Eigen::Quaterniond& q_out) -> bool {
+    std::vector<uint8_t> inlier(samples.size(), 1);
+    q_out = Eigen::Quaterniond::Identity();
+    for (int pass = 0; pass < 3; ++pass) {
+      Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
+      size_t count = 0;
+      for (size_t k = 0; k < samples.size(); ++k)
+        if (inlier[k]) {
+          sum += samples[k].coeffs() * samples[k].coeffs().transpose();
+          ++count;
+        }
+      if (count < 4)
+        return false;
+      const Eigen::Vector4d eig =
+          Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
+      q_out = Eigen::Quaterniond(eig[3], eig[0], eig[1], eig[2]).normalized();
+      for (size_t k = 0; k < samples.size(); ++k)
+        inlier[k] = samples[k].angularDistance(q_out) <= gate_deg * Pi / 180.0;
+    }
+    return true;
+  };
+
+  Eigen::Quaterniond q_mean = Eigen::Quaterniond::Identity();
+  if (!fit_markley(5.0, q_mean) && !fit_markley(12.0, q_mean))
+    return out;
+
+  std::vector<double> errors_deg;
+  errors_deg.reserve(samples.size());
+  for (const auto& q : samples)
+    errors_deg.push_back(q.angularDistance(q_mean) * 180.0 / Pi);
+  out.boresight = q_mean;
+  out.global_median_deg = Quantile(errors_deg, .5);
+  if (out.global_median_deg <= 2.0) {
+    out.verified = true;
+    return out;
+  }
+  if (out.global_median_deg > 8.0)
+    return out;
+
+  // Drift-invariant short-window relative check for globally bent SLAM trajectories:
+  // Q(t) = R_cam(t) * R_body(t) varies slowly with world SLAM yaw bend, so consecutive same-lens
+  // excited turns (dt <= 5 s, camera rotation >= 2 deg) still match within 1.0 deg and <= 25% of
+  // camera rotation, whereas wrong-convention or static-identity IMUs fail decisively.
+  std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
+    const double ta = ExposureTime(scene.images[a]);
+    const double tb = ExposureTime(scene.images[b]);
+    return ta != tb ? ta < tb : a < b;
+  });
+  std::vector<double> rel_errs, cam_rots;
+  rel_errs.reserve(ids.size());
+  cam_rots.reserve(ids.size());
+  for (size_t k = 1; k < ids.size(); ++k) {
+    const uint32_t a = ids[k - 1], b = ids[k];
+    const double dt = ExposureTime(scene.images[b]) - ExposureTime(scene.images[a]);
+    if (!(dt > 0.0) || dt > 5.0)
+      continue;
+    const Eigen::Quaterniond ra = model.images[a].pose.Rotation();
+    const Eigen::Quaterniond rb = model.images[b].pose.Rotation();
+    const double cam_rot_deg = ra.angularDistance(rb) * 180.0 / Pi;
+    if (cam_rot_deg < 2.0)
+      continue;
+    const Eigen::Quaterniond qa = (ra * body_rotation[a]).normalized();
+    const Eigen::Quaterniond qb = (rb * body_rotation[b]).normalized();
+    rel_errs.push_back(qa.angularDistance(qb) * 180.0 / Pi);
+    cam_rots.push_back(cam_rot_deg);
+  }
+  if (rel_errs.size() >= 8) {
+    out.relative_median_deg = Quantile(rel_errs, .5);
+    const double cam_rot_med = Quantile(cam_rots, .5);
+    if (out.relative_median_deg <= 1.0 && out.relative_median_deg <= 0.25 * cam_rot_med) {
+      out.verified = true;
+      out.verified_via_relative = true;
+    }
+  }
+  return out;
+}
+
 double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Json& report) {
   constexpr double MaxSearchOffset = 0.08, BoundaryMargin = 0.002, HalfWindow = 0.02;
   const auto navigation = ReadNavigation(scene);
@@ -1085,65 +1182,67 @@ double EstimateImuTimeOffset(const Scene& scene, const Reconstruction& model, Js
   }
   struct EvalResult {
     bool ok = false;
+    bool relative_mode = false;
     double combined_median = INFINITY;
     std::array<double, 2> per_lens{-1.0, -1.0};
   };
   auto evaluate = [&](double dt) -> EvalResult {
     EvalResult res;
-    std::vector<double> all_errors;
+    std::vector<Eigen::Quaterniond> body_rot(model.images.size(), Eigen::Quaterniond::Identity());
+    for (uint32_t i = 0; i < model.images.size(); ++i)
+      if (model.images[i].registered) {
+        const double t =
+            std::clamp(scene.images[i].pose_seconds + dt, rows.front().time, rows.back().time);
+        body_rot[i] = InterpolateAttitude(rows, t);
+      }
+    std::array<ImuLensConsistency, 2> lens_res;
     size_t verified_lenses = 0;
     bool all_within_gate = true;
     for (uint32_t cid = 0; cid < 2; ++cid) {
-      std::vector<Eigen::Quaterniond> samples;
-      for (uint32_t i = 0; i < model.images.size(); ++i)
-        if (model.images[i].registered && model.images[i].camera == cid) {
-          const double t =
-              std::clamp(scene.images[i].pose_seconds + dt, rows.front().time, rows.back().time);
-          samples.push_back(
-              (model.images[i].pose.Rotation() * InterpolateAttitude(rows, t)).normalized());
-        }
-      if (samples.size() < 8)
+      lens_res[cid] = EvaluateLensImuConsistency(scene, model, body_rot, cid);
+      if (!lens_res[cid].sufficient)
         continue;
-      std::vector<uint8_t> inlier(samples.size(), 1);
-      Eigen::Quaterniond q_mean = Eigen::Quaterniond::Identity();
-      bool ok = true;
-      for (int pass = 0; pass < 3; ++pass) {
-        Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
-        size_t count = 0;
-        for (size_t k = 0; k < samples.size(); ++k)
-          if (inlier[k]) {
-            sum += samples[k].coeffs() * samples[k].coeffs().transpose();
-            ++count;
-          }
-        if (count < 4) {
-          ok = false;
-          break;
-        }
-        const Eigen::Vector4d eig =
-            Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
-        q_mean = Eigen::Quaterniond(eig[3], eig[0], eig[1], eig[2]).normalized();
-        for (size_t k = 0; k < samples.size(); ++k)
-          inlier[k] = samples[k].angularDistance(q_mean) <= 5.0 * Pi / 180.0;
-      }
-      if (!ok) {
+      res.per_lens[cid] = lens_res[cid].global_median_deg;
+      if (!lens_res[cid].verified) {
         all_within_gate = false;
         continue;
       }
-      std::vector<double> errors_deg;
-      errors_deg.reserve(samples.size());
-      for (const auto& q : samples) {
-        const double err = q.angularDistance(q_mean) * 180.0 / Pi;
-        errors_deg.push_back(err);
-        all_errors.push_back(err);
-      }
-      res.per_lens[cid] = Quantile(errors_deg, .5);
-      if (res.per_lens[cid] > 2.0)
-        all_within_gate = false;
+      if (lens_res[cid].verified_via_relative)
+        res.relative_mode = true;
       ++verified_lenses;
     }
-    if (!all_errors.empty())
-      res.combined_median = Quantile(all_errors, .5);
-    res.ok = verified_lenses > 0 && all_within_gate && !all_errors.empty();
+    if (!res.relative_mode) {
+      std::vector<double> all_errors;
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        if (!lens_res[cid].sufficient || lens_res[cid].global_median_deg < 0.0)
+          continue;
+        for (uint32_t i = 0; i < model.images.size(); ++i)
+          if (model.images[i].registered && model.images[i].camera == cid) {
+            const Eigen::Quaterniond q =
+                (model.images[i].pose.Rotation() * body_rot[i]).normalized();
+            all_errors.push_back(q.angularDistance(lens_res[cid].boresight) * 180.0 / Pi);
+          }
+      }
+      if (!all_errors.empty())
+        res.combined_median = Quantile(all_errors, .5);
+      res.ok = verified_lenses > 0 && all_within_gate && !all_errors.empty();
+    } else {
+      // Globally bent SLAM: score clock offset via drift-invariant consecutive-pair consistency.
+      std::vector<double> rel_scores;
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        if (!lens_res[cid].sufficient)
+          continue;
+        if (lens_res[cid].relative_median_deg >= 0.0) {
+          res.per_lens[cid] = lens_res[cid].relative_median_deg;
+          rel_scores.push_back(lens_res[cid].relative_median_deg);
+        } else if (lens_res[cid].global_median_deg >= 0.0) {
+          rel_scores.push_back(lens_res[cid].global_median_deg);
+        }
+      }
+      if (!rel_scores.empty())
+        res.combined_median = Quantile(rel_scores, .5);
+      res.ok = verified_lenses > 0 && all_within_gate && !rel_scores.empty();
+    }
     return res;
   };
   const EvalResult base = evaluate(0.0);

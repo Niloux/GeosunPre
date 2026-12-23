@@ -1098,7 +1098,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   std::vector<RelativeRotationPrior> rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
   if (pos.aligned_to_nav) {
     nav = positions;
-    imu.RefreshFromNavigationModel(m);
+    imu.RefreshFromNavigationModel(scene, m);
     rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
     if (rig_mode == "none" && imu.available && imu.verified[0] && imu.verified[1] &&
         !kinematics.body_rotation.empty()) {
@@ -1163,9 +1163,12 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   optimization.push_back(ba("fixed", 80, {}, {}, 1e-5));
   filter();
   completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
+  auto is_nav_source = [](const std::string& s) {
+    return s == "navigation" || s == "navigation_relative";
+  };
   if (!nav.empty() && imu.available &&
-      (imu.source[0] != "navigation" || imu.source[1] != "navigation")) {
-    imu.RefreshFromNavigationModel(m);
+      (!is_nav_source(imu.source[0]) || !is_nav_source(imu.source[1]))) {
+    imu.RefreshFromNavigationModel(scene, m);
     rel_rot_priors = imu.BuildRelativeRotationPriors(scene);
     if (rig_mode == "none" && imu.verified[0] && imu.verified[1] &&
         !kinematics.body_rotation.empty()) {
