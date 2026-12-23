@@ -860,3 +860,72 @@
 - **排查中发现的交付缺陷（未修，仅记录）**：交付构建把 `LOG_INFO` 编译为空（`logger.hpp` 中 `GSPLAT_DELIVERY_MODE` 只保留 `LOG_ERROR`/`LOG_CRITICAL`/`LOG_DELIVERY`），网格链路的每块/每级解包耗时、`log_phase_mem` 内存快照、xatlas 危险输入告警（非数值顶点、重复顶点面）在交付包中**全部不可见**，导致现场只能看到阶段标签。
 - **单次路径回归**：同一包里对 536 相机的篮球场跑 `train --format both`，**不触发分块**，直接 `Training started (30000 iterations)`，产出四件套（`splats.ply` 410.6 MB、`splats.sog` 74.3 MB、`splats_with_background.ply` 411.1 MB、`splats_with_background.sog` 73.4 MB），`completed_iterations=30000`、`has_background=true`、无 pending/scratch 残留。结论：阈值 1500 下 ≤1500 相机与改动前行为一致。
 - **资源峰值（下一步治理的起点）**：`Sampling views` 阶段显存峰值 **22.4 / 24.5 GB**、进程 RSS 24 GB、系统提交 43 GB；`Baking texture` 显存 17.2 GB、RSS 12.6 GB；`Unwrapping` RSS 5–13 GB。目标交付基线为 **12 GB 显存 / 24 GB 内存**，当前采样阶段直接超出，需要在采样与烘焙两处降低峰值。
+
+---
+
+## 29. 公园场景 mesh 内存治理第一轮：四项改动实测（`公园场景`，2026-12-23）
+
+- **输入**：`work/sdk-e2e-park-20261222c/splats.ply`（25,539,664 高斯）+ 同目录 `dataset`（1841 相机）；对照为同输入旧跑 `work/meshmem-park`，本轮为 `work/meshmem-abc`。
+- **四项改动**（`GeosunSplat` `splat_mesh.cpp` / `adaptive_sample.*` / `headless_runner.cpp`）：
+  1. **点云去 double 中间数组**：法向参与运算后只保留单精度副本，`cam_pts` 仍为 double。
+  2. **`evaluate_occ` 分段 D2H**：下载按 `kDownloadChunk = 1<<23` 元素分块，不再申请整幅 `sample × view` 大小的宿主缓冲。
+  3. **采样属性降精度**：`carve / solid / closest` 改 `__half`、`view_count` 改 `unsigned short`（写入时夹到 ±60000）。
+  4. **mesh 阶段释放 Trainer**：`run_headless_mesh` 取到 model/cameras 后即 `release_trainer()`，仅 checkpoint 恢复路径保留。
+- **阶段峰值对照**（MB，RSS / PrivateUsage / GPU used）：
+
+| 阶段 | 旧 `meshmem-park` | 新 `meshmem-abc` | Δ（RSS / priv / GPU） |
+| --- | --- | --- | --- |
+| setup_trainer | 878 / 6840 / 6824 | 876 / 6833 / 6824 | −2 / −7 / 0 |
+| mesh_start | 876 / 6832 / 6824 | 877 / 6833 / 6802 | +1 / +1 / −22（tracked 2360 → **84**） |
+| sample_begin | 3673 / 12075 / 9480 | 3482 / 9489 / 7090 | −191 / −2586 / **−2390** |
+| sample_view0 | 4911 / 19555 / 15702 | 4719 / 15877 / 12224 | −192 / −3678 / **−3478** |
+| sample_cloud | 4469 / 19988 / 16576 | 4277 / 16278 / 13066 | −192 / **−3710** / **−3510** |
+| before_simplify | 12768 / 22764 / 8206 | 12192 / 19889 / 5908 | −576 / −2875 / −2298 |
+| after_simplify | 4982 / 12241 / — | 4405 / 9359 / 5908 | −577 / −2882 |
+| mesh_done | 4699 / 12565 / — | 4798 / 10397 / 6652 | +99 / −2168 |
+| after_unwrap | 7174 / 14687 / 8534 | 6592 / 11806 / 6236 | −582 / −2881 / −2298 |
+| tex_start | 7205 / 13800 / 7384 | 6623 / 10923 / 5086 | −582 / −2877 / −2298 |
+| tex_views | 11214 / 20358 / 10134 | 9266 / 15960 / 7740 | −1948 / −4398 / −2394 |
+| tex_plan | 8763 / 16332 / 8566 | 6819 / 12001 / 6236 | −1944 / −4331 / −2330 |
+| tex_leveling | 11475 / 19194 / 8566 | 9538 / 14871 / 6236 | −1937 / −4323 / −2330 |
+| tex_batch_0 | 12584 / 24835 / 12822 | 11985 / 21621 / 10428 | −599 / −3214 / −2394 |
+| tex_batch_4 | 13638 / 25969 / 12886 | 13052 / 23027 / 10492 | −586 / −2942 / −2394 |
+| tex_batch_7 | 14884 / 27350 / 12982 | 14310 / 24189 / 10460 | −574 / −3161 / −2522 |
+| tex_batch_8 | 15365 / 26602 / 11766 | 14769 / 23164 / 9116 | −596 / −3438 / −2650 |
+| tex_done | 14877 / 25884 / 11766 | 14281 / 22674 / 9116 | −596 / −3210 / −2650 |
+| after_texture | 10496 / 21351 / 11766 | 9911 / 18153 / 9116 | −585 / −3198 / −2650 |
+| **全程峰值** | **15365 / 27350 / 16576** | **14769 / 24189 / 13066** | **−596 / −3161 / −3510** |
+
+- **逐项归因**：`sample_begin` 这条探针正好在样本属性数组已分配、尚未投票时，只有改动 3 生效，GPU 9480 → 7090（−2390 MB，理论 154.7M × 9 属性 × 2 B + `view_count` 2 B ≈ 3.1 GB）；改动 4 的硬读数是 tracked 2360 → 84 MB，但机械表只降 22 MB（释放块被 caching allocator 缓存），其收益体现为 Adam 一阶矩不再与采样/烘焙叠加；改动 1+2 共同构成宿主私有内存下降（`sample_view0/sample_cloud` priv −3.7 GB，其中分段 D2H 占主要部分，两者未做单点隔离）。
+- **产物一致性**：**690,509,926 texel / 47,267 页 / 89.8% 被看到 / 94.9% 取本面自身像素**（旧 `690.5M / 47,250 / 89.7%`）；`mesh.ply` 14,328,751 顶点 / 28,465,920 面；`osgb` 512 瓦片 / 3072 层级文件。页面与 texel 规模在页边界重排范围内一致，几何与纹理质量指标无退化。
+- **烘焙段峰值构成**（LEDGER 实测）：几何缓冲 3.03 GB 常量（vertices 744 + normals 744 + uvs 496 + uv_source 248 + faces 459 + colors 186 + face_error 153）；**页 JPEG 累积 264 → 2642 MB（逐批单调增长，是烘焙段 priv 爬升的唯一单调项）**；mask 缓存 1434 MB（批间常量）；每批 GPU 缓冲 `splat_mesh` 4163 MB（52 B/texel × 80M texel 批）。`kPageBytesPerTexel = 0.6` 的预检估算相对实测 **4.01 B/页 texel（4.47 B/被看到 texel）** 偏低约 6.7 倍，需按实测修正。
+- **未做**：烘焙段降峰（页 JPEG 落盘、批内再分块、mask 缓存缩容）尚未实施；交付构建未重打。
+
+---
+
+## 30. mesh 内存治理第二轮：烘焙页落盘（篮球场对照，2026-12-23）
+
+- **改动**：烘焙页不再留在 RAM，改为编码后即写入输出目录旁的 scratch 文件（`PageStore`，`splat_mesh.cpp`），导出时按页回读（ply 与 osgb 两处）；`kPageBytesPerTexel` 由 `0.6` 改为 `1.0`，语义改为「scratch 预估占盘上限」，从 RAM 预检里移除；预检日志增打 scratch 路径与卷剩余空间。
+- **对照场景**：篮球场（`work/lanqiu-single-c/splats.ply` + `work/lanqiu-ds-c`，536 相机、6,332,244 高斯），输出 `work/lanqiu-spill`。选它是因为旧公园数据集（`work/sdk-e2e-park-20261222c`）已删、公园原始数据又换了源（见下方「输入变更」），同输入 A/B 只能在篮球场上做。
+- **阶段峰值**（MB，RAM / priv / GPU；页 ledger 为本轮 scratch 累计字节）：
+
+| 阶段 | RAM / priv / GPU | 页 ledger |
+| --- | --- | --- |
+| mesh_start | 881 / 2555 / 2560 | — |
+| sample_cloud | 1915 / 6331 / 5294 | — |
+| before_simplify | 3680 / 6880 / 3320 | — |
+| after_simplify | 1461 / 3711 / 3320 | — |
+| after_unwrap | 2257 / 4759 / 3578 | 0 |
+| tex_start | 2213 / 4363 / 3020 | 0 |
+| tex_plan | 2304 / 5081 / 3642 | 0 |
+| tex_batch_0 | 4361 / 11346 / 7770 | 255 MB |
+| tex_batch_2 | 4433 / 11149 / 7706 | 675 MB |
+| tex_batch_3 | 4436 / **11413** / 7706 | 905 MB |
+| tex_batch_4 | 4050 / 7141 / 3898 | 923 MB |
+| tex_done | 3948 / 7039 / 3898 | 923 MB |
+| **全程峰值** | **4441 / 11413 / 7770** | **923 MB（磁盘）** |
+
+- **结论**：页从 255 → 923 MB 的全程增长不再进入 priv（`tex_batch_0..3` 稳定在 11.1–11.4 GB），priv 峰值与页总量脱钩，§29 里「页是烘焙段唯一单调项」的问题已消除；预检按新口径报「约 5.1 GB RAM + 1.7 GB scratch」，实测 scratch 923 MB（`1.0 B/页 texel` 相对实测 `0.51 B/页 texel` 保守约 2 倍）。
+- **产物一致性**：`mesh.ply` 4,656,472 顶点 / 9,057,289 面、536 视图；`osgb` 128 瓦片 / 768 层级文件；12,133 页 / 322,141,129 texel，89.5% 被看到、94.6% 取本面自身像素。相对 §27 同场景（4,625,905 / 9,044,526、128/768）顶点 +0.66%、面 +0.14%，瓦片与层级一致，差异在自动 texel 与采样 half 夹取（±60000）范围内。
+- **发现并修复的交付缺陷**：首次跑完导出后 `work/lanqiu-spill` 残留 `geosunsplat-mesh-pages-*.bin` 923.2 MB——`teardown_and_exit()` 走 `flush_and_exit`，栈上的 `SplatMesh` 不被销毁，`PageStore` 析构永不执行。改为导出读完后显式 `release_mesh_pages()`（删除失败打 `LOG_WARN`，不再静默）。该修复后的复跑在解包段（tile 106/128）以 `0xC0000005` 崩溃，当时并行跑着交付构建与打包（内存压力）；尚未在无并发负载下复验，改用交付包 E2E 一并验证。
+- **输入变更（影响后续可比性）**：公园原始数据 `D:\库闵凡3dgs实验数据\公园场景`（1841 对）已废弃并删除，改用 `D:\库闵凡3dgs实验数据\Project_job3-11181144\Project_job3-11181144`（`公园.pro` + `Image\L,R` 各 2197 张、按 `0000~0004` 分子目录、`公园_CameraPos_C2E.txt`/`_pos.txt`/`_pos_ENH.txt`、`ResultOut\公园.las`；另有 `Image\M` 24840 张不参与重建）。相机数 2197 > 阈值 1500 仍走 5 块分块，但产物规模大于旧基线，**不能与 §28/§29 的 1841 相机数字直接横比**。
