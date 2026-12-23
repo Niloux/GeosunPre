@@ -1,5 +1,7 @@
 #include "sfm/shutter_internal.h"
+#include "sfm/sfm_internal.h"
 #include "alignment/alignment.h"
+#include "geometry/solvers.h"
 #include "io/cache.h"
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
@@ -745,7 +747,91 @@ std::set<uint64_t> SelectShutterBaTracks(const Reconstruction& model,
   }
   return selected;
 }
-void RefitExcludedShutterTracks(Reconstruction& model, const ShutterMotion& motion,
+}  // namespace
+
+Eigen::Vector3d SeedPointForUpdatedPoses(const std::vector<Pose>& old_poses,
+                                         const Reconstruction& model, const ShutterMotion& motion,
+                                         const std::vector<Observation>& track,
+                                         const Eigen::Vector3d& old_xyz) {
+  auto shutter_cost = [&](const Eigen::Vector3d& p) -> double {
+    if (!p.allFinite())
+      return INFINITY;
+    double sum = 0.0;
+    for (const auto& o : track) {
+      const double e = ShutterError(model, motion, o, p);
+      if (!std::isfinite(e))
+        return INFINITY;
+      sum += e * e;
+    }
+    return sum;
+  };
+  Eigen::Vector3d best = old_xyz;
+  double best_cost = shutter_cost(old_xyz);
+
+  // Rigidly transport camera-frame coordinates from pre-BA poses to updated poses.
+  if (old_poses.size() == model.images.size() && old_xyz.allFinite()) {
+    std::array<std::vector<double>, 3> coords;
+    for (const auto& o : track) {
+      if (o.image >= old_poses.size() || !model.images[o.image].registered)
+        continue;
+      const Eigen::Vector3d v_old = old_poses[o.image].Apply(old_xyz);
+      if (!v_old.allFinite() || v_old.z() <= 1e-4)
+        continue;
+      const auto& p_new = model.images[o.image].pose;
+      const Eigen::Vector3d x_new = p_new.Rotation().conjugate() * v_old + p_new.Center();
+      if (x_new.allFinite())
+        for (int k = 0; k < 3; ++k)
+          coords[k].push_back(x_new[k]);
+    }
+    if (!coords[0].empty()) {
+      const Eigen::Vector3d transported(Quantile(coords[0], .5), Quantile(coords[1], .5),
+                                        Quantile(coords[2], .5));
+      const double c = shutter_cost(transported);
+      if (c < best_cost) {
+        best = transported;
+        best_cost = c;
+      }
+    }
+  }
+  if (std::isfinite(best_cost))
+    return best;
+
+  // Fallback: re-triangulate from the widest-parallax pair in the updated poses.
+  std::vector<size_t> reg_idx;
+  reg_idx.reserve(track.size());
+  for (size_t i = 0; i < track.size(); ++i)
+    if (track[i].image < model.images.size() && model.images[track[i].image].registered)
+      reg_idx.push_back(i);
+  std::vector<Eigen::Vector3d> cam_rays(reg_idx.size()), world_rays(reg_idx.size());
+  for (size_t k = 0; k < reg_idx.size(); ++k) {
+    const auto& obs = track[reg_idx[k]];
+    const auto& im = model.images[obs.image];
+    cam_rays[k] = model.cameras[im.camera].Ray(im.pixels[obs.feature]);
+    world_rays[k] = (im.pose.Rotation().conjugate() * cam_rays[k]).normalized();
+  }
+  double min_dot = 1.0;
+  size_t bi = 0, bj = 0;
+  for (size_t i = 0; i < reg_idx.size(); ++i)
+    for (size_t j = i + 1; j < reg_idx.size(); ++j) {
+      const double d = world_rays[i].dot(world_rays[j]);
+      if (d < min_dot) {
+        min_dot = d;
+        bi = i;
+        bj = j;
+      }
+    }
+  Eigen::Vector3d tri;
+  if (bi != bj &&
+      Triangulate(model.images[track[reg_idx[bi]].image].pose,
+                  model.images[track[reg_idx[bj]].image].pose, cam_rays[bi], cam_rays[bj], tri) &&
+      shutter_cost(tri) < best_cost)
+    return tri;
+  return best;
+}
+
+namespace {
+void RefitExcludedShutterTracks(const std::vector<Pose>& pre_ba_poses, Reconstruction& model,
+                                const ShutterMotion& motion,
                                 const std::set<uint64_t>& candidate_tracks,
                                 const std::set<uint64_t>& ba_tracks, int workers) {
   std::vector<uint64_t> excluded;
@@ -760,7 +846,8 @@ void RefitExcludedShutterTracks(Reconstruction& model, const ShutterMotion& moti
     auto& p = model.points[excluded[k]];
     const Eigen::Vector3d old_xyz = p.xyz;
     const double old_err = ShutterPointError(model, motion, p);
-    Eigen::Vector3d candidate = old_xyz;
+    Eigen::Vector3d candidate =
+        SeedPointForUpdatedPoses(pre_ba_poses, model, motion, p.track, old_xyz);
     try {
       RefineShutterPoint(model, motion, p.track, candidate);
     } catch (const std::runtime_error&) {
@@ -879,14 +966,25 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   opt_cfg.shutter_velocities =
       BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
   opt_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
+  std::vector<Pose> pre_ba_poses(model.images.size());
+  for (size_t i = 0; i < model.images.size(); ++i)
+    pre_ba_poses[i] = model.images[i].pose;
   report["optimization"] = Optimize(model, scene.cameras, "principal", opt_cfg);
-  RefitExcludedShutterTracks(model, motion, active_training, ba_training, workers);
+  RefitExcludedShutterTracks(pre_ba_poses, model, motion, active_training, ba_training, workers);
   // Held-out reprojection with every camera fixed: the source projection against the
   // rolling-shutter projection, each with its points refit to the same observations.
+  // Transport each held-out seed from source poses into updated poses before RefineShutterPoint
+  // so near-field points do not fall behind cameras shifted onto LAS planes during BA.
+  std::vector<Pose> source_poses(source.images.size());
+  for (size_t i = 0; i < source.images.size(); ++i)
+    source_poses[i] = source.images[i].pose;
   auto before = source;
   ParallelFor(validation.size(), workers, 64, [&](size_t k) {
     const uint64_t id = validation[k];
     RefinePoint(before, before.points[id].track, before.points[id].xyz);
+    model.points[id].xyz =
+        SeedPointForUpdatedPoses(source_poses, model, motion, model.points[id].track,
+                                 source.points[id].xyz);
     RefineShutterPoint(model, motion, model.points[id].track, model.points[id].xyz);
   });
   evaluated.unfinalized = model;
@@ -1401,8 +1499,12 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     polish_cfg.shutter_velocities =
         BuildShutterVelocityPriors(model, polish_kinematics, inputs.imu_attitude_verified);
     polish_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
+    std::vector<Pose> pre_polish_poses(model.images.size());
+    for (size_t i = 0; i < model.images.size(); ++i)
+      pre_polish_poses[i] = model.images[i].pose;
     polish_opt = Optimize(model, scene.cameras, "principal", polish_cfg);
-    RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
+    RefitExcludedShutterTracks(pre_polish_poses, model, motion, all_tracks, polish_ba_tracks,
+                               workers);
     const double after_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
     plane_improved = PolishPlaneFitImproved(before_plane_p90, after_plane_p90);
   }

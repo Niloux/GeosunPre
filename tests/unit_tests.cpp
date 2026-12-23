@@ -8735,6 +8735,45 @@ void TestShutterPerImageValidationSceneFloor() {
   const double nan_limit = PerImageValidationLimit(0.450, 0.073, NAN, 1.038);
   Require(std::abs(nan_limit - (0.450 * 1.1 + 0.1 + 0.073)) < 1e-9,
           "Non-finite scene median must fall back to per-image limit");
+
+  // Pose-transported validation point seeding: when BA shifts a near-field stationary camera block
+  // by 0.35 m along +Z onto a LAS surface, a stale 0.30 m pre-BA point falls behind the new camera
+  // (z = -0.05 m), where bare RefineShutterPoint would abort with INFINITY; SeedPointForUpdatedPoses
+  // must transport it cleanly into the updated frame so RefineShutterPoint converges to < 0.01 px.
+  {
+    Camera cam = MakeFisheyeCamera(0);
+    Reconstruction model;
+    model.cameras = {cam, cam};
+    model.images.resize(3);
+    std::vector<Pose> old_poses(3);
+    const Eigen::Vector3d old_pt(0.05, -0.03, 0.30);
+    const Eigen::Vector3d shift(0.0, 0.0, 0.35);
+    const Eigen::Vector3d new_pt = old_pt + shift;
+    ShutterMotion motion;
+    motion.axis = 1;
+    motion.readout = {0.03, 0.03};
+    motion.rotation.assign(3, Eigen::Vector3d::Zero());
+    motion.velocity.assign(3, Eigen::Vector3d::Zero());
+    std::vector<Observation> track;
+    for (uint32_t i = 0; i < 3; ++i) {
+      const Eigen::Vector3d c_old(0.04 * double(i), 0.0, 0.0);
+      old_poses[i].Set(Eigen::Quaterniond::Identity(), -c_old);
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -(c_old + shift));
+      model.images[i].pixels = {cam.Project(model.images[i].pose.Apply(new_pt))};
+      model.images[i].points = {0};
+      track.push_back({i, 0});
+    }
+    Require(!std::isfinite(ShutterError(model, motion, track[0], old_pt)),
+            "Stale pre-BA point must be behind shifted camera to exercise the bug");
+    Eigen::Vector3d seeded = SeedPointForUpdatedPoses(old_poses, model, motion, track, old_pt);
+    RefineShutterPoint(model, motion, track, seeded);
+    Require((seeded - new_pt).norm() < 1e-4, "Seeded validation point must match shifted truth");
+    for (const auto& o : track)
+      Require(ShutterError(model, motion, o, seeded) < 0.01,
+              "Seeded near-field validation error must stay < 0.01 px");
+  }
 }
 
 void TestSfmMinMetricRangeRejectsZeroBaselineNearPoints() {

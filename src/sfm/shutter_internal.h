@@ -65,6 +65,13 @@ bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool p
 bool PolishPlaneFitImproved(double before_p90, double after_p90);
 double PerImageValidationLimit(double before_median, double allowance, double scene_before_median,
                                double scene_after_median);
+// Transports a pre-BA 3D point seed into updated camera poses (with triangulation fallback if
+// needed) so held-out validation and excluded-track refit do not fail at z <= 0 when LAS planes
+// shift a near-field camera block during shutter BA.
+Eigen::Vector3d SeedPointForUpdatedPoses(const std::vector<Pose>& old_poses,
+                                         const Reconstruction& model, const ShutterMotion& motion,
+                                         const std::vector<Observation>& track,
+                                         const Eigen::Vector3d& old_xyz);
 std::vector<PlaneConstraint> UpdatePolishPlanes(const LasPlaneIndex& index,
                                                 const Reconstruction& model,
                                                 const std::set<uint64_t>& eligible_tracks,
