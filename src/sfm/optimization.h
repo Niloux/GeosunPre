@@ -98,24 +98,66 @@ struct RelativePositionPrior {
   Eigen::Vector3d delta = Eigen::Vector3d::Zero();
   double sigma = NavigationRelativeSigma;
 };
+struct BodyRelativePositionPrior {
+  uint32_t a = 0, b = 0;
+  // Camera-a local-frame displacement prior: R_a * (C_b - C_a) ≈ delta_cam_a.
+  // Strictly invariant to world-frame SLAM heading bends when computed via verified IMU attitude.
+  Eigen::Vector3d delta_cam_a = Eigen::Vector3d::Zero();
+  double sigma = NavigationRelativeSigma;
+};
+struct ShutterVelocityPrior {
+  uint32_t image = 0;
+  // World-frame lens optical-center velocity prior (m/s), rotated by live R_i inside the cost.
+  Eigen::Vector3d velocity_world = Eigen::Vector3d::Zero();
+  double sigma = 0.06;
+};
+struct KinematicVelocityPair {
+  uint32_t a = 0, b = 0;
+  double dt_seconds = 0.0;
+};
+struct RigPriorConfig {
+  double sync_rot_sigma = RigRotationSigma;
+  double sync_pos_sigma = RigPositionSigma;
+  double async_rot_sigma = AsyncRigRotationSigma;
+  double async_pos_sigma = AsyncRigPositionSigma;
+  double sync_huber_scale = 0.0;   // 0 = quadratic
+  double async_huber_scale = 5.0;  // 0 = quadratic
+};
+inline RigPriorConfig SoftSfMRigConfig() {
+  return {0.5 * Pi / 180.0, 0.02, 0.5 * Pi / 180.0, 0.02, 2.5, 2.5};
+}
+struct OptimizationOptions {
+  int workers = 4;
+  int iterations = 100;
+  double function_tolerance = 0.0;
+  std::set<uint32_t> variable_images;
+  std::vector<PlaneConstraint> planes;
+  std::vector<Eigen::Vector3d> navigation;
+  std::set<uint64_t> selected_points;
+  std::set<uint64_t> fixed_points;
+  ShutterMotion* shutter = nullptr;
+  std::vector<RigFrame> frames;
+  RigPriorConfig rig_config;
+  bool fixed_rig_and_readout = false;
+  std::vector<Eigen::Vector3d> imu_omega;
+  std::array<double, 2> imu_shutter_sigma{ImuShutterRotationSigma, ImuShutterRotationSigma};
+  std::vector<RelativeRotationPrior> relative_rotations;
+  std::vector<RelativePositionPrior> relative_positions;
+  std::vector<BodyRelativePositionPrior> body_relative_positions;
+  // Non-empty enables 13D probabilistic per-frame velocity estimation in shutter BA; empty holds
+  // shutter->velocity constant (preserving fixed-velocity synthetic tests).
+  std::vector<ShutterVelocityPrior> shutter_velocities;
+  std::vector<KinematicVelocityPair> kinematic_pairs;
+};
 // Builds consecutive same-lens relative navigation displacement priors (dt <= 5 s, ||delta|| <= 8 m)
-// over currently registered images.
+// over currently registered images. Optional skip_cameras omits lenses already covered by
+// BodyRelativePositionPrior.
 std::vector<RelativePositionPrior> BuildRelativePositionPriors(
     const Scene& scene, const Reconstruction& model,
-    const std::vector<Eigen::Vector3d>& navigation);
+    const std::vector<Eigen::Vector3d>& navigation,
+    std::array<bool, 2> skip_cameras = {false, false});
 // Navigation positions give the metric gauge: without them the gauge image is held and the
 // gauge baseline kept.
 Json Optimize(Reconstruction& model, const std::array<Camera, 2>& initial, const std::string& stage,
-              int workers, int iterations, const std::set<uint32_t>& variable_images = {},
-              const std::vector<PlaneConstraint>& planes = {},
-              const std::vector<Eigen::Vector3d>& navigation = {},
-              const std::set<uint64_t>& selected_points = {}, ShutterMotion* shutter = nullptr,
-              const std::vector<RigFrame>& frames = {}, const std::set<uint64_t>& fixed_points = {},
-              bool fixed_rig_and_readout = false,
-              const std::vector<Eigen::Vector3d>& imu_omega = {},
-              const std::vector<RelativeRotationPrior>& relative_rotations = {},
-              double function_tolerance = 0.,
-              std::array<double, 2> imu_shutter_sigma = {ImuShutterRotationSigma,
-                                                         ImuShutterRotationSigma},
-              const std::vector<RelativePositionPrior>& relative_positions = {});
+              const OptimizationOptions& opt);
 }  // namespace geosun

@@ -47,6 +47,10 @@ struct ImuPriorContext {
   std::vector<RelativeRotationPrior> BuildRelativeRotationPriors(const Scene& scene) const;
 };
 
+std::vector<BodyRelativePositionPrior> BuildBodyRelativePositionPriors(
+    const Scene& scene, const Reconstruction& model,
+    const std::vector<Eigen::Vector3d>& navigation, const ImuPriorContext& imu);
+
 struct FeatureCompaction {
   std::vector<std::vector<Eigen::Vector2d>> original_pixels;
   FeatureColors original_colors;

@@ -141,26 +141,35 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
       values.push_back(x[k]);
     t[k] = Quantile(values, .5);
   }
-  size_t best_support = 0;
-  size_t best_idx = 0;
-  for (size_t i = 0; i < rotations.size(); ++i) {
-    if ((translations[i] - t).norm() > .25)
-      continue;
-    size_t support = 0;
-    for (size_t j = 0; j < rotations.size(); ++j)
-      if (rotations[j].angularDistance(rotations[i]) <= 5.0 * Pi / 180.0 &&
-          (translations[j] - t).norm() <= .25)
-        ++support;
-    if (support > best_support) {
-      best_support = support;
-      best_idx = i;
+  // Find the highest-consensus sample starting at tight (1.5 deg, 5 cm) so a 25-35% outlier block
+  // at 3-5 deg cannot pull the initial Markley mean past the 1 deg inlier gate; fall back to
+  // (5 deg, 25 cm) only when no tight consensus exists.
+  auto find_consensus = [&](double rot_rad, double pos_m, std::vector<uint8_t>& mask) -> size_t {
+    size_t best_support = 0;
+    size_t best_idx = 0;
+    for (size_t i = 0; i < rotations.size(); ++i) {
+      size_t support = 0;
+      for (size_t j = 0; j < rotations.size(); ++j)
+        if (rotations[j].angularDistance(rotations[i]) <= rot_rad &&
+            (translations[j] - translations[i]).norm() <= pos_m)
+          ++support;
+      if (support > best_support) {
+        best_support = support;
+        best_idx = i;
+      }
     }
-  }
-  std::vector<uint8_t> inlier(rotations.size(), 1);
-  if (best_support >= 4) {
-    for (size_t i = 0; i < rotations.size(); ++i)
-      inlier[i] = rotations[i].angularDistance(rotations[best_idx]) <= 5.0 * Pi / 180.0 &&
-                  (translations[i] - t).norm() <= .25;
+    mask.assign(rotations.size(), 0);
+    if (best_support >= 4) {
+      for (size_t i = 0; i < rotations.size(); ++i)
+        mask[i] = rotations[i].angularDistance(rotations[best_idx]) <= rot_rad &&
+                  (translations[i] - translations[best_idx]).norm() <= pos_m;
+    }
+    return best_support;
+  };
+  std::vector<uint8_t> inlier;
+  if (find_consensus(1.5 * Pi / 180.0, .05, inlier) < 4) {
+    if (find_consensus(5.0 * Pi / 180.0, .25, inlier) < 4)
+      inlier.assign(rotations.size(), 1);
   }
   Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
   for (int pass = 0; pass < 3; ++pass) {
@@ -178,8 +187,7 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
     const Eigen::Vector4d mean =
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
     q = Eigen::Quaterniond(mean[3], mean[0], mean[1], mean[2]).normalized();
-    if (pass)
-      t = total / double(count);
+    t = total / double(count);
     for (size_t i = 0; i < rotations.size(); ++i)
       inlier[i] =
           rotations[i].angularDistance(q) <= Pi / 180 && (translations[i] - t).norm() <= .05;

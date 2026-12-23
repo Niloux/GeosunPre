@@ -1138,12 +1138,17 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   // pose hypothesis in registration lost three R exposures).
   auto ba = [&](const std::string& stage, int iterations, const std::set<uint32_t>& variable = {},
                 const std::set<uint64_t>& selected = {}, double function_tolerance = 0.) {
-    const auto rel_pos =
-        nav.empty() ? std::vector<RelativePositionPrior>{}
-                    : BuildRelativePositionPriors(scene, m, nav);
-    return Optimize(m, scene.cameras, stage, ba_workers, iterations, variable, {}, nav, selected,
-                    nullptr, {}, {}, false, {}, rel_rot_priors, function_tolerance,
-                    {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+    OptimizationOptions opt;
+    opt.workers = ba_workers;
+    opt.iterations = iterations;
+    opt.function_tolerance = function_tolerance;
+    opt.variable_images = variable;
+    opt.navigation = nav;
+    opt.selected_points = selected;
+    opt.relative_rotations = rel_rot_priors;
+    if (!nav.empty())
+      opt.relative_positions = BuildRelativePositionPriors(scene, m, nav);
+    return Optimize(m, scene.cameras, stage, opt);
   };
   std::vector<uint32_t> reg_neighbors(m.images.size(), 0);
   auto rebuild_reg_neighbors = [&] {
@@ -1778,10 +1783,17 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
           }
           // Verify single-frame pose self-consistency against fixed map points before mutating any
           // neighbor pose or committing the bridge.
-          const auto rel_pos = BuildRelativePositionPriors(scene, m, nav);
-          Optimize(m, scene.cameras, "fixed", ba_workers, 30, {id}, {}, nav, attached_pids,
-                   nullptr, {}, attached_pids, false, {}, rel_rot_priors, 1e-3,
-                   {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+          OptimizationOptions bridge_opt;
+          bridge_opt.workers = ba_workers;
+          bridge_opt.iterations = 30;
+          bridge_opt.function_tolerance = 1e-3;
+          bridge_opt.variable_images = {id};
+          bridge_opt.navigation = nav;
+          bridge_opt.selected_points = attached_pids;
+          bridge_opt.fixed_points = attached_pids;
+          bridge_opt.relative_rotations = rel_rot_priors;
+          bridge_opt.relative_positions = BuildRelativePositionPriors(scene, m, nav);
+          Optimize(m, scene.cameras, "fixed", bridge_opt);
           std::vector<double> verify_errs;
           std::set<int> verify_cells;
           for (const auto& [pid, feat] : attached) {

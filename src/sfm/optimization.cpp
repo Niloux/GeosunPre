@@ -281,6 +281,24 @@ struct RelativePositionCost {
     return true;
   }
 };
+// Camera-a local-frame displacement prior: R_a * (C_b - C_a) ≈ delta_cam_a.
+struct BodyRelativePositionCost {
+  Eigen::Vector3d delta_cam_a;
+  double sigma = NavigationRelativeSigma;
+  template <class T>
+  bool operator()(const T* pose_a, const T* pose_b, T* r) const {
+    T ca[3], cb[3], diff_w[3], diff_a[3];
+    Center(pose_a, ca);
+    Center(pose_b, cb);
+    for (int i = 0; i < 3; ++i)
+      diff_w[i] = cb[i] - ca[i];
+    const T qa[] = {pose_a[3], pose_a[0], pose_a[1], pose_a[2]};
+    ceres::QuaternionRotatePoint(qa, diff_w, diff_a);
+    for (int i = 0; i < 3; ++i)
+      r[i] = (diff_a[i] - T(delta_cam_a[i])) / T(sigma);
+    return true;
+  }
+};
 // A rig frame: the R pose is the rig extrinsic applied to the virtual L pose at t_right
 // (R_L_tilde = R_L * delta_q, c_L_tilde = c_L - delta_t, where delta_t is camera L's world-frame
 // center displacement from t_right to t_left). Residuals are the rotation (rad) and translation
@@ -483,7 +501,7 @@ void RefinePose(const Camera& camera, Pose& pose, const std::vector<Eigen::Vecto
 }
 std::vector<RelativePositionPrior> BuildRelativePositionPriors(
     const Scene& scene, const Reconstruction& model,
-    const std::vector<Eigen::Vector3d>& navigation) {
+    const std::vector<Eigen::Vector3d>& navigation, std::array<bool, 2> skip_cameras) {
   std::vector<RelativePositionPrior> priors;
   if (navigation.size() != model.images.size() || scene.images.size() != model.images.size())
     return priors;
@@ -494,7 +512,7 @@ std::vector<RelativePositionPrior> BuildRelativePositionPriors(
     if (!model.images[id].registered || !navigation[id].allFinite())
       continue;
     const uint32_t cam = model.images[id].camera;
-    if (cam < 2)
+    if (cam < 2 && !skip_cameras[cam])
       by_lens[cam].emplace_back(ExposureTime(scene.images[id]), id);
   }
   for (uint32_t cam = 0; cam < 2; ++cam) {
@@ -514,14 +532,24 @@ std::vector<RelativePositionPrior> BuildRelativePositionPriors(
   return priors;
 }
 Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
-              int workers, int iterations, const std::set<uint32_t>& variable_images,
-              const std::vector<PlaneConstraint>& planes, const std::vector<Eigen::Vector3d>& nav,
-              const std::set<uint64_t>& selected_points, ShutterMotion* shutter,
-              const std::vector<RigFrame>& frames, const std::set<uint64_t>& fixed_points,
-              bool fixed_rig_and_readout, const std::vector<Eigen::Vector3d>& imu_omega,
-              const std::vector<RelativeRotationPrior>& relative_rotations,
-              double function_tolerance, std::array<double, 2> imu_shutter_sigma,
-              const std::vector<RelativePositionPrior>& relative_positions) {
+              const OptimizationOptions& opt) {
+  const int workers = opt.workers;
+  const int iterations = opt.iterations;
+  const auto& variable_images = opt.variable_images;
+  const auto& planes = opt.planes;
+  const auto& nav = opt.navigation;
+  const auto& selected_points = opt.selected_points;
+  ShutterMotion* shutter = opt.shutter;
+  const auto& frames = opt.frames;
+  const auto& fixed_points = opt.fixed_points;
+  const bool fixed_rig_and_readout = opt.fixed_rig_and_readout;
+  const auto& imu_omega = opt.imu_omega;
+  const auto& relative_rotations = opt.relative_rotations;
+  const double function_tolerance = opt.function_tolerance;
+  const auto& imu_shutter_sigma = opt.imu_shutter_sigma;
+  const auto& relative_positions = opt.relative_positions;
+  const auto& body_relative_positions = opt.body_relative_positions;
+  const auto& rig_cfg = opt.rig_config;
   const auto started = Clock::now();
   // Declared before `problem` so C++ reverse destruction destroys all ScaledLoss wrappers first.
   ceres::CauchyLoss plane_loss(PlaneGate / PlaneBaseSigma);
@@ -785,6 +813,34 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       ++relative_position_count;
     }
   }
+  size_t body_relative_position_count = 0;
+  if (!body_relative_positions.empty()) {
+    ceres::LossFunction* body_rel_loss = nullptr;
+    for (const auto& bp : body_relative_positions) {
+      if (!used_images.count(bp.a) || !used_images.count(bp.b) || !(bp.sigma > 0.0) ||
+          !bp.delta_cam_a.allFinite())
+        continue;
+      const bool fixed_a = (!metric && bp.a == m.gauge_image) ||
+                           (!variable_images.empty() && !variable_images.count(bp.a));
+      const bool fixed_b = (!metric && bp.b == m.gauge_image) ||
+                           (!variable_images.empty() && !variable_images.count(bp.b));
+      if (fixed_a && fixed_b)
+        continue;
+      if (!body_rel_loss)
+        body_rel_loss = new ceres::CauchyLoss(NavigationRelativeGate / NavigationRelativeSigma);
+      if (shutter)
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<BodyRelativePositionCost, 3, 10, 10>(
+                new BodyRelativePositionCost{bp.delta_cam_a, bp.sigma}),
+            body_rel_loss, shutter_images[bp.a].data(), shutter_images[bp.b].data());
+      else
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<BodyRelativePositionCost, 3, 7, 7>(
+                new BodyRelativePositionCost{bp.delta_cam_a, bp.sigma}),
+            body_rel_loss, m.images[bp.a].pose.params.data(), m.images[bp.b].pose.params.data());
+      ++body_relative_position_count;
+    }
+  }
   if (shutter && !imu_omega.empty()) {
     if (imu_omega.size() != m.images.size())
       throw std::runtime_error("IMU angular velocity count differs from image count");
@@ -839,6 +895,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   Pose rig;
   size_t rig_frames = 0;
   ceres::LossFunction* rig_shutter_loss = nullptr;
+  ceres::LossFunction* sync_rig_loss = nullptr;
   ceres::LossFunction* async_rig_loss = nullptr;
   bool have_rig = false;
   if (!frames.empty()) {
@@ -854,16 +911,20 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     }
   }
   if (have_rig) {
-    // Quadratic rig constraints for synchronous pairs; 5σ Huber on asynchronous pairs tolerates
-    // residual exposure-timestamp jitter without wrenching individual frames off valid visual poses.
     for (const auto& f : frames)
       if (used_images.count(f.left) && used_images.count(f.right)) {
-        const double rot_sigma = f.synchronous ? RigRotationSigma : AsyncRigRotationSigma;
-        const double pos_sigma = f.synchronous ? RigPositionSigma : AsyncRigPositionSigma;
+        const double rot_sigma = f.synchronous ? rig_cfg.sync_rot_sigma : rig_cfg.async_rot_sigma;
+        const double pos_sigma = f.synchronous ? rig_cfg.sync_pos_sigma : rig_cfg.async_pos_sigma;
         ceres::LossFunction* rig_loss = nullptr;
-        if (!f.synchronous) {
+        if (f.synchronous) {
+          if (rig_cfg.sync_huber_scale > 0.0) {
+            if (!sync_rig_loss)
+              sync_rig_loss = new ceres::HuberLoss(rig_cfg.sync_huber_scale);
+            rig_loss = sync_rig_loss;
+          }
+        } else if (rig_cfg.async_huber_scale > 0.0) {
           if (!async_rig_loss)
-            async_rig_loss = new ceres::HuberLoss(5.0);
+            async_rig_loss = new ceres::HuberLoss(rig_cfg.async_huber_scale);
           rig_loss = async_rig_loss;
         }
         if (shutter) {
@@ -1134,6 +1195,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           {"rig_frames", rig_frames},
           {"relative_rotation_priors", relative_rotation_count},
           {"relative_position_priors", relative_position_count},
+          {"body_relative_position_priors", body_relative_position_count},
           {"rolling_shutter", shutter != nullptr},
           {"observations", observations},
           {"solver", ceres::LinearSolverTypeToString(summary.linear_solver_type_used)},

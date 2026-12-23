@@ -823,13 +823,19 @@ AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& screen_base
   motion.rotation.assign(screen_base.images.size(), Eigen::Vector3d::Zero());
   motion.velocity = screen_velocity;
   screen.tracks = active_screen_tracks.size();
-  const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  OptimizationOptions opt_cfg;
+  opt_cfg.workers = ba_workers;
+  opt_cfg.iterations = 5;
+  opt_cfg.planes = screen_planes;
+  opt_cfg.navigation = inputs.navigation;
+  opt_cfg.selected_points = active_screen_tracks;
+  opt_cfg.shutter = &motion;
+  opt_cfg.frames = inputs.frames;
+  opt_cfg.imu_omega = inputs.imu_omega;
+  opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
   // Start from the pre-settled global-shutter screen_base so initial_cost -> final_cost measures
   // pure rolling-shutter cost reduction unconfounded by RigLink/plane relaxation.
-  const auto opt = Optimize(model, scene.cameras, "fixed", ba_workers, 5, {}, screen_planes,
-                            inputs.navigation, active_screen_tracks, &motion, inputs.frames, {},
-                            false, inputs.imu_omega, {}, 0.,
-                            {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+  const auto opt = Optimize(model, scene.cameras, "fixed", opt_cfg);
   const auto consistency =
       ReadoutConsistency(scene, model, motion, inputs.imu_omega, screen.consistent);
   screen.readout = motion.readout;
@@ -882,12 +888,18 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   auto& report = result.report;
   report = {{"readout_axis", axis ? "rows" : "columns"}, {"used", false}};
   // Synchronous L/R reference (middle-line) poses are rigid; this is the only BA given the rig.
-  const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
-  report["optimization"] =
-      Optimize(model, scene.cameras, "principal", ba_workers, 150, {}, active_planes,
-               inputs.navigation, ba_training, &motion, inputs.frames, {}, false,
-               inputs.imu_omega, {}, 1e-6, {ImuShutterRotationSigma, ImuShutterRotationSigma},
-               rel_pos);
+  OptimizationOptions opt_cfg;
+  opt_cfg.workers = ba_workers;
+  opt_cfg.iterations = 150;
+  opt_cfg.function_tolerance = 1e-6;
+  opt_cfg.planes = active_planes;
+  opt_cfg.navigation = inputs.navigation;
+  opt_cfg.selected_points = ba_training;
+  opt_cfg.shutter = &motion;
+  opt_cfg.frames = inputs.frames;
+  opt_cfg.imu_omega = inputs.imu_omega;
+  opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  report["optimization"] = Optimize(model, scene.cameras, "principal", opt_cfg);
   RefitExcludedShutterTracks(model, motion, active_training, ba_training, workers);
   // Held-out reprojection with every camera fixed: the source projection against the
   // rolling-shutter projection, each with its points refit to the same observations.
@@ -1078,11 +1090,16 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
   for (uint64_t id = 0; id < model.points.size(); ++id)
     if (model.points[id].track.size() >= 2 && HasPositiveReferenceDepth(model, model.points[id]))
       active_points.insert(id);
-  const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
-  const auto opt = Optimize(model, scene.cameras, "principal", ba_workers, 100, {}, active_planes,
-                            inputs.navigation, active_points, nullptr, inputs.frames, {}, false,
-                            inputs.imu_omega, {}, 0.,
-                            {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+  OptimizationOptions opt_cfg;
+  opt_cfg.workers = ba_workers;
+  opt_cfg.iterations = 100;
+  opt_cfg.planes = active_planes;
+  opt_cfg.navigation = inputs.navigation;
+  opt_cfg.selected_points = active_points;
+  opt_cfg.frames = inputs.frames;
+  opt_cfg.imu_omega = inputs.imu_omega;
+  opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  const auto opt = Optimize(model, scene.cameras, "principal", opt_cfg);
   bool cleared = false;
   for (auto& p : model.points)
     if (!p.track.empty() && !HasPositiveReferenceDepth(model, p)) {
@@ -1336,11 +1353,19 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     Log("Rolling-shutter polish (round " + std::to_string(round + 1) + "): " +
         std::to_string(polish_ba_tracks.size()) + "/" + std::to_string(all_tracks.size()) +
         " BA tracks, " + std::to_string(polish_planes.size()) + " LAS planes");
-    const auto polish_rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
-    polish_opt = Optimize(model, scene.cameras, "principal", ba_workers, round == 0 ? 100 : 60, {},
-                          polish_planes, inputs.navigation, polish_ba_tracks, &motion,
-                          polish_frames, {}, false, polish_omega, {}, 1e-6, polish_imu_sigma,
-                          polish_rel_pos);
+    OptimizationOptions polish_cfg;
+    polish_cfg.workers = ba_workers;
+    polish_cfg.iterations = round == 0 ? 100 : 60;
+    polish_cfg.function_tolerance = 1e-6;
+    polish_cfg.planes = polish_planes;
+    polish_cfg.navigation = inputs.navigation;
+    polish_cfg.selected_points = polish_ba_tracks;
+    polish_cfg.shutter = &motion;
+    polish_cfg.frames = polish_frames;
+    polish_cfg.imu_omega = polish_omega;
+    polish_cfg.imu_shutter_sigma = polish_imu_sigma;
+    polish_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+    polish_opt = Optimize(model, scene.cameras, "principal", polish_cfg);
     RefitExcludedShutterTracks(model, motion, all_tracks, polish_ba_tracks, workers);
     const double after_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
     plane_improved = PolishPlaneFitImproved(before_plane_p90, after_plane_p90);
@@ -1498,10 +1523,15 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   for (const uint64_t id : screen_tracks)
     if (HasPositiveReferenceDepth(screen_base, screen_base.points[id]))
       active_screen_tracks.insert(id);
-  const auto screen_rel_pos = BuildRelativePositionPriors(scene, screen_base, inputs.navigation);
-  Optimize(screen_base, scene.cameras, "fixed", ba_workers, 3, {}, screen_planes,
-           inputs.navigation, active_screen_tracks, nullptr, inputs.frames, {}, false, {}, {}, 0.,
-           {ImuShutterRotationSigma, ImuShutterRotationSigma}, screen_rel_pos);
+  OptimizationOptions base_cfg;
+  base_cfg.workers = ba_workers;
+  base_cfg.iterations = 3;
+  base_cfg.planes = screen_planes;
+  base_cfg.navigation = inputs.navigation;
+  base_cfg.selected_points = active_screen_tracks;
+  base_cfg.frames = inputs.frames;
+  base_cfg.relative_positions = BuildRelativePositionPriors(scene, screen_base, inputs.navigation);
+  Optimize(screen_base, scene.cameras, "fixed", base_cfg);
   std::set<uint64_t> settled_screen_tracks;
   for (const uint64_t id : active_screen_tracks)
     if (HasPositiveReferenceDepth(screen_base, screen_base.points[id]))

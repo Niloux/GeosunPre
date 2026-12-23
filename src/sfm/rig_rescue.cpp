@@ -834,18 +834,27 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
                       [](uint64_t pid) { return pid != NoPoint; }))
         active_cands.insert(u);
     if (!active_cands.empty()) {
-      const auto rel_pos = BuildRelativePositionPriors(scene, model, inputs.navigation);
-      Optimize(model, scene.cameras, "fixed", ba_workers, 40, active_cands, {}, inputs.navigation,
-               selected_points, &motion, rescue_frames, selected_points, true, inputs.imu_omega,
-               {}, 0., {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+      OptimizationOptions opt;
+      opt.workers = ba_workers;
+      opt.iterations = 40;
+      opt.variable_images = active_cands;
+      opt.navigation = inputs.navigation;
+      opt.selected_points = selected_points;
+      opt.shutter = &motion;
+      opt.frames = rescue_frames;
+      opt.fixed_points = selected_points;
+      opt.fixed_rig_and_readout = true;
+      opt.imu_omega = inputs.imu_omega;
+      opt.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+      Optimize(model, scene.cameras, "fixed", opt);
       for (const uint32_t u : active_cands)
         UpdateImageVelocity(model, inputs, motion, u);
       sanitize_tracks(4.0, false);
       if (!selected_points.empty()) {
-        Optimize(model, scene.cameras, "fixed", ba_workers, 30, active_cands, {},
-                 inputs.navigation, selected_points, &motion, rescue_frames, touched_existing,
-                 true, inputs.imu_omega, {}, 0.,
-                 {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+        opt.iterations = 30;
+        opt.selected_points = selected_points;
+        opt.fixed_points = touched_existing;
+        Optimize(model, scene.cameras, "fixed", opt);
         for (const uint32_t u : active_cands)
           UpdateImageVelocity(model, inputs, motion, u);
         sanitize_tracks(3.0, true);

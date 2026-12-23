@@ -600,6 +600,45 @@ std::vector<RelativeRotationPrior> ImuPriorContext::BuildRelativeRotationPriors(
   return priors;
 }
 
+std::vector<BodyRelativePositionPrior> BuildBodyRelativePositionPriors(
+    const Scene& scene, const Reconstruction& model,
+    const std::vector<Eigen::Vector3d>& navigation, const ImuPriorContext& imu) {
+  std::vector<BodyRelativePositionPrior> priors;
+  if (!imu.available || navigation.size() != model.images.size() ||
+      scene.images.size() != model.images.size() ||
+      imu.body_rotation.size() != model.images.size())
+    return priors;
+  constexpr double kMaxDtS = 5.0;
+  constexpr double kMaxStepM = 8.0;
+  std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
+  for (uint32_t id = 0; id < model.images.size(); ++id) {
+    if (!model.images[id].registered || !navigation[id].allFinite() ||
+        !imu.body_rotation[id].coeffs().allFinite())
+      continue;
+    const uint32_t cam = model.images[id].camera;
+    if (cam < 2 && imu.verified[cam])
+      by_lens[cam].emplace_back(ExposureTime(scene.images[id]), id);
+  }
+  for (uint32_t cam = 0; cam < 2; ++cam) {
+    auto& seq = by_lens[cam];
+    std::sort(seq.begin(), seq.end());
+    for (size_t i = 1; i < seq.size(); ++i) {
+      const double dt = seq[i].first - seq[i - 1].first;
+      if (!(dt > 0.0) || dt > kMaxDtS)
+        continue;
+      const uint32_t a = seq[i - 1].second, b = seq[i].second;
+      const Eigen::Vector3d delta_w = navigation[b] - navigation[a];
+      if (!delta_w.allFinite() || delta_w.norm() > kMaxStepM)
+        continue;
+      const Eigen::Vector3d delta_cam_a =
+          imu.boresight[cam] * (imu.body_rotation[a].conjugate() * delta_w);
+      if (delta_cam_a.allFinite())
+        priors.push_back({a, b, delta_cam_a, NavigationRelativeSigma});
+    }
+  }
+  return priors;
+}
+
 // When hand-eye IMU boresights are verified, world-to-camera orientations are known up to ~0.5 deg,
 // removing the roll ambiguity along collinear trajectories. Lock the 3-DOF rotation from the IMU
 // prior and solve the remaining 4-DOF scale + translation with strict direction verification.

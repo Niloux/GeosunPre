@@ -242,8 +242,16 @@ void TestShutterMotionRoundtripAndSyntheticBA() {
     model.points[pid].xyz += Eigen::Vector3d(0.02, -0.015, 0.025);
   }
   const std::array<double, 2> custom_sigma{0.05 * Pi / 180.0, 0.05 * Pi / 180.0};
-  const Json opt = Optimize(model, {cam0, cam1}, "fixed", 2, 60, {}, {}, nav, selected,
-                            &solve_motion, frames, {}, false, imu_omega, {}, 0.0, custom_sigma);
+  OptimizationOptions ba_opt;
+  ba_opt.workers = 2;
+  ba_opt.iterations = 60;
+  ba_opt.navigation = nav;
+  ba_opt.selected_points = selected;
+  ba_opt.shutter = &solve_motion;
+  ba_opt.frames = frames;
+  ba_opt.imu_omega = imu_omega;
+  ba_opt.imu_shutter_sigma = custom_sigma;
+  const Json opt = Optimize(model, {cam0, cam1}, "fixed", ba_opt);
   Require(opt.at("converged").get<bool>(), "Synthetic shutter BA did not converge");
   Require(opt.at("final_cost").get<double>() < 10.0, "Synthetic shutter BA final_cost too high");
   RequireNearScalar(solve_motion.readout[0], gt_motion.readout[0], 5e-4,
@@ -3178,7 +3186,12 @@ void TestOptimizationLocalVariableImagesFastPointLookup() {
   model.RebuildReferences();
 
   const std::array<Camera, 2> initial = model.cameras;
-  const Json report = Optimize(model, initial, "fixed", 2, 30, {2}, {}, nav);
+  OptimizationOptions opt_local;
+  opt_local.workers = 2;
+  opt_local.iterations = 30;
+  opt_local.variable_images = {2};
+  opt_local.navigation = nav;
+  const Json report = Optimize(model, initial, "fixed", opt_local);
   Require(report.at("observations").get<size_t>() > 0, "Local BA should include observations");
   RequireNear(model.images[2].pose.Center(), gt_center2, 1e-2,
               "Local BA with fast point lookup should recover perturbed camera center");
@@ -3190,14 +3203,19 @@ void TestOptimizationLocalVariableImagesFastPointLookup() {
     for (uint64_t pid = 0; pid < std::min<uint64_t>(10, m_oob.points.size()); ++pid)
       sel.insert(pid);
     sel.insert(m_oob.points.size() + 999);
-    const Json rep_sel = Optimize(m_oob, initial, "fixed", 2, 10, {2}, {}, nav, sel);
+    OptimizationOptions opt_sel = opt_local;
+    opt_sel.iterations = 10;
+    opt_sel.selected_points = sel;
+    const Json rep_sel = Optimize(m_oob, initial, "fixed", opt_sel);
     Require(rep_sel.at("observations").get<size_t>() > 0,
             "selected_points with out-of-bounds pid should skip invalid pid safely");
 
     Reconstruction m_stale = model;
     m_stale.images[2].pixels.push_back(Eigen::Vector2d(100.0, 100.0));
     m_stale.images[2].points.push_back(m_stale.points.size() + 77);
-    const Json rep_stale = Optimize(m_stale, initial, "fixed", 2, 10, {2}, {}, nav);
+    OptimizationOptions opt_stale = opt_local;
+    opt_stale.iterations = 10;
+    const Json rep_stale = Optimize(m_stale, initial, "fixed", opt_stale);
     Require(rep_stale.at("observations").get<size_t>() > 0,
             "variable_images fast lookup should ignore out-of-bounds stale pid safely");
   }
@@ -4108,8 +4126,14 @@ void TestRigLinkWorldOriginTranslationInvariance() {
     std::set<uint64_t> selected;
     for (uint64_t pid = 0; pid < model.points.size(); ++pid)
       selected.insert(pid);
-    const Json opt = Optimize(model, {cam0, cam1}, "fixed", 2, 80, {}, {}, nav, selected, nullptr,
-                              frames, {}, false, {}, {}, 1e-10);
+    OptimizationOptions ba_opt;
+    ba_opt.workers = 2;
+    ba_opt.iterations = 80;
+    ba_opt.function_tolerance = 1e-10;
+    ba_opt.navigation = nav;
+    ba_opt.selected_points = selected;
+    ba_opt.frames = frames;
+    const Json opt = Optimize(model, {cam0, cam1}, "fixed", ba_opt);
     Require(opt.at("converged").get<bool>(), "RigLink invariance BA did not converge");
     return std::tuple<Eigen::Vector3d, Eigen::Vector3d, Eigen::Vector3d>{
         solved_rig.Translation(),
@@ -6326,7 +6350,12 @@ void TestOptimizationPlaneGatePullsDriftedWallAndBoundsOutlier() {
                       PlaneBaseSigma});
   }
   const std::array<Camera, 2> initial = model.cameras;
-  const Json rep = Optimize(model, initial, "fixed", 2, 50, {}, planes, nav);
+  OptimizationOptions ba_opt;
+  ba_opt.workers = 2;
+  ba_opt.iterations = 50;
+  ba_opt.planes = planes;
+  ba_opt.navigation = nav;
+  const Json rep = Optimize(model, initial, "fixed", ba_opt);
   Require(rep.at("observations").get<size_t>() > 0, "PlaneGate BA should have observations");
   double max_inlier_err = 0.0;
   for (uint64_t id = 2; id < model.points.size(); ++id)
@@ -7193,8 +7222,16 @@ void TestBuildRigFramesGlitchFilteringAndMotionStats() {
     for (uint64_t pid = 0; pid < model.points.size(); ++pid)
       all_pts.insert(pid);
     const std::set<uint32_t> only_drifted_r = {drifted_f.right};
-    const Json opt = Optimize(model, scene.cameras, "fixed", 2, 50, only_drifted_r, {}, {},
-                              all_pts, nullptr, frames, all_pts, true, {}, {}, 1e-12);
+    OptimizationOptions ba_opt;
+    ba_opt.workers = 2;
+    ba_opt.iterations = 50;
+    ba_opt.function_tolerance = 1e-12;
+    ba_opt.variable_images = only_drifted_r;
+    ba_opt.selected_points = all_pts;
+    ba_opt.fixed_points = all_pts;
+    ba_opt.frames = frames;
+    ba_opt.fixed_rig_and_readout = true;
+    const Json opt = Optimize(model, scene.cameras, "fixed", ba_opt);
     Require(opt.at("converged").get<bool>(), "Bent-SLAM RigLink BA did not converge");
     RequireNear(model.images[drifted_f.right].pose.Center(), gt_drifted_r_c, 1e-4,
                 "Bent-SLAM RigLink BA failed to pull drifted turning frame back without phantom error");
@@ -7562,9 +7599,12 @@ void TestOptimizationRelativeNavAndCauchyGlobalAnchor() {
   Require(rel_pos.size() == n_images - 1,
           "Expected 11 consecutive relative position priors, got " +
               std::to_string(rel_pos.size()));
-  const Json rep = Optimize(model, scene.cameras, "fixed", 2, 100, {}, {}, nav, {}, nullptr, {},
-                            {}, false, {}, {}, 0.,
-                            {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+  OptimizationOptions ba_opt;
+  ba_opt.workers = 2;
+  ba_opt.iterations = 100;
+  ba_opt.navigation = nav;
+  ba_opt.relative_positions = rel_pos;
+  const Json rep = Optimize(model, scene.cameras, "fixed", ba_opt);
   Require(rep.at("relative_position_priors").get<size_t>() == n_images - 1,
           "Optimize must report all relative position priors");
 
@@ -8592,8 +8632,12 @@ void TestOptimizationGlobalNavResistsOpenChainBow() {
   model.RebuildReferences();
 
   const auto rel_pos = BuildRelativePositionPriors(scene, model, nav);
-  Optimize(model, scene.cameras, "fixed", 2, 100, {}, {}, nav, {}, nullptr, {}, {}, false, {}, {},
-           0., {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+  OptimizationOptions ba_opt;
+  ba_opt.workers = 2;
+  ba_opt.iterations = 100;
+  ba_opt.navigation = nav;
+  ba_opt.relative_positions = rel_pos;
+  Optimize(model, scene.cameras, "fixed", ba_opt);
 
   double max_err = 0.0;
   for (uint32_t i = 0; i < n_images; ++i)
@@ -9381,7 +9425,12 @@ void TestOptimizationPlaneDepthGuardAndConsecutiveSeamAudit() {
     // Adversarial plane constraint behind the cameras (z = -0.5) on track_len >= 3 point 0!
     std::vector<PlaneConstraint> planes = {
         {0, Eigen::Vector3d(1.2, 0.0, -0.5), Eigen::Vector3d(0.0, 0.0, 1.0), 0.008}};
-    const Json rep = Optimize(m, {cam, cam}, "fixed", 2, 20, {}, planes, nav);
+    OptimizationOptions ba_opt;
+    ba_opt.workers = 2;
+    ba_opt.iterations = 20;
+    ba_opt.planes = planes;
+    ba_opt.navigation = nav;
+    const Json rep = Optimize(m, {cam, cam}, "fixed", ba_opt);
     Require(rep.contains("max_linear_solver_iterations") &&
                 rep.contains("cg_truncated_termination"),
             "Optimize report must expose CG budget and truncation fields");
@@ -9626,6 +9675,199 @@ void TestRigHeaderAndVerifiedPairSeamAudit() {
           "Healed loop revisit must pass AuditVerifiedPairSeams");
 }
 
+void TestOptimizationSoftRigAndBodyRelativePosition() {
+  Camera cam;
+  cam.width = 1600;
+  cam.height = 1600;
+  cam.params = {520.0, 520.0, 800.0, 800.0, 0.0, 0.0, 0.0, 0.0};
+
+  // Subtest 1: Soft RigPriorConfig (0.5 deg / 2 cm / Huber 2.5):
+  //  - On a moving sync stereo block where L and R optically differ by 10 mm / 0.2 deg (mimicking
+  //    展厅 global-shutter RS pose absorption), soft rig leaves optical poses within 3 mm of their
+  //    RS-absorbed visual optimum.
+  //  - On a zero-covisibility stationary L-R block perturbed by 4 deg / 10 cm, soft rig pulls L-R
+  //    back within < 0.4 deg and < 1.5 cm.
+  {
+    constexpr uint32_t kFrames = 10;
+    constexpr uint32_t kN = 2 * kFrames;
+    const Eigen::Quaterniond q_l = Eigen::Quaterniond::Identity();
+    const Eigen::Quaterniond q_r_true(Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitY()));
+    const Eigen::Vector3d baseline_w(0.0, 0.085, 0.0);
+    Reconstruction m;
+    m.cameras = {cam, cam};
+    m.images.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN);
+    std::vector<Pose> vis_poses(kN);
+    std::vector<RigFrame> frames;
+    for (uint32_t f = 0; f < kFrames; ++f) {
+      const uint32_t l = 2 * f, r = 2 * f + 1;
+      m.images[l].camera = 0;
+      m.images[r].camera = 1;
+      m.images[l].registered = true;
+      m.images[r].registered = true;
+      const Eigen::Vector3d c_l(double(f) * 0.7, 0.0, 0.0);
+      Eigen::Vector3d c_r = c_l + baseline_w;
+      Eigen::Quaterniond qr = q_r_true;
+      if (f == 2) {
+        // Frame 2: true visual global-shutter RS pose offset (10 mm / 0.2 deg) on strong visual obs.
+        c_r += Eigen::Vector3d(0.010, 0.0, 0.0);
+        qr = (Eigen::Quaterniond(Eigen::AngleAxisd(0.2 * Pi / 180.0, Eigen::Vector3d::UnitZ())) * qr)
+                 .normalized();
+      }
+      vis_poses[l].Set(q_l, -(q_l * c_l));
+      vis_poses[r].Set(qr, -(qr * c_r));
+      m.images[l].pose = vis_poses[l];
+      m.images[r].pose = vis_poses[r];
+      nav[l] = c_l;
+      nav[r] = c_l + baseline_w;
+      frames.push_back({l, r, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    }
+    // Frames 7..9 R-side (images 15, 17, 19) form a zero-LR-covisibility cantilever block (sees
+    // only R-only 3D points; zero shared points with L or earlier frames) rigid-perturbed by 4 deg
+    // and 10 cm — exact model of Japan's sh_LR == 0 decoupled stationary block.
+    const Eigen::Quaterniond q_pert(
+        Eigen::AngleAxisd(4.0 * Pi / 180.0, Eigen::Vector3d::UnitX()));
+    const Eigen::Vector3d t_pert(0.10, 0.0, 0.0);
+    const Eigen::Vector3d pivot = vis_poses[15].Center();
+    auto perturb_pt = [&](const Eigen::Vector3d& x) {
+      return pivot + q_pert * (x - pivot) + t_pert;
+    };
+    auto perturb_pose = [&](const Pose& p) {
+      const Eigen::Quaterniond qp = (p.Rotation() * q_pert.conjugate()).normalized();
+      const Eigen::Vector3d cp = perturb_pt(p.Center());
+      Pose out;
+      out.Set(qp, -(qp * cp));
+      return out;
+    };
+    for (uint32_t id : {15u, 17u, 19u})
+      m.images[id].pose = perturb_pose(vis_poses[id]);
+
+    std::mt19937 rng(2024);
+    std::uniform_real_distribution<double> ux(-1.0, 8.0), uy(-2.5, 2.5), uz(2.0, 6.0);
+    for (int k = 0; k < 400; ++k) {
+      const Eigen::Vector3d pt(ux(rng), uy(rng), uz(rng));
+      ModelPoint mp;
+      mp.xyz = pt;
+      for (uint32_t id = 0; id < kN; ++id) {
+        if (id == 15 || id == 17 || id == 19)
+          continue;
+        const Eigen::Vector3d v = vis_poses[id].Apply(pt);
+        if (v.z() <= 0.4)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if (px.x() < 30 || px.x() >= cam.width - 30 || px.y() < 30 || px.y() >= cam.height - 30)
+          continue;
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(m.points.size());
+        mp.track.push_back({id, fid});
+      }
+      if (mp.track.size() >= 3)
+        m.points.push_back(std::move(mp));
+    }
+    // Add 40 R-only 3D points observed exclusively by the decoupled cantilever {15, 17, 19}
+    // (zero internal reprojection error in the perturbed cantilever frame, zero shared L-R tracks).
+    std::uniform_real_distribution<double> ux_r(3.5, 7.5);
+    for (int k = 0; k < 40; ++k) {
+      const Eigen::Vector3d pt_gt(ux_r(rng), uy(rng), uz(rng));
+      ModelPoint mp;
+      mp.xyz = perturb_pt(pt_gt);
+      for (uint32_t id : {15u, 17u, 19u}) {
+        const Eigen::Vector3d v = vis_poses[id].Apply(pt_gt);
+        if (v.z() <= 0.4)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if (px.x() < 30 || px.x() >= cam.width - 30 || px.y() < 30 || px.y() >= cam.height - 30)
+          continue;
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(m.points.size());
+        mp.track.push_back({id, fid});
+      }
+      if (mp.track.size() >= 3)
+        m.points.push_back(std::move(mp));
+    }
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.iterations = 80;
+    opt.navigation = nav;
+    opt.frames = frames;
+    opt.rig_config.sync_rot_sigma = 0.5 * Pi / 180.0;
+    opt.rig_config.sync_pos_sigma = 0.02;
+    opt.rig_config.sync_huber_scale = 2.5;
+    opt.rig_config.async_rot_sigma = 0.5 * Pi / 180.0;
+    opt.rig_config.async_pos_sigma = 0.02;
+    opt.rig_config.async_huber_scale = 2.5;
+    const Json rep = Optimize(m, {cam, cam}, "fixed", opt);
+    Require(rep.at("converged").get<bool>(), "Soft-rig BA did not converge");
+    Require(rep.at("rig_frames").get<size_t>() == kFrames,
+            "Soft-rig BA must attach all rig frames");
+    // Frame 2-R optical RS offset (10 mm) must NOT be crushed (> 7 mm retained, < 3 mm shift).
+    const double f2_shift = (m.images[5].pose.Center() - vis_poses[5].Center()).norm();
+    Require(f2_shift < 0.003,
+            "Soft rig crushed global-shutter RS pose difference on frame 2-R by " +
+                std::to_string(f2_shift) + " m");
+    // Frame 7-R perturbed by 4 deg / 10 cm must be pulled cleanly back to true rig.
+    const double f7_pos_err =
+        ((m.images[15].pose.Center() - m.images[14].pose.Center()) - baseline_w).norm();
+    const double f7_rot_err =
+        m.images[15].pose.Rotation().angularDistance(q_r_true) * 180.0 / Pi;
+    Require(f7_pos_err < 0.015 && f7_rot_err < 0.4,
+            "Soft rig failed to restore decoupled frame 7-R: pos=" + std::to_string(f7_pos_err) +
+                " m, rot=" + std::to_string(f7_rot_err) + " deg");
+  }
+
+  // Subtest 2: BodyRelativePositionPrior stays zero-bias under a 3-deg smooth SLAM yaw bend (>1.5 m).
+  {
+    constexpr uint32_t kN = 30;
+    Scene scene;
+    scene.cameras = {cam, cam};
+    scene.images.resize(kN);
+    Reconstruction m;
+    m.cameras = {cam, cam};
+    m.images.resize(kN);
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.verified = {true, false};
+    imu.boresight[0] = Eigen::Matrix3d::Identity();
+    imu.body_rotation.resize(kN);
+    std::vector<Eigen::Vector3d> bent_nav(kN, Eigen::Vector3d::Zero());
+    for (uint32_t i = 0; i < kN; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].seconds = double(i);
+      scene.images[i].pose_seconds = double(i);
+      const Eigen::Vector3d c_true(double(i), 0.0, 0.0);
+      const Eigen::Quaterniond q_true = Eigen::Quaterniond::Identity();
+      m.images[i].camera = 0;
+      m.images[i].registered = true;
+      m.images[i].pose.Set(q_true, -(q_true * c_true));
+      // Bent SLAM smoothly yaws by 0.25 deg/frame -> 7.25 deg total (~1.8 m lateral bend),
+      // while body IMU records the same yaw bend so body-frame displacement equals true (1, 0, 0)!
+      const double yaw = (0.25 * Pi / 180.0) * double(i);
+      const Eigen::Quaterniond q_bend(Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()));
+      imu.body_rotation[i] = q_bend;  // R_b2w_nav = q_bend
+      if (i > 0) {
+        const double yaw_prev = (0.25 * Pi / 180.0) * double(i - 1);
+        const Eigen::Quaterniond q_prev(Eigen::AngleAxisd(yaw_prev, Eigen::Vector3d::UnitZ()));
+        bent_nav[i] = bent_nav[i - 1] + q_prev * Eigen::Vector3d(1.0, 0.0, 0.0);
+      }
+    }
+    Require((bent_nav.back() - Eigen::Vector3d(double(kN - 1), 0.0, 0.0)).norm() > 1.5,
+            "Test setup requires >1.5 m bent SLAM drift");
+    const auto body_priors = BuildBodyRelativePositionPriors(scene, m, bent_nav, imu);
+    Require(body_priors.size() == kN - 1, "Expected kN-1 body relative position priors");
+    for (const auto& bp : body_priors) {
+      const Eigen::Vector3d actual_cam_a =
+          m.images[bp.a].pose.Rotation() *
+          (m.images[bp.b].pose.Center() - m.images[bp.a].pose.Center());
+      Require((actual_cam_a - bp.delta_cam_a).norm() < 1e-6,
+              "BodyRelativePositionPrior must have zero bias under bent SLAM yaw drift");
+    }
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -9781,6 +10023,8 @@ int main() {
        geosun::TestOptimizationPlaneDepthGuardAndConsecutiveSeamAudit},
       {"Rig_HeaderAndVerifiedPairSeamAudit",
        geosun::TestRigHeaderAndVerifiedPairSeamAudit},
+      {"Optimization_SoftRigAndBodyRelativePosition",
+       geosun::TestOptimizationSoftRigAndBodyRelativePosition},
   };
   for (const auto& c : cases) {
     try {

@@ -1023,10 +1023,13 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
   double prev_p90 = before_p90;
   int passes = 0;
   for (int pass = 0; pass < 3; ++pass) {
-    const auto rel_pos = BuildRelativePositionPriors(scene, candidate, navigation);
-    solve = Optimize(candidate, scene.cameras, "fixed", ba_workers, pass == 0 ? 100 : 60, {},
-                     round_constraints, navigation, {}, nullptr, {}, {}, false, {}, {}, 0.,
-                     {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+    OptimizationOptions opt;
+    opt.workers = ba_workers;
+    opt.iterations = pass == 0 ? 100 : 60;
+    opt.planes = round_constraints;
+    opt.navigation = navigation;
+    opt.relative_positions = BuildRelativePositionPriors(scene, candidate, navigation);
+    solve = Optimize(candidate, scene.cameras, "fixed", opt);
     ++passes;
     candidate_points.clear();
     candidate_points.reserve(identities.size());
