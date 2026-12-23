@@ -31,13 +31,13 @@ constexpr const char* SupervisionSource = "p_ssi";
 constexpr const char* DepthSource = "p_depth_v2";
 constexpr const char* DepthAlignment = "p_align_v3";
 constexpr const char* NormalSource = "p_norm";
-constexpr const char* NormalAlignment = "p_nalign_v3";
+constexpr const char* NormalAlignment = "p_nalign_v4";
 #else
 constexpr const char* SupervisionSource = "moge2_ssi";
 constexpr const char* DepthSource = "las_verified_sparse";
 constexpr const char* DepthAlignment = "las_verified_sparse_v1";
 constexpr const char* NormalSource = "moge2_normals";
-constexpr const char* NormalAlignment = "las_surfel_robust_v3";
+constexpr const char* NormalAlignment = "las_surfel_robust_v4";
 #endif
 constexpr const char* PhotoInput = "delivered_images";
 constexpr const char* DepthFormat = "uint16_png_ssi";

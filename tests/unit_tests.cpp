@@ -5892,6 +5892,315 @@ void TestSurfelStrayPointsSkipProjection() {
   Require(cluster_hits >= 1, "Dense non-planar cluster (radius==0.f) must still project into depth");
 }
 
+void TestSupervisionGpuSubpixelSurfelNormalAndDepth() {
+  using namespace supervision_gpu;
+  ComputeStream stream;
+  auto encode_oct = [](const Eigen::Vector3f& n_in) -> unsigned {
+    const Eigen::Vector3f n = n_in.normalized();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const unsigned u = unsigned(std::lrintf((x * .5f + .5f) * 65534.f)) + 1u;
+    const unsigned v = unsigned(std::lrintf((y * .5f + .5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+  auto decode_oct = [](uint32_t code) -> Eigen::Vector3f {
+    if (code == 0u)
+      return Eigen::Vector3f::Zero();
+    float x = float((code >> 16) - 1u) / 65534.f * 2.f - 1.f;
+    float y = float((code & 65535u) - 1u) / 65534.f * 2.f - 1.f;
+    const float z = 1.f - std::abs(x) - std::abs(y);
+    if (z < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    return Eigen::Vector3f(x, y, z).normalized();
+  };
+
+  // 1) Oblique dense wall at d ~= 5.5 m (cos_inc ~= 0.45, radius = 3.2 mm < 0.5 px footprint).
+  const int w = 128, h = 128;
+  Camera cam;
+  cam.width = w;
+  cam.height = h;
+  cam.params = {380.0, 380.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+  std::vector<Vec3f> host_rays(size_t(w * h));
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      const Eigen::Vector3d ray = cam.Ray(Eigen::Vector2d(double(x) + 0.5, double(y) + 0.5));
+      host_rays[size_t(y * w + x)] = Vec3f{float(ray.x()), float(ray.y()), float(ray.z())};
+    }
+
+  const float tilt_rad = 63.0f * float(Pi) / 180.0f;
+  const Eigen::Vector3f n_wall(std::sin(tilt_rad), 0.f, -std::cos(tilt_rad));
+  const unsigned code_wall = encode_oct(n_wall);
+  const float plane_d = n_wall.z() * 5.5f;  // plane passes through (0, 0, 5.5)
+
+  std::vector<Surfel> surfels;
+  // Dense 4 mm grid in (u, v) on the oblique wall -> ~29 sub-pixel surfels per pixel.
+  const Eigen::Vector3f t_u(std::cos(tilt_rad), 0.f, std::sin(tilt_rad));
+  const Eigen::Vector3f t_v(0.f, 1.f, 0.f);
+  for (int iv = -45; iv <= 45; ++iv) {
+    for (int iu = -90; iu <= 90; ++iu) {
+      const Eigen::Vector3f pt =
+          Eigen::Vector3f(0.f, 0.f, 5.5f) + (0.004f * float(iu)) * t_u + (0.004f * float(iv)) * t_v;
+      surfels.push_back(Surfel{Vec3i{int32_t(std::llround(pt.x() * 10000.0)),
+                                     int32_t(std::llround(pt.y() * 10000.0)),
+                                     int32_t(std::llround(pt.z() * 10000.0))},
+                               code_wall, 0.0032f});
+    }
+  }
+
+  // Dedicated isolated test pixels outside the wall patch (wall covers roughly x in [50..78], y in [51..77]):
+  // (a) Sparse planar surfel (normal != 0, radius == 0) at pixel (20, 20) with oblique normal:
+  //     tangent intersection lies ~= 8 mm from q (<= NormalRadius) with |t - d| ~= 6.4 mm >> 1 mm,
+  //     strictly verifying radius == 0 preserves raw d AND non-grazing normal.
+  const Eigen::Vector3d ray_sparse = cam.Ray(Eigen::Vector2d(20.1, 20.5));
+  const Eigen::Vector3d p_sparse = 4.0 * ray_sparse;
+  surfels.push_back(Surfel{Vec3i{int32_t(std::llround(p_sparse.x() * 10000.0)),
+                                 int32_t(std::llround(p_sparse.y() * 10000.0)),
+                                 int32_t(std::llround(p_sparse.z() * 10000.0))},
+                           code_wall, 0.0f});
+
+  // (b) Grazing planar surfel (den ~= -0.08 > -0.15) at pixel (100, 20), d = 1.5 m, 0.35 px y-offset:
+  //     tangent intersection lies ~= 17 mm from q (radius < 17 mm <= NormalRadius) with |t - d| ~= 17 mm >> 1 mm,
+  //     strictly verifying den <= -0.15 gates BOTH normal == 0 AND raw depth fallback.
+  const Eigen::Vector3d ray_graze = cam.Ray(Eigen::Vector2d(100.5, 20.15));
+  const Eigen::Vector3d p_graze = 1.5 * ray_graze;
+  const Eigen::Vector3d r_g = ray_graze.normalized();
+  const Eigen::Vector3d perp_g = Eigen::Vector3d(0.0, 1.0, 0.0) - r_g.y() * r_g;
+  const Eigen::Vector3f n_graze =
+      (-0.08 * r_g + std::sqrt(1.0 - 0.08 * 0.08) * perp_g.normalized()).cast<float>().normalized();
+  surfels.push_back(Surfel{Vec3i{int32_t(std::llround(p_graze.x() * 10000.0)),
+                                 int32_t(std::llround(p_graze.y() * 10000.0)),
+                                 int32_t(std::llround(p_graze.z() * 10000.0))},
+                           encode_oct(n_graze), 0.0032f});
+
+  // (c) Non-planar foreground point (normal == 0, radius == 0) in front of the wall at pixel (64, 64):
+  //     must win atomicMin with depth 2.0 m and normal == 0 (never bleed background wall normal).
+  const Eigen::Vector3d ray_fg = cam.Ray(Eigen::Vector2d(64.5, 64.5));
+  const Eigen::Vector3d p_fg = 2.0 * ray_fg;
+  surfels.push_back(Surfel{Vec3i{int32_t(std::llround(p_fg.x() * 10000.0)),
+                                 int32_t(std::llround(p_fg.y() * 10000.0)),
+                                 int32_t(std::llround(p_fg.z() * 10000.0))},
+                           0u, 0.0f});
+
+  // (d) Far oblique surfel whose pixel-centre plane intersection lies > NormalRadius (3 cm) away:
+  //     at pixel (20, 100), d = 25.0 m, off-center by 0.45 px -> tangent offset ~= 6.5 cm > 3 cm.
+  //     Must still preserve normal while keeping raw point depth d (no extrapolation outside NormalRadius).
+  const Eigen::Vector3d ray_far = cam.Ray(Eigen::Vector2d(20.05, 100.05));
+  const Eigen::Vector3d p_far = 25.0 * ray_far;
+  surfels.push_back(Surfel{Vec3i{int32_t(std::llround(p_far.x() * 10000.0)),
+                                 int32_t(std::llround(p_far.y() * 10000.0)),
+                                 int32_t(std::llround(p_far.z() * 10000.0))},
+                           code_wall, 0.0032f});
+
+  // (e) Zero-ray out-of-fisheye pixel (100, 100): must not divide by zero, keep raw d, and emit normal == 0.
+  host_rays[size_t(100 * w + 100)] = Vec3f{0.f, 0.f, 0.f};
+  const Eigen::Vector3d ray_zero = cam.Ray(Eigen::Vector2d(100.1, 100.1));
+  const Eigen::Vector3d p_zero = 4.0 * ray_zero;
+  surfels.push_back(Surfel{Vec3i{int32_t(std::llround(p_zero.x() * 10000.0)),
+                                 int32_t(std::llround(p_zero.y() * 10000.0)),
+                                 int32_t(std::llround(p_zero.z() * 10000.0))},
+                           code_wall, 0.0032f});
+
+  Projection proj{};
+  proj.rotation[0] = 1.f;
+  proj.rotation[4] = 1.f;
+  proj.rotation[8] = 1.f;
+  for (int k = 0; k < 8; ++k)
+    proj.params[k] = float(cam.params[k]);
+  proj.scales[0] = proj.scales[1] = proj.scales[2] = 0.0001f;
+  proj.max_q2 = float(MaxDepth * MaxDepth);
+
+  DeviceBuffer d_pts(surfels.size() * sizeof(Surfel));
+  DeviceBuffer d_cam(sizeof(Projection));
+  DeviceBuffer d_rays(host_rays.size() * sizeof(Vec3f));
+  DeviceBuffer d_nearest(size_t(w * h) * sizeof(float));
+  DeviceBuffer d_packed(size_t(w * h) * sizeof(uint64_t));
+  std::vector<float> init_nearest(size_t(w * h), std::numeric_limits<float>::infinity());
+  std::vector<uint64_t> init_packed(size_t(w * h), ~0ull);
+  CopyH2DAsync(d_pts.data, surfels.data(), d_pts.bytes, stream.Handle());
+  CopyH2DAsync(d_cam.data, &proj, d_cam.bytes, stream.Handle());
+  CopyH2DAsync(d_rays.data, host_rays.data(), d_rays.bytes, stream.Handle());
+  CopyH2DAsync(d_nearest.data, init_nearest.data(), d_nearest.bytes, stream.Handle());
+  CopyH2DAsync(d_packed.data, init_packed.data(), d_packed.bytes, stream.Handle());
+
+  ProjectNearest(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                 static_cast<const Projection*>(d_cam.data),
+                 static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w, h,
+                 stream.Handle());
+  ProjectNearestWithNormals(static_cast<const Surfel*>(d_pts.data), surfels.size(), 1,
+                            static_cast<const Projection*>(d_cam.data),
+                            static_cast<const Vec3f*>(d_rays.data),
+                            static_cast<uint64_t*>(d_packed.data), w, h, stream.Handle());
+  stream.Synchronize();
+
+  std::vector<float> out_d(size_t(w * h));
+  std::vector<uint64_t> out_p(size_t(w * h));
+  CopyD2HAsync(out_d.data(), d_nearest.data, d_nearest.bytes, stream.Handle());
+  CopyD2HAsync(out_p.data(), d_packed.data, d_packed.bytes, stream.Handle());
+  stream.Synchronize();
+
+  auto unpack_d = [&](int x, int y) -> float {
+    const uint64_t pk = out_p[size_t(y * w + x)];
+    if (pk == ~0ull)
+      return 0.f;
+    const uint32_t bits = static_cast<uint32_t>(pk >> 32);
+    float d = 0.f;
+    std::memcpy(&d, &bits, sizeof(float));
+    return d;
+  };
+  auto unpack_n = [&](int x, int y) -> uint32_t {
+    const uint64_t pk = out_p[size_t(y * w + x)];
+    return pk == ~0ull ? 0u : static_cast<uint32_t>(pk & 0xffffffffull);
+  };
+
+  // Check interior oblique wall patch (excluding foreground pixel (64, 64)).
+  int wall_pixels = 0, wall_with_normal = 0;
+  std::vector<double> depth_errs;
+  for (int y = 58; y <= 70; ++y) {
+    for (int x = 58; x <= 70; ++x) {
+      if (x == 64 && y == 64)
+        continue;
+      ++wall_pixels;
+      const float d_pk = unpack_d(x, y);
+      const float d_nr = out_d[size_t(y * w + x)];
+      Require(d_pk > 4.f && d_pk < 7.f, "Interior oblique wall pixel must have valid depth");
+      Require(d_pk == d_nr,
+              "ProjectNearest and ProjectNearestWithNormals must match depth bit-for-bit on sub-pixel wall");
+      const uint32_t nc = unpack_n(x, y);
+      if (nc != 0u) {
+        ++wall_with_normal;
+        const Eigen::Vector3f n_dec = decode_oct(nc);
+        const float dot = std::clamp(n_dec.dot(n_wall), -1.f, 1.f);
+        const float ang_deg = std::acos(dot) * 180.f / float(Pi);
+        Require(ang_deg < 0.5f,
+                "Sub-pixel oblique wall normal must match true wall normal, got err=" +
+                    std::to_string(ang_deg));
+      }
+      const Vec3f rv = host_rays[size_t(y * w + x)];
+      const float den = n_wall.x() * rv.x + n_wall.y() * rv.y + n_wall.z() * rv.z;
+      const double true_d = double(plane_d / den);
+      depth_errs.push_back(double(d_pk) - true_d);
+    }
+  }
+  Require(wall_with_normal == wall_pixels,
+          "100% of interior sub-pixel oblique wall pixels must preserve valid normals, got " +
+              std::to_string(wall_with_normal) + "/" + std::to_string(wall_pixels));
+  std::sort(depth_errs.begin(), depth_errs.end());
+  const double med_err = depth_errs[depth_errs.size() / 2];
+  Require(std::abs(med_err) < 0.0015,
+          "Sub-pixel oblique wall must have unbiased pixel-centre plane depth (< 1.5 mm), got " +
+              std::to_string(med_err * 1000.0) + " mm");
+
+  // (a) Sparse planar surfel (radius == 0) at (20, 20): raw depth 4.0 m, valid oblique normal, & bit-parity.
+  RequireNearScalar(double(unpack_d(20, 20)), 4.0, 1e-3,
+                    "Sparse planar surfel (radius==0) must preserve raw depth");
+  Require(unpack_d(20, 20) == out_d[size_t(20 * w + 20)],
+          "ProjectNearest<false>/<true> depth bit-parity mismatch on sparse planar surfel");
+  Require(unpack_n(20, 20) != 0u && decode_oct(unpack_n(20, 20)).dot(n_wall) > 0.999f,
+          "Sparse planar surfel (radius==0) must preserve non-grazing oblique normal");
+
+  // (b) Grazing surfel at (100, 20): raw depth 1.5 m, normal == 0, & bit-parity.
+  RequireNearScalar(double(unpack_d(100, 20)), 1.5, 1e-3,
+                    "Grazing planar surfel must keep raw depth (no plane intersection when den > -0.15)");
+  Require(unpack_d(100, 20) == out_d[size_t(20 * w + 100)],
+          "ProjectNearest<false>/<true> depth bit-parity mismatch on grazing surfel");
+  Require(unpack_n(100, 20) == 0u,
+          "Grazing planar surfel (den > -0.15) must emit normal == 0");
+
+  // (c) Non-planar foreground point at (64, 64): depth 2.0 m, normal == 0, & bit-parity.
+  RequireNearScalar(double(unpack_d(64, 64)), 2.0, 1e-3,
+                    "Non-planar foreground point must win atomicMin depth");
+  Require(unpack_d(64, 64) == out_d[size_t(64 * w + 64)],
+          "ProjectNearest<false>/<true> depth bit-parity mismatch on non-planar foreground point");
+  Require(unpack_n(64, 64) == 0u,
+          "Non-planar foreground point must emit normal == 0 without bleeding wall normal");
+
+  // (d) Far oblique surfel beyond NormalRadius at (20, 100): raw depth 25.0 m, valid wall normal, & bit-parity.
+  RequireNearScalar(double(unpack_d(20, 100)), 25.0, 2e-3,
+                    "Far oblique surfel (> NormalRadius from pixel centre) must keep raw depth");
+  Require(unpack_d(20, 100) == out_d[size_t(100 * w + 20)],
+          "ProjectNearest<false>/<true> depth bit-parity mismatch on far oblique surfel");
+  Require(unpack_n(20, 100) != 0u && decode_oct(unpack_n(20, 100)).dot(n_wall) > 0.999f,
+          "Far oblique surfel must still preserve non-grazing normal");
+
+  // (e) Zero-ray pixel at (100, 100): raw depth 4.0 m, normal == 0, & bit-parity.
+  RequireNearScalar(double(unpack_d(100, 100)), 4.0, 1e-3,
+                    "Zero-ray out-of-fisheye pixel must safely keep raw depth");
+  Require(unpack_d(100, 100) == out_d[size_t(100 * w + 100)],
+          "ProjectNearest<false>/<true> depth bit-parity mismatch on zero-ray pixel");
+  Require(unpack_n(100, 100) == 0u,
+          "Zero-ray out-of-fisheye pixel must emit normal == 0");
+
+  // (f) Rolling-shutter sub-pixel planar surfel (!centre): verifies readout-rotated normal and
+  //     pixel-centre plane intersection match Rodrigues(s * omega) and ProjectNearest<false> bit-for-bit.
+  {
+    const Eigen::Vector3d omega_rs(0.02, -0.20, 0.05);
+    const double s_rs = (100.5 - 0.5 * double(h)) / double(h);
+    const Eigen::Vector3d p_readout = 5.5 * cam.Ray(Eigen::Vector2d(30.15, 100.5));
+    const Eigen::Matrix3d r_inv = RodriguesMatrix(-s_rs * omega_rs);
+    const Eigen::Vector3d p_world = r_inv * p_readout;
+    const Eigen::Vector3f n_world = (r_inv * n_wall.cast<double>()).cast<float>().normalized();
+    const std::vector<Surfel> rs_surfels{
+        Surfel{Vec3i{int32_t(std::llround(p_world.x() * 10000.0)),
+                     int32_t(std::llround(p_world.y() * 10000.0)),
+                     int32_t(std::llround(p_world.z() * 10000.0))},
+               encode_oct(n_world), 0.0032f}};
+
+    Projection proj_rs = proj;
+    proj_rs.rolling = 1;
+    proj_rs.axis = 1;
+    proj_rs.motion[0] = float(omega_rs.x());
+    proj_rs.motion[1] = float(omega_rs.y());
+    proj_rs.motion[2] = float(omega_rs.z());
+
+    DeviceBuffer d_rs_pts(rs_surfels.size() * sizeof(Surfel));
+    CopyH2DAsync(d_rs_pts.data, rs_surfels.data(), d_rs_pts.bytes, stream.Handle());
+    CopyH2DAsync(d_cam.data, &proj_rs, d_cam.bytes, stream.Handle());
+    CopyH2DAsync(d_nearest.data, init_nearest.data(), d_nearest.bytes, stream.Handle());
+    CopyH2DAsync(d_packed.data, init_packed.data(), d_packed.bytes, stream.Handle());
+
+    ProjectNearest(static_cast<const Surfel*>(d_rs_pts.data), rs_surfels.size(), 1,
+                   static_cast<const Projection*>(d_cam.data),
+                   static_cast<const Vec3f*>(d_rays.data), static_cast<float*>(d_nearest.data), w,
+                   h, stream.Handle());
+    ProjectNearestWithNormals(static_cast<const Surfel*>(d_rs_pts.data), rs_surfels.size(), 1,
+                              static_cast<const Projection*>(d_cam.data),
+                              static_cast<const Vec3f*>(d_rays.data),
+                              static_cast<uint64_t*>(d_packed.data), w, h, stream.Handle());
+    CopyD2HAsync(out_d.data(), d_nearest.data, d_nearest.bytes, stream.Handle());
+    CopyD2HAsync(out_p.data(), d_packed.data, d_packed.bytes, stream.Handle());
+    stream.Synchronize();
+
+    const Vec3f rv_rs = host_rays[size_t(100 * w + 30)];
+    const double true_rs_d =
+        n_wall.cast<double>().dot(p_readout) /
+        (double(n_wall.x()) * rv_rs.x + double(n_wall.y()) * rv_rs.y + double(n_wall.z()) * rv_rs.z);
+    Require(std::abs(true_rs_d - 5.5) > 0.005,
+            "Rolling-shutter test geometry must separate plane intersection from raw d");
+    const float rs_d_pk = unpack_d(30, 100);
+    RequireNearScalar(double(rs_d_pk), true_rs_d, 0.0015,
+                      "Rolling-shutter sub-pixel surfel must evaluate pixel-centre plane depth");
+    Require(rs_d_pk == out_d[size_t(100 * w + 30)],
+            "Rolling-shutter ProjectNearest<false>/<true> depth bit-parity mismatch");
+    const uint32_t rs_nc = unpack_n(30, 100);
+    Require(rs_nc != 0u, "Rolling-shutter sub-pixel surfel must preserve readout-rotated normal");
+    const float rs_ang =
+        std::acos(std::clamp(decode_oct(rs_nc).dot(n_wall), -1.f, 1.f)) * 180.f / float(Pi);
+    Require(rs_ang < 0.5f,
+            "Rolling-shutter sub-pixel normal must match Rodrigues(s*omega)*n_world, got err=" +
+                std::to_string(rs_ang));
+  }
+}
+
 void TestExportLasPlyCullsIsolatedStrayPoints() {
   TempDirGuard tmp("las_ply_stray_cull");
   const Eigen::Vector3d origin(10.0, -5.0, 0.0);
@@ -8884,6 +9193,8 @@ int main() {
        geosun::TestCountsAllowsDecoupledSparseDepthAndDenseNormals},
       {"SupervisionGpu_SurfelStrayPointsSkipProjection",
        geosun::TestSurfelStrayPointsSkipProjection},
+      {"SupervisionGpu_SubpixelSurfelNormalAndDepth",
+       geosun::TestSupervisionGpuSubpixelSurfelNormalAndDepth},
       {"LasPly_CullsIsolatedStrayPoints",
        geosun::TestExportLasPlyCullsIsolatedStrayPoints},
       {"Optimization_PlaneGatePullsDriftedWallAndBoundsOutlier",

@@ -11,7 +11,7 @@
 
 ## 设计与契约
 - 模块间直接传递 C++ 类型，JSON 仅用于配置、元数据和报告；几何计算用双精度 `double`，密集计算用 CUDA/TensorRT，图像、特征与 LAS 处理保持有界内存。
-- 保留输入检查、几何验收与 `check` 回读校验；监督主线为稀疏实测 LAS 射线深度（`las_verified_sparse_v1`）+ 解耦稠密法向（`las_surfel_robust_v3`）与室外 4 段语义掩码（`255` 实心 / `192` 过渡 / `128` 天空 / `0` 忽略，封闭室内为 `{0, 255}`）。
+- 保留输入检查、几何验收与 `check` 回读校验；监督主线为稀疏实测 LAS 射线深度（`las_verified_sparse_v1`）+ 解耦稠密法向（`las_surfel_robust_v4`）与室外 4 段语义掩码（`255` 实心 / `192` 过渡 / `128` 天空 / `0` 忽略，封闭室内为 `{0, 255}`）。
 
 ## 文档路由
 - 外部硬契约：`docs/input.md`（输入规范）、`docs/models.md`（模型包）、`docs/output.md`（COLMAP/PLY/`scene.dat`/卷帘/交付态 `.gs/` 契约）、`docs/deployment.md`（独立运行包与命令行用法）。

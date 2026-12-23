@@ -237,7 +237,7 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
     };
     const int cu = int(u), cv = int(v);
     const float d = distance, radius = point.radius;
-    if (!point.normal || radius <= 0.f) {
+    if (!point.normal) {
       cover(cv * width + cu, d, 0u);
       continue;
     }
@@ -245,27 +245,46 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
     if constexpr (WithNormals) {
       cam_normal_code = EncodeNormal(n.x, n.y, n.z);
     }
-    // Fisheye magnification stays below 1.6 within MaxTheta, so the box holds the footprint.
-    const int reach = min(MaxSplat, int(1.6f * p[0] * radius / d) + 1);
     const float3 q = make_float3(px, py, pz);
     const float plane = n.x * q.x + n.y * q.y + n.z * q.z;
     bool centre = false;
-    for (int yy = max(0, cv - reach); yy <= min(height - 1, cv + reach); ++yy)
-      for (int xx = max(0, cu - reach); xx <= min(width - 1, cu + reach); ++xx) {
-        const auto ray = rays[yy * width + xx];
-        const float den = n.x * ray.x + n.y * ray.y + n.z * ray.z;
-        if (den > -.05f)
-          continue;
-        const float t = plane / den, ex = t * ray.x - q.x, ey = t * ray.y - q.y,
-                    ez = t * ray.z - q.z, e2 = (ex * ex + ey * ey + ez * ez) / (radius * radius);
-        if (e2 <= 1.f && t >= .05f && t <= float(MaxDepth)) {
-          cover(yy * width + xx, t, den <= -.15f ? cam_normal_code : 0u);
-          centre = centre || (xx == cu && yy == cv);
+    if (radius > 0.f) {
+      // Fisheye magnification stays below 1.6 within MaxTheta, so the box holds the footprint.
+      const int reach = min(MaxSplat, int(1.6f * p[0] * radius / d) + 1);
+      for (int yy = max(0, cv - reach); yy <= min(height - 1, cv + reach); ++yy)
+        for (int xx = max(0, cu - reach); xx <= min(width - 1, cu + reach); ++xx) {
+          const auto ray = rays[yy * width + xx];
+          const float den = n.x * ray.x + n.y * ray.y + n.z * ray.z;
+          if (den > -.05f)
+            continue;
+          const float t = plane / den, ex = t * ray.x - q.x, ey = t * ray.y - q.y,
+                      ez = t * ray.z - q.z, e2 = (ex * ex + ey * ey + ez * ez) / (radius * radius);
+          if (e2 <= 1.f && t >= .05f && t <= float(MaxDepth)) {
+            cover(yy * width + xx, t, den <= -.15f ? cam_normal_code : 0u);
+            centre = centre || (xx == cu && yy == cv);
+          }
+        }
+    }
+    // The point's own pixel is always covered. When a planar surfel's splat disk is smaller than
+    // the sub-pixel offset to the pixel-centre ray (or sparse with radius == 0), preserve its
+    // camera-frame normal whenever the ray is non-grazing (den <= -0.15), and for well-sampled
+    // surfels (radius > 0) evaluate the verified local tangent plane (fitted over >= NormalRadius)
+    // at the pixel-centre ray whenever the intersection lies inside that verified ball.
+    if (!centre) {
+      const auto ray = rays[cv * width + cu];
+      const float den = n.x * ray.x + n.y * ray.y + n.z * ray.z;
+      const unsigned ncode = den <= -.15f ? cam_normal_code : 0u;
+      float t_center = d;
+      if (radius > 0.f && den <= -.15f) {
+        const float t = plane / den;
+        if (t >= .05f && t <= float(MaxDepth)) {
+          const float ex = t * ray.x - q.x, ey = t * ray.y - q.y, ez = t * ray.z - q.z;
+          if (ex * ex + ey * ey + ez * ez <= NormalRadius * NormalRadius)
+            t_center = t;
         }
       }
-    // The point's own pixel is covered even when the tangent plane meets its ray obliquely.
-    if (!centre)
-      cover(cv * width + cu, d, 0u);
+      cover(cv * width + cu, t_center, ncode);
+    }
   }
 }
 // Grid-cell key of a slab-relative position; each index fits 21 bits.
