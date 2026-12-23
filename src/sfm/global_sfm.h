@@ -42,4 +42,9 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
                                           const std::vector<RigFrame>& rig_frames,
                                           GlobalRotationResult& rot, int workers);
 
+// Stage 3: Parallel multi-view robust triangulation over clean Tracks (deduplicating same-image
+// observations, selecting best-support pair among widest-parallax pairs + RefinePoint + min_range).
+Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
+                             std::vector<uint64_t>& points, int workers, double min_range = 0.0);
+
 }  // namespace geosun

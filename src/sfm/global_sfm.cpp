@@ -1667,4 +1667,214 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
   return result;
 }
 
+Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
+                             std::vector<uint64_t>& points, int workers, double min_range) {
+  const auto started = Clock::now();
+  const size_t n_tracks = graph.tracks.size();
+  const size_t n_images = model.images.size();
+  points.assign(n_tracks, NoPoint);
+  if (n_tracks == 0 || n_images == 0)
+    return {{"tracks", n_tracks},
+            {"triangulated_points", 0},
+            {"triangulated_observations", 0},
+            {"seconds", Seconds(started)}};
+
+  std::vector<Eigen::Vector3d> centers(n_images, Eigen::Vector3d::Zero());
+  std::vector<Eigen::Matrix3d> rots(n_images, Eigen::Matrix3d::Identity());
+  for (size_t i = 0; i < n_images; ++i) {
+    if (model.images[i].registered) {
+      centers[i] = model.images[i].pose.Center();
+      rots[i] = model.images[i].pose.Rotation().toRotationMatrix();
+    }
+  }
+
+  struct TriOut {
+    bool valid = false;
+    Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+    std::vector<Observation> track;
+  };
+  std::vector<TriOut> results(n_tracks);
+  const double cos_min_angle = std::cos(0.5 * Pi / 180.0);
+
+  ParallelFor(n_tracks, workers, 64, [&](size_t ti) {
+    const auto& raw = graph.tracks[ti];
+    if (raw.size() < 2)
+      return;
+    // Deduplicate same-image observations and keep only registered unassigned features.
+    std::vector<Observation> obs;
+    obs.reserve(raw.size());
+    for (const auto& o : raw) {
+      if (o.image >= n_images)
+        continue;
+      const auto& im = model.images[o.image];
+      if (!im.registered || o.feature >= im.pixels.size() || im.points[o.feature] != NoPoint)
+        continue;
+      bool dup = false;
+      for (const auto& prev : obs)
+        if (prev.image == o.image) {
+          dup = true;
+          break;
+        }
+      if (!dup)
+        obs.push_back(o);
+    }
+    if (obs.size() < 2)
+      return;
+
+    const size_t m = obs.size();
+    std::vector<Eigen::Vector3d> cam_rays(m), world_rays(m);
+    for (size_t k = 0; k < m; ++k) {
+      const auto& im = model.images[obs[k].image];
+      cam_rays[k] = model.cameras[im.camera].Ray(im.pixels[obs[k].feature]);
+      world_rays[k] = (rots[obs[k].image].transpose() * cam_rays[k]).normalized();
+    }
+
+    // Select up to 16 evenly-spaced candidate indices so long tracks stay bounded O(1).
+    std::vector<size_t> cand_idx;
+    if (m <= 16) {
+      cand_idx.resize(m);
+      std::iota(cand_idx.begin(), cand_idx.end(), 0);
+    } else {
+      cand_idx.reserve(16);
+      for (size_t k = 0; k < 16; ++k)
+        cand_idx.push_back(k * (m - 1) / 15);
+    }
+
+    // Collect top-3 widest-parallax pairs and pick the triangulated point with largest inlier set.
+    struct PairCand {
+      double dot;
+      size_t i, j;
+    };
+    std::vector<PairCand> best_pairs;
+    best_pairs.reserve(4);
+    for (size_t a = 0; a < cand_idx.size(); ++a) {
+      const size_t i = cand_idx[a];
+      for (size_t b = a + 1; b < cand_idx.size(); ++b) {
+        const size_t j = cand_idx[b];
+        if ((centers[obs[i].image] - centers[obs[j].image]).squaredNorm() <= 1e-10)
+          continue;
+        const double d = world_rays[i].dot(world_rays[j]);
+        if (d > cos_min_angle)
+          continue;
+        if (best_pairs.size() < 3 || d < best_pairs.back().dot) {
+          best_pairs.push_back({d, i, j});
+          std::sort(best_pairs.begin(), best_pairs.end(),
+                    [](const PairCand& x, const PairCand& y) { return x.dot < y.dot; });
+          if (best_pairs.size() > 3)
+            best_pairs.pop_back();
+        }
+      }
+    }
+    if (best_pairs.empty())
+      return;
+
+    Eigen::Vector3d best_pt = Eigen::Vector3d::Zero();
+    std::vector<Observation> best_good;
+    double best_err_sq = INFINITY;
+
+    for (const auto& pc : best_pairs) {
+      Eigen::Vector3d pt;
+      if (!Triangulate(model.images[obs[pc.i].image].pose, model.images[obs[pc.j].image].pose,
+                       cam_rays[pc.i], cam_rays[pc.j], pt))
+        continue;
+      std::vector<Observation> good;
+      good.reserve(m);
+      double err_sq = 0.0;
+      for (size_t k = 0; k < m; ++k) {
+        const auto& im = model.images[obs[k].image];
+        const Eigen::Vector3d v = im.pose.Apply(pt);
+        if (v.z() <= 1e-4)
+          continue;
+        const double range = v.norm();
+        if (min_range > 0.0 && range < min_range)
+          continue;
+        const double e2 = (model.cameras[im.camera].Project(v) - im.pixels[obs[k].feature])
+                              .squaredNorm();
+        if (e2 <= 36.0) {
+          good.push_back(obs[k]);
+          err_sq += e2;
+        }
+      }
+      if (good.size() < 2)
+        continue;
+      if (good.size() > best_good.size() ||
+          (good.size() == best_good.size() && err_sq < best_err_sq)) {
+        best_pt = pt;
+        best_good = std::move(good);
+        best_err_sq = err_sq;
+      }
+    }
+    if (best_good.size() < 2)
+      return;
+
+    RefinePoint(model, best_good, best_pt);
+    if (!best_pt.allFinite())
+      return;
+
+    double max_bl = 0.0;
+    for (size_t i = 0; i < best_good.size(); ++i) {
+      const Eigen::Vector3d& ci = centers[best_good[i].image];
+      for (size_t j = i + 1; j < best_good.size(); ++j)
+        max_bl = std::max(max_bl, (ci - centers[best_good[j].image]).norm());
+    }
+    const double max_dist = std::max(2000.0, 500.0 * max_bl);
+    std::vector<Observation> final_good;
+    final_good.reserve(best_good.size());
+    std::vector<Eigen::Vector3d> final_dirs;
+    final_dirs.reserve(best_good.size());
+    for (const auto& o : best_good) {
+      const auto& im = model.images[o.image];
+      const Eigen::Vector3d v = im.pose.Apply(best_pt);
+      const double range = v.norm();
+      if (v.z() <= 1e-4 || (min_range > 0.0 && range < min_range) || range > max_dist)
+        continue;
+      if ((model.cameras[im.camera].Project(v) - im.pixels[o.feature]).squaredNorm() > 36.0)
+        continue;
+      final_good.push_back(o);
+      final_dirs.push_back((best_pt - centers[o.image]).normalized());
+    }
+    if (final_good.size() < 2)
+      return;
+    bool parallax_ok = false;
+    for (size_t i = 0; i < final_dirs.size() && !parallax_ok; ++i)
+      for (size_t j = i + 1; j < final_dirs.size(); ++j)
+        if (final_dirs[i].dot(final_dirs[j]) <= cos_min_angle) {
+          parallax_ok = true;
+          break;
+        }
+    if (!parallax_ok)
+      return;
+    results[ti].valid = true;
+    results[ti].xyz = best_pt;
+    results[ti].track = std::move(final_good);
+  });
+
+  size_t added_points = 0, added_obs = 0;
+  for (size_t ti = 0; ti < n_tracks; ++ti) {
+    if (!results[ti].valid)
+      continue;
+    std::vector<Observation> clean;
+    clean.reserve(results[ti].track.size());
+    for (const auto& o : results[ti].track)
+      if (model.images[o.image].points[o.feature] == NoPoint)
+        clean.push_back(o);
+    if (clean.size() < 2)
+      continue;
+    const uint64_t pid = model.points.size();
+    model.points.push_back({results[ti].xyz, {127, 127, 127}, 0.0, std::move(clean)});
+    points[ti] = pid;
+    for (const auto& o : model.points[pid].track)
+      model.images[o.image].points[o.feature] = pid;
+    ++added_points;
+    added_obs += model.points[pid].track.size();
+  }
+  const double sec = Seconds(started);
+  Log("Global triangulation: " + std::to_string(added_points) + "/" + std::to_string(n_tracks) +
+      " tracks (" + std::to_string(added_obs) + " obs) in " + std::to_string(sec) + " s");
+  return {{"tracks", n_tracks},
+          {"triangulated_points", added_points},
+          {"triangulated_observations", added_obs},
+          {"seconds", sec}};
+}
+
 }  // namespace geosun

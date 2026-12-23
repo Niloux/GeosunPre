@@ -78,12 +78,6 @@ bool Triangulate(const Pose& a, const Pose& b, const Eigen::Vector3d& ra, const 
                  Eigen::Vector3d& point);
 double RotationAngleDeg(const Eigen::Matrix3d& R);
 
-std::optional<Similarity> FitImuAnchoredSimilarity(const Scene& scene, const Reconstruction& model,
-                                                   const ImuPriorContext& imu,
-                                                   const std::vector<uint32_t>& ids,
-                                                   const std::vector<Eigen::Vector3d>& centers,
-                                                   const std::vector<Eigen::Vector3d>& targets);
-
 Pair VerifyKnownRotation(const Scene& scene, const Reconstruction& model, const MatchSet& matches,
                          const Eigen::Matrix3d& R_prior, const Pose* free_pose = nullptr);
 
@@ -130,13 +124,6 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
                                       const std::vector<Eigen::Vector3d>& positions, uint32_t id,
                                       Eigen::Vector3d* out_offset = nullptr,
                                       double* out_spread = nullptr);
-
-Json DiagnoseStallNavigationGate(const Scene& scene, const Reconstruction& model,
-                                 const std::vector<Pair>& pairs,
-                                 const std::vector<std::vector<size_t>>& adjacency,
-                                 const std::vector<Eigen::Vector3d>& positions,
-                                 const ImuPriorContext& imu, bool in_nav_frame,
-                                 const std::vector<uint32_t>& missing);
 
 size_t GuidedRegisterStalled(const std::filesystem::path& work, const Scene& scene,
                              Reconstruction& m, const std::vector<Pair>& pairs,

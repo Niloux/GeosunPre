@@ -4390,228 +4390,6 @@ void TestStaticMasksRigOccluderUnitSobelScale() {
   Require(rules.contains("rig_coh_eps"), "StaticMaskRules must export rig_coh_eps");
 }
 
-void TestSfmStallDiagnosticsNavigationGate() {
-  const Camera cam0 = MakeFisheyeCamera(0);
-  Scene scene;
-  scene.images.resize(6);
-  for (uint32_t i = 0; i < 6; ++i) {
-    scene.images[i].id = i;
-    scene.images[i].camera = 0;
-    scene.images[i].name = "L/img_" + std::to_string(i) + ".JPG";
-  }
-
-  Reconstruction model;
-  model.cameras = {cam0, cam0};
-  model.images.resize(6);
-  for (uint32_t i = 0; i < 6; ++i)
-    model.images[i].camera = 0;
-
-  // Two registered reference cameras.
-  model.images[0].registered = true;
-  model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
-  model.images[1].registered = true;
-  model.images[1].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-1.0, 0.0, 0.0));
-
-  // Generate 48 well-spread 3D landmarks spanning >= 16 coverage cells.
-  std::vector<Eigen::Vector3d> world_pts;
-  world_pts.reserve(48);
-  for (int gy = 0; gy < 6; ++gy) {
-    for (int gx = 0; gx < 8; ++gx) {
-      const double wx = -2.4 + 0.8 * double(gx);
-      const double wy = -2.0 + 0.8 * double(gy);
-      const double wz = 3.8 + 0.45 * double((gx + 2 * gy) % 5);
-      world_pts.emplace_back(wx, wy, wz);
-    }
-  }
-  for (size_t k = 0; k < world_pts.size(); ++k) {
-    ModelPoint mp;
-    mp.xyz = world_pts[k];
-    for (uint32_t reg_id : {0u, 1u}) {
-      const Eigen::Vector2d px = cam0.Project(model.images[reg_id].pose.Apply(mp.xyz));
-      const uint32_t fid = uint32_t(model.images[reg_id].pixels.size());
-      model.images[reg_id].pixels.push_back(px);
-      model.images[reg_id].points.push_back(k);
-      mp.track.push_back({reg_id, fid});
-    }
-    model.points.push_back(std::move(mp));
-  }
-
-  // Unregistered candidate poses:
-  // Image 2: clean geometry, navigation prior drifted +0.60 m (> NavigationGate = 0.25 m).
-  const Eigen::Quaterniond q2(Eigen::AngleAxisd(0.08, Eigen::Vector3d::UnitY()));
-  const Eigen::Vector3d c2_true(0.5, 0.2, 0.1);
-  Pose p2_true;
-  p2_true.Set(q2, -(q2 * c2_true));
-  // Image 3: clean geometry, only 10 correspondences (< 24, not a frontier candidate).
-  Pose p3_true;
-  p3_true.Set(Eigen::Quaterniond::Identity(), -Eigen::Vector3d(0.5, -0.2, 0.0));
-  // Image 5: clean geometry, navigation prior only +0.10 m away (<= NavigationGate).
-  const Eigen::Vector3d c5_true(0.6, -0.1, 0.05);
-  Pose p5_true;
-  p5_true.Set(Eigen::Quaterniond::Identity(), -c5_true);
-
-  std::vector<Pair> pairs;
-  std::vector<std::vector<size_t>> adjacency(6);
-  auto add_pair = [&](uint32_t target, const std::vector<Match>& matches) {
-    const size_t pidx = pairs.size();
-    Pair pr;
-    pr.a = 0;
-    pr.b = target;
-    pr.inliers = matches;
-    pairs.push_back(std::move(pr));
-    adjacency[0].push_back(pidx);
-    adjacency[target].push_back(pidx);
-  };
-
-  // Image 2: all 48 clean correspondences.
-  {
-    std::vector<Match> matches;
-    for (uint32_t k = 0; k < world_pts.size(); ++k) {
-      model.images[2].pixels.push_back(cam0.Project(p2_true.Apply(world_pts[k])));
-      model.images[2].points.push_back(NoPoint);
-      matches.push_back({k, k, 0.95f});
-    }
-    add_pair(2, matches);
-  }
-  // Image 3: only 10 correspondences (< 24).
-  {
-    std::vector<Match> matches;
-    for (uint32_t k = 0; k < 10; ++k) {
-      model.images[3].pixels.push_back(cam0.Project(p3_true.Apply(world_pts[k])));
-      model.images[3].points.push_back(NoPoint);
-      matches.push_back({k, k, 0.95f});
-    }
-    add_pair(3, matches);
-  }
-  // Image 4: 40 corrupted outlier correspondences (valid in-domain pixels, scrambled landmarks ->
-  // frontier candidate with no valid visual pose).
-  {
-    std::vector<Match> matches;
-    for (uint32_t k = 0; k < 40; ++k) {
-      const Eigen::Vector2d px = cam0.Project(p3_true.Apply(world_pts[(k * 17 + 11) % 48]));
-      model.images[4].pixels.push_back(px);
-      model.images[4].points.push_back(NoPoint);
-      matches.push_back({k, k, 0.80f});
-    }
-    add_pair(4, matches);
-  }
-  // Image 5: all 48 clean correspondences, within NavigationGate.
-  {
-    std::vector<Match> matches;
-    for (uint32_t k = 0; k < world_pts.size(); ++k) {
-      model.images[5].pixels.push_back(cam0.Project(p5_true.Apply(world_pts[k])));
-      model.images[5].points.push_back(NoPoint);
-      matches.push_back({k, k, 0.95f});
-    }
-    add_pair(5, matches);
-  }
-
-  std::vector<Eigen::Vector3d> positions = {
-      Eigen::Vector3d(0.0, 0.0, 0.0),
-      Eigen::Vector3d(1.0, 0.0, 0.0),
-      c2_true + Eigen::Vector3d(0.60, 0.0, 0.0),
-      Eigen::Vector3d(0.5, -0.2, 0.0) + Eigen::Vector3d(0.80, 0.0, 0.0),
-      Eigen::Vector3d(0.5, 0.0, 0.0) + Eigen::Vector3d(0.75, 0.0, 0.0),
-      c5_true + Eigen::Vector3d(0.10, 0.0, 0.0),
-  };
-
-  // 1) NavigationGate must still strictly reject Image 2 (0.60 m > 0.25 m), while unconstrained
-  //    EstimateImagePose recovers the exact visual pose without mutating model.
-  ImuPriorContext imu_off;
-  std::vector<Eigen::Vector3d> xyz2;
-  std::vector<uint32_t> feat2;
-  std::vector<uint64_t> ids2;
-  Require(Correspondences(model, pairs, adjacency[2], 2, &xyz2, &feat2, &ids2) == 48,
-          "Image 2 must have 48 correspondences");
-  const PoseEstimate est_gated =
-      EstimateImagePose(scene, model, pairs, adjacency[2], 2, xyz2, feat2, &positions[2], imu_off,
-                        true);
-  Require(!est_gated.ok, "NavigationGate (0.25 m) must still reject 0.60 m drifted pose");
-  const PoseEstimate est_free =
-      EstimateImagePose(scene, model, pairs, adjacency[2], 2, xyz2, feat2, nullptr, imu_off, true);
-  Require(est_free.ok && est_free.inliers >= MinimumImageObservations &&
-              est_free.occupied_cells >= MinimumImageCells,
-          "Unconstrained EstimateImagePose must recover valid visual pose for Image 2");
-  RequireNearScalar((est_free.pose.Center() - positions[2]).norm(), 0.60, 1e-3,
-                    "Unconstrained visual pose center error vs navigation");
-
-  // 2) DiagnoseStallNavigationGate in navigation frame flags only Image 2.
-  const Json diag = DiagnoseStallNavigationGate(scene, model, pairs, adjacency, positions, imu_off,
-                                                true, {2, 3, 4, 5});
-  Require(diag.at("stalled").get<bool>(), "stall_diagnostics must set stalled=true");
-  Require(diag.at("unregistered_images").get<size_t>() == 4, "unregistered_images mismatch");
-  Require(diag.at("frontier_candidates").get<size_t>() == 3,
-          "frontier_candidates must count images with >= 24 correspondences (2, 4, 5)");
-  Require(diag.at("navigation_gate_active").get<bool>(), "navigation_gate_active must be true");
-  RequireNearScalar(diag.at("navigation_gate_m").get<double>(), NavigationGate, 1e-12,
-                    "navigation_gate_m mismatch");
-  Require(diag.at("navigation_gate_rejected_images").get<size_t>() == 1,
-          "Only Image 2 should be classified as NavigationGate-rejected");
-  Require(!diag.at("navigation_gate_error_m").is_null(),
-          "navigation_gate_error_m must be populated when rejections exist");
-  RequireNearScalar(diag.at("navigation_gate_error_m").at("median").get<double>(), 0.60, 1e-3,
-                    "navigation_gate_error_m.median mismatch");
-  Require(diag.at("rejected_samples").size() == 1, "rejected_samples size mismatch");
-  const auto& s0 = diag.at("rejected_samples").at(0);
-  Require(s0.at("image_index").get<uint32_t>() == 2 && s0.at("name").get<std::string>() == "L/img_2.JPG" &&
-              s0.at("candidate_observations").get<size_t>() == 48 &&
-              s0.at("inliers").get<size_t>() >= MinimumImageObservations &&
-              s0.at("occupied_cells").get<size_t>() >= MinimumImageCells,
-          "rejected_samples[0] fields mismatch");
-  RequireNearScalar(s0.at("nav_err_m").get<double>(), 0.60, 1e-3, "rejected_samples[0].nav_err_m");
-  Require(!model.images[2].registered, "DiagnoseStallNavigationGate must not mutate model");
-
-  // 3) Stalled BEFORE entering navigation frame must not attribute anything to NavigationGate.
-  const Json pre_nav = DiagnoseStallNavigationGate(scene, model, pairs, adjacency, positions,
-                                                   imu_off, false, {2, 3, 4, 5});
-  Require(!pre_nav.at("navigation_gate_active").get<bool>() &&
-              pre_nav.at("navigation_gate_rejected_images").get<size_t>() == 0 &&
-              pre_nav.at("navigation_gate_error_m").is_null() &&
-              pre_nav.at("rejected_samples").empty(),
-          "Pre-navigation stall must not attribute rejections to NavigationGate");
-
-  // 4) SolvePnPKnownRotation reports exact inlier and coverage cell counts via out-pointers,
-  //    and visual poses conflicting with verified IMU rotation (> 8 deg) are NOT blamed on
-  //    NavigationGate.
-  Pose known_pose;
-  size_t known_inliers = 0, known_cells = 0;
-  Require(!SolvePnPKnownRotation(cam0, model.images[2], xyz2, feat2, q2.toRotationMatrix(),
-                                 &positions[2], 2, known_pose, &known_inliers, &known_cells),
-          "SolvePnPKnownRotation must still reject 0.60 m drifted pose under NavigationGate");
-  Require(known_inliers == 0 && known_cells == 0,
-          "SolvePnPKnownRotation must not modify out_inliers/out_cells on failure");
-  Require(SolvePnPKnownRotation(cam0, model.images[2], xyz2, feat2, q2.toRotationMatrix(), nullptr,
-                                2, known_pose, &known_inliers, &known_cells),
-          "Unconstrained SolvePnPKnownRotation must succeed on Image 2");
-  Require(known_inliers == 48 && known_cells >= MinimumImageCells,
-          "SolvePnPKnownRotation must report exact inlier and coverage cell counts");
-  RequireNearScalar((known_pose.Center() - positions[2]).norm(), 0.60, 1e-3,
-                    "SolvePnPKnownRotation center error vs navigation");
-
-  ImuPriorContext imu_conflict;
-  imu_conflict.available = true;
-  imu_conflict.verified = {true, false};
-  imu_conflict.source = {"navigation", "none"};
-  imu_conflict.body_rotation.assign(6, Eigen::Quaterniond::Identity());
-  imu_conflict.body_rotation[2] =
-      (Eigen::Quaterniond(Eigen::AngleAxisd(15.0 * Pi / 180.0, Eigen::Vector3d::UnitZ())) * q2)
-          .conjugate()
-          .normalized();
-  const Json imu_diag = DiagnoseStallNavigationGate(scene, model, pairs, adjacency, positions,
-                                                    imu_conflict, true, {2});
-  Require(imu_diag.at("navigation_gate_rejected_images").get<size_t>() == 0,
-          "IMU rotation conflict (> 8 deg) must not be misattributed to NavigationGate");
-
-  // 5) Non-finite navigation coordinates are safely ignored without crashing or producing NaN.
-  std::vector<Eigen::Vector3d> bad_pos = positions;
-  bad_pos[2] = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
-  const Json nan_diag =
-      DiagnoseStallNavigationGate(scene, model, pairs, adjacency, bad_pos, imu_off, true, {2});
-  Require(nan_diag.at("navigation_gate_rejected_images").get<size_t>() == 0 &&
-              nan_diag.at("navigation_gate_error_m").is_null(),
-          "Non-finite navigation position must not trigger NavigationGate rejection");
-}
-
 void TestStaticMasksJudgeSpanShareAndRestoreDilation() {
   using namespace static_masks_internal;
   // 1) Resident pedestrian (ratio 0.246, span 120s out of 400s) must stay dynamic.
@@ -11163,6 +10941,277 @@ void TestGlobalPositioningAllSevenRegimes() {
   }
 }
 
+void TestGlobalSfmEndToEndSyncAndAsyncRig() {
+  // Build a complete synthetic stereo loop on disk (features, matches.bin, pairs.json, pos/enh)
+  // and run full Reconstruct(...) for:
+  //   (a) Async dual-fisheye with verified IMU + sh_LR == 0 stationary block
+  //   (b) Sync dual-fisheye without IMU
+  //   (c) Review Focus #5: 2 disconnected images (RegistrationIncomplete vs allow_partial=true)
+  auto run_synthetic_reconstruct = [](const std::string& tag, bool async_rig, bool with_imu,
+                                      bool add_disconnected) {
+    TempDirGuard tmp("global_sfm_" + tag);
+    fs::create_directories(tmp.path / "cache/features");
+
+    const Camera cam0 = MakeFisheyeCamera(0);
+    const Camera cam1 = MakeFisheyeCamera(1);
+    constexpr int kF = 36;
+    const int extra = add_disconnected ? 2 : 0;
+    const int n_imgs = 2 * kF + extra;
+    const double radius = 8.0;
+
+    const Eigen::Matrix3d bore0 =
+        (Eigen::AngleAxisd(0.20, Eigen::Vector3d::UnitX()) *
+         Eigen::AngleAxisd(-0.35, Eigen::Vector3d::UnitZ()))
+            .toRotationMatrix();
+    const Eigen::Matrix3d bore1 =
+        (Eigen::AngleAxisd(-0.20, Eigen::Vector3d::UnitX()) *
+         Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()))
+            .toRotationMatrix();
+    const Eigen::Vector3d lev_l(0.0, 0.06, 0.0), lev_r(0.0, -0.06, 0.0);
+
+    // 3D body motion with non-planar pitch/roll excitation so hand-eye calibrates cleanly.
+    auto body_pose_at = [&](double t, Eigen::Vector3d& pos, Eigen::Quaterniond& q_b2e,
+                            double& pitch_deg, double& roll_deg, double& yaw_deg) {
+      const double u = t / (double(kF) * 0.5);
+      const double yaw_rad = 2.0 * Pi * u;
+      double p_u = u;
+      if (async_rig && t >= 6.0 && t <= 8.5)
+        p_u = 6.0 / (double(kF) * 0.5);
+      const double p_yaw = 2.0 * Pi * p_u;
+      pos = Eigen::Vector3d(radius * std::cos(p_yaw), radius * std::sin(p_yaw),
+                            0.25 * std::sin(2.0 * p_yaw));
+      const double rx_deg = 12.0 * std::sin(3.0 * yaw_rad);
+      const double ry_deg = 10.0 * std::cos(2.0 * yaw_rad);
+      const double rz_deg = (yaw_rad + 0.5 * Pi) * 180.0 / Pi;
+      pitch_deg = rx_deg;
+      roll_deg = ry_deg;
+      yaw_deg = rz_deg;
+      const Eigen::Matrix3d rot =
+          (Eigen::AngleAxisd(rz_deg * Pi / 180.0, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(rx_deg * Pi / 180.0, Eigen::Vector3d::UnitX()) *
+           Eigen::AngleAxisd(ry_deg * Pi / 180.0, Eigen::Vector3d::UnitY()))
+              .toRotationMatrix();
+      q_b2e = Eigen::Quaterniond(rot).normalized();
+    };
+
+    const fs::path pos_path = tmp.path / "pos.txt";
+    const fs::path enh_path = tmp.path / "pos_enh.txt";
+    Eigen::Vector3d enh_origin = Eigen::Vector3d::Zero();
+    {
+      std::ofstream fp(pos_path), fe(enh_path);
+      fp.precision(9);
+      fe.precision(9);
+      const int n_rows = int((double(kF) * 0.5 + 1.5) * 100.0);
+      for (int r = 0; r <= n_rows; ++r) {
+        const double t = -0.5 + 0.01 * double(r);
+        Eigen::Vector3d p;
+        Eigen::Quaterniond qb;
+        double pd, rd, yd;
+        body_pose_at(t, p, qb, pd, rd, yd);
+        if (r == 0)
+          enh_origin = p;
+        const Eigen::Vector3d p_rel = p - enh_origin;
+        fp << "2400 " << std::fixed << t << " " << p_rel.x() << " " << p_rel.y() << " "
+           << p_rel.z();
+        fe << "2400 " << std::fixed << t << " " << p_rel.x() << " " << p_rel.y() << " "
+           << p_rel.z();
+        if (with_imu) {
+          fp << " 0 0 0 " << pd << " " << rd << " " << yd;
+          fe << " 0 0 0 " << pd << " " << rd << " " << yd;
+        }
+        fp << "\n";
+        fe << "\n";
+      }
+    }
+
+    Scene scene;
+    scene.navigation = pos_path;
+    scene.enh = enh_path;
+    scene.cameras = {cam0, cam1};
+    scene.images.resize(size_t(n_imgs));
+
+    std::vector<Pose> gt_poses(static_cast<size_t>(n_imgs));
+    const Eigen::Matrix3d R_look_out =
+        Eigen::AngleAxisd(0.5 * Pi, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const std::array<Eigen::Matrix3d, 2> bore = {bore0 * R_look_out, bore1 * R_look_out};
+
+    for (int f = 0; f < kF; ++f) {
+      const double tl = double(f) * 0.5;
+      const double tr = async_rig ? (tl + 0.04) : tl;
+      for (int c = 0; c < 2; ++c) {
+        const uint32_t id = uint32_t(2 * f + c);
+        const double t = (c == 0) ? tl : tr;
+        Eigen::Vector3d p;
+        Eigen::Quaterniond qb;
+        double pd, rd, yd;
+        body_pose_at(t, p, qb, pd, rd, yd);
+        const Eigen::Vector3d p_rel = p - enh_origin;
+        const Eigen::Vector3d cam_center = p_rel + qb * (c == 0 ? lev_l : lev_r);
+        const Eigen::Matrix3d R_w2c = bore[size_t(c)] * qb.toRotationMatrix().transpose();
+        gt_poses[id].Set(Eigen::Quaterniond(R_w2c).normalized(), -(R_w2c * cam_center));
+
+        scene.images[id].id = id;
+        scene.images[id].camera = uint32_t(c);
+        scene.images[id].name = (c == 0 ? "L/img_" : "R/img_") + std::to_string(f) + ".JPG";
+        scene.images[id].frame = f;
+        scene.images[id].week = 2400;
+        scene.images[id].seconds = t;
+        scene.images[id].pose_seconds = t;
+        scene.images[id].navigation_raw = cam_center;
+      }
+    }
+    for (int e = 0; e < extra; ++e) {
+      const uint32_t id = uint32_t(2 * kF + e);
+      scene.images[id].id = id;
+      scene.images[id].camera = uint32_t(e % 2);
+      scene.images[id].name = (e % 2 == 0 ? "L/iso_" : "R/iso_") + std::to_string(e) + ".JPG";
+      scene.images[id].frame = kF + e;
+      scene.images[id].week = 2400;
+      scene.images[id].seconds = double(kF) * 0.5 + 0.2 * double(e + 1);
+      scene.images[id].pose_seconds = scene.images[id].seconds;
+      scene.images[id].navigation_raw = Eigen::Vector3d(50.0 + double(e), 50.0, 0.0);
+    }
+
+    std::mt19937 rng(314159);
+    std::uniform_real_distribution<double> uang(0.0, 2.0 * Pi), ur_in(1.0, 5.8), ur_out(10.2, 16.5),
+        uz(-6.0, 6.5);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(1600);
+    for (int k = 0; k < 1600; ++k) {
+      const double a = uang(rng);
+      const double rad = (k % 2 == 0) ? ur_in(rng) : ur_out(rng);
+      pts.emplace_back(rad * std::cos(a), rad * std::sin(a), uz(rng));
+    }
+    for (auto& p : pts)
+      p -= enh_origin;
+
+    std::normal_distribution<double> pix_n(0.0, 0.15);
+    std::vector<std::unordered_map<uint32_t, uint32_t>> img_pt_feat(static_cast<size_t>(n_imgs));
+    for (uint32_t id = 0; id < uint32_t(n_imgs); ++id) {
+      FeatureSet fset;
+      fset.image = id;
+      fset.dimension = 256;
+      const Camera& cam = scene.cameras[scene.images[id].camera];
+      if (id < uint32_t(2 * kF)) {
+        for (uint32_t k = 0; k < uint32_t(pts.size()); ++k) {
+          const Eigen::Vector3d v = gt_poses[id].Apply(pts[k]);
+          if (v.z() <= 0.35 || v.norm() > 40.0)
+            continue;
+          const Eigen::Vector2d px = cam.Project(v) + Eigen::Vector2d(pix_n(rng), pix_n(rng));
+          const double r_norm = std::hypot((px.x() - cam.params[2]) / cam.params[0],
+                                           (px.y() - cam.params[3]) / cam.params[1]);
+          if (r_norm > cam.Radius() - 0.02)
+            continue;
+          const uint32_t fidx = uint32_t(fset.pixels.size());
+          fset.pixels.push_back({float(px.x()), float(px.y())});
+          fset.normalized.push_back({float(px.x() / cam.width), float(px.y() / cam.height)});
+          fset.scores.push_back(1.0f);
+          fset.colors.push_back({120, 150, 180});
+          std::vector<float> desc(256, 0.0f);
+          desc[k % 256] = 1.0f;
+          fset.descriptors.insert(fset.descriptors.end(), desc.begin(), desc.end());
+          img_pt_feat[id][k] = fidx;
+        }
+      } else {
+        // Minimum 32 valid features so ReadFeatures passes on disconnected images.
+        for (int d = 0; d < 32; ++d) {
+          fset.pixels.push_back({float(400 + d * 10), float(400 + d * 5)});
+          fset.normalized.push_back({0.5f, 0.5f});
+          fset.scores.push_back(0.5f);
+          fset.colors.push_back({80, 80, 80});
+          std::vector<float> desc(256, 0.0f);
+          desc[size_t(255 - (d % 16))] = 1.0f;
+          fset.descriptors.insert(fset.descriptors.end(), desc.begin(), desc.end());
+        }
+      }
+      WriteFeatures(FeaturePath(tmp.path, id), fset);
+    }
+
+    Json pairs_json = {{"pairs", Json::array()}};
+    {
+      MatchArchiveWriter writer(MatchesPath(tmp.path));
+      auto emit_pair = [&](uint32_t a, uint32_t b) {
+        if (a > b)
+          std::swap(a, b);
+        MatchSet ms;
+        ms.a = a;
+        ms.b = b;
+        for (const auto& [pt_id, fa] : img_pt_feat[a]) {
+          const auto it = img_pt_feat[b].find(pt_id);
+          if (it != img_pt_feat[b].end())
+            ms.matches.push_back({fa, it->second, 0.95f});
+        }
+        if (ms.matches.size() >= 24) {
+          writer.Append(ms);
+          pairs_json["pairs"].push_back({a, b});
+        }
+      };
+      for (int f = 0; f < kF; ++f) {
+        for (int s : {1, 2}) {
+          const int fn = (f + s) % kF;
+          emit_pair(uint32_t(2 * f), uint32_t(2 * fn));
+          emit_pair(uint32_t(2 * f + 1), uint32_t(2 * fn + 1));
+        }
+        if (!async_rig || f < 12 || f > 17)
+          emit_pair(uint32_t(2 * f), uint32_t(2 * f + 1));
+      }
+      writer.Flush();
+    }
+    WriteJson(tmp.path / "cache/pairs.json", pairs_json);
+
+    Json report;
+    if (add_disconnected) {
+      bool threw = false;
+      try {
+        Reconstruct(scene, tmp.path, 4, report, false, false, 4);
+      } catch (const RegistrationIncomplete& ex) {
+        threw = true;
+        Require(ex.images.size() == 2 && ex.images[0] == uint32_t(2 * kF) &&
+                    ex.images[1] == uint32_t(2 * kF + 1),
+                "RegistrationIncomplete must name exactly the 2 disconnected images");
+      }
+      Require(threw, "Reconstruct(allow_partial=false) must throw RegistrationIncomplete");
+      Require(fs::exists(tmp.path / "cache/unregistered.json"),
+              "Must write cache/unregistered.json on incomplete registration");
+      const Json unreg = ReadJson(tmp.path / "cache/unregistered.json");
+      Require(unreg.size() == 2 && unreg[0].get<uint32_t>() == uint32_t(2 * kF) &&
+                  unreg[1].get<uint32_t>() == uint32_t(2 * kF + 1),
+              "cache/unregistered.json must list exact 2 disconnected IDs");
+
+      Json partial_report;
+      const Reconstruction pm = Reconstruct(scene, tmp.path, 4, partial_report, false, true, 4);
+      Require(pm.Registered() == size_t(2 * kF),
+              "allow_partial=true must register the full 72-image connected component");
+      Require(partial_report.at("visual_seams").at("passed").get<bool>(),
+              "Partial global SfM must pass visual seam audit");
+      return;
+    }
+
+    const Reconstruction m = Reconstruct(scene, tmp.path, 4, report, false, false, 4);
+    Require(m.Registered() == size_t(n_imgs),
+            tag + ": expected 100% registration, got " + std::to_string(m.Registered()) + "/" +
+                std::to_string(n_imgs));
+    Require(report.contains("global_rotation") && report.contains("global_position") &&
+                report.contains("soft_rig"),
+            tag + ": report must contain global_rotation, global_position, soft_rig");
+    Require(!report.contains("seed") && !report.contains("jump_bridges") &&
+                !report.contains("pose_graph"),
+            tag + ": report must not contain retired incremental/PGO keys");
+    Require(report.at("visual_seams").at("passed").get<bool>(),
+            tag + ": visual_seams audit must pass with 0 severe seams");
+    std::vector<double> errs;
+    for (const auto& pt : m.points)
+      if (!pt.track.empty())
+        errs.push_back(m.PointError(pt));
+    Require(!errs.empty() && Quantile(errs, 0.5) < 1.0,
+            tag + ": median reprojection error must be < 1.0 px");
+  };
+
+  run_synthetic_reconstruct("async_imu_stationary", true, true, false);
+  run_synthetic_reconstruct("sync_no_imu", false, false, false);
+  run_synthetic_reconstruct("disconnected_guard", false, false, true);
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -11240,8 +11289,6 @@ int main() {
        geosun::TestShutterMergeSplitTracksRespectsConflictAndReprojGate},
       {"StaticMasks_RigOccluderUnitSobelScale",
        geosun::TestStaticMasksRigOccluderUnitSobelScale},
-      {"Sfm_StallDiagnosticsNavigationGate",
-       geosun::TestSfmStallDiagnosticsNavigationGate},
       {"StaticMasks_JudgeSpanShareAndRestoreDilation",
        geosun::TestStaticMasksJudgeSpanShareAndRestoreDilation},
       {"DynamicLasFilter_SyncMaskNearCamAndClockFallback",
@@ -11328,6 +11375,8 @@ int main() {
        geosun::TestGlobalRotationAveragingLoopOutliersImuAndRig},
       {"GlobalSfm_PositioningAllSevenRegimes",
        geosun::TestGlobalPositioningAllSevenRegimes},
+      {"GlobalSfm_EndToEndSyncAsyncAndDisconnected",
+       geosun::TestGlobalSfmEndToEndSyncAndAsyncRig},
   };
   for (const auto& c : cases) {
     try {
