@@ -1374,9 +1374,11 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
               WriteJson(work / "cache/unregistered.json", Json(all_missing));
               throw RegistrationIncomplete(all_missing);
             }
+#ifndef GEOSUN_DELIVERY_MODE
             for (uint32_t id : still_missing)
               Log("Omit from final calibration: " + scene.images[id].name +
                   " (visual PnP rescue failed)");
+#endif
           }
           dropped_any = true;
           continue;
