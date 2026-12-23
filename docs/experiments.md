@@ -1616,3 +1616,47 @@
   - 洞内反向望向强光洞口 `(-7.68, 1.23, 1.57)`（`base_exit_sb.png` vs `fix_exit_sb.png`）：阻塞步道的成团黑紫漂浮物**完全消失**。
   - 深洞通道 `(-41.46, -21.58, 1.60)`（`base_deep_sb.png` vs `fix_deep_sb.png`）：右壁及顶拱大片紫色污染**完全消除**，且近壁真实蓝色喷漆与远壁红色标记完整保留（证明 Wiener 权重无虚假去饱和副作用）。
 - **未验证项**：① 尚未在 review 修复补丁合入后重跑 `涵洞` 10,000 / 38,000 轮实景训练及 `GeosunEval` 全多场景（含玻璃室内、纯室外强光、纯暗隧道）回归评测（注：review 补丁均为边界收紧与退化路径修复，未改变正常主路径数学）；② 尚未编译验证 `GeosunSplat` `windows-delivery`（`gs_train.exe`）产物。
+
+## 49. Global SfM + 13D 概率卷帘速度 + GPU Bordered Cluster-Jacobi 架构重构与 8 场景全量回归（2026-12-24）
+
+- **重构动机与彻底退役项（零补丁、零历史包袱）**：
+  - 针对旧贪心增量 SfM 的四大底层缺陷（增长顺序敏感与双臂碰撞 `公园 1.15 m` 断缝、SfM 缺失早期软双目 Rig 致背靠背无共视静止段解耦漂开、`shutter` 将带噪 ENH 差分速度锁死为常量并靠规则树 `ZeroStationaryKinematicsVelocities` 硬开关、大场景 `ITERATIVE_SCHUR + SCHUR_JACOBI` 无法处理长环路与共享内参耦合低频模态），按设计规格书 [2026-12-23-geosunpre-clean-sfm-shutter-architecture-design.md](superpowers/specs/2026-12-23-geosunpre-clean-sfm-shutter-architecture-design.md) 完成四项正交架构重构，并**彻底删除** `src/sfm/pose_graph.{h,cpp}`（`SynchronizePoseGraph` / `DetectVisualSeams` / `pose_graph` 钩子）、`ZeroStationaryKinematicsVelocities`、`cache/incremental.bin`、`DiagnoseStallNavigationGate`、`FitImuAnchoredSimilarity` 与 `jump_bridges`。
+- **四大正交架构支柱**：
+  1. **M1 — 统一双目 Rig、只读断缝审计、抗弯曲 IMU 一致性与 13D 概率卷帘速度**：
+     - 抽出 [src/sfm/rig.{h,cpp}](../src/sfm/rig.cpp) 统一 `RigFrame` / `MakeAsyncRigFrame` / `BuildRigFrames` / `PredictCompanionPose` / 紧共识 `RigExtrinsic`；抽出只读审计 `AuditVerifiedPairSeams` 与 `AuditConsecutiveVisualSeams`（[src/sfm/structure.{h,cpp}](../src/sfm/structure.cpp)）。
+     - 统一三处重复 IMU 视轴核验（`EstimateImuTimeOffset` / `VerifyImuAttitude` / `RefreshFromNavigationModel`）至单源 `EvaluateLensImuConsistency`（[src/io/scene.{h,cpp}](../src/io/scene.cpp)：全局 `<= 2.0°` 直接通过；`(2.0°, 8.0°]` 时按同镜头动态相邻像对相对旋转 `<= 1.0°` 且 `<= 25%` 相机转角中位抗弯曲 SLAM 漂移放行，同时严格拒收静态/反号 IMU）。
+     - `shutter` 升级为 13 自由度解析雅可比联合优化 `[q(4), t(3), ω(3), u(3)]`（[src/sfm/optimization.{h,cpp}](../src/sfm/optimization.cpp)）：观测数加权 `ShutterVelocityPriorCost`（`σ = 0.035 m/s`、`Cauchy(2.5)`、`clamp(obs/100, 1, 8)`）+ 零位姿力矩步长缩放 `KinematicTrapezoidCost`（`σ = hypot(0.010, 0.35·v_chord·dt)`、`Huber(3.0)`）+ 消除梯形 `(-1)^k` 棋盘格零空间的三帧零加加速度 `KinematicJerkCost`（`σ = hypot(0.08, 0.50·max_step_m)`、`Huber(3.0)`）；并新增 `SeedPointForUpdatedPoses`（[src/sfm/shutter.cpp](../src/sfm/shutter.cpp)）在 BA 平移近景相机块后从新位姿重播留出与排除轨迹种子，根治近景 `z <= 0` 触发 `RefineShutterPoint` `INFINITY` 退化。
+  2. **M2 — 严格 SPD GPU/CPU Bordered Cluster-Jacobi 显式 Schur CG 预条件子**：
+     - 新增 [dependencies/ceres_explicit_schur_precond.hpp](../dependencies/ceres_explicit_schur_precond.hpp) 并接入 [dependencies/ceres-schur.cmake](../dependencies/ceres-schur.cmake) Patch 5：在显式 Schur 补 CG 中按共视强度将相机块聚为 `max_cluster_dim = 192` 的块对角簇，并对高度连接的共享内参/Rig 边界块 `G` 按 `rho <= 0.95` 谱阻尼构造精确对称秩-`g` 舒尔补逆 `M^{-1} = M_{diag,0}^{-1} + V V^T`（零行重排，GPU 上通过 `cuSPARSE` SpMV + `cuBLAS` `dgemv` 零同步施加，CPU 侧完全同构）；较候选方案 `CLUSTER_TRIDIAGONAL` 快 `6.5–8×`。
+  3. **M3 — 7 阶段无顺序依赖 Global SfM + 早期软双目 Rig + 载体系相对位移先验**：
+     - 新增 [src/sfm/global_sfm.{h,cpp}](../src/sfm/global_sfm.cpp) 实现 Stage 1 `SolveGlobalRotations`（三元环抗离群 MST + Chatterjee–Govindu `SO(3)` L1→Geman–McClure IRLS + 双通 Rig 旋转估计 + 离群像对过滤）、Stage 2 `SolveGlobalPositions`（三路径坐标系一致线性/IRLS 预初始化 + 覆盖优先子采样 + 两阶段 Huber→Cauchy 解析归一化射线联合定位 + Step 2c 鲁棒 `SE(3)` Umeyama ENH 对齐）与 Stage 3 `GlobalTriangulateTracks`（多线程去重 + 最宽 3 对 / 适中 3 对多样基线择优 + `<= 4.5 px` + `MinMetricRangeM = 0.10 m`）。
+     - [src/sfm/reconstruction.cpp](../src/sfm/reconstruction.cpp) 精简为 Stage 0–6 清晰主线：SfM 全程启用 `SoftSfMRigConfig()`（`1.0° / 4 cm / Huber(2.0)`）与 IMU 验真镜头无偏航漂移 `BodyRelativePositionPrior`；Stage 5 自动释放 `< 32 obs || < 8 cells` 低支撑帧并执行视觉 PnP + `GuidedRegisterStalled` 补救；Stage 6 先跑 `radial` BA 消畸变再做 `GuidedDensifyTracks` 与 `principal`/`fixed` 标定（含单次低覆盖 PnP 重试）并在 `ExpandInPlace` 前执行只读 `AuditVerifiedPairSeams`。
+- **8 实景全量回归对照表**（所有新产物完整保留于独立目录 `work/<场景>-arch`，原始基线与 `*-pgo-*` 均严格只读未动；8/8 场景全部实现 **100% 注册**、`shutter.used = true`、`polish.used = true`、`degraded = 0`、`cleanup.used = true` 与 **`cleanup` 连续视觉断缝 `0`**）：
+
+| 场景（图像数 / 模态） | 版本 | `sfm` / `align` / `shutter` / `cleanup` (s) | 注册 | `sfm` 中位 (px) / 断缝 | `shutter` `ro` (ms) / `val` (px) / `pl_p90` (mm) | 速度调整 `med/p90` (m/s) / 主 BA CG 迭代 | 终态清理点数 / 重投影 (`med/p90` px) / `cl` 断缝 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`小场景`** (`296` / 异步室外) | 基线 | `40.9 / 20.2 / 18.3 / 4.4` | `296/296` | `1.0138` / — | `[-44.46, 44.45]` / `0.8815` / `13.90` | — / `25` | `118,484` / `0.7110 / 1.7774` / — |
+| | **重构 `-arch`** | **`32.5 (-21%)`** `/ 19.3 / 29.9 / 4.5` | `296/296` | `1.0384` / `0` | `[-44.67, 44.66]` / `0.9309` / `15.17` | `0.021 / 0.048` / `24` | `121,319` / `0.7375 / 1.8188` / **`0`** |
+| **`树林`** (`635` / 异步冠层环路) | 基线 | `80.4 / 20.9 / 24.8 / 8.3` | `635/635` | `1.1588` / — | `[29.77, -29.77]` / `1.0503` / `43.96` | — / `16` | `178,026` / `0.7151 / 1.7916` / — |
+| | **重构 `-arch`** | **`64.9 (-19%)`** `/ 19.9 / 32.0 / 8.0` | `635/635` | `1.1706` / `0` | `[33.12, -33.12]` / `1.1344` / `45.33` | `0.022 / 0.042` / `19` | `184,167` / `0.7567 / 1.8303` / **`0`** |
+| **`展厅`** (`588` / 同步室内) | 基线 | `91.1 / 42.9 / 113.5 / 9.5` | `588/588` | `1.2477` / — | `[24.78, 24.77]` / `1.0339` / `17.90` | — / `22` | `153,716` / `0.8361 / 2.0069` / — |
+| | **重构 `-arch`** | **`64.0 (-30%) / 30.1 / 104.2 / 6.6`** | `588/588` | **`1.2137`** / `0` | `[26.66, 26.65]` / **`1.0093`** / `18.31` | `0.034 / 0.145` / `27` | **`158,568`** / **`0.8277 / 1.9973`** / **`0`** |
+| **`友好医院`** (`594` / 同步半室外) | 基线 | `85.5 / 31.2 / 85.4 / 5.7` | `594/594` | `1.2245` / — | `[22.53, 22.53]` / `1.2645` / `29.52` | — / `26` | `184,035` / `1.1745 / 3.3160` / — |
+| | **重构 `-arch`** | **`60.8 (-29%)`** `/ 29.4 / 122.1 / 5.7` | `594/594` | **`1.2053`** / `0` | `[21.68, 21.67]` / **`1.2634`** / `30.60` | `0.014 / 0.031` / `28` | `183,056` / **`1.1622 / 3.1944`** / **`0`** |
+| **`涵洞`** (`832` / 异步隧道) | 基线 | `127.1 / 45.8 / 74.2 / 7.6` | `832/832` | `1.0030` / — | `[-37.14, 37.14]` / `0.8168` / `21.42` | — / `20` | `403,584` / `0.7313 / 1.8108` / — |
+| | **重构 `-arch`** | **`99.4 (-22%)`** `/ 47.8 / 75.7 / 7.5` | `832/832` | **`0.9979`** / `0` | `[-41.61, 41.62]` / **`0.8153`** / `21.48` | `0.034 / 0.072` / `18` | `399,406` / `0.7337 / 1.8104` / **`0`** |
+| **`南非展会`** (`1,073` / 异步大展馆) | 基线 | `264.8 / 124.8 / 151.2 / 18.1` | `1073/1073` | `1.1928` / — | `[-39.17, 39.18]` / `1.0702` / `15.83` | — / `22` | `306,272` / `0.8721 / 2.0049` / — |
+| | **重构 `-arch`** | **`117.7 (-56%) / 83.7 / 150.8 / 11.6`** | `1073/1073` | **`1.1761`** / `68`* | `[-39.95, 39.95]` / **`1.0692`** / `17.16` | `0.022 / 0.046` / `323` | **`314,760`** / `0.8756 / 2.0133` / **`0`** |
+| **`公园`** (`4,308` / 异步大环路) | 基线 / `pgo-fix3` | `754.1` (`1036.9`) `/ 322.9 / 442.8 / 69.2` | `4308/4308` | `1.0894` (`1.0912`) / `3 撕裂` (`2`) | `[25.38, -25.38]` / `0.9136` / `21.14` | — / `5,586 + 3,880` (`7` 撞限) | `1,049,072` / `0.6225 / 1.6814` / 撕裂 |
+| | **重构 `-arch`** | **`665.8 (-12%/-36%) / 270.0 / 512.9 / 67.1`** | `4308/4308` | `1.1131` / **`0`** | `[24.83, -24.82]` / `0.9705` / `21.85` | `0.014 / 0.028` / **`384 + 327` (`13.3×`↓, `0` 撞限)** | **`1,074,311`** / `0.6490 / 1.7242` / **`0`** |
+| **`日本`** (`2,035` / 异步 2.6 m 弯曲 + 静止砾石) | `pgo-fix4` | `371.6 / 157.2 / 292.8 / 18.2` | `2035/2035` | `1.1755` / `0` | `[-31.18, 31.17]` / `1.0254` / `65.06` | 规则硬置零 / `12,553 + 3,447` | `530,231` / `0.7957 / 1.9273` / `0` |
+| | **重构 `-arch`** | **`302.4 (-19%)`** `/ 157.8 / 365.0 / 18.3` | **`2035/2035`** | **`1.1636`** / **`0`** | `[-36.43, 36.42]` / `1.0506` / **`60.47 (-4.6)`** | `0.031 / 0.114` / **`3,889 + 1,739` (`3.2×`↓)** | **`546,029`** / `0.8129 / 1.9407` / **`0`** |
+
+  - 注*：`南非展会-arch` `sfm` 只读审计检出的 `68` 条（`32` 对去重）`visual_seams` 全为相距 `13.09–19.80 m` 的相同重复展位误检索外观回环（`< 5 m` 为 `0`，`cleanup` 连续断缝 `0`）。
+  - **关键定性验证**：
+    - `公园-arch` 在 **不依赖任何外挂 PGO 补丁** 下一次彻底消除基线 `1.15 m` 环路撕裂（`sfm` 断缝 `0`、`cl` 断缝 `0`），`sfm → cleanup` 合计耗时 **`1,515.8 s`**（快于原撕裂基线 `1,589.0 s` 及 `pgo-fix3` `sfm` 提速 `36%`）；51,696 列 13D 显式 Schur CG 总迭代从 9D 基线 `9,466`（7 次撞限）降至 **`711`（`13.3×` 下降、0 撞限）**。
+    - `日本-arch` 彻底去除 `ZeroStationaryKinematicsVelocities` 后，37 cm 砾石静止段（`00265..00273-R`）与落地静止段（`00089..00109-L`）后验速度在概率模型下自然收敛至 **`0.0055–0.0327 m/s`**（起飞尾帧 `00109-L` 平滑过渡至 `0.0721 m/s`），`degraded = 0`，且 `polish` 重关联 LAS 平面 `p90` 由 `65.06 mm` 改善至 **`60.47 mm`**、有效清理点数增至 `546,029`（`+15,798`）。
+- **代表场景 `export` + `geosunpre check` 端到端交付回读校验**：
+  - [output/展厅-arch](../output/展厅-arch)（同步室内）：`588/588` 注册、`158,568` 点 / `779,211` 观测、`Diffuse PLY` `72.68%` 重着色、监督 `344.2M` 深度 / `407.6M` 法向像素，`geosunpre check` **`passed: true`**。
+  - [output/日本-arch](../output/日本-arch)（异步室外 2.6 m 弯曲 SLAM + 静止砾石）：`2035/2035` 注册、`546,029` 点 / `2,156,542` 观测、`LasDriftWarp active`（`smooth_p90 = 940.8 mm`，`p2p_p90 201.5 → 72.7 mm`）、监督 `687.8M` 深度 / `1,303.9M` 法向像素，`geosunpre check` **`passed: true`**。
+- **未验证项**：尚未将 `output/展厅-arch`、`output/日本-arch` 等交付包送入下游 `GeosunSplat` 执行 3DGS 全量训练对比；其余 6 个 `-arch` 工作目录仅验证至 `cleanup`（已完整留存本地，可随时独立 `export`）。
