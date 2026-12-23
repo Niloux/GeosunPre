@@ -635,9 +635,17 @@ constexpr float LasVerifyMinLogRatio = -0.55f;
 constexpr float LasVerifyMaxLogRatio = 0.45f;
 constexpr size_t MinFrameVerifiedLasPixels = 256;
 constexpr double MinFrameVerifiedLasRatio = 0.25;
+constexpr float BlindUnderMaxLuma = 0.055f;
+constexpr float BlindUnderMaxChannel = 0.12f;
+constexpr float BlindUnderMaxContrast = 0.050f;
+constexpr float BlindOverMinChannel = 0.96f;
+constexpr float BlindOverMaxContrast = 0.030f;
+constexpr int BlindLasMinCoherentNeighbors = 6;
+constexpr float BlindLasMinIncidenceCos = 0.08f;
 
 void FitFaceScaleToLas(const std::vector<FacePixelSample>& list, const uint8_t* allowed_ptr,
-                       const float* las_clean_ptr, bool have_las_normals,
+                       const float* las_clean_ptr, const uint8_t* rgb_blind_ptr,
+                       bool have_las_normals,
                        const std::vector<Eigen::Vector3f>& decoded_las_n,
                        const std::vector<uint8_t>& decoded_las_n_valid, double& out_scale,
                        bool& out_aligned) {
@@ -649,7 +657,8 @@ void FitFaceScaleToLas(const std::vector<FacePixelSample>& list, const uint8_t* 
   std::vector<double> ratios;
   ratios.reserve(list.size() / 4);
   for (const auto& item : list) {
-    if (!allowed_ptr[item.pixel] || item.weight < MinimumFaceFitWeight ||
+    if (!allowed_ptr[item.pixel] || (rgb_blind_ptr && rgb_blind_ptr[item.pixel]) ||
+        item.weight < MinimumFaceFitWeight ||
         !(item.distance > 0.05f) || !std::isfinite(item.distance))
       continue;
     const float d_las = las_clean_ptr[item.pixel];
@@ -701,6 +710,7 @@ float SmoothRamp(float v, float lo, float hi) {
 struct NormalFusionStats {
   size_t las_normal_pixels = 0;
   size_t fused_pixels = 0;
+  size_t blind_fused_pixels = 0;
   double mean_weight = 0.0;
   double median_angle_before_deg = 0.0;
   double p90_angle_before_deg = 0.0;
@@ -708,12 +718,12 @@ struct NormalFusionStats {
 };
 
 NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t* allowed_ptr,
-                                 const float* las_clean_ptr,
+                                 const float* las_clean_ptr, const uint8_t* rgb_blind_ptr,
                                  const std::vector<Eigen::Vector3f>& decoded_las_n,
                                  const std::vector<uint8_t>& decoded_las_n_valid,
                                  const std::vector<float>& merged,
                                  const std::vector<float>& merged_weight,
-                                 const std::vector<uint8_t>& has_normal,
+                                 std::vector<uint8_t>& has_normal,
                                  std::vector<Eigen::Vector3f>& blended_normals) {
   NormalFusionStats stats;
   const size_t pixels = size_t(w) * size_t(h);
@@ -753,21 +763,25 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
     const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * size_t(w) + size_t(x);
-      if (!allowed_ptr[i] || !has_normal[i] || !las_ok[i] || !(merged_weight[i] > 0.f) ||
-          !(merged[i] > 0.05f))
+      if (!allowed_ptr[i] || !las_ok[i])
+        continue;
+      const bool is_blind = rgb_blind_ptr && rgb_blind_ptr[i] != 0;
+      if (!is_blind && (!has_normal[i] || !(merged_weight[i] > 0.f) || !(merged[i] > 0.05f)))
         continue;
 
       const float d_p = las_clean_ptr[i];
       if (!(d_p < 30.0f))
         continue;
-      const float mf = merged[i];
       const float w_dist = 1.f - SmoothRamp(d_p, 15.0f, 30.0f);
 
-      // Match verified_las glass/ghost log-depth bounds without down-weighting 5x5 coplanar LiDAR
-      // normals when coarse MoGe depth drifts inside the verified band.
-      const float log_r = std::log(d_p / mf);
-      if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
-        continue;
+      if (!is_blind) {
+        // Match verified_las glass/ghost log-depth bounds without down-weighting 5x5 coplanar
+        // LiDAR normals when coarse MoGe depth drifts inside the verified band.
+        const float mf = merged[i];
+        const float log_r = std::log(d_p / mf);
+        if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+          continue;
+      }
 
       const float plane_tol = std::max(0.025f, 0.008f * d_p);
       const float max_dd = 0.25f * d_p;
@@ -807,6 +821,32 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
       if (!(cos_inc > 0.15f))
         continue;
       const float w_inc = SmoothRamp(cos_inc, 0.15f, 0.35f);
+      const float w_density = SmoothRamp(float(n_in), 12.0f, 20.0f);
+      const float w_coherence = 1.f - SmoothRamp(disp_deg, 5.0f, 12.0f);
+
+      if (is_blind) {
+        // Photometric blind zone: RGB has lost geometric Fisher information, so MoGe's normal is
+        // hallucinated. Replace directly with the strictly verified coplanar LiDAR surfel normal
+        // (instead of blending with hallucinated MoGe, which would leave residual error at 18-25 m
+        // or cancel opposing vectors).
+        const float w_blind = w_density * w_coherence * w_inc * w_dist;
+        if (!(w_blind > 1e-4f))
+          continue;
+        const bool had_moge = has_normal[i] != 0;
+        const float angle_before_deg =
+            had_moge ? (std::acos(std::clamp(blended_normals[i].dot(ns), -1.f, 1.f)) * RadToDeg)
+                     : 0.f;
+        blended_normals[i] = ns;
+        has_normal[i] = 1;
+        ++stats.fused_pixels;
+        ++stats.blind_fused_pixels;
+        weight_sum += 1.0;
+        if (had_moge && (stats.fused_pixels & 7u) == 1u) {
+          angles_before.push_back(double(angle_before_deg));
+          angles_after.push_back(0.0);
+        }
+        continue;
+      }
 
       // verified_las already filtered glass see-through and orthogonal normal conflicts; on a
       // verified 5x5 coplanar LiDAR plane, larger MoGe deviation should be corrected rather than
@@ -817,8 +857,6 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
         continue;
       const float angle_before_deg = std::acos(std::clamp(dot_before, -1.f, 1.f)) * RadToDeg;
 
-      const float w_density = SmoothRamp(float(n_in), 12.0f, 20.0f);
-      const float w_coherence = 1.f - SmoothRamp(disp_deg, 5.0f, 12.0f);
       const float w_blend = 0.90f * w_density * w_coherence * w_inc * w_dist;
       if (!(w_blend > 1e-4f))
         continue;
@@ -919,6 +957,71 @@ Image CleanLasDepth(ImageView las_depth, ImageView allowed) {
   return las_clean;
 }
 
+Image BuildPhotometricBlindMask(ImageView rgb_grid) {
+  if (rgb_grid.Empty())
+    return {};
+  if (rgb_grid.type != PixelType::U8 || rgb_grid.channels != 3)
+    throw std::runtime_error("BuildPhotometricBlindMask requires 3-channel U8 RGB image");
+  const int w = rgb_grid.width, h = rgb_grid.height;
+  const size_t n = size_t(w) * size_t(h);
+  std::vector<float> luma(n);
+  std::vector<float> hmin(n), hmax(n);
+  constexpr float Inv255 = 1.f / 255.f;
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* src = rgb_grid.Row<uint8_t>(y);
+    float* dst = luma.data() + size_t(y) * size_t(w);
+    for (int x = 0; x < w; ++x) {
+      const float r = float(src[3 * x]) * Inv255;
+      const float g = float(src[3 * x + 1]) * Inv255;
+      const float b = float(src[3 * x + 2]) * Inv255;
+      dst[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    const float* row = luma.data() + size_t(y) * size_t(w);
+    float* lo = hmin.data() + size_t(y) * size_t(w);
+    float* hi = hmax.data() + size_t(y) * size_t(w);
+    for (int x = 0; x < w; ++x) {
+      const int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
+      float mn = row[x0], mx = row[x0];
+      for (int xx = x0 + 1; xx <= x1; ++xx) {
+        mn = std::min(mn, row[xx]);
+        mx = std::max(mx, row[xx]);
+      }
+      lo[x] = mn;
+      hi[x] = mx;
+    }
+  }
+  Image blind = Image::Create(w, h, 1, PixelType::U8, true);
+  for (int y = 0; y < h; ++y) {
+    const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
+    const uint8_t* src = rgb_grid.Row<uint8_t>(y);
+    const float* lrow = luma.data() + size_t(y) * size_t(w);
+    uint8_t* dst = blind.Row<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      float mn = hmin[size_t(y0) * size_t(w) + size_t(x)];
+      float mx = hmax[size_t(y0) * size_t(w) + size_t(x)];
+      for (int yy = y0 + 1; yy <= y1; ++yy) {
+        const size_t idx = size_t(yy) * size_t(w) + size_t(x);
+        mn = std::min(mn, hmin[idx]);
+        mx = std::max(mx, hmax[idx]);
+      }
+      const float contrast = mx - mn;
+      const float r = float(src[3 * x]) * Inv255;
+      const float g = float(src[3 * x + 1]) * Inv255;
+      const float b = float(src[3 * x + 2]) * Inv255;
+      const float cmax = std::max({r, g, b});
+      const float cmin = std::min({r, g, b});
+      const bool dark_blind = lrow[x] <= BlindUnderMaxLuma && cmax <= BlindUnderMaxChannel &&
+                              contrast <= BlindUnderMaxContrast;
+      const bool bright_blind = cmin >= BlindOverMinChannel && contrast <= BlindOverMaxContrast;
+      if (dark_blind || bright_blind)
+        dst[x] = 255;
+    }
+  }
+  return blind;
+}
+
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const std::vector<FaceEstimate>& faces,
                                 ImageView allowed,
@@ -927,11 +1030,16 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const Image* las_depth,
                                 const std::vector<uint32_t>* las_normal_codes,
                                 bool need_moge_invalid,
-                                const Eigen::Vector3d* world_up_cam) {
+                                const Eigen::Vector3d* world_up_cam,
+                                ImageView rgb_blind) {
   const int w = lens.grid.width, h = lens.grid.height, fsize = lens.size;
   if (faces.size() != lens.faces.size() || allowed.Empty() || allowed.type != PixelType::U8 ||
       allowed.channels != 1 || allowed.width != w || allowed.height != h)
     throw std::runtime_error("Static mask or face count differs from the lens plan");
+  if (!rgb_blind.Empty() && (rgb_blind.type != PixelType::U8 || rgb_blind.channels != 1 ||
+                             rgb_blind.width != w || rgb_blind.height != h))
+    throw std::runtime_error("Photometric blind mask differs from the supervision grid");
+  const uint8_t* rgb_blind_ptr = rgb_blind.Empty() ? nullptr : rgb_blind.TypedData<uint8_t>();
 
   const size_t face_count = faces.size();
   std::vector<const float*> face_d_ptrs(face_count, nullptr);
@@ -1137,8 +1245,8 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   size_t las_aligned_faces = 0;
   for (size_t f = 0; f < face_count; ++f) {
     bool aligned = false;
-    FitFaceScaleToLas(face_samples[f], allowed_ptr, las_clean_ptr, have_las_normals, decoded_las_n,
-                      decoded_las_n_valid, face_scale[f], aligned);
+    FitFaceScaleToLas(face_samples[f], allowed_ptr, las_clean_ptr, rgb_blind_ptr, have_las_normals,
+                      decoded_las_n, decoded_las_n_valid, face_scale[f], aligned);
     if (aligned) {
       face_las_aligned[f] = 1;
       ++las_aligned_faces;
@@ -1271,44 +1379,86 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
   }
 
   // Pixel-wise verification of raw cleaned LAS depths (zero interpolation, zero bilateral fill).
+  // On photometrically blind RGB pixels (underexposed black crush or overexposed highlight clip),
+  // passive MoGe-2 loses visual signal and cannot veto active LiDAR; require strict 5x5 LiDAR
+  // surface coherence instead.
   size_t candidate_las_pixels = 0;
   size_t verified_pixels = 0;
+  size_t blind_bypass_pixels = 0;
   Image verified_las = Image::Create(w, h, 1, PixelType::F32, true);
   if (las_clean_ptr) {
     float* ver_ptr = verified_las.Data<float>();
-    for (size_t i = 0; i < pixels; ++i) {
-      if (!allowed_ptr[i])
-        continue;
-      const float d_las = las_clean_ptr[i];
-      if (!(d_las >= 0.20f && d_las <= 60.0f) || !std::isfinite(d_las))
-        continue;
-      ++candidate_las_pixels;
-      if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
-          decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
-        continue;
-      if (las_aligned_faces >= 1 && merged_weight[i] > 0.f && std::isfinite(merged[i]) &&
-          merged[i] > 0.05f) {
-        const float log_r = std::log(d_las / merged[i]);
-        if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+    for (int y = 0; y < h; ++y) {
+      const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
+      for (int x = 0; x < w; ++x) {
+        const size_t i = size_t(y) * size_t(w) + size_t(x);
+        if (!allowed_ptr[i])
           continue;
+        const float d_las = las_clean_ptr[i];
+        if (!(d_las >= 0.20f && d_las <= 60.0f) || !std::isfinite(d_las))
+          continue;
+        ++candidate_las_pixels;
+        const bool is_blind = rgb_blind_ptr && rgb_blind_ptr[i] != 0;
+        if (is_blind) {
+          if (have_las_normals && decoded_las_n_valid[i]) {
+            const float* r_cv = rays_ptr + 3 * i;
+            const Eigen::Vector3f r_exp(r_cv[0], r_cv[1], r_cv[2]);
+            if (-(decoded_las_n[i].dot(r_exp)) < BlindLasMinIncidenceCos)
+              continue;
+          }
+          const float tol = std::max(0.10f, 0.08f * d_las);
+          const int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
+          int n_coh = 0;
+          for (int yy = y0; yy <= y1 && n_coh < BlindLasMinCoherentNeighbors; ++yy) {
+            const size_t row = size_t(yy) * size_t(w);
+            for (int xx = x0; xx <= x1 && n_coh < BlindLasMinCoherentNeighbors; ++xx) {
+              const size_t q = row + size_t(xx);
+              if (q == i)
+                continue;
+              const float d_q = las_clean_ptr[q];
+              if (d_q > 0.f && std::abs(d_q - d_las) <= tol)
+                ++n_coh;
+            }
+          }
+          if (n_coh < BlindLasMinCoherentNeighbors)
+            continue;
+          ver_ptr[i] = d_las;
+          ++verified_pixels;
+          ++blind_bypass_pixels;
+          continue;
+        }
+        // Without at least one MoGe-aligned face, non-blind pixels have no metric MoGe depth to
+        // veto glass see-through or foreground ghosts; never leak them via blind_bypass_pixels.
+        if (las_aligned_faces == 0)
+          continue;
+        if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
+            decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
+          continue;
+        if (las_aligned_faces >= 1 && merged_weight[i] > 0.f && std::isfinite(merged[i]) &&
+            merged[i] > 0.05f) {
+          const float log_r = std::log(d_las / merged[i]);
+          if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+            continue;
+        }
+        ver_ptr[i] = d_las;
+        ++verified_pixels;
       }
-      ver_ptr[i] = d_las;
-      ++verified_pixels;
     }
   }
   const double verified_ratio =
       candidate_las_pixels > 0 ? double(verified_pixels) / double(candidate_las_pixels) : 0.0;
   const bool frame_depth_valid =
-      las_aligned_faces >= 1 && verified_pixels >= MinFrameVerifiedLasPixels &&
-      verified_ratio >= MinFrameVerifiedLasRatio;
+      (las_aligned_faces >= 1 || blind_bypass_pixels >= MinFrameVerifiedLasPixels) &&
+      verified_pixels >= MinFrameVerifiedLasPixels && verified_ratio >= MinFrameVerifiedLasRatio;
   if (!frame_depth_valid) {
     std::memset(verified_las.Data<float>(), 0, verified_las.ByteSize());
     verified_pixels = 0;
+    blind_bypass_pixels = 0;
   }
 
   const float* verified_las_ptr = frame_depth_valid ? verified_las.Data<float>() : nullptr;
   const NormalFusionStats normal_fusion =
-      FuseLasNormals(w, h, lens.rays, allowed_ptr, verified_las_ptr, decoded_las_n,
+      FuseLasNormals(w, h, lens.rays, allowed_ptr, verified_las_ptr, rgb_blind_ptr, decoded_las_n,
                      decoded_las_n_valid, merged, merged_weight, has_normal, blended_normals);
 
   MogeSsiResult out;
@@ -1387,12 +1537,14 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                 {"las_alignment",
                  {{"candidate_las_pixels", candidate_las_pixels},
                   {"verified_las_pixels", verified_pixels},
+                  {"blind_bypass_las_pixels", blind_bypass_pixels},
                   {"verified_ratio", verified_ratio},
                   {"las_aligned_faces", las_aligned_faces},
                   {"frame_depth_valid", frame_depth_valid}}},
                 {"las_normal_fusion",
                  {{"las_normal_pixels", normal_fusion.las_normal_pixels},
                   {"fused_pixels", normal_fusion.fused_pixels},
+                  {"blind_fused_pixels", normal_fusion.blind_fused_pixels},
                   {"mean_weight", normal_fusion.mean_weight},
                   {"median_angle_before_deg", normal_fusion.median_angle_before_deg},
                   {"p90_angle_before_deg", normal_fusion.p90_angle_before_deg},

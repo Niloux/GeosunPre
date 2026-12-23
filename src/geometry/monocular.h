@@ -85,9 +85,13 @@ struct MogeSsiResult {
 // Suppresses background penetration behind connected foreground LAS surfaces while preventing
 // isolated single-pixel shallow stray returns from eroding surrounding background walls.
 Image CleanLasDepth(ImageView las_depth, ImageView allowed);
+// Marks pixels on the supervision grid where passive RGB has collapsed into underexposed
+// black crush or overexposed highlight clipping with negligible local 5x5 contrast.
+Image BuildPhotometricBlindMask(ImageView rgb_grid);
 // Computes coarse 1-scalar-per-face MoGe depth for internal OOB/sky/hole/ghost checks, verifies
 // raw cleaned LAS ray distances per pixel without interpolation or bilateral filling (zeroing
-// holes, normal conflicts, back-wall penetrations, foreground ghosts, and low-support frames),
+// holes, normal conflicts, back-wall penetrations, foreground ghosts, and low-support frames;
+// relaxing MoGe veto to local 5x5 LiDAR surface coherence on photometrically blind pixels),
 // fuses planar LAS normals strictly on verified LAS pixels, and independently encodes dense
 // OpenCV camera-frame normals for all allowed foreground pixels.
 MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
@@ -98,5 +102,6 @@ MogeSsiResult EncodeMogeSsiMaps(const MonocularLens& lens,
                                 const Image* las_depth = nullptr,
                                 const std::vector<uint32_t>* las_normal_codes = nullptr,
                                 bool need_moge_invalid = true,
-                                const Eigen::Vector3d* world_up_cam = nullptr);
+                                const Eigen::Vector3d* world_up_cam = nullptr,
+                                ImageView rgb_blind = {});
 }  // namespace geosun

@@ -9096,6 +9096,245 @@ void TestShutterReanchorRigOutliersBentSlamAndCoherentBlock() {
   }
 }
 
+void TestPhotometricBlindLasVerificationAndNormalFusion() {
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+  auto decode_normal_rgb = [](const uint8_t* rgb) -> Eigen::Vector3d {
+    return {double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
+            double(rgb[0]) / 127.5 - 1.0};
+  };
+
+  Camera grid;
+  grid.label = "L";
+  grid.width = 96;
+  grid.height = 96;
+  grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+  std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+  FaceEstimate face;
+  face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
+  face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+  face.metric_scale = 1.0;
+  face.valid = 64 * 64;
+  for (int y = 0; y < 64; ++y)
+    for (int x = 0; x < 64; ++x) {
+      face.distance.At<float>(y, x) = 3.5f;  // MoGe predicts flat 3.5 m wall facing (0, 0, -1)
+      float* np = &face.normal.At<float>(y, x, 0);
+      np[0] = 0.0f;
+      np[1] = 0.0f;
+      np[2] = -1.0f;
+    }
+
+  // Construct grid RGB with 4 distinct photometric regimes:
+  // - Background bright textured sunlit rock (120..150, d_las = 3.5 m) -> non-blind
+  // - Patch 1 [10..30) x [10..30): underexposed dark tunnel with subtle blue sky haze (R=2, G=3, B=14)
+  //   where active LiDAR sees true 15.0 m side tunnel wall with normal (+0.90, 0, -0.436).
+  // - Patch 2 [38..58) x [10..30): underexposed dark void with only 4 isolated LAS pixels (< 6 neighbors).
+  // - Patch 3 [66..86) x [10..30): bright textured glass (90..140) where LAS shoots through to 15.0 m.
+  // - Patch 4 [10..30) x [60..80): overexposed clipped-white doorway (252, 252, 252) with true 12.0 m LAS.
+  Image rgb = Image::Create(96, 96, 3, PixelType::U8, false);
+  Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+  const Eigen::Vector3f n_front(0.0f, 0.0f, -1.0f);
+  // Left tunnel wall faces +X and slightly toward camera (-Z): dot(n_side, n_front) = 0.436 < 0.50,
+  // while on the left side of the image (x < cx) incidence -(r . n_side) ~ 0.62 >> 0.15.
+  const Eigen::Vector3f n_side = Eigen::Vector3f(0.90f, 0.0f, -0.4358899f).normalized();
+  const uint32_t code_front = encode_oct(n_front);
+  const uint32_t code_side = encode_oct(n_side);
+  std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
+
+  for (int y = 0; y < 96; ++y) {
+    for (int x = 0; x < 96; ++x) {
+      const size_t i = size_t(y * 96 + x);
+      uint8_t* p = &rgb.At<uint8_t>(y, x, 0);
+      const uint8_t tex = uint8_t(((x + y) & 1) ? 145 : 115);
+      p[0] = tex;
+      p[1] = tex;
+      p[2] = tex;
+      las_depth.At<float>(y, x) = 3.5f;
+
+      if (x >= 10 && x < 30 && y >= 10 && y < 30) {
+        p[0] = 2;
+        p[1] = 3;
+        p[2] = 14;
+        // True side tunnel wall plane: -(r . n_side) * d = 9.3 m -> d ~ 14..16 m, strictly coplanar!
+        const float* rp = &lens.rays.At<float>(y, x, 0);
+        const Eigen::Vector3f r(rp[0], rp[1], rp[2]);
+        const float den = -(r.dot(n_side));
+        las_depth.At<float>(y, x) = 9.3f / den;
+        las_codes[i] = code_side;
+      } else if (x >= 38 && x < 58 && y >= 10 && y < 30) {
+        p[0] = 1;
+        p[1] = 1;
+        p[2] = 2;
+        las_depth.At<float>(y, x) = 0.0f;
+        las_codes[i] = 0u;
+      } else if (x >= 66 && x < 86 && y >= 10 && y < 30) {
+        const uint8_t gtex = uint8_t(((x ^ y) & 1) ? 135 : 95);
+        p[0] = gtex;
+        p[1] = gtex;
+        p[2] = gtex;
+        las_depth.At<float>(y, x) = 15.0f;
+        las_codes[i] = code_front;
+      } else if (x >= 10 && x < 30 && y >= 60 && y < 80) {
+        p[0] = 252;
+        p[1] = 252;
+        p[2] = 252;
+        las_depth.At<float>(y, x) = 12.0f;
+        las_codes[i] = code_front;
+      }
+    }
+  }
+  // Place a small 2x2 isolated stray cluster (3 neighbors < 6) in the middle of Patch 2.
+  for (int y = 19; y <= 20; ++y)
+    for (int x = 47; x <= 48; ++x)
+      las_depth.At<float>(y, x) = 14.0f;
+
+  const Image blind = BuildPhotometricBlindMask(rgb);
+  Require(blind.At<uint8_t>(20, 20) == 255, "Dark tunnel with blue haze must be marked blind");
+  Require(blind.At<uint8_t>(20, 48) == 255, "Dark void must be marked blind");
+  Require(blind.At<uint8_t>(20, 76) == 0, "Bright textured glass must NOT be marked blind");
+  Require(blind.At<uint8_t>(70, 20) == 255, "Overexposed clipped-white doorway must be marked blind");
+  Require(blind.At<uint8_t>(50, 50) == 0, "Normal sunlit rock must NOT be marked blind");
+
+  const MogeSsiResult res =
+      EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, nullptr, blind);
+
+  // Face scale must stay anchored to the bright 3.5 m rock (a_f ~ 1.0), unaffected by 15 m blind hole.
+  RequireNearScalar(res.face_scales[0], 1.0, 0.05,
+                    "Blind pixels must not skew MoGe face LAS scale fit");
+  // Patch 1 interior (20, 20): verified raw LAS preserved (> 10 m) AND normal replaced by n_side.
+  Require(res.verified_las_depth.At<float>(20, 20) > 10.0f && res.depth_u16.At<uint16_t>(20, 20) >= 1311,
+          "Dark-blind dense LiDAR tunnel wall must bypass MoGe veto");
+  const Eigen::Vector3d n_tunnel = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(20, 20, 0));
+  Require(n_tunnel.dot(n_side.cast<double>()) > 0.98,
+          "Dark-blind coplanar LiDAR surfel normal must replace hallucinated MoGe flat-wall normal");
+  // Patch 2 isolated 2x2 cluster (19, 47): only 3 coherent neighbors < 6 -> MUST still be rejected.
+  Require(res.verified_las_depth.At<float>(19, 47) == 0.0f,
+          "Isolated sparse LiDAR returns in dark zone (< 6 neighbors) must stay rejected");
+  // Patch 3 bright glass (20, 76): non-blind -> MoGe depth ratio veto MUST still reject see-through.
+  Require(res.verified_las_depth.At<float>(20, 76) == 0.0f,
+          "Non-blind bright glass see-through must remain rejected by MoGe depth veto");
+  // Patch 4 overexposed doorway (70, 20): dense coherent 12 m LiDAR preserved.
+  RequireNearScalar(res.verified_las_depth.At<float>(70, 20), 12.0, 1e-4,
+                    "Overexposed blind dense LiDAR must bypass MoGe veto");
+  Require(res.report.at("las_alignment").at("blind_bypass_las_pixels").get<size_t>() > 200,
+          "Report must record blind_bypass_las_pixels");
+  Require(res.report.at("las_normal_fusion").at("blind_fused_pixels").get<size_t>() > 50,
+          "Report must record blind_fused_pixels");
+
+  // 2. BuildPhotometricBlindMask counterexamples, corners, and invalid-input errors:
+  {
+    Image ce = Image::Create(32, 32, 3, PixelType::U8, false);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        uint8_t* p = &ce.At<uint8_t>(y, x, 0);
+        if (x < 10 && y < 10) {
+          // Dark textured surface: Y <= 0.055, cmax <= 0.12, but 5x5 contrast C = (22-2)/255 = 0.078 > 0.050 -> NOT blind.
+          const uint8_t v = uint8_t(((x + y) & 1) ? 22 : 2);
+          p[0] = v; p[1] = v; p[2] = v;
+        } else if (x >= 12 && x < 22 && y < 10) {
+          // Dark saturated blue: Y = 0.0722 * (45/255) = 0.0127 <= 0.055, C = 0, but cmax = 45/255 = 0.176 > 0.12 -> NOT blind.
+          p[0] = 0; p[1] = 0; p[2] = 45;
+        } else if (x >= 12 && x < 22 && y >= 12 && y < 22) {
+          // Bright textured white wall: cmin = 245/255 >= 0.96, but 5x5 contrast (255-245)/255 = 0.039 > 0.030 -> NOT blind.
+          const uint8_t v = uint8_t(((x + y) & 1) ? 255 : 245);
+          p[0] = v; p[1] = v; p[2] = v;
+        } else {
+          // Uniform dark corner at (0,31)/(31,31) -> blind.
+          p[0] = 3; p[1] = 3; p[2] = 3;
+        }
+      }
+    }
+    const Image ce_blind = BuildPhotometricBlindMask(ce);
+    Require(ce_blind.At<uint8_t>(5, 5) == 0, "Dark textured surface (C_5x5 > 0.05) must NOT be blind");
+    Require(ce_blind.At<uint8_t>(5, 17) == 0, "Dark high-chroma pixel (cmax > 0.12) must NOT be blind");
+    Require(ce_blind.At<uint8_t>(17, 17) == 0, "Bright textured white wall (C_5x5 > 0.03) must NOT be blind");
+    Require(ce_blind.At<uint8_t>(31, 0) == 255 && ce_blind.At<uint8_t>(31, 31) == 255,
+            "Uniform dark image corners must be handled safely without boundary artifacts");
+    bool threw_bad_ch = false;
+    try {
+      (void)BuildPhotometricBlindMask(Image::Create(8, 8, 1, PixelType::U8, true));
+    } catch (const std::runtime_error&) {
+      threw_bad_ch = true;
+    }
+    Require(threw_bad_ch, "BuildPhotometricBlindMask must throw on non-3ch input");
+  }
+
+  // 3. Blind pixel with inverted/grazing LAS normal (-(n_las . r) < 0.08) must be rejected,
+  //    and blind coplanar pixel with missing MoGe normal (face.distance == 0) must still emit unit ns.
+  {
+    FaceEstimate face_hole = face;
+    // Carve an invalid MoGe hole over Patch 1 (where rgb_blind == 255) so has_normal[i] == 0.
+    for (int y = 0; y < 32; ++y)
+      for (int x = 0; x < 32; ++x)
+        face_hole.distance.At<float>(y, x) = 0.0f;
+
+    std::vector<uint32_t> codes_inv = las_codes;
+    const uint32_t code_back = encode_oct(Eigen::Vector3f(0.0f, 0.0f, 1.0f));  // facing away from camera!
+    codes_inv[size_t(70 * 96 + 20)] = code_back;  // single inverted normal inside overexposed Patch 4
+
+    const MogeSsiResult res_hole = EncodeMogeSsiMaps(
+        lens, {face_hole}, allowed, nullptr, 1, &las_depth, &codes_inv, true, nullptr, blind);
+    Require(res_hole.verified_las_depth.At<float>(70, 20) == 0.0f,
+            "Blind pixel with back-facing LAS normal (-(n.r) < 0.08) must be rejected");
+    const Eigen::Vector3d n_filled = decode_normal_rgb(&res_hole.normal_rgb.At<uint8_t>(20, 20, 0));
+    Require(n_filled.norm() > 0.95 && n_filled.dot(n_side.cast<double>()) > 0.98,
+            "Blind coplanar LAS surfel must populate unit normal even when MoGe has_normal == 0");
+  }
+
+  // 4. Critical regression guard: las_aligned_faces == 0 && blind_bypass_pixels >= 256.
+  //    A large blind dark patch (> 40% of pixels) passes frame_depth_valid == true, while EVERY
+  //    non-blind bright glass/background pixel MUST remain strictly 0 (never bypass MoGe veto!).
+  {
+    Image rgb_unaligned = Image::Create(96, 96, 3, PixelType::U8, false);
+    Image las_unaligned = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint32_t> codes_unaligned(size_t(96 * 96), code_front);
+    for (int y = 0; y < 96; ++y) {
+      for (int x = 0; x < 96; ++x) {
+        uint8_t* p = &rgb_unaligned.At<uint8_t>(y, x, 0);
+        if (x < 60 && y < 60) {
+          // 60x60 = 3600 dark blind tunnel pixels (> 256 and > 25% of all 9216 pixels).
+          p[0] = 2; p[1] = 2; p[2] = 4;
+          las_unaligned.At<float>(y, x) = 15.0f;
+        } else {
+          // Bright textured non-blind glass/scene with scale mismatch (3.5 m MoGe vs 20 m LAS -> a_f = 5.7 > 3.0 -> las_aligned_faces == 0!).
+          const uint8_t t = uint8_t(((x + y) & 1) ? 160 : 120);
+          p[0] = t; p[1] = t; p[2] = t;
+          las_unaligned.At<float>(y, x) = 20.0f;
+        }
+      }
+    }
+    const Image blind_u = BuildPhotometricBlindMask(rgb_unaligned);
+    const MogeSsiResult res_u = EncodeMogeSsiMaps(
+        lens, {face}, allowed, nullptr, 1, &las_unaligned, &codes_unaligned, true, nullptr, blind_u);
+    Require(res_u.report.at("las_alignment").at("las_aligned_faces").get<int>() == 0,
+            "Test setup requires las_aligned_faces == 0");
+    Require(res_u.report.at("las_alignment").at("frame_depth_valid").get<bool>(),
+            "Unaligned frame with >= 256 blind_bypass pixels and >= 25% verified ratio must remain valid");
+    RequireNearScalar(res_u.verified_las_depth.At<float>(30, 30), 15.0, 1e-4,
+                      "Blind pixels inside unaligned dark frame must retain verified LAS depth");
+    Require(res_u.verified_las_depth.At<float>(80, 80) == 0.0f,
+            "Non-blind pixels MUST NOT leak into verified_las when las_aligned_faces == 0");
+    Require(res_u.report.at("las_alignment").at("verified_las_pixels").get<size_t>() ==
+                res_u.report.at("las_alignment").at("blind_bypass_las_pixels").get<size_t>(),
+            "When las_aligned_faces == 0, verified_las_pixels must equal blind_bypass_las_pixels");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -9245,6 +9484,8 @@ int main() {
        geosun::TestSfmMinMetricRangeRejectsZeroBaselineNearPoints},
       {"Shutter_ReanchorRigOutliersBentSlamAndCoherentBlock",
        geosun::TestShutterReanchorRigOutliersBentSlamAndCoherentBlock},
+      {"Monocular_PhotometricBlindLasVerificationAndNormalFusion",
+       geosun::TestPhotometricBlindLasVerificationAndNormalFusion},
   };
   for (const auto& c : cases) {
     try {

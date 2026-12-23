@@ -1578,3 +1578,41 @@
 | **`小场景` 终版修复** ([work/小场景-clean-20261223](../work/小场景-clean-20261223)) | **`296/296`** | — | **`16.8 s (-18%)`** · **`used=true` (`pol=true`)** `[-44.30, +44.29]` | **`0.8859 / 2.4851 px`** | **`118,189`** · `0.7114 / 1.7770 px` · `12.03 mm` | `Reanchor 0` 误吸附，零退化且提速 `18%` |
 
 - **未验证项**：① 尚未对终版 `树林`、`日本` 交付包运行下游 `GeosunSplat` 3DGS 训练及 `GeosunEval` 全 13 场景夜间基准回归（待 `GeosunSplat` 侧修复同步后一并跑通验真）；② `日本` 本次 `rigtest4` 复用了 `fix2` 的 `aligned.bin` 验证 `shutter → cleanup → export → check`（`MinMetricRangeM = 0.10 m` 在 `SfM` 源头的过滤已由 `树林-clean` 全流程及单测验真，尚未重跑 `日本` 完整 `sfm` 阶段）；③ `厦门室内`、`电力` 等其余场景尚未单独端到端重跑。
+
+## 48. 极端曝光过渡黑紫漂浮点与洞壁色偏跨仓根治（`涵洞` 10,000 轮 A/B 对照，2026-12-23）
+
+- **问题现象与三条正交根因（基于 [output/涵洞/output/checkpoint.resume](../output/涵洞/output/checkpoint.resume)，10,000 轮）**：
+  1. **上游 `GeosunPre` 被动单目对主动 LiDAR 的盲区误否决**：室外拍欠曝黑洞（如 `00058-L`、`00065-L`、`00070-L`）及深洞暗壁（`00347-L`）处 RGB 欠曝致盲，MoGe-2 在洞口脑补约 `4–5 m` 平墙并否决了 `8–23 m` 真实 `las_clean` 深度与面元法向（`00065-L` 最大有效深度被截断在 `5.21 m`），导致下游 `BilateralGrid` 深度引导错位且 `3×3 free_space` 空域约束失效。
+  2. **下游 `GeosunSplat` 外观解耦不足、负 EV 失控与 `1/g` 暗噪放大**：共享物理镜头 `CameraLightGrid` 无帧级门控，室外日光帧被迫共享洞内 LED 的 `-8.769 EV` 远距衰减；增益空间 TV 导数 $2^{\text{ev}}\ln 2$ 在深负 EV 处指数坍缩导致无界漂移；832 帧下 `BilateralGrid` 首访冷启动慢；且深负曝光（`-4 ~ -6 EV`）区 `sh0` 与 MRNF 误差图缺少异方差辐射可观测性加权，Scale-invariant Adam 将 8-bit JPEG 暗区天空蓝雾/暗红拖尾/色噪按 $1/g_{\text{eff}}$ 放大烤成洞口紫红墙面与深洞大片紫斑，同时诱导虚假 `SSIM-CS` 增密漂浮点。
+  3. **优化时序倒挂与宽波瓣 SB 替代漫反射**：`start_refine = 0` 使 `iter 206..618` 在 `grid_start = 253`、首轮全图网格遍历（`832` 帧）及 `free_space` 启动（`iter 3,040`）之前就撞顶 `2.70M`；`sb_min_beta = 0.25` 允许非负宽波瓣吸收曝光变化。
+- **四支柱第一性原理改造**（无场景特判开关，保持所有外部交付与检查点向后兼容）：
+  1. **Pillar 1（`GeosunPre`）**：[monocular.h](../src/geometry/monocular.h)、[monocular.cpp](../src/geometry/monocular.cpp)、[supervision.cpp](../src/geometry/supervision.cpp)、[supervision.md](supervision.md) 新增监督网格级 RGB 光度致盲掩码 `BuildPhotometricBlindMask`（欠曝 `Y <= 0.055 && maxRGB <= 0.12 && C_5x5 <= 0.050`；过曝 `minRGB >= 0.96 && C_5x5 <= 0.030`）。`FitFaceScaleToLas` 跳过致盲像素；非致盲明场严格保留 MoGe 深度/法向双否决（保护玻璃与细前景），致盲像素改用 `5×5` 深度相干邻域（`>= 6`）+ 非背向入射自洽放行，并在 `FuseLasNormals` 中对致盲区共面 LiDAR 面元高权替换 MoGe 脑补法向；`supervision.json` 增记 `blind_bypass_las_pixels` 与 `blind_fused_pixels`。
+  2. **Pillar 2（`GeosunSplat`）**：[bilateral_grid.hpp](../../GeosunSplat/src/training/components/bilateral_grid.hpp) / [bilateral_grid.cpp](../../GeosunSplat/src/training/components/bilateral_grid.cpp) / [bilateral_grid_forward.cu](../../GeosunSplat/src/training/kernels/bilateral_grid_forward.cu) / [bilateral_grid_backward.cu](../../GeosunSplat/src/training/kernels/bilateral_grid_backward.cu) / [bilateral_grid_tv.cu](../../GeosunSplat/src/training/kernels/bilateral_grid_tv.cu) / [checkpoint.cpp](../../GeosunSplat/src/training/checkpoint.cpp) 实现：（2A）`CameraLightGrid` 帧级门控 $m_i \in [0, 1]$（融合前后向、1 线程 GPU 投影 Adam、v5 序列化并兼容旧 v2–v4 检查点）；（2B）有界增益空间 Charbonnier TV（`ev < -5.5` 斜率线性下限 + `[-6.0, +4.0]` EV 二次软范围屏障）；（2C）每帧首访 `ch0` 辐射度闭式初始化（`keep_mask && alpha >= 0.5`，夹紧 `[-3.5, +1.5]` EV）。
+  3. **Pillar 3（`GeosunSplat`）**：前向融合输出异方差 Wiener 可观测性权重图 `obs_weight_map_`（$g_{\text{cut}} = 0.08$、$\tilde{\tau} = 0.25$，$g \ge 1 \Rightarrow 1.0$、$g \le 0.08 \Rightarrow 0.0$），仅乘入 3D Splat `raster_grad`（严格置于外观模型反传、`bg_separate` Alpha 校正与 `skybox` 反传之后）及 [mask_preprocess.cu](../../GeosunSplat/src/training/kernels/mask_preprocess.cu) 光度 `tile_error_map`（置于 `solid_boost` 之前，不削弱实心补洞与任何 LiDAR 几何监督）。
+  4. **Pillar 4（`GeosunSplat`）**：[scene_policy.cpp](../../GeosunSplat/src/io/scene_policy.cpp) 将未显式覆盖的 `start_refine` 对齐至 $\ge \min(\text{grid\_start} + N_{\text{train}},\; 8\%\,T)$（`涵洞` 为 `1,085`）；[trainer_step_loss.cpp](../../GeosunSplat/src/training/trainer_step_loss.cpp) 将 `free_space` 提前至 `min(8% * T, grid_start)`（`253`）；[parameters.cpp](../../GeosunSplat/src/core/parameters.cpp) `mrnf_defaults()` 收紧 `sb_min_beta: 0.25 -> 1.0`、`sb_color_reg: 0.15 -> 0.25`、`sb_chroma_reg: 0.60 -> 0.80`。
+- **编译与单测验收**：
+  - `GeosunPre`：`tools/windows/build.ps1 -Tests` 与 `-Delivery -Tests`（Ninja Release Dev & Delivery，`/W4` 零新增警告），CTest **2/2 `[PASS]`**（含 `Monocular_PhotometricBlindLasVerificationAndNormalFusion` 致盲放行、反例防误判、背向法向拒收、`has_normal==0` 法向补全及 `las_aligned_faces==0` 非致盲隔离护栏）。
+  - `GeosunSplat`：`scripts\build-windows-release.cmd test`，CTest **158/158 `[PASS]`**（含 5 项光度/门控真数值有限差分/`aux_grad` 阻断/有界 TV/首访 `bg_separate` 与非 `per_image_adam` 初始化/3 项 EV 融合与串行等价 Wiener `obs_weight`/v5 与旧 v3 检查点兼容及 `load_checkpoint_appearance` 跳过校验，`scene_policy` `stop_refine` 边界与 `SphericalBeta` 契约更新），`--version` 与 `--headless --help` 冒烟通过。
+- **独立跨仓 Code Review 与修复闭环**：
+  - `GeosunPre` 修复 3 处：在 `las_aligned_faces == 0 && blind_bypass_pixels >= 256` 场景阻断非致盲像素绕过 MoGe 否决（Critical）；`SupervisionRequest` 增配 `photometric_blind_version: 1` 防旧 `manifest.json` 缓存串用（Important）；同步掩码清零统计、`docs/output.md` 与 `docs/cache.md` 并补全单测。
+  - `GeosunSplat` 修复 6 处：`scene_policy` 对 `start_refine` 兜底夹紧至 `opt.stop_refine`（Critical）；修复 `!per_image_adam` 模式不递增 `image_steps_` 及旧 v2/v3 检查点反序列化未推断 `image_steps_` 导致续训重跑首访初始化的漏洞（Critical）；补齐双网格非融合串行回退路径的 `m_i·ev1` 累加至 `obs_weight_map_`（Important）；首访初始化提高有效覆盖门槛至 `alpha >= 0.80` 并在 `bg_separate` 下扣除 `(1-α)·Y_bg` 消除天空正偏（Important）；补全非 `charbonnier_tv` 投影同步、门控张量流同步、非法 HWC/越界 `frame_idx` 显式报错与 `init_scratch_` 状态交换（Important/Minor）。
+- **实景 10,000 轮受控 A/B 验证（只读复用 [work/涵洞](../work/涵洞)，独立输出至 [output/涵洞-exp-exposure-fix](../output/涵洞-exp-exposure-fix)，`geosunpre check` 返回 `passed: true`）**：
+
+| 维度与指标 | 基线（[output/涵洞](../output/涵洞)，10k） | 改造版（[output/涵洞-exp-exposure-fix](../output/涵洞-exp-exposure-fix)，10k） | 变化 |
+| --- | :---: | :---: | :---: |
+| 全场景有效 LAS 深度像素（`supervision.json`） | `542,975,853` | **`552,206,570`** | **`+9,230,717`**（致盲放行 `15.15M` 深度 / `11.47M` 法向） |
+| 过渡帧 `00065-L` / `00070-L` / `00347-L` 最大有效深度 | `5.21 m` / `5.30 m` / `2.64 m` | **`23.26 m` / `20.96 m` / `14.56 m`** | **`4.0× – 5.5×` 恢复洞内真值深度** |
+| 主视角红框漂浮点 `z ∈ [4, 5) m`（`op>0.05, las_d>0.20m`） | `928`（暗色 `764`） | **`37`（暗色 `7`）** | **`-96.0%`（暗色 `-99.1%`）** |
+| 主视角红框漂浮点 `z ∈ [2, 4)` / `[6, 7)` / `[7, 10) m` | `10` / `109` / `29` | **`0` / `48` / `11`** | **`-100%` / `-56.0%` / `-62.1%`** |
+| 隧道壁紫/靛色偏点（洞口 `[-10,-5)` / 中段 `[-30,-10)` / 深洞 `[-55,-45)`） | `1,046` / `1,178` / `6,280` | **`581` / `618` / `2,244`** | **`-44.5%` / `-47.5%` / `-64.3%`** |
+| 隧道壁暗红染色点（洞口 / 中段 / 深洞） | `34,429` / `64,803` / `17,049` | **`30,242` / `46,860` / `12,769`** | **`-12.2%` / `-27.7%` / `-25.1%`** |
+| `CameraLightGrid` `p05 EV` & 帧门控均值（室外 / 过渡 / 洞内 LED） | `-0.830 EV`（无门控） | **`-0.271 EV`**（`0.365 / 0.468 / 0.553`） | 室外误压暗降 `3×`，室外/洞内光场自然分离 |
+| `BilateralGrid` 过渡帧 `00058-L` / `00065-L` `[min, max]` EV | `[-3.78, +2.55]` / `[-3.81, +3.69]` | **`[-6.70, +1.46]` / `[-4.91, +1.58]`** | 首访到位且消除 `+3.7 EV` 过冲 |
+| `SphericalBeta` `beta_p10 / p50` & `frac_rgb>0.05` | `0.25 / 0.487` · `33.2%` | **`1.00 / 1.195` · `26.5%`** | 宽波瓣漫反射偷渡收紧，`SB` 开关视觉一致 |
+| 10,000 轮训练耗时（RTX 4090，38k 调度） | `01:43` | **`01:37`** | 零额外热路径开销（略快） |
+
+- **视口目检结论**（保留于 [output/涵洞-exp-exposure-fix/ab_renders](../output/涵洞-exp-exposure-fix/ab_renders)）：
+  - 主视角 `(-2.04, 3.68, 1.10)`（`base_sb.png` vs `fix_sb.png` / `fix_nosb.png`）：洞口黑紫色大团漂浮物与右侧洞拱暗红染色**完全消除**，洞道深处岩壁清晰通透，且开关 SB 视觉高度一致。
+  - 洞内反向望向强光洞口 `(-7.68, 1.23, 1.57)`（`base_exit_sb.png` vs `fix_exit_sb.png`）：阻塞步道的成团黑紫漂浮物**完全消失**。
+  - 深洞通道 `(-41.46, -21.58, 1.60)`（`base_deep_sb.png` vs `fix_deep_sb.png`）：右壁及顶拱大片紫色污染**完全消除**，且近壁真实蓝色喷漆与远壁红色标记完整保留（证明 Wiener 权重无虚假去饱和副作用）。
+- **未验证项**：① 尚未在 review 修复补丁合入后重跑 `涵洞` 10,000 / 38,000 轮实景训练及 `GeosunEval` 全多场景（含玻璃室内、纯室外强光、纯暗隧道）回归评测（注：review 补丁均为边界收紧与退化路径修复，未改变正常主路径数学）；② 尚未编译验证 `GeosunSplat` `windows-delivery`（`gs_train.exe`）产物。

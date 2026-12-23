@@ -52,6 +52,7 @@ constexpr double FarHorizonMinWorldRayZ = -0.35;
 constexpr double FarHorizonExitRatio = 0.50;
 constexpr double FarHorizonMinDepthM = 8.0;
 constexpr int OutOfBoxIgnoreVersion = 1;
+constexpr int PhotometricBlindVersion = 1;
 constexpr double OutOfBoxLasMarginM = 1.0;
 constexpr double OutOfBoxDepthMarginM = 1.5;
 constexpr int OutOfBoxMinCompArea = 16;
@@ -2304,6 +2305,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"rolling_shutter", rolling},
                   {"dynamic_las_filter_version", DynamicLasFilter::kVersion},
                   {"las_drift_warp_version", LasDriftWarp::kVersion},
+                  {"photometric_blind_version", PhotometricBlindVersion},
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};
@@ -2783,6 +2785,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     Image full_mask;
     int static_pixels = 0;
     Image prefiltered;
+    Image rgb_blind;
     Image las_depth;
     std::vector<uint32_t> las_normal_codes;
   };
@@ -2928,9 +2931,17 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             UnpackLasProjectionRecord(packed_buf.data(), size_t(rec.bytes), n,
                                       las_depth.Data<float>(), las_normal_codes.data());
           }
+          Image prefiltered = lens->Prefilter(photo);
+          Image rgb_blind;
+          if (photo.width == w && photo.height == h) {
+            rgb_blind = BuildPhotometricBlindMask(photo);
+          } else {
+            const Image grid_rgb = Resize(photo, w, h, ResizeMode::Area);
+            rgb_blind = BuildPhotometricBlindMask(grid_rgb);
+          }
           return LoadedInput{std::move(masks.allowed), std::move(masks.full_mask), static_count,
-                             lens->Prefilter(photo), std::move(las_depth),
-                             std::move(las_normal_codes)};
+                             std::move(prefiltered),   std::move(rgb_blind),
+                             std::move(las_depth),     std::move(las_normal_codes)};
         },
         las_proj_path);
 
@@ -2964,7 +2975,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto waiting = Clock::now();
       write_pool.Enqueue(
           [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),
-           estimates = std::move(estimates), las_depth = std::move(loaded.las_depth),
+           rgb_blind = std::move(loaded.rgb_blind), estimates = std::move(estimates),
+           las_depth = std::move(loaded.las_depth),
            las_normal_codes = std::move(loaded.las_normal_codes),
            static_pixels = loaded.static_pixels]() mutable {
             const Eigen::Vector3d* omega_ptr = rolling_moge ? &omega : nullptr;
@@ -2972,7 +2984,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
             auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
-                                         las_norm_ptr, write_mask, &world_up_cam);
+                                         las_norm_ptr, write_mask, &world_up_cam, rgb_blind);
             Image oob_grid;
             const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;
@@ -3019,6 +3031,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   ssi.report.contains("las_alignment") && ssi.report["las_alignment"].is_object()) {
                 ssi.report["las_alignment"]["frame_depth_valid"] = false;
                 ssi.report["las_alignment"]["verified_las_pixels"] = 0;
+                ssi.report["las_alignment"]["blind_bypass_las_pixels"] = 0;
               }
             }
             const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
