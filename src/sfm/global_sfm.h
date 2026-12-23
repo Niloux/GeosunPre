@@ -24,4 +24,22 @@ GlobalRotationResult SolveGlobalRotations(const Scene& scene, const std::vector<
                                           const ImuPriorContext& imu,
                                           const std::vector<RigFrame>& rig_frames);
 
+struct GlobalPositionResult {
+  std::vector<Eigen::Vector3d> centers;
+  std::vector<uint8_t> valid;
+  Eigen::Vector3d rig_translation = Eigen::Vector3d::Zero();
+  bool aligned_to_nav = false;
+  Json report;
+};
+
+// Stage 2: Coordinate-frame-consistent 3-path pre-init + GLOMAP-style joint (C_i, X_k, t_ext)
+// normalized-ray global positioning + Step 2c robust SE(3) alignment to ENH navigation (updates
+// rot.rotations in-place when aligning to ENH).
+GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstruction& model,
+                                          const std::vector<Pair>& clean_pairs, const Tracks& graph,
+                                          const std::vector<Eigen::Vector3d>& navigation,
+                                          const ImuPriorContext& imu,
+                                          const std::vector<RigFrame>& rig_frames,
+                                          GlobalRotationResult& rot, int workers);
+
 }  // namespace geosun

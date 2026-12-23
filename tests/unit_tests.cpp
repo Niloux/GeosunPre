@@ -10632,6 +10632,537 @@ void TestGlobalRotationAveragingLoopOutliersImuAndRig() {
   }
 }
 
+void TestGlobalPositioningAllSevenRegimes() {
+  Camera cam0;
+  cam0.width = 1600;
+  cam0.height = 1600;
+  cam0.params = {520.0, 520.0, 800.0, 800.0, 0.0, 0.0, 0.0, 0.0};
+  Camera cam1 = cam0;
+
+  // Build synthetic Reconstruction (pixels), clean Pairs, and Tracks from GT poses and 3D landmarks.
+  auto build_scene_and_tracks =
+      [&](const std::vector<Eigen::Matrix3d>& gt_R, const std::vector<Eigen::Vector3d>& gt_C,
+          const std::vector<uint32_t>& cams, const std::vector<int>& frames,
+          const std::vector<double>& times, const std::vector<Eigen::Vector3d>& pts3d,
+          const std::vector<std::pair<uint32_t, uint32_t>>& pair_edges, double pixel_noise_std,
+          Scene& scene, Reconstruction& model, std::vector<Pair>& pairs, Tracks& graph) {
+        const size_t n_imgs = gt_R.size();
+        scene = Scene{};
+        scene.images.resize(n_imgs);
+        model = Reconstruction{};
+        model.cameras = {cam0, cam1};
+        model.images.resize(n_imgs);
+        std::mt19937 rng(777888);
+        std::normal_distribution<double> pix_noise(0.0, pixel_noise_std);
+
+        // Project every 3D point into visible cameras (z > 0.3 m, inside circle r < 720 px).
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> pt_obs(pts3d.size());
+        for (size_t i = 0; i < n_imgs; ++i) {
+          scene.images[i].id = uint32_t(i);
+          scene.images[i].camera = cams[i];
+          scene.images[i].frame = frames[i];
+          scene.images[i].seconds = times[i];
+          scene.images[i].pose_seconds = times[i];
+          model.images[i].camera = cams[i];
+          const Camera& c = model.cameras[cams[i]];
+          for (size_t k = 0; k < pts3d.size(); ++k) {
+            const Eigen::Vector3d v = gt_R[i] * (pts3d[k] - gt_C[i]);
+            if (v.z() <= 0.35 || v.norm() > 60.0)
+              continue;
+            const Eigen::Vector2d px = c.Project(v) + Eigen::Vector2d(pix_noise(rng), pix_noise(rng));
+            if ((px - Eigen::Vector2d(800.0, 800.0)).norm() > 720.0)
+              continue;
+            const uint32_t fidx = uint32_t(model.images[i].pixels.size());
+            model.images[i].pixels.push_back(px);
+            model.images[i].points.push_back(NoPoint);
+            pt_obs[k].emplace_back(uint32_t(i), fidx);
+          }
+        }
+        // Lookup map (pt, img) -> feat
+        std::vector<std::unordered_map<uint32_t, uint32_t>> img_pt_feat(n_imgs);
+        for (size_t k = 0; k < pts3d.size(); ++k)
+          for (const auto& [im, fi] : pt_obs[k])
+            img_pt_feat[im][uint32_t(k)] = fi;
+
+        pairs.clear();
+        for (const auto& [a, b] : pair_edges) {
+          Pair p;
+          p.a = a;
+          p.b = b;
+          const Eigen::Matrix3d R_ba = gt_R[b] * gt_R[a].transpose();
+          const Eigen::Vector3d t_raw = gt_R[b] * (gt_C[a] - gt_C[b]);
+          const Eigen::Vector3d t_unit =
+              t_raw.norm() > 1e-9 ? t_raw.normalized() : Eigen::Vector3d(1, 0, 0);
+          p.relative.Set(Eigen::Quaterniond(R_ba).normalized(), t_unit);
+          std::vector<double> angles;
+          for (const auto& [pt_id, fa] : img_pt_feat[a]) {
+            const auto it = img_pt_feat[b].find(pt_id);
+            if (it == img_pt_feat[b].end())
+              continue;
+            p.inliers.push_back({fa, it->second});
+            const Eigen::Vector3d ua = (pts3d[pt_id] - gt_C[a]).normalized();
+            const Eigen::Vector3d ub = (pts3d[pt_id] - gt_C[b]).normalized();
+            angles.push_back(std::acos(std::clamp(ua.dot(ub), -1.0, 1.0)) * 180.0 / Pi);
+          }
+          if (p.inliers.size() >= 15) {
+            p.angle = angles.empty() ? 0.0 : Quantile(angles, 0.5);
+            pairs.push_back(std::move(p));
+          }
+        }
+        graph = Tracks(model, pairs);
+      };
+
+  auto make_rot_result = [&](const std::vector<Eigen::Matrix3d>& R_in, uint32_t root,
+                             bool in_enh, const std::optional<Eigen::Matrix3d>& R_ext) {
+    GlobalRotationResult r;
+    r.rotations = R_in;
+    r.in_component.assign(R_in.size(), 1);
+    r.root_image = root;
+    r.in_enh_rot_frame = in_enh;
+    r.rig_rotation = R_ext;
+    return r;
+  };
+
+  // Regime 1: Straight collinear walking corridor (30 frames, NO nav) -> zero collinearity degeneracy.
+  {
+    constexpr int kN = 30;
+    std::vector<Eigen::Matrix3d> gt_R(kN);
+    std::vector<Eigen::Vector3d> gt_C(kN);
+    std::vector<uint32_t> cams(kN, 0);
+    std::vector<int> frames(kN);
+    std::vector<double> times(kN);
+    // Camera looks along +X (z_cam = +X, x_cam = -Y, y_cam = -Z) with non-uniform step spacing!
+    Eigen::Matrix3d R_fwd;
+    R_fwd << 0, -1, 0, 0, 0, -1, 1, 0, 0;
+    double x = 0.0;
+    for (int i = 0; i < kN; ++i) {
+      gt_R[size_t(i)] = R_fwd;
+      gt_C[size_t(i)] = Eigen::Vector3d(x, 0.0, 0.0);
+      x += (i % 3 == 0) ? 0.45 : ((i % 3 == 1) ? 0.85 : 0.60);
+      frames[size_t(i)] = i;
+      times[size_t(i)] = double(i) * 0.5;
+    }
+    std::mt19937 rng(101);
+    std::uniform_real_distribution<double> ux(-1.0, x + 5.0), uy(-6.0, 6.0), uz(-2.5, 4.0);
+    std::vector<Eigen::Vector3d> pts;
+    for (int k = 0; k < 500; ++k) {
+      Eigen::Vector3d p(ux(rng), uy(rng), uz(rng));
+      if (std::abs(p.y()) < 1.2 && std::abs(p.z()) < 1.0)
+        p.y() += (p.y() >= 0 ? 2.0 : -2.0);
+      pts.push_back(p);
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    for (int i = 0; i < kN; ++i)
+      for (int s : {1, 2, 3})
+        if (i + s < kN)
+          edges.emplace_back(uint32_t(i), uint32_t(i + s));
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, edges, 0.15, scene, model, pairs,
+                           graph);
+    auto rot = make_rot_result(gt_R, 0, false, std::nullopt);
+    ImuPriorContext imu;
+    const auto pos = SolveGlobalPositions(scene, model, pairs, graph, {}, imu, {}, rot, 4);
+    Require(!pos.aligned_to_nav, "Pure visual corridor must not set aligned_to_nav");
+    // Fit 1D similarity (scale + shift) along corridor to check relative spacing accuracy < 2%.
+    const double gt_len = (gt_C.back() - gt_C.front()).norm();
+    const double est_len = (pos.centers.back() - pos.centers.front()).norm();
+    Require(est_len > 1e-3, "Corridor must not collapse to zero length");
+    const double scale = gt_len / est_len;
+    const Eigen::Vector3d shift = gt_C.front() - scale * pos.centers.front();
+    double max_err = 0.0;
+    for (int i = 0; i < kN; ++i) {
+      Require(pos.valid[size_t(i)] != 0, "All corridor cameras must be valid");
+      max_err = std::max(max_err, (scale * pos.centers[size_t(i)] + shift - gt_C[size_t(i)]).norm());
+    }
+    Require(max_err < 0.02 * gt_len,
+            "Regime 1 straight corridor spacing error must be < 2% of length, got " +
+                std::to_string(max_err) + " m (len=" + std::to_string(gt_len) + ")");
+  }
+
+  // Helper to construct a 40-frame stereo closed loop (80 images) for Regimes 2, 3, 4, 5, 6, 7.
+  auto make_stereo_loop_data = [&](bool stationary_block, bool pure_rot_turn,
+                                   std::vector<Eigen::Matrix3d>& gt_R,
+                                   std::vector<Eigen::Vector3d>& gt_C,
+                                   std::vector<Eigen::Quaterniond>& gt_body,
+                                   std::vector<uint32_t>& cams, std::vector<int>& frames,
+                                   std::vector<double>& times, std::vector<Eigen::Vector3d>& pts,
+                                   std::vector<RigFrame>& rig_frames,
+                                   std::array<Eigen::Matrix3d, 2>& gt_bore,
+                                   Eigen::Vector3d& gt_t_ext) {
+    constexpr int kF = 40;
+    const double radius = 8.0;
+    gt_bore[0] = (Eigen::AngleAxisd(0.25, Eigen::Vector3d::UnitX()) *
+                  Eigen::AngleAxisd(-0.4, Eigen::Vector3d::UnitZ()))
+                     .toRotationMatrix();
+    gt_bore[1] = (Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitX()) *
+                  Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitZ()))
+                     .toRotationMatrix();
+    const Eigen::Vector3d lev_l(0.0, 0.06, 0.0);
+    const Eigen::Vector3d lev_r(0.0, -0.06, 0.0);
+    gt_t_ext = gt_bore[1] * (lev_l - lev_r);  // R_r * (C_l - C_r)
+
+    gt_R.resize(size_t(2 * kF));
+    gt_C.resize(size_t(2 * kF));
+    gt_body.resize(size_t(2 * kF));
+    cams.resize(size_t(2 * kF));
+    frames.resize(size_t(2 * kF));
+    times.resize(size_t(2 * kF));
+    rig_frames.clear();
+
+    for (int f = 0; f < kF; ++f) {
+      double s = double(f) / double(kF);
+      double yaw = 2.0 * Pi * s;
+      Eigen::Vector3d pb(radius * std::cos(yaw), radius * std::sin(yaw), 0.15 * std::sin(2.0 * yaw));
+      if (stationary_block && f >= 14 && f <= 25) {
+        // Hold completely stationary at frame 14 position (12 frames) with tiny orientation wobble.
+        const double yaw0 = 2.0 * Pi * (14.0 / double(kF));
+        pb = Eigen::Vector3d(radius * std::cos(yaw0), radius * std::sin(yaw0),
+                             0.15 * std::sin(2.0 * yaw0));
+        yaw = yaw0 + 0.01 * std::sin(double(f - 14));
+      } else if (pure_rot_turn && f >= 15 && f <= 20) {
+        // Pure-rotation indoor turn (< 5 mm step, 45 deg yaw sweep across 6 frames).
+        const double yaw0 = 2.0 * Pi * (15.0 / double(kF));
+        pb = Eigen::Vector3d(radius * std::cos(yaw0), radius * std::sin(yaw0), 0.0) +
+             Eigen::Vector3d(0.002 * double(f - 15), 0.0, 0.0);
+        yaw = yaw0 + (45.0 * Pi / 180.0) * (double(f - 15) / 5.0);
+      }
+      // Body +Z forward/outward so fisheye sees surrounding cylinder landmarks cleanly.
+      const Eigen::Quaterniond qb =
+          (Eigen::AngleAxisd(yaw + 0.5 * Pi, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(0.5 * Pi, Eigen::Vector3d::UnitX()) *
+           Eigen::AngleAxisd(0.05 * std::sin(3.0 * yaw), Eigen::Vector3d::UnitY()))
+              .normalized();
+      const uint32_t il = uint32_t(2 * f), ir = uint32_t(2 * f + 1);
+      gt_body[il] = qb;
+      gt_body[ir] = qb;
+      gt_R[il] = gt_bore[0] * qb.toRotationMatrix().transpose();
+      gt_R[ir] = gt_bore[1] * qb.toRotationMatrix().transpose();
+      gt_C[il] = pb + qb * lev_l;
+      gt_C[ir] = pb + qb * lev_r;
+      cams[il] = 0;
+      cams[ir] = 1;
+      frames[il] = f;
+      frames[ir] = f;
+      times[il] = double(f) * 0.5;
+      times[ir] = double(f) * 0.5;
+      rig_frames.push_back({il, ir, 0.0, true, Eigen::Quaterniond::Identity(),
+                            Eigen::Vector3d::Zero()});
+    }
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<double> uang(0.0, 2.0 * Pi), ur_in(1.5, 5.5), ur_out(10.5, 16.0),
+        uz(-3.5, 4.5);
+    pts.clear();
+    for (int k = 0; k < 900; ++k) {
+      const double a = uang(rng);
+      const double rad = (k % 2 == 0) ? ur_in(rng) : ur_out(rng);
+      pts.emplace_back(rad * std::cos(a), rad * std::sin(a), uz(rng));
+    }
+  };
+
+  auto build_stereo_edges = [](int kF, bool drop_lr_stationary) {
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    for (int f = 0; f < kF; ++f) {
+      for (int s : {1, 2}) {
+        const int fn = (f + s) % kF;
+        edges.emplace_back(uint32_t(2 * f), uint32_t(2 * fn));
+        edges.emplace_back(uint32_t(2 * f + 1), uint32_t(2 * fn + 1));
+      }
+      if (!drop_lr_stationary || f < 14 || f > 25)
+        edges.emplace_back(uint32_t(2 * f), uint32_t(2 * f + 1));
+    }
+    return edges;
+  };
+
+  // Regime 2: Stationary sh_LR == 0 block (12 frames) + Soft Rig -> centers < 2 cm, L-R < 1.5 cm.
+  {
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Vector3d> gt_C;
+    std::vector<Eigen::Quaterniond> gt_body;
+    std::vector<uint32_t> cams;
+    std::vector<int> frames;
+    std::vector<double> times;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<RigFrame> rig_frames;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    Eigen::Vector3d gt_t_ext;
+    make_stereo_loop_data(true, false, gt_R, gt_C, gt_body, cams, frames, times, pts, rig_frames,
+                          gt_bore, gt_t_ext);
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, build_stereo_edges(40, true), 0.15,
+                           scene, model, pairs, graph);
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = gt_body;
+    imu.boresight = gt_bore;
+    imu.verified = {true, true};
+    auto rot = make_rot_result(gt_R, 0, true, gt_bore[1] * gt_bore[0].transpose());
+    const auto pos = SolveGlobalPositions(scene, model, pairs, graph, gt_C, imu, rig_frames, rot, 4);
+    Require(pos.aligned_to_nav, "Regime 2 must align to nav");
+    double max_stat_err = 0.0, max_lr_err = 0.0;
+    for (int f = 14; f <= 25; ++f) {
+      const uint32_t il = uint32_t(2 * f), ir = uint32_t(2 * f + 1);
+      max_stat_err = std::max(max_stat_err, (pos.centers[il] - gt_C[il]).norm());
+      max_stat_err = std::max(max_stat_err, (pos.centers[ir] - gt_C[ir]).norm());
+      const double bl_err =
+          std::abs((pos.centers[il] - pos.centers[ir]).norm() - (gt_C[il] - gt_C[ir]).norm());
+      max_lr_err = std::max(max_lr_err, bl_err);
+    }
+    Require(max_stat_err < 0.02,
+            "Regime 2 stationary center error must be < 2 cm, got " + std::to_string(max_stat_err));
+    Require(max_lr_err < 0.015,
+            "Regime 2 stationary L-R baseline error must be < 1.5 cm, got " +
+                std::to_string(max_lr_err));
+  }
+
+  // Regime 3: 2.6 m bent SLAM + verified dual-lens IMU -> recovers true closed loop (< 2 cm!).
+  {
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Vector3d> gt_C;
+    std::vector<Eigen::Quaterniond> gt_body;
+    std::vector<uint32_t> cams;
+    std::vector<int> frames;
+    std::vector<double> times;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<RigFrame> rig_frames;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    Eigen::Vector3d gt_t_ext;
+    make_stereo_loop_data(false, false, gt_R, gt_C, gt_body, cams, frames, times, pts, rig_frames,
+                          gt_bore, gt_t_ext);
+    // Synthesize smooth bent SLAM: rotate incremental steps & body orientations by cumulative yaw bend
+    // reaching 25 deg (~3.3 m end-to-end opening on radius 8 m loop!).
+    std::vector<Eigen::Vector3d> bent_nav(gt_C.size());
+    std::vector<Eigen::Quaterniond> bent_body(gt_body.size());
+    for (int f = 0; f < 40; ++f) {
+      const double bend_rad = (25.0 * Pi / 180.0) * (double(f) / 39.0);
+      const Eigen::Quaterniond q_bend(Eigen::AngleAxisd(bend_rad, Eigen::Vector3d::UnitZ()));
+      for (int c = 0; c < 2; ++c) {
+        const size_t id = size_t(2 * f + c);
+        bent_body[id] = (q_bend * gt_body[id]).normalized();
+        if (f == 0) {
+          bent_nav[id] = gt_C[id];
+        } else {
+          const size_t prev = size_t(2 * (f - 1) + c);
+          bent_nav[id] = bent_nav[prev] + q_bend * (gt_C[id] - gt_C[prev]);
+        }
+      }
+    }
+    const double nav_gap = ((bent_nav[78] - bent_nav[0]) - (gt_C[78] - gt_C[0])).norm();
+    Require(nav_gap > 2.5, "Synthetic SLAM bend must open loop by > 2.5 m, got " +
+                               std::to_string(nav_gap));
+
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, build_stereo_edges(40, false),
+                           0.15, scene, model, pairs, graph);
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = bent_body;
+    imu.boresight = gt_bore;
+    imu.verified = {true, true};
+    auto rot = make_rot_result(gt_R, 0, true, gt_bore[1] * gt_bore[0].transpose());
+    const auto pos =
+        SolveGlobalPositions(scene, model, pairs, graph, bent_nav, imu, rig_frames, rot, 4);
+    // Check true loop-closure geometry (align recovered closed loop to GT by SE(3) rigid fit).
+    Eigen::Vector3d mean_e = Eigen::Vector3d::Zero(), mean_g = Eigen::Vector3d::Zero();
+    for (size_t i = 0; i < gt_C.size(); ++i) {
+      mean_e += pos.centers[i];
+      mean_g += gt_C[i];
+    }
+    mean_e /= double(gt_C.size());
+    mean_g /= double(gt_C.size());
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    for (size_t i = 0; i < gt_C.size(); ++i)
+      cov += (gt_C[i] - mean_g) * (pos.centers[i] - mean_e).transpose();
+    const Eigen::JacobiSVD<Eigen::Matrix3d> svd(cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Eigen::Matrix3d R_fit = svd.matrixU() * svd.matrixV().transpose();
+    if (R_fit.determinant() < 0) {
+      Eigen::Matrix3d U = svd.matrixU();
+      U.col(2) = -U.col(2);
+      R_fit = U * svd.matrixV().transpose();
+    }
+    const Eigen::Vector3d t_fit = mean_g - R_fit * mean_e;
+    double max_loop_err = 0.0;
+    for (size_t i = 0; i < gt_C.size(); ++i)
+      max_loop_err = std::max(max_loop_err, (R_fit * pos.centers[i] + t_fit - gt_C[i]).norm());
+    Require(max_loop_err < 0.02,
+            "Regime 3 bent SLAM closed-loop error must be < 2 cm, got " +
+                std::to_string(max_loop_err));
+  }
+
+  // Regime 4: Isolated 25 cm POS glitch at frame 20 -> reconstructed step matches GT < 2 cm.
+  {
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Vector3d> gt_C;
+    std::vector<Eigen::Quaterniond> gt_body;
+    std::vector<uint32_t> cams;
+    std::vector<int> frames;
+    std::vector<double> times;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<RigFrame> rig_frames;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    Eigen::Vector3d gt_t_ext;
+    make_stereo_loop_data(false, false, gt_R, gt_C, gt_body, cams, frames, times, pts, rig_frames,
+                          gt_bore, gt_t_ext);
+    std::vector<Eigen::Vector3d> glitch_nav = gt_C;
+    for (int f = 20; f < 40; ++f) {
+      glitch_nav[size_t(2 * f)] += Eigen::Vector3d(0.25, 0.0, 0.0);
+      glitch_nav[size_t(2 * f + 1)] += Eigen::Vector3d(0.25, 0.0, 0.0);
+    }
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, build_stereo_edges(40, false),
+                           0.15, scene, model, pairs, graph);
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = gt_body;
+    imu.boresight = gt_bore;
+    imu.verified = {true, true};
+    auto rot = make_rot_result(gt_R, 0, true, gt_bore[1] * gt_bore[0].transpose());
+    const auto pos =
+        SolveGlobalPositions(scene, model, pairs, graph, glitch_nav, imu, rig_frames, rot, 4);
+    const Eigen::Vector3d est_step = pos.centers[40] - pos.centers[38];
+    const Eigen::Vector3d gt_step = gt_C[40] - gt_C[38];
+    const double step_err = (est_step - gt_step).norm();
+    Require(step_err < 0.02, "Regime 4 step error across 25 cm POS glitch must be < 2 cm, got " +
+                                 std::to_string(step_err));
+  }
+
+  // Regime 5: No-IMU metric scene (imu.verified={false,false}, nav non-empty, 110 deg arbitrary
+  // Stage-1 visual-to-ENH rotation) -> Step 2a/2b strictly in Stage-1 visual frame, Step 2c SE(3)
+  // aligns back to ENH within < 3 cm and < 1 deg!
+  {
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Vector3d> gt_C;
+    std::vector<Eigen::Quaterniond> gt_body;
+    std::vector<uint32_t> cams;
+    std::vector<int> frames;
+    std::vector<double> times;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<RigFrame> rig_frames;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    Eigen::Vector3d gt_t_ext;
+    make_stereo_loop_data(false, false, gt_R, gt_C, gt_body, cams, frames, times, pts, rig_frames,
+                          gt_bore, gt_t_ext);
+    // Rotate Stage-1 rotations into arbitrary visual frame (110 deg offset from ENH!).
+    const Eigen::Matrix3d R_vis_from_enh =
+        Eigen::AngleAxisd(110.0 * Pi / 180.0, Eigen::Vector3d(0.3, -0.5, 0.8).normalized())
+            .toRotationMatrix();
+    std::vector<Eigen::Matrix3d> vis_R(gt_R.size());
+    for (size_t i = 0; i < gt_R.size(); ++i)
+      vis_R[i] = gt_R[i] * R_vis_from_enh.transpose();
+
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, build_stereo_edges(40, false),
+                           0.15, scene, model, pairs, graph);
+    ImuPriorContext imu;  // verified = {false, false}
+    auto rot = make_rot_result(vis_R, 0, false, gt_bore[1] * gt_bore[0].transpose());
+    const auto pos = SolveGlobalPositions(scene, model, pairs, graph, gt_C, imu, rig_frames, rot, 4);
+    Require(pos.aligned_to_nav, "Regime 5 must align visual frame to ENH nav in Step 2c");
+    double max_pos_err = 0.0, max_rot_err = 0.0;
+    for (size_t i = 0; i < gt_C.size(); ++i) {
+      max_pos_err = std::max(max_pos_err, (pos.centers[i] - gt_C[i]).norm());
+      max_rot_err = std::max(max_rot_err, RotationAngleDeg(rot.rotations[i] * gt_R[i].transpose()));
+    }
+    Require(max_pos_err < 0.03,
+            "Regime 5 no-IMU 110-deg ENH pos err must be < 3 cm, got " +
+                std::to_string(max_pos_err));
+    Require(max_rot_err < 1.0,
+            "Regime 5 no-IMU 110-deg ENH rot err must be < 1 deg, got " +
+                std::to_string(max_rot_err));
+  }
+
+  // Regime 6: Single-lens verified IMU mixed mode ({true, false}) + sync rig -> < 3 cm in ENH.
+  {
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Vector3d> gt_C;
+    std::vector<Eigen::Quaterniond> gt_body;
+    std::vector<uint32_t> cams;
+    std::vector<int> frames;
+    std::vector<double> times;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<RigFrame> rig_frames;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    Eigen::Vector3d gt_t_ext;
+    make_stereo_loop_data(false, false, gt_R, gt_C, gt_body, cams, frames, times, pts, rig_frames,
+                          gt_bore, gt_t_ext);
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, build_stereo_edges(40, false),
+                           0.15, scene, model, pairs, graph);
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = gt_body;
+    imu.boresight = gt_bore;
+    imu.verified = {true, false};
+    auto rot = make_rot_result(gt_R, 0, true, gt_bore[1] * gt_bore[0].transpose());
+    const auto pos = SolveGlobalPositions(scene, model, pairs, graph, gt_C, imu, rig_frames, rot, 4);
+    double max_pos_err = 0.0;
+    for (size_t i = 0; i < gt_C.size(); ++i)
+      max_pos_err = std::max(max_pos_err, (pos.centers[i] - gt_C[i]).norm());
+    Require(max_pos_err < 0.03,
+            "Regime 6 single-lens IMU mixed mode pos err must be < 3 cm, got " +
+                std::to_string(max_pos_err));
+  }
+
+  // Regime 7 (Review Focus #1 & #2): Duplicate same-image observations in Tracks + pure-rotation
+  // indoor turn (< 1 cm nav step, 45 deg sweep) in Path 2 (no IMU) -> zero crash/NaN & < 3 cm.
+  {
+    std::vector<Eigen::Matrix3d> gt_R;
+    std::vector<Eigen::Vector3d> gt_C;
+    std::vector<Eigen::Quaterniond> gt_body;
+    std::vector<uint32_t> cams;
+    std::vector<int> frames;
+    std::vector<double> times;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<RigFrame> rig_frames;
+    std::array<Eigen::Matrix3d, 2> gt_bore;
+    Eigen::Vector3d gt_t_ext;
+    make_stereo_loop_data(false, true, gt_R, gt_C, gt_body, cams, frames, times, pts, rig_frames,
+                          gt_bore, gt_t_ext);
+    Scene scene;
+    Reconstruction model;
+    std::vector<Pair> pairs;
+    Tracks graph(model, pairs);
+    build_scene_and_tracks(gt_R, gt_C, cams, frames, times, pts, build_stereo_edges(40, false),
+                           0.15, scene, model, pairs, graph);
+    // Inject duplicate same-image observations into the first 50 tracks (Review Focus #1).
+    for (size_t t = 0; t < std::min<size_t>(50, graph.tracks.size()); ++t)
+      if (!graph.tracks[t].empty())
+        graph.tracks[t].push_back(graph.tracks[t].front());
+    const Eigen::Matrix3d R_vis =
+        Eigen::AngleAxisd(75.0 * Pi / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    std::vector<Eigen::Matrix3d> vis_R(gt_R.size());
+    for (size_t i = 0; i < gt_R.size(); ++i)
+      vis_R[i] = gt_R[i] * R_vis.transpose();
+    ImuPriorContext imu;
+    auto rot = make_rot_result(vis_R, 0, false, gt_bore[1] * gt_bore[0].transpose());
+    const auto pos = SolveGlobalPositions(scene, model, pairs, graph, gt_C, imu, rig_frames, rot, 4);
+    double max_pos_err = 0.0;
+    for (size_t i = 0; i < gt_C.size(); ++i) {
+      Require(pos.centers[i].allFinite(), "Regime 7 centers must be finite");
+      max_pos_err = std::max(max_pos_err, (pos.centers[i] - gt_C[i]).norm());
+    }
+    Require(max_pos_err < 0.03,
+            "Regime 7 dup-obs + pure-rotation turn err must be < 3 cm, got " +
+                std::to_string(max_pos_err));
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -10795,6 +11326,8 @@ int main() {
        geosun::TestExplicitSchurBorderedClusterPrecondSpdAndParity},
       {"GlobalSfm_RotationAveragingLoopOutliersImuAndRig",
        geosun::TestGlobalRotationAveragingLoopOutliersImuAndRig},
+      {"GlobalSfm_PositioningAllSevenRegimes",
+       geosun::TestGlobalPositioningAllSevenRegimes},
   };
   for (const auto& c : cases) {
     try {

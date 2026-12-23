@@ -1,12 +1,18 @@
 #include "sfm/global_sfm.h"
+#include "gpu/device.h"
+#include <ceres/ceres.h>
 #include <Eigen/Eigenvalues>
+#include <Eigen/SVD>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <numeric>
 #include <queue>
+#include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 namespace geosun {
@@ -628,6 +634,1036 @@ GlobalRotationResult SolveGlobalRotations(const Scene& scene, const std::vector<
       " pairs, median " +
       std::to_string(kept_errors_deg.empty() ? 0.0 : Quantile(kept_errors_deg, 0.5)) + " deg in " +
       std::to_string(Seconds(started)) + " s");
+  return result;
+}
+
+namespace {
+
+// Analytical GLOMAP normalized bearing-ray residual:
+//   r(C_i, X_k) = w * ( (X_k - C_i) / sqrt(||X_k - C_i||^2 + eps^2) - u_ik )
+struct GlobalRayCost final : ceres::SizedCostFunction<3, 3, 3> {
+  Eigen::Vector3d u;
+  double weight;
+  static constexpr double kEps2 = 1e-6;  // eps = 1e-3 m
+
+  GlobalRayCost(const Eigen::Vector3d& world_ray, double w) : u(world_ray), weight(w) {}
+
+  bool Evaluate(double const* const* parameters, double* residuals,
+                double** jacobians) const override {
+    const Eigen::Map<const Eigen::Vector3d> C(parameters[0]);
+    const Eigen::Map<const Eigen::Vector3d> X(parameters[1]);
+    const Eigen::Vector3d d = X - C;
+    const double n2 = d.squaredNorm() + kEps2;
+    const double inv_n = 1.0 / std::sqrt(n2);
+    const Eigen::Vector3d d_hat = d * inv_n;
+    Eigen::Map<Eigen::Vector3d> r(residuals);
+    r = weight * (d_hat - u);
+    if (jacobians) {
+      const Eigen::Matrix3d J =
+          (weight * inv_n) * (Eigen::Matrix3d::Identity() - d_hat * d_hat.transpose());
+      if (jacobians[0]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> jc(jacobians[0]);
+        jc = -J;
+      }
+      if (jacobians[1]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> jx(jacobians[1]);
+        jx = J;
+      }
+    }
+    return true;
+  }
+};
+
+// Analytical 3D vector displacement prior: r = (C_b - C_a - delta) / sigma.
+struct GlobalDispCost final : ceres::SizedCostFunction<3, 3, 3> {
+  Eigen::Vector3d delta;
+  double inv_sigma;
+  GlobalDispCost(const Eigen::Vector3d& d, double sigma) : delta(d), inv_sigma(1.0 / sigma) {}
+
+  bool Evaluate(double const* const* parameters, double* residuals,
+                double** jacobians) const override {
+    const Eigen::Map<const Eigen::Vector3d> Ca(parameters[0]);
+    const Eigen::Map<const Eigen::Vector3d> Cb(parameters[1]);
+    Eigen::Map<Eigen::Vector3d> r(residuals);
+    r = ((Cb - Ca) - delta) * inv_sigma;
+    if (jacobians) {
+      if (jacobians[0]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> ja(jacobians[0]);
+        ja = -inv_sigma * Eigen::Matrix3d::Identity();
+      }
+      if (jacobians[1]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> jb(jacobians[1]);
+        jb = inv_sigma * Eigen::Matrix3d::Identity();
+      }
+    }
+    return true;
+  }
+};
+
+// Rotation-invariant scalar step-length prior: r = (||C_b - C_a|| - step) / sigma.
+struct GlobalStepLenCost final : ceres::SizedCostFunction<1, 3, 3> {
+  double step;
+  double inv_sigma;
+  GlobalStepLenCost(double s, double sigma) : step(s), inv_sigma(1.0 / sigma) {}
+
+  bool Evaluate(double const* const* parameters, double* residuals,
+                double** jacobians) const override {
+    const Eigen::Map<const Eigen::Vector3d> Ca(parameters[0]);
+    const Eigen::Map<const Eigen::Vector3d> Cb(parameters[1]);
+    const Eigen::Vector3d d = Cb - Ca;
+    const double len = std::sqrt(d.squaredNorm() + 1e-12);
+    residuals[0] = (len - step) * inv_sigma;
+    if (jacobians) {
+      const Eigen::RowVector3d g = (d.transpose() / len) * inv_sigma;
+      if (jacobians[0]) {
+        Eigen::Map<Eigen::RowVector3d> ja(jacobians[0]);
+        ja = -g;
+      }
+      if (jacobians[1]) {
+        Eigen::Map<Eigen::RowVector3d> jb(jacobians[1]);
+        jb = g;
+      }
+    }
+    return true;
+  }
+};
+
+// Analytical soft stereo Rig position prior: r = (R_r * (C_l - dt_true - C_r) - t_ext) / sigma.
+struct GlobalRigPosCost final : ceres::SizedCostFunction<3, 3, 3, 3> {
+  Eigen::Matrix3d R_r;
+  Eigen::Vector3d dt_true;
+  double inv_sigma;
+  GlobalRigPosCost(const Eigen::Matrix3d& Rr, const Eigen::Vector3d& dt, double sigma)
+      : R_r(Rr), dt_true(dt), inv_sigma(1.0 / sigma) {}
+
+  bool Evaluate(double const* const* parameters, double* residuals,
+                double** jacobians) const override {
+    const Eigen::Map<const Eigen::Vector3d> Cl(parameters[0]);
+    const Eigen::Map<const Eigen::Vector3d> Cr(parameters[1]);
+    const Eigen::Map<const Eigen::Vector3d> text(parameters[2]);
+    Eigen::Map<Eigen::Vector3d> r(residuals);
+    r = (R_r * (Cl - dt_true - Cr) - text) * inv_sigma;
+    if (jacobians) {
+      if (jacobians[0]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> jl(jacobians[0]);
+        jl = R_r * inv_sigma;
+      }
+      if (jacobians[1]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> jr(jacobians[1]);
+        jr = -R_r * inv_sigma;
+      }
+      if (jacobians[2]) {
+        Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> jt(jacobians[2]);
+        jt = -inv_sigma * Eigen::Matrix3d::Identity();
+      }
+    }
+    return true;
+  }
+};
+
+// Linear factor for Step 2a IRLS: A_i * x_i + A_j * x_j + A_k * x_k = rhs (up to 3 3D blocks).
+struct LinFactor3 {
+  int vars[3] = {-1, -1, -1};
+  Eigen::Matrix3d A[3];
+  Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
+  double base_w = 1.0;  // weight^2 multiplier
+  double huber_delta = 0.25;
+  int n_vars = 0;
+};
+
+void SolveLinearIrls3D(int num_vars, const std::vector<LinFactor3>& factors, Eigen::VectorXd& x,
+                       int irls_rounds) {
+  if (num_vars <= 0 || factors.empty())
+    return;
+  const int dim = 3 * num_vars;
+  if (x.size() != dim)
+    x = Eigen::VectorXd::Zero(dim);
+
+  // Build symbolic pattern once.
+  std::vector<Eigen::Triplet<double>> pat;
+  pat.reserve(size_t(num_vars) * 3 + factors.size() * 27);
+  for (int v = 0; v < num_vars; ++v)
+    for (int d = 0; d < 3; ++d)
+      pat.emplace_back(3 * v + d, 3 * v + d, 1.0);
+  for (const auto& f : factors) {
+    for (int a = 0; a < f.n_vars; ++a) {
+      if (f.vars[a] < 0)
+        continue;
+      for (int b = a; b < f.n_vars; ++b) {
+        if (f.vars[b] < 0)
+          continue;
+        const int va = f.vars[a], vb = f.vars[b];
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c) {
+            pat.emplace_back(3 * va + r, 3 * vb + c, 1.0);
+            if (va != vb)
+              pat.emplace_back(3 * vb + c, 3 * va + r, 1.0);
+          }
+      }
+    }
+  }
+  Eigen::SparseMatrix<double> pattern(dim, dim);
+  pattern.setFromTriplets(pat.begin(), pat.end());
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+  solver.analyzePattern(pattern);
+
+  std::vector<Eigen::Triplet<double>> triplets;
+  triplets.reserve(pat.size());
+  for (int round = 0; round < irls_rounds; ++round) {
+    triplets.clear();
+    Eigen::VectorXd g = Eigen::VectorXd::Zero(dim);
+    for (int v = 0; v < num_vars; ++v)
+      for (int d = 0; d < 3; ++d)
+        triplets.emplace_back(3 * v + d, 3 * v + d, 1e-6);
+    for (const auto& f : factors) {
+      double w = f.base_w;
+      if (round > 0 && f.huber_delta > 0.0) {
+        Eigen::Vector3d res = -f.rhs;
+        for (int a = 0; a < f.n_vars; ++a)
+          if (f.vars[a] >= 0)
+            res.noalias() += f.A[a] * x.segment<3>(3 * f.vars[a]);
+        const double rn = res.norm();
+        if (rn > f.huber_delta)
+          w *= (f.huber_delta / rn);
+      }
+      if (!(w > 1e-12))
+        continue;
+      for (int a = 0; a < f.n_vars; ++a) {
+        const int va = f.vars[a];
+        if (va < 0)
+          continue;
+        g.segment<3>(3 * va).noalias() += w * (f.A[a].transpose() * f.rhs);
+        for (int b = a; b < f.n_vars; ++b) {
+          const int vb = f.vars[b];
+          if (vb < 0)
+            continue;
+          const Eigen::Matrix3d H_ab = w * (f.A[a].transpose() * f.A[b]);
+          for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) {
+              triplets.emplace_back(3 * va + r, 3 * vb + c, H_ab(r, c));
+              if (va != vb)
+                triplets.emplace_back(3 * vb + c, 3 * va + r, H_ab(r, c));
+            }
+        }
+      }
+    }
+    Eigen::SparseMatrix<double> H(dim, dim);
+    H.setFromTriplets(triplets.begin(), triplets.end());
+    solver.factorize(H);
+    if (solver.info() != Eigen::Success)
+      break;
+    const Eigen::VectorXd sol = solver.solve(g);
+    if (solver.info() != Eigen::Success || !sol.allFinite())
+      break;
+    x = sol;
+  }
+}
+
+bool FitRobustAlignment(const std::vector<Eigen::Vector3d>& src,
+                        const std::vector<Eigen::Vector3d>& dst, bool allow_scale,
+                        bool already_in_enh_rot, Eigen::Matrix3d& R_out, double& s_out,
+                        Eigen::Vector3d& t_out) {
+  const size_t n = src.size();
+  if (n < 2 || dst.size() != n)
+    return false;
+  R_out = Eigen::Matrix3d::Identity();
+  s_out = 1.0;
+  t_out = Eigen::Vector3d::Zero();
+
+  // Check if source points are nearly collinear when rotation is already anchored in ENH.
+  if (already_in_enh_rot && !allow_scale) {
+    Eigen::Vector3d mu = Eigen::Vector3d::Zero();
+    for (const auto& p : src)
+      mu += p;
+    mu /= double(n);
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    for (const auto& p : src) {
+      const Eigen::Vector3d d = p - mu;
+      cov.noalias() += d * d.transpose();
+    }
+    const Eigen::JacobiSVD<Eigen::Matrix3d> svd(cov);
+    const auto sv = svd.singularValues();
+    if (sv[0] < 1e-6 || sv[1] < 0.05 * sv[0]) {
+      for (int k = 0; k < 3; ++k) {
+        std::vector<double> diff;
+        diff.reserve(n);
+        for (size_t i = 0; i < n; ++i)
+          diff.push_back(dst[i][k] - src[i][k]);
+        t_out[k] = Quantile(diff, 0.5);
+      }
+      return true;
+    }
+  }
+
+  std::vector<double> weights(n, 1.0);
+  for (int round = 0; round < 5; ++round) {
+    double wsum = 0.0;
+    Eigen::Vector3d mu_s = Eigen::Vector3d::Zero();
+    Eigen::Vector3d mu_d = Eigen::Vector3d::Zero();
+    for (size_t i = 0; i < n; ++i) {
+      wsum += weights[i];
+      mu_s += weights[i] * src[i];
+      mu_d += weights[i] * dst[i];
+    }
+    if (!(wsum > 1e-12))
+      return false;
+    mu_s /= wsum;
+    mu_d /= wsum;
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    double var_s = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const Eigen::Vector3d ds = src[i] - mu_s;
+      const Eigen::Vector3d dd = dst[i] - mu_d;
+      cov.noalias() += weights[i] * (dd * ds.transpose());
+      var_s += weights[i] * ds.squaredNorm();
+    }
+    if (!(var_s > 1e-12))
+      return false;
+    const Eigen::JacobiSVD<Eigen::Matrix3d> svd(cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Eigen::Matrix3d U = svd.matrixU();
+    const Eigen::Matrix3d& V = svd.matrixV();
+    Eigen::Vector3d S_diag = Eigen::Vector3d::Ones();
+    if ((U * V.transpose()).determinant() < 0.0) {
+      U.col(2) = -U.col(2);
+      S_diag[2] = -1.0;
+    }
+    R_out = U * V.transpose();
+    if (allow_scale) {
+      const double num = svd.singularValues().dot(S_diag);
+      s_out = std::max(1e-6, num / var_s);
+    } else {
+      s_out = 1.0;
+    }
+    t_out = mu_d - s_out * (R_out * mu_s);
+
+    std::vector<double> errs(n);
+    for (size_t i = 0; i < n; ++i)
+      errs[i] = (s_out * (R_out * src[i]) + t_out - dst[i]).norm();
+    const double delta = std::max(0.20, 1.5 * Quantile(errs, 0.5));
+    for (size_t i = 0; i < n; ++i)
+      weights[i] = (errs[i] <= delta) ? 1.0 : (delta / errs[i]);
+  }
+  return R_out.allFinite() && std::isfinite(s_out) && t_out.allFinite();
+}
+
+}  // namespace
+
+GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstruction& model,
+                                          const std::vector<Pair>& clean_pairs, const Tracks& graph,
+                                          const std::vector<Eigen::Vector3d>& navigation,
+                                          const ImuPriorContext& imu,
+                                          const std::vector<RigFrame>& rig_frames,
+                                          GlobalRotationResult& rot, int workers) {
+  const auto started = Clock::now();
+  const size_t n_images = scene.images.size();
+  GlobalPositionResult result;
+  result.centers.assign(n_images, Eigen::Vector3d::Zero());
+  result.valid.assign(n_images, 0);
+
+  std::vector<uint32_t> comp_nodes;
+  comp_nodes.reserve(n_images);
+  for (uint32_t i = 0; i < n_images; ++i)
+    if (i < rot.in_component.size() && rot.in_component[i])
+      comp_nodes.push_back(i);
+  if (comp_nodes.size() < 2) {
+    for (uint32_t id : comp_nodes)
+      result.valid[id] = 1;
+    result.report = {{"seconds", Seconds(started)}, {"component_images", comp_nodes.size()}};
+    return result;
+  }
+
+  size_t nav_valid_count = 0;
+  if (navigation.size() == n_images) {
+    for (uint32_t id : comp_nodes)
+      if (navigation[id].allFinite())
+        ++nav_valid_count;
+  }
+  const bool has_nav = (nav_valid_count >= 2);
+  const std::array<bool, 2> lens_imu = {
+      imu.available && imu.verified[0] && imu.body_rotation.size() == n_images,
+      imu.available && imu.verified[1] && imu.body_rotation.size() == n_images};
+
+  // Variable indexing: root_image is fixed at 0; other component nodes occupy 0..num_cam_vars-1;
+  // optional t_ext occupies var_idx = num_cam_vars when >= 4 RigFrames lie inside component.
+  const uint32_t root = rot.root_image;
+  std::vector<int> cam_var(n_images, -1);
+  int num_cam_vars = 0;
+  for (uint32_t id : comp_nodes)
+    if (id != root)
+      cam_var[id] = num_cam_vars++;
+
+  struct ActiveRig {
+    uint32_t l, r;
+    Eigen::Vector3d dt_true;  // in Stage-1 frame
+  };
+  std::vector<ActiveRig> active_rigs;
+  for (const auto& rf : rig_frames) {
+    if (rf.left >= n_images || rf.right >= n_images || !rot.in_component[rf.left] ||
+        !rot.in_component[rf.right])
+      continue;
+    Eigen::Vector3d dt_true = Eigen::Vector3d::Zero();
+    if (!rf.synchronous) {
+      if (!rot.in_enh_rot_frame || !lens_imu[0] || !imu.body_rotation[rf.left].coeffs().allFinite())
+        continue;
+      const Eigen::Vector3d dt_cam_l =
+          imu.boresight[0] * (imu.body_rotation[rf.left].conjugate() * rf.delta_translation);
+      dt_true = rot.rotations[rf.left].transpose() * dt_cam_l;
+    }
+    if (dt_true.allFinite())
+      active_rigs.push_back({rf.left, rf.right, dt_true});
+  }
+  const bool use_rig = (active_rigs.size() >= 4);
+  const int rig_var = use_rig ? num_cam_vars : -1;
+  const int total_lin_vars = num_cam_vars + (use_rig ? 1 : 0);
+
+  // Build per-lens consecutive metric edges (drift-free body vector for verified IMU lenses;
+  // rotation-invariant scalar step / stationary zero-disp for unverified lenses).
+  struct BodyDispEdge {
+    uint32_t a, b;
+    Eigen::Vector3d delta_true;  // C_b - C_a in Stage-1 ENH frame
+  };
+  struct StepEdge {
+    uint32_t a, b;
+    double step_m;
+  };
+  std::vector<BodyDispEdge> body_disp_edges;
+  std::vector<StepEdge> scalar_step_edges;
+  std::vector<std::pair<uint32_t, uint32_t>> stationary_edges;
+  std::vector<std::pair<uint32_t, uint32_t>> unverified_consec;
+
+  if (has_nav) {
+    std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
+    for (uint32_t id : comp_nodes) {
+      const uint32_t cid = scene.images[id].camera;
+      if (cid < 2 && navigation[id].allFinite())
+        by_lens[cid].emplace_back(ExposureTime(scene.images[id]), id);
+    }
+    for (uint32_t cid = 0; cid < 2; ++cid) {
+      auto& seq = by_lens[cid];
+      std::sort(seq.begin(), seq.end());
+      for (size_t i = 1; i < seq.size(); ++i) {
+        const double dt = seq[i].first - seq[i - 1].first;
+        if (!(dt > 0.0) || dt > 5.0)
+          continue;
+        const uint32_t a = seq[i - 1].second, b = seq[i].second;
+        const Eigen::Vector3d d_nav = navigation[b] - navigation[a];
+        const double step = d_nav.norm();
+        if (!d_nav.allFinite() || step > 8.0)
+          continue;
+        if (rot.in_enh_rot_frame && lens_imu[cid] && imu.body_rotation[a].coeffs().allFinite()) {
+          const Eigen::Vector3d d_cam = imu.boresight[cid] * (imu.body_rotation[a].conjugate() * d_nav);
+          const Eigen::Vector3d d_true = rot.rotations[a].transpose() * d_cam;
+          if (d_true.allFinite())
+            body_disp_edges.push_back({a, b, d_true});
+        } else {
+          unverified_consec.emplace_back(a, b);
+          if (step >= 0.05)
+            scalar_step_edges.push_back({a, b, step});
+          else if (step < 0.02)
+            stationary_edges.emplace_back(a, b);
+        }
+      }
+    }
+  }
+
+  // Helper: unit baseline direction d_ab = (-R_b^T * t_ba).normalized() in Stage-1 frame.
+  auto pair_dir_ab = [&](const Pair& p, Eigen::Vector3d& d_ab) -> bool {
+    const Eigen::Vector3d t_ba = p.relative.Translation();
+    const double n = t_ba.norm();
+    if (!(n > 1e-9) || !t_ba.allFinite())
+      return false;
+    d_ab = -(rot.rotations[p.b].transpose() * (t_ba / n));
+    const double dn = d_ab.norm();
+    if (!(dn > 1e-9) || !d_ab.allFinite())
+      return false;
+    d_ab /= dn;
+    return true;
+  };
+
+  // --- Step 2a: Coordinate-frame-consistent 3-path linear/IRLS pre-initialization ---
+  std::string init_path = "path3_visual";
+  std::vector<Eigen::Vector3d> C_init(n_images, Eigen::Vector3d::Zero());
+  Eigen::Vector3d t_ext_init = Eigen::Vector3d::Zero();
+  uint32_t scale_pair_a = root;
+  uint32_t scale_pair_b = (comp_nodes[0] == root ? comp_nodes[1] : comp_nodes[0]);
+  {
+    // Pick best-parallax high-inlier clean pair for non-metric scale gauge if needed.
+    size_t best_inliers = 0;
+    double best_angle = 0.0;
+    for (const auto& p : clean_pairs) {
+      if (p.a >= n_images || p.b >= n_images || !rot.in_component[p.a] || !rot.in_component[p.b])
+        continue;
+      if (p.angle >= 3.0 && p.inliers.size() > best_inliers) {
+        best_inliers = p.inliers.size();
+        best_angle = p.angle;
+        scale_pair_a = p.a;
+        scale_pair_b = p.b;
+      } else if (best_inliers == 0 && p.angle > best_angle) {
+        best_angle = p.angle;
+        scale_pair_a = p.a;
+        scale_pair_b = p.b;
+      }
+    }
+  }
+
+  if (has_nav) {
+    init_path = rot.in_enh_rot_frame ? "path1_enh_metric" : "path2_visual_metric";
+    std::vector<LinFactor3> factors;
+    factors.reserve(body_disp_edges.size() + clean_pairs.size() * 2 + active_rigs.size() +
+                    stationary_edges.size());
+    const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+
+    auto add_disp_factor = [&](uint32_t a, uint32_t b, const Eigen::Vector3d& delta, double sigma,
+                               double huber) {
+      LinFactor3 f;
+      f.vars[0] = cam_var[a];
+      f.A[0] = -I3;
+      f.vars[1] = cam_var[b];
+      f.A[1] = I3;
+      f.rhs = delta;
+      f.base_w = 1.0 / (sigma * sigma);
+      f.huber_delta = huber;
+      f.n_vars = 2;
+      factors.push_back(f);
+    };
+
+    // 1. Drift-free verified IMU vector displacements (Path 1).
+    for (const auto& e : body_disp_edges)
+      add_disp_factor(e.a, e.b, e.delta_true, 0.03, 0.10);
+
+    // 2. Rotation-invariant stationary zero-displacement edges (Path 1 unverified + Path 2).
+    for (const auto& [a, b] : stationary_edges)
+      add_disp_factor(a, b, Eigen::Vector3d::Zero(), 0.02, 0.10);
+
+    // 3. Soft Rig edges: R_r * C_l - R_r * C_r - t_ext = R_r * dt_true (linear in C, t_ext!).
+    if (use_rig) {
+      for (const auto& ar : active_rigs) {
+        LinFactor3 f;
+        f.vars[0] = cam_var[ar.l];
+        f.A[0] = rot.rotations[ar.r];
+        f.vars[1] = cam_var[ar.r];
+        f.A[1] = -rot.rotations[ar.r];
+        f.vars[2] = rig_var;
+        f.A[2] = -I3;
+        f.rhs = rot.rotations[ar.r] * ar.dt_true;
+        f.base_w = 1.0 / (0.03 * 0.03);
+        f.huber_delta = 0.10;
+        f.n_vars = 3;
+        factors.push_back(f);
+      }
+    }
+
+    // 4. Nav-scaled visual direction edges (strictly in Stage-1 frame!) + loop orth-projection.
+    for (const auto& p : clean_pairs) {
+      if (p.a >= n_images || p.b >= n_images || !rot.in_component[p.a] || !rot.in_component[p.b])
+        continue;
+      Eigen::Vector3d d_ab;
+      if (!pair_dir_ab(p, d_ab))
+        continue;
+      const bool need_scaled =
+          !rot.in_enh_rot_frame || !lens_imu[scene.images[p.a].camera] ||
+          !lens_imu[scene.images[p.b].camera];
+      if (need_scaled && navigation[p.a].allFinite() && navigation[p.b].allFinite()) {
+        const double dt = std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
+        const double s_ab = (navigation[p.b] - navigation[p.a]).norm();
+        if (dt <= 5.0 && s_ab >= 0.05 && s_ab <= 8.0) {
+          if (p.angle >= 1.5)
+            add_disp_factor(p.a, p.b, s_ab * d_ab, 0.06, 0.25);
+          else if (p.angle >= 0.3)
+            add_disp_factor(p.a, p.b, s_ab * d_ab, 0.25, 0.50);
+        }
+      }
+      if (p.angle >= 1.5 && p.inliers.size() >= 20) {
+        const Eigen::Matrix3d P_orth = I3 - d_ab * d_ab.transpose();
+        LinFactor3 f;
+        f.vars[0] = cam_var[p.a];
+        f.A[0] = -P_orth;
+        f.vars[1] = cam_var[p.b];
+        f.A[1] = P_orth;
+        f.rhs = Eigen::Vector3d::Zero();
+        const double w_vis = std::min(std::sqrt(double(p.inliers.size())), 15.0) * 0.5;
+        f.base_w = w_vis * w_vis;
+        f.huber_delta = 0.20;
+        f.n_vars = 2;
+        factors.push_back(f);
+      }
+    }
+
+    // 5. Weak continuity safeguard on unverified consecutive frames (handles pure-rotation
+    //    turns or low-parallax transitions without distorting metric scale).
+    for (const auto& [a, b] : unverified_consec) {
+      const double step = (navigation[b] - navigation[a]).norm();
+      const double weak_sigma = std::max(0.5, 2.0 * step);
+      add_disp_factor(a, b, Eigen::Vector3d::Zero(), weak_sigma, 0.0);
+    }
+
+    Eigen::VectorXd x = Eigen::VectorXd::Zero(3 * total_lin_vars);
+    SolveLinearIrls3D(total_lin_vars, factors, x, 3);
+    for (uint32_t id : comp_nodes)
+      if (cam_var[id] >= 0)
+        C_init[id] = x.segment<3>(3 * cam_var[id]);
+    if (use_rig)
+      t_ext_init = x.segment<3>(3 * rig_var);
+  } else {
+    // Path 3: Non-metric pure visual initialization (MST along d_ab + 2-round BATA-style refinement).
+    std::vector<size_t> pair_order;
+    pair_order.reserve(clean_pairs.size());
+    for (size_t i = 0; i < clean_pairs.size(); ++i) {
+      const auto& p = clean_pairs[i];
+      if (p.a < n_images && p.b < n_images && rot.in_component[p.a] && rot.in_component[p.b])
+        pair_order.push_back(i);
+    }
+    std::sort(pair_order.begin(), pair_order.end(), [&](size_t ia, size_t ib) {
+      const auto& a = clean_pairs[ia];
+      const auto& b = clean_pairs[ib];
+      const bool ga = a.angle >= 1.5, gb = b.angle >= 1.5;
+      if (ga != gb)
+        return ga > gb;
+      return a.inliers.size() > b.inliers.size();
+    });
+    Dsu dsu(n_images);
+    std::vector<std::vector<std::pair<uint32_t, Eigen::Vector3d>>> tree(n_images);
+    for (size_t idx : pair_order) {
+      const auto& p = clean_pairs[idx];
+      if (!dsu.Unite(int(p.a), int(p.b)))
+        continue;
+      Eigen::Vector3d d_ab = Eigen::Vector3d::Zero();
+      if (p.angle >= 0.5)
+        pair_dir_ab(p, d_ab);
+      tree[p.a].emplace_back(p.b, d_ab);
+      tree[p.b].emplace_back(p.a, -d_ab);
+    }
+    if (use_rig) {
+      for (const auto& ar : active_rigs) {
+        if (dsu.Unite(int(ar.l), int(ar.r))) {
+          tree[ar.l].emplace_back(ar.r, Eigen::Vector3d::Zero());
+          tree[ar.r].emplace_back(ar.l, Eigen::Vector3d::Zero());
+        }
+      }
+    }
+    std::vector<uint8_t> vis(n_images, 0);
+    std::queue<uint32_t> q;
+    vis[root] = 1;
+    q.push(root);
+    while (!q.empty()) {
+      const uint32_t u = q.front();
+      q.pop();
+      for (const auto& [v, step_dir] : tree[u]) {
+        if (vis[v])
+          continue;
+        C_init[v] = C_init[u] + step_dir;
+        vis[v] = 1;
+        q.push(v);
+      }
+    }
+    // 2 rounds of direction-projected smoothing (preserves forward progression while closing loops).
+    const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+    for (int round = 0; round < 2; ++round) {
+      std::vector<LinFactor3> factors;
+      factors.reserve(clean_pairs.size() * 2 + active_rigs.size());
+      for (const auto& p : clean_pairs) {
+        if (p.a >= n_images || p.b >= n_images || !rot.in_component[p.a] || !rot.in_component[p.b])
+          continue;
+        Eigen::Vector3d d_ab;
+        if (!pair_dir_ab(p, d_ab) || p.angle < 1.0)
+          continue;
+        const double proj = std::clamp((C_init[p.b] - C_init[p.a]).dot(d_ab), 0.15, 5.0);
+        LinFactor3 f;
+        f.vars[0] = cam_var[p.a];
+        f.A[0] = -I3;
+        f.vars[1] = cam_var[p.b];
+        f.A[1] = I3;
+        f.rhs = proj * d_ab;
+        const double w = std::min(std::sqrt(double(p.inliers.size())), 15.0) * 0.2;
+        f.base_w = w * w;
+        f.huber_delta = 0.5;
+        f.n_vars = 2;
+        factors.push_back(f);
+      }
+      if (use_rig) {
+        for (const auto& ar : active_rigs) {
+          LinFactor3 f;
+          f.vars[0] = cam_var[ar.l];
+          f.A[0] = rot.rotations[ar.r];
+          f.vars[1] = cam_var[ar.r];
+          f.A[1] = -rot.rotations[ar.r];
+          f.vars[2] = rig_var;
+          f.A[2] = -I3;
+          f.rhs = Eigen::Vector3d::Zero();
+          f.base_w = 100.0;
+          f.huber_delta = 0.2;
+          f.n_vars = 3;
+          factors.push_back(f);
+        }
+      }
+      Eigen::VectorXd x = Eigen::VectorXd::Zero(3 * total_lin_vars);
+      for (uint32_t id : comp_nodes)
+        if (cam_var[id] >= 0)
+          x.segment<3>(3 * cam_var[id]) = C_init[id];
+      if (use_rig)
+        x.segment<3>(3 * rig_var) = t_ext_init;
+      SolveLinearIrls3D(total_lin_vars, factors, x, 2);
+      for (uint32_t id : comp_nodes)
+        if (cam_var[id] >= 0)
+          C_init[id] = x.segment<3>(3 * cam_var[id]);
+      if (use_rig)
+        t_ext_init = x.segment<3>(3 * rig_var);
+    }
+    const double base_len = (C_init[scale_pair_b] - C_init[scale_pair_a]).norm();
+    if (base_len > 1e-6) {
+      for (uint32_t id : comp_nodes)
+        C_init[id] /= base_len;
+      t_ext_init /= base_len;
+    }
+  }
+
+  // --- Step 2b: Deduplicate tracks, coverage-first subsample, triangulate, joint Ceres solve ---
+  struct SampledObs {
+    uint32_t image;
+    Eigen::Vector3d cam_ray;
+    Eigen::Vector3d world_ray;
+  };
+  struct SampledTrack {
+    std::vector<SampledObs> obs;
+    Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+    bool valid = false;
+  };
+
+  // Deduplicate same-image observations in every track and filter to component images.
+  struct TrackCand {
+    size_t orig_idx;
+    int score;
+    std::vector<Observation> obs;
+  };
+  std::vector<TrackCand> cands;
+  cands.reserve(graph.tracks.size());
+  for (size_t ti = 0; ti < graph.tracks.size(); ++ti) {
+    const auto& tr = graph.tracks[ti];
+    if (tr.size() < 2)
+      continue;
+    std::vector<Observation> dedup;
+    dedup.reserve(tr.size());
+    uint32_t min_im = UINT32_MAX, max_im = 0;
+    for (const auto& o : tr) {
+      if (o.image >= n_images || !rot.in_component[o.image])
+        continue;
+      if (o.feature >= model.images[o.image].pixels.size())
+        continue;
+      bool seen = false;
+      for (const auto& prev : dedup)
+        if (prev.image == o.image) {
+          seen = true;
+          break;
+        }
+      if (seen)
+        continue;
+      dedup.push_back(o);
+      min_im = std::min(min_im, o.image);
+      max_im = std::max(max_im, o.image);
+    }
+    if (dedup.size() < 2)
+      continue;
+    const int len = int(dedup.size());
+    const int span = int(max_im - min_im);
+    const int score =
+        (len >= 3 ? 1000000 : 0) + std::min(len, 20) * 10000 + std::min(span, 10000);
+    cands.push_back({ti, score, std::move(dedup)});
+  }
+  std::sort(cands.begin(), cands.end(), [](const TrackCand& a, const TrackCand& b) {
+    return a.score != b.score ? a.score > b.score : a.orig_idx < b.orig_idx;
+  });
+
+  constexpr int kMaxTracksPerImg = 60;
+  constexpr int kMinTwoViewFill = 24;
+  constexpr size_t kMaxTotalTracks = 120000;
+  std::vector<int> img_cov(n_images, 0);
+  std::vector<size_t> picked_cands;
+  picked_cands.reserve(std::min(cands.size(), kMaxTotalTracks));
+  for (int pass = 0; pass < 2; ++pass) {
+    for (size_t ci = 0; ci < cands.size() && picked_cands.size() < kMaxTotalTracks; ++ci) {
+      const auto& tr = cands[ci].obs;
+      const bool is_multi = (tr.size() >= 3);
+      if (pass == 0 && !is_multi)
+        continue;
+      if (pass == 1 && is_multi)
+        continue;
+      const int limit = (pass == 0) ? kMaxTracksPerImg : kMinTwoViewFill;
+      bool needed = false;
+      for (const auto& o : tr)
+        if (img_cov[o.image] < limit) {
+          needed = true;
+          break;
+        }
+      if (!needed)
+        continue;
+      picked_cands.push_back(ci);
+      for (const auto& o : tr)
+        ++img_cov[o.image];
+    }
+  }
+
+  // Prepare temporary Pose array from (R_i, C_init[i]) and triangulate sampled tracks in parallel.
+  std::vector<Pose> init_poses(n_images);
+  for (uint32_t id : comp_nodes)
+    init_poses[id].Set(Eigen::Quaterniond(rot.rotations[id]).normalized(),
+                       -(rot.rotations[id] * C_init[id]));
+
+  std::vector<SampledTrack> sampled(picked_cands.size());
+  const double cos_min_parallax = std::cos(0.5 * Pi / 180.0);
+  const double cos_init_gate = std::cos(20.0 * Pi / 180.0);
+  ParallelFor(picked_cands.size(), workers, 64, [&](size_t idx) {
+    const auto& tr = cands[picked_cands[idx]].obs;
+    auto& st = sampled[idx];
+    st.obs.reserve(tr.size());
+    for (const auto& o : tr) {
+      const auto& im = model.images[o.image];
+      const Eigen::Vector3d ra = model.cameras[im.camera].Ray(im.pixels[o.feature]).normalized();
+      const Eigen::Vector3d uw = (rot.rotations[o.image].transpose() * ra).normalized();
+      if (ra.allFinite() && uw.allFinite())
+        st.obs.push_back({o.image, ra, uw});
+    }
+    if (st.obs.size() < 2)
+      return;
+    // Choose best-parallax pair (subsampling indices if track is huge).
+    const size_t step = std::max<size_t>(1, st.obs.size() / 16);
+    double best_cos = 1.0;
+    size_t bi = 0, bj = 0;
+    double max_bl = 0.0;
+    for (size_t i = 0; i < st.obs.size(); i += step) {
+      for (size_t j = i + step; j < st.obs.size(); j += step) {
+        const double bl = (C_init[st.obs[i].image] - C_init[st.obs[j].image]).norm();
+        if (bl <= 1e-4)
+          continue;
+        max_bl = std::max(max_bl, bl);
+        const double c = st.obs[i].world_ray.dot(st.obs[j].world_ray);
+        if (c < best_cos) {
+          best_cos = c;
+          bi = i;
+          bj = j;
+        }
+      }
+    }
+    if (best_cos > cos_min_parallax)
+      return;
+    Eigen::Vector3d X;
+    if (!Triangulate(init_poses[st.obs[bi].image], init_poses[st.obs[bj].image],
+                     st.obs[bi].cam_ray, st.obs[bj].cam_ray, X))
+      return;
+    const double max_dist = std::max(500.0, 200.0 * max_bl);
+    int good_obs = 0;
+    for (const auto& o : st.obs) {
+      const Eigen::Vector3d d = X - C_init[o.image];
+      const double dist = d.norm();
+      if (dist > 1e-3 && dist < max_dist && (d / dist).dot(o.world_ray) >= cos_init_gate)
+        ++good_obs;
+    }
+    if (good_obs >= 2) {
+      st.xyz = X;
+      st.valid = true;
+    }
+  });
+
+  // Compact valid triangulated tracks.
+  std::vector<SampledTrack> active_tracks;
+  active_tracks.reserve(sampled.size());
+  for (auto& st : sampled)
+    if (st.valid)
+      active_tracks.push_back(std::move(st));
+
+  std::vector<Eigen::Vector3d> C_opt = C_init;
+  Eigen::Vector3d t_ext_opt = t_ext_init;
+  size_t metric_priors_active = 0;
+  int pass1_iters = 0, pass2_iters = 0;
+
+  if (!active_tracks.empty()) {
+    constexpr double kRaySigma = 0.005;  // ~0.29 deg physical ray noise scale
+    constexpr double kRayWeight = 1.0 / kRaySigma;
+
+    auto run_ceres_positioning = [&](bool pass2) -> int {
+      ceres::Problem problem;
+      auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
+      for (uint32_t id : comp_nodes) {
+        problem.AddParameterBlock(C_opt[id].data(), 3);
+        ordering->AddElementToGroup(C_opt[id].data(), 1);
+      }
+      problem.SetParameterBlockConstant(C_opt[root].data());
+      if (use_rig) {
+        problem.AddParameterBlock(t_ext_opt.data(), 3);
+        ordering->AddElementToGroup(t_ext_opt.data(), 1);
+      }
+
+      ceres::LossFunction* ray_loss = nullptr;
+      size_t added_rays = 0;
+      for (auto& st : active_tracks) {
+        if (st.obs.size() < 2)
+          continue;
+        if (!ray_loss) {
+          ray_loss = pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(0.03 / kRaySigma))
+                           : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(0.10 / kRaySigma));
+        }
+        problem.AddParameterBlock(st.xyz.data(), 3);
+        ordering->AddElementToGroup(st.xyz.data(), 0);
+        for (const auto& o : st.obs) {
+          problem.AddResidualBlock(new GlobalRayCost(o.world_ray, kRayWeight), ray_loss,
+                                   C_opt[o.image].data(), st.xyz.data());
+          ++added_rays;
+        }
+      }
+      if (added_rays == 0)
+        return 0;
+
+      // Metric priors (when nav non-empty) or unit baseline gauge (pure visual).
+      size_t m_count = 0;
+      if (has_nav) {
+        for (const auto& e : body_disp_edges) {
+          problem.AddResidualBlock(new GlobalDispCost(e.delta_true, 0.02),
+                                   new ceres::CauchyLoss(4.0), C_opt[e.a].data(),
+                                   C_opt[e.b].data());
+          ++m_count;
+        }
+        for (const auto& e : scalar_step_edges) {
+          problem.AddResidualBlock(new GlobalStepLenCost(e.step_m, 0.03),
+                                   new ceres::CauchyLoss(3.3), C_opt[e.a].data(),
+                                   C_opt[e.b].data());
+          ++m_count;
+        }
+        for (const auto& [a, b] : stationary_edges) {
+          problem.AddResidualBlock(new GlobalDispCost(Eigen::Vector3d::Zero(), 0.015),
+                                   new ceres::HuberLoss(2.5), C_opt[a].data(), C_opt[b].data());
+        }
+      } else {
+        problem.AddResidualBlock(new GlobalStepLenCost(1.0, 1e-3), nullptr,
+                                 C_opt[scale_pair_a].data(), C_opt[scale_pair_b].data());
+      }
+      if (use_rig) {
+        for (const auto& ar : active_rigs) {
+          problem.AddResidualBlock(new GlobalRigPosCost(rot.rotations[ar.r], ar.dt_true, 0.02),
+                                   new ceres::HuberLoss(2.5), C_opt[ar.l].data(),
+                                   C_opt[ar.r].data(), t_ext_opt.data());
+        }
+      }
+      metric_priors_active = m_count;
+
+      ceres::Solver::Options opt;
+      opt.num_threads =
+          std::clamp(workers, 1, std::max(1, int(std::thread::hardware_concurrency())));
+      opt.max_num_iterations = pass2 ? 50 : 30;
+      opt.function_tolerance = pass2 ? 1e-5 : 1e-4;
+      opt.parameter_tolerance = 0.0;
+      opt.logging_type = ceres::SILENT;
+      opt.linear_solver_ordering = ordering;
+      opt.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
+
+      const size_t schur_cols = comp_nodes.size() * 3 + (use_rig ? 3 : 0);
+      bool use_cuda_dense = false;
+      if (comp_nodes.size() >= 64 && schur_cols <= 12000) {
+        DeviceMemoryInfo mem;
+        const size_t dense_bytes = size_t(12) * schur_cols * schur_cols;
+        if (TryQueryDeviceMemory(mem) && mem.free_bytes >= 2 * dense_bytes + (size_t(512) << 20))
+          use_cuda_dense = true;
+      }
+      if (use_cuda_dense) {
+        opt.linear_solver_type = ceres::DENSE_SCHUR;
+        opt.dense_linear_algebra_library_type = ceres::CUDA;
+        opt.use_mixed_precision_solves = (schur_cols > 6000);
+      } else if (comp_nodes.size() >= 64) {
+        opt.linear_solver_type = ceres::ITERATIVE_SCHUR;
+        opt.preconditioner_type = ceres::SCHUR_JACOBI;
+        opt.use_explicit_schur_complement = true;
+        opt.max_linear_solver_iterations = std::clamp(int(comp_nodes.size() / 2), 500, 1500);
+      } else {
+        opt.linear_solver_type = ceres::DENSE_SCHUR;
+      }
+
+      ceres::Solver::Summary summary;
+      ceres::Solve(opt, &problem, &summary);
+      if (!summary.IsSolutionUsable() && use_cuda_dense) {
+        opt.linear_solver_type = ceres::ITERATIVE_SCHUR;
+        opt.preconditioner_type = ceres::SCHUR_JACOBI;
+        opt.use_explicit_schur_complement = true;
+        opt.use_mixed_precision_solves = false;
+        ceres::Solve(opt, &problem, &summary);
+      }
+      return int(summary.iterations.size());
+    };
+
+    pass1_iters = run_ceres_positioning(false);
+
+    // Prune ray observations > 10 deg before Pass 2 sharpening.
+    const double cos_prune = std::cos(10.0 * Pi / 180.0);
+    for (auto& st : active_tracks) {
+      std::vector<SampledObs> kept;
+      kept.reserve(st.obs.size());
+      for (const auto& o : st.obs) {
+        const Eigen::Vector3d d = st.xyz - C_opt[o.image];
+        const double dn = d.norm();
+        if (dn > 1e-4 && (d / dn).dot(o.world_ray) >= cos_prune)
+          kept.push_back(o);
+      }
+      st.obs = std::move(kept);
+    }
+
+    pass2_iters = run_ceres_positioning(true);
+  }
+
+  for (uint32_t id : comp_nodes) {
+    result.centers[id] = C_opt[id];
+    result.valid[id] = C_opt[id].allFinite() ? 1 : 0;
+  }
+  result.rig_translation = t_ext_opt;
+
+  // --- Step 2c: Robust SE(3) (or Sim(3) if zero metric priors) alignment to ENH navigation ---
+  double align_scale = 1.0;
+  double align_median_m = 0.0;
+  if (has_nav) {
+    std::vector<Eigen::Vector3d> src, dst;
+    src.reserve(comp_nodes.size());
+    dst.reserve(comp_nodes.size());
+    for (uint32_t id : comp_nodes) {
+      if (result.valid[id] && navigation[id].allFinite()) {
+        src.push_back(result.centers[id]);
+        dst.push_back(navigation[id]);
+      }
+    }
+    Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_align = Eigen::Vector3d::Zero();
+    const bool allow_scale = (metric_priors_active == 0);
+    if (FitRobustAlignment(src, dst, allow_scale, rot.in_enh_rot_frame, R_align, align_scale,
+                           t_align)) {
+      for (uint32_t id : comp_nodes) {
+        result.centers[id] = align_scale * (R_align * result.centers[id]) + t_align;
+        rot.rotations[id] = OrthonormalizeSO3(rot.rotations[id] * R_align.transpose());
+      }
+      result.rig_translation *= align_scale;
+      result.aligned_to_nav = true;
+      rot.in_enh_rot_frame = true;
+      std::vector<double> errs;
+      errs.reserve(src.size());
+      for (size_t i = 0; i < src.size(); ++i)
+        errs.push_back((align_scale * (R_align * src[i]) + t_align - dst[i]).norm());
+      align_median_m = errs.empty() ? 0.0 : Quantile(errs, 0.5);
+    }
+  }
+
+  result.report = {{"seconds", Seconds(started)},
+                   {"init_path", init_path},
+                   {"component_images", comp_nodes.size()},
+                   {"sampled_tracks", picked_cands.size()},
+                   {"triangulated_tracks", active_tracks.size()},
+                   {"body_disp_edges", body_disp_edges.size()},
+                   {"scalar_step_edges", scalar_step_edges.size()},
+                   {"stationary_edges", stationary_edges.size()},
+                   {"rig_edges", use_rig ? active_rigs.size() : 0},
+                   {"pass1_iters", pass1_iters},
+                   {"pass2_iters", pass2_iters},
+                   {"aligned_to_nav", result.aligned_to_nav},
+                   {"align_scale", align_scale},
+                   {"align_median_m", align_median_m}};
+  Log("Global positioning (" + init_path + "): " + std::to_string(comp_nodes.size()) +
+      " images, " + std::to_string(active_tracks.size()) + " tracks, iters " +
+      std::to_string(pass1_iters) + "+" + std::to_string(pass2_iters) +
+      (result.aligned_to_nav ? (", align median " + std::to_string(align_median_m) + " m") : "") +
+      " in " + std::to_string(Seconds(started)) + " s");
   return result;
 }
 
