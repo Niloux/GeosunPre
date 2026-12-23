@@ -1174,18 +1174,27 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         }
       }
       if (p.angle >= 1.5 && p.inliers.size() >= 20) {
-        const Eigen::Matrix3d P_orth = I3 - d_ab * d_ab.transpose();
-        LinFactor3 f;
-        f.vars[0] = cam_var[p.a];
-        f.A[0] = -P_orth;
-        f.vars[1] = cam_var[p.b];
-        f.A[1] = P_orth;
-        f.rhs = Eigen::Vector3d::Zero();
-        const double w_vis = std::min(std::sqrt(double(p.inliers.size())), 15.0) * 0.5;
-        f.base_w = w_vis * w_vis;
-        f.huber_delta = 0.20;
-        f.n_vars = 2;
-        factors.push_back(f);
+        const double dt_pair =
+            std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
+        const bool same_lens = (scene.images[p.a].camera == scene.images[p.b].camera);
+        // In Path 1, consecutive same-lens pairs already have exact drift-free metric vector
+        // displacements; adding dense homogeneous P_orth = I - d*d^T across 20+ neighbors per
+        // camera shrinks scale toward 0. Restrict P_orth in Path 1 to loop closures (dt > 5 s)
+        // and cross-lens links with bounded weight so true metric scale is strictly preserved.
+        if (!rot.in_enh_rot_frame || !same_lens || dt_pair > 5.0) {
+          const Eigen::Matrix3d P_orth = I3 - d_ab * d_ab.transpose();
+          LinFactor3 f;
+          f.vars[0] = cam_var[p.a];
+          f.A[0] = -P_orth;
+          f.vars[1] = cam_var[p.b];
+          f.A[1] = P_orth;
+          f.rhs = Eigen::Vector3d::Zero();
+          const double w_vis = std::min(std::sqrt(double(p.inliers.size())), 10.0) * 0.2;
+          f.base_w = w_vis * w_vis;
+          f.huber_delta = 0.25;
+          f.n_vars = 2;
+          factors.push_back(f);
+        }
       }
     }
 
@@ -1365,17 +1374,20 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
       continue;
     const int len = int(dedup.size());
     const int span = int(max_im - min_im);
+    // Prefer multi-view tracks of moderate-to-strong length (3..16) with wide frame span; very
+    // long tracks (>20) are often distant skyline points and saturate per-image coverage counters.
+    const int eff_len = (len <= 16) ? len : std::max(4, 24 - len / 4);
     const int score =
-        (len >= 3 ? 1000000 : 0) + std::min(len, 20) * 10000 + std::min(span, 10000);
+        (len >= 3 ? 1000000 : 0) + eff_len * 10000 + std::min(span, 10000);
     cands.push_back({ti, score, std::move(dedup)});
   }
   std::sort(cands.begin(), cands.end(), [](const TrackCand& a, const TrackCand& b) {
     return a.score != b.score ? a.score > b.score : a.orig_idx < b.orig_idx;
   });
 
-  constexpr int kMaxTracksPerImg = 60;
-  constexpr int kMinTwoViewFill = 24;
-  constexpr size_t kMaxTotalTracks = 120000;
+  constexpr int kMaxTracksPerImg = 180;
+  constexpr int kMinTwoViewFill = 48;
+  constexpr size_t kMaxTotalTracks = 80000;
   std::vector<int> img_cov(n_images, 0);
   std::vector<size_t> picked_cands;
   picked_cands.reserve(std::min(cands.size(), kMaxTotalTracks));
@@ -1513,24 +1525,37 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         return 0;
 
       // Metric priors (when nav non-empty) or unit baseline gauge (pure visual).
+      // Pass 1 uses HuberLoss so large initial deviations still pull back to metric scale cleanly;
+      // Pass 2 uses redescending CauchyLoss so isolated 20-60 cm POS glitches drop cleanly out.
       size_t m_count = 0;
       if (has_nav) {
+        ceres::LossFunction* body_loss =
+            pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(4.0))
+                  : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(4.0));
+        ceres::LossFunction* step_loss =
+            pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(3.3))
+                  : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(3.3));
+        ceres::LossFunction* stat_loss = new ceres::HuberLoss(2.5);
         for (const auto& e : body_disp_edges) {
-          problem.AddResidualBlock(new GlobalDispCost(e.delta_true, 0.02),
-                                   new ceres::CauchyLoss(4.0), C_opt[e.a].data(),
-                                   C_opt[e.b].data());
+          problem.AddResidualBlock(new GlobalDispCost(e.delta_true, 0.02), body_loss,
+                                   C_opt[e.a].data(), C_opt[e.b].data());
           ++m_count;
         }
         for (const auto& e : scalar_step_edges) {
-          problem.AddResidualBlock(new GlobalStepLenCost(e.step_m, 0.03),
-                                   new ceres::CauchyLoss(3.3), C_opt[e.a].data(),
-                                   C_opt[e.b].data());
+          problem.AddResidualBlock(new GlobalStepLenCost(e.step_m, 0.03), step_loss,
+                                   C_opt[e.a].data(), C_opt[e.b].data());
           ++m_count;
         }
         for (const auto& [a, b] : stationary_edges) {
-          problem.AddResidualBlock(new GlobalDispCost(Eigen::Vector3d::Zero(), 0.015),
-                                   new ceres::HuberLoss(2.5), C_opt[a].data(), C_opt[b].data());
+          problem.AddResidualBlock(new GlobalDispCost(Eigen::Vector3d::Zero(), 0.015), stat_loss,
+                                   C_opt[a].data(), C_opt[b].data());
         }
+        if (body_disp_edges.empty())
+          delete body_loss;
+        if (scalar_step_edges.empty())
+          delete step_loss;
+        if (stationary_edges.empty())
+          delete stat_loss;
       } else {
         problem.AddResidualBlock(new GlobalStepLenCost(1.0, 1e-3), nullptr,
                                  C_opt[scale_pair_a].data(), C_opt[scale_pair_b].data());
@@ -1695,12 +1720,15 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
   };
   std::vector<TriOut> results(n_tracks);
   const double cos_min_angle = std::cos(0.5 * Pi / 180.0);
+  const double cos_mod_angle = std::cos(2.0 * Pi / 180.0);
+  constexpr double kTriReprojMaxSq = 4.5 * 4.5;  // Matches AddPoint's 4.5 px attachment gate.
 
   ParallelFor(n_tracks, workers, 64, [&](size_t ti) {
     const auto& raw = graph.tracks[ti];
     if (raw.size() < 2)
       return;
-    // Deduplicate same-image observations and keep only registered unassigned features.
+    // Keep all registered unassigned features (do not blindly discard duplicate-image observations
+    // from merged multi-landmark DSU components; per-image best selection happens per hypothesis).
     std::vector<Observation> obs;
     obs.reserve(raw.size());
     for (const auto& o : raw) {
@@ -1709,14 +1737,7 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
       const auto& im = model.images[o.image];
       if (!im.registered || o.feature >= im.pixels.size() || im.points[o.feature] != NoPoint)
         continue;
-      bool dup = false;
-      for (const auto& prev : obs)
-        if (prev.image == o.image) {
-          dup = true;
-          break;
-        }
-      if (!dup)
-        obs.push_back(o);
+      obs.push_back(o);
     }
     if (obs.size() < 2)
       return;
@@ -1740,30 +1761,57 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
         cand_idx.push_back(k * (m - 1) / 15);
     }
 
-    // Collect top-3 widest-parallax pairs and pick the triangulated point with largest inlier set.
+    // Collect top-3 widest-parallax pairs + up to 3 moderate-parallax pairs across diverse views
+    // so a single outlier endpoint in a merged DSU track cannot poison all seed hypotheses.
     struct PairCand {
       double dot;
       size_t i, j;
     };
-    std::vector<PairCand> best_pairs;
-    best_pairs.reserve(4);
+    std::vector<PairCand> widest_pairs;
+    std::vector<PairCand> moderate_pairs;
+    widest_pairs.reserve(4);
+    moderate_pairs.reserve(4);
     for (size_t a = 0; a < cand_idx.size(); ++a) {
       const size_t i = cand_idx[a];
       for (size_t b = a + 1; b < cand_idx.size(); ++b) {
         const size_t j = cand_idx[b];
+        if (obs[i].image == obs[j].image)
+          continue;
         if ((centers[obs[i].image] - centers[obs[j].image]).squaredNorm() <= 1e-10)
           continue;
         const double d = world_rays[i].dot(world_rays[j]);
         if (d > cos_min_angle)
           continue;
-        if (best_pairs.size() < 3 || d < best_pairs.back().dot) {
-          best_pairs.push_back({d, i, j});
-          std::sort(best_pairs.begin(), best_pairs.end(),
+        if (widest_pairs.size() < 3 || d < widest_pairs.back().dot) {
+          widest_pairs.push_back({d, i, j});
+          std::sort(widest_pairs.begin(), widest_pairs.end(),
                     [](const PairCand& x, const PairCand& y) { return x.dot < y.dot; });
-          if (best_pairs.size() > 3)
-            best_pairs.pop_back();
+          if (widest_pairs.size() > 3)
+            widest_pairs.pop_back();
+        }
+        // Moderate parallax (~2..25 deg) resists extreme rim distortion and cross-landmark jumps.
+        if (d <= cos_mod_angle && d >= 0.90) {
+          const double score = std::abs(d - 0.97);  // Prefer ~14 deg sweet spot
+          if (moderate_pairs.size() < 3 || score < moderate_pairs.back().dot) {
+            moderate_pairs.push_back({score, i, j});
+            std::sort(moderate_pairs.begin(), moderate_pairs.end(),
+                      [](const PairCand& x, const PairCand& y) { return x.dot < y.dot; });
+            if (moderate_pairs.size() > 3)
+              moderate_pairs.pop_back();
+          }
         }
       }
+    }
+    std::vector<PairCand> best_pairs = widest_pairs;
+    for (const auto& mp : moderate_pairs) {
+      bool dup = false;
+      for (const auto& wp : best_pairs)
+        if ((wp.i == mp.i && wp.j == mp.j) || (wp.i == mp.j && wp.j == mp.i)) {
+          dup = true;
+          break;
+        }
+      if (!dup)
+        best_pairs.push_back(mp);
     }
     if (best_pairs.empty())
       return;
@@ -1777,9 +1825,9 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
       if (!Triangulate(model.images[obs[pc.i].image].pose, model.images[obs[pc.j].image].pose,
                        cam_rays[pc.i], cam_rays[pc.j], pt))
         continue;
-      std::vector<Observation> good;
-      good.reserve(m);
-      double err_sq = 0.0;
+      // Pick at most one best-reprojecting observation per image within 4.5 px.
+      std::vector<std::pair<Observation, double>> good_with_err;
+      good_with_err.reserve(m);
       for (size_t k = 0; k < m; ++k) {
         const auto& im = model.images[obs[k].image];
         const Eigen::Vector3d v = im.pose.Apply(pt);
@@ -1790,17 +1838,32 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
           continue;
         const double e2 = (model.cameras[im.camera].Project(v) - im.pixels[obs[k].feature])
                               .squaredNorm();
-        if (e2 <= 36.0) {
-          good.push_back(obs[k]);
-          err_sq += e2;
+        if (e2 > kTriReprojMaxSq)
+          continue;
+        bool replaced = false;
+        for (auto& existing : good_with_err) {
+          if (existing.first.image == obs[k].image) {
+            if (e2 < existing.second)
+              existing = {obs[k], e2};
+            replaced = true;
+            break;
+          }
         }
+        if (!replaced)
+          good_with_err.emplace_back(obs[k], e2);
       }
-      if (good.size() < 2)
+      if (good_with_err.size() < 2)
         continue;
-      if (good.size() > best_good.size() ||
-          (good.size() == best_good.size() && err_sq < best_err_sq)) {
+      double err_sq = 0.0;
+      for (const auto& ge : good_with_err)
+        err_sq += ge.second;
+      if (good_with_err.size() > best_good.size() ||
+          (good_with_err.size() == best_good.size() && err_sq < best_err_sq)) {
         best_pt = pt;
-        best_good = std::move(good);
+        best_good.clear();
+        best_good.reserve(good_with_err.size());
+        for (const auto& ge : good_with_err)
+          best_good.push_back(ge.first);
         best_err_sq = err_sq;
       }
     }
@@ -1828,7 +1891,8 @@ Json GlobalTriangulateTracks(Reconstruction& model, const Tracks& graph,
       const double range = v.norm();
       if (v.z() <= 1e-4 || (min_range > 0.0 && range < min_range) || range > max_dist)
         continue;
-      if ((model.cameras[im.camera].Project(v) - im.pixels[o.feature]).squaredNorm() > 36.0)
+      if ((model.cameras[im.camera].Project(v) - im.pixels[o.feature]).squaredNorm() >
+          kTriReprojMaxSq)
         continue;
       final_good.push_back(o);
       final_dirs.push_back((best_pt - centers[o.image]).normalized());

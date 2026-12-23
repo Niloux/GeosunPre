@@ -384,27 +384,10 @@ struct ShutterVelocityPriorCost {
     return true;
   }
 };
-// Trapezoidal kinematic consistency between consecutive same-lens poses and camera-frame
-// velocities: 0.5 * (R_a^T v_a + R_b^T v_b) ≈ (C_b - C_a) / dt (exact for constant acceleration).
+// Trapezoidal kinematic consistency between consecutive same-lens camera-frame velocities and
+// the visual displacement chord velocity v_chord = (C_b - C_a) / dt (zero torque on camera poses).
 struct KinematicTrapezoidCost {
-  double dt;
-  double sigma;
-  template <class T>
-  bool operator()(const T* a, const T* b, T* r) const {
-    T ca[3], cb[3], va_w[3], vb_w[3];
-    Center(a, ca);
-    Center(b, cb);
-    const T qa_inv[] = {a[3], -a[0], -a[1], -a[2]};
-    const T qb_inv[] = {b[3], -b[0], -b[1], -b[2]};
-    ceres::QuaternionRotatePoint(qa_inv, a + 10, va_w);
-    ceres::QuaternionRotatePoint(qb_inv, b + 10, vb_w);
-    for (int i = 0; i < 3; ++i)
-      r[i] = (T(0.5) * (va_w[i] + vb_w[i]) - (cb[i] - ca[i]) / T(dt)) / T(sigma);
-    return true;
-  }
-};
-// Gentle inter-frame world-velocity acceleration smoothness regularizer damping checkerboard modes.
-struct KinematicAccelCost {
+  Eigen::Vector3d v_chord_world;
   double sigma;
   template <class T>
   bool operator()(const T* a, const T* b, T* r) const {
@@ -414,7 +397,27 @@ struct KinematicAccelCost {
     ceres::QuaternionRotatePoint(qa_inv, a + 10, va_w);
     ceres::QuaternionRotatePoint(qb_inv, b + 10, vb_w);
     for (int i = 0; i < 3; ++i)
-      r[i] = (vb_w[i] - va_w[i]) / T(sigma);
+      r[i] = (T(0.5) * (va_w[i] + vb_w[i]) - T(v_chord_world[i])) / T(sigma);
+    return true;
+  }
+};
+// Zero-jerk 3-frame world-velocity smoothness:
+//   2 * (w_a * v_a - v_b + w_c * v_c) ≈ 0,  w_a = dt_bc / (dt_ab + dt_bc), w_c = 1 - w_a.
+// Exactly zero for constant velocity AND constant acceleration, independent of biased ENH
+// velocities, and amplifies the (-1)^k checkerboard nullspace of KinematicTrapezoidCost by 4x.
+struct KinematicJerkCost {
+  double wa, wc, sigma;
+  template <class T>
+  bool operator()(const T* a, const T* b, const T* c, T* r) const {
+    T va_w[3], vb_w[3], vc_w[3];
+    const T qa_inv[] = {a[3], -a[0], -a[1], -a[2]};
+    const T qb_inv[] = {b[3], -b[0], -b[1], -b[2]};
+    const T qc_inv[] = {c[3], -c[0], -c[1], -c[2]};
+    ceres::QuaternionRotatePoint(qa_inv, a + 10, va_w);
+    ceres::QuaternionRotatePoint(qb_inv, b + 10, vb_w);
+    ceres::QuaternionRotatePoint(qc_inv, c + 10, vc_w);
+    for (int i = 0; i < 3; ++i)
+      r[i] = T(2.0) * (T(wa) * va_w[i] - vb_w[i] + T(wc) * vc_w[i]) / T(sigma);
     return true;
   }
 };
@@ -603,10 +606,14 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   const auto started = Clock::now();
   // Declared before `problem` so C++ reverse destruction destroys all ScaledLoss wrappers first.
   ceres::CauchyLoss plane_loss(PlaneGate / PlaneBaseSigma);
+  ceres::CauchyLoss vel_prior_cauchy(2.5);
+  ceres::HuberLoss trap_huber(3.0);
+  ceres::HuberLoss vel_diff_huber(2.0);
   ceres::Problem problem;
   auto ordering = std::make_shared<ceres::ParameterBlockOrdering>();
   auto* loss = new ceres::HuberLoss(2.);
   std::set<uint32_t> used_images, used_cameras;
+  std::vector<size_t> image_obs_counts(m.images.size(), 0);
   size_t observations = 0;
   const bool metric = !nav.empty();
   size_t variable_count = 0;
@@ -684,6 +691,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     const bool point_fixed = fixed_points.count(pid) != 0;
     for (const auto& o : p.track) {
       ++observations;
+      ++image_obs_counts[o.image];
       auto& image = m.images[o.image];
       const Eigen::Vector3d p_cam = image.pose.Apply(p.xyz);
       const double depth = p_cam.z();
@@ -946,7 +954,12 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   size_t shutter_velocity_prior_count = 0;
   size_t kinematic_pair_count = 0;
   if (prob_velocity_requested) {
-    ceres::LossFunction* vel_prior_loss = nullptr;
+    // Observation-count-balanced energy scaling keeps physical Cauchy/Huber breakpoints invariant
+    // while matching kinematic prior stiffness to per-frame correlated pixel residual count so
+    // training pixels cannot overfit v_cam or bias readout_s.
+    auto obs_weight = [&](uint32_t id) {
+      return std::clamp(double(image_obs_counts[id]) / 100.0, 1.0, 8.0);
+    };
     for (const auto& vp : shutter_velocities) {
       if (!used_images.count(vp.image) || !(vp.sigma > 0.0) || !vp.velocity_world.allFinite())
         continue;
@@ -954,16 +967,20 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
                               (!variable_images.empty() && !variable_images.count(vp.image));
       if (fixed_pose && fixed_rig_and_readout)
         continue;
-      if (!vel_prior_loss)
-        vel_prior_loss = new ceres::CauchyLoss(2.5);
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<ShutterVelocityPriorCost, 3, 13>(
               new ShutterVelocityPriorCost{vp.velocity_world, vp.sigma}),
-          vel_prior_loss, shutter_images[vp.image].data());
+          new ceres::ScaledLoss(&vel_prior_cauchy, obs_weight(vp.image),
+                                ceres::DO_NOT_TAKE_OWNERSHIP),
+          shutter_images[vp.image].data());
       ++shutter_velocity_prior_count;
     }
-    ceres::LossFunction* trap_loss = nullptr;
-    ceres::LossFunction* acc_loss = nullptr;
+    struct ActiveKinPair {
+      uint32_t a, b;
+      double dt, chord_speed;
+    };
+    std::vector<ActiveKinPair> active_kin;
+    active_kin.reserve(kinematic_pairs.size());
     for (const auto& kp : kinematic_pairs) {
       if (!used_images.count(kp.a) || !used_images.count(kp.b) || kp.dt_seconds < 0.05 ||
           kp.dt_seconds > 2.5)
@@ -976,21 +993,47 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
                            fixed_rig_and_readout;
       if (const_a && const_b)
         continue;
-      if (!trap_loss)
-        trap_loss = new ceres::HuberLoss(3.0);
-      if (!acc_loss)
-        acc_loss = new ceres::HuberLoss(3.0);
-      const double sigma_trap = std::hypot(0.010, 0.15 * kp.dt_seconds * kp.dt_seconds / 12.0);
-      const double sigma_acc = std::max(0.15, 1.5 * kp.dt_seconds);
+      // Displacement-proportional trapezoidal uncertainty: tight (1 cm/s) when nearly stationary so
+      // GNSS drift collapses cleanly to 0, loosening smoothly with step length (chord_speed * dt)
+      // on 1 Hz walking so 1-second chords never override 200 Hz instantaneous ENH velocities.
+      const Eigen::Vector3d v_chord =
+          (m.images[kp.b].pose.Center() - m.images[kp.a].pose.Center()) / kp.dt_seconds;
+      const double chord_speed = v_chord.norm();
+      const double sigma_trap = std::hypot(0.010, 0.35 * chord_speed * kp.dt_seconds);
+      const double pair_weight = 0.5 * (obs_weight(kp.a) + obs_weight(kp.b));
       problem.AddResidualBlock(
           new ceres::AutoDiffCostFunction<KinematicTrapezoidCost, 3, 13, 13>(
-              new KinematicTrapezoidCost{kp.dt_seconds, sigma_trap}),
-          trap_loss, shutter_images[kp.a].data(), shutter_images[kp.b].data());
-      problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<KinematicAccelCost, 3, 13, 13>(
-              new KinematicAccelCost{sigma_acc}),
-          acc_loss, shutter_images[kp.a].data(), shutter_images[kp.b].data());
+              new KinematicTrapezoidCost{v_chord, sigma_trap}),
+          new ceres::ScaledLoss(&trap_huber, pair_weight, ceres::DO_NOT_TAKE_OWNERSHIP),
+          shutter_images[kp.a].data(), shutter_images[kp.b].data());
+      active_kin.push_back({kp.a, kp.b, kp.dt_seconds, chord_speed});
       ++kinematic_pair_count;
+    }
+    // Zero-jerk 3-frame velocity smoothness across consecutive kinematic pairs (a->b, b->c):
+    // suppresses the (-1)^k checkerboard nullspace of KinematicTrapezoidCost without bias on
+    // constant acceleration, without contamination from stationary ENH drift, and without
+    // smoothing 1 Hz walking velocity peaks.
+    std::map<uint32_t, size_t> next_pair_by_a;
+    for (size_t i = 0; i < active_kin.size(); ++i)
+      next_pair_by_a[active_kin[i].a] = i;
+    for (const auto& p1 : active_kin) {
+      const auto it = next_pair_by_a.find(p1.b);
+      if (it == next_pair_by_a.end())
+        continue;
+      const auto& p2 = active_kin[it->second];
+      if (p2.b == p1.a)
+        continue;
+      const double dt_sum = p1.dt + p2.dt;
+      const double wa = p2.dt / dt_sum;
+      const double wc = p1.dt / dt_sum;
+      const double step_m = std::max(p1.chord_speed * p1.dt, p2.chord_speed * p2.dt);
+      const double sigma_jerk = std::hypot(0.08, 0.50 * step_m);
+      const double triple_weight = (obs_weight(p1.a) + obs_weight(p1.b) + obs_weight(p2.b)) / 3.0;
+      problem.AddResidualBlock(
+          new ceres::AutoDiffCostFunction<KinematicJerkCost, 3, 13, 13, 13>(
+              new KinematicJerkCost{wa, wc, sigma_jerk}),
+          new ceres::ScaledLoss(&vel_diff_huber, triple_weight, ceres::DO_NOT_TAKE_OWNERSHIP),
+          shutter_images[p1.a].data(), shutter_images[p1.b].data(), shutter_images[p2.b].data());
     }
   }
   if (shutter && !imu_omega.empty()) {
@@ -1156,8 +1199,9 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   // Below 1e-6 the final refinements only creep: in the shutter BA the last half of the
   // iterations moved camera centres by under 5 um and changed held-out error by 3e-5 px.
   options.function_tolerance =
-      function_tolerance > 0 ? function_tolerance
-                             : (iterations <= 100 && planes.empty() ? 1e-5 : 1e-6);
+      function_tolerance > 0
+          ? function_tolerance
+          : (iterations <= 100 && planes.empty() && !prob_velocity_requested ? 1e-5 : 1e-6);
   options.parameter_tolerance = 0.0;
   Progress progress;
   if (use_cuda_dense && options.use_mixed_precision_solves)

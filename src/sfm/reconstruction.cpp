@@ -1137,15 +1137,9 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       opt.frames = rig_frames;
     if (!nav.empty()) {
       opt.body_relative_positions = BuildBodyRelativePositionPriors(scene, m, nav, imu);
-      auto world_rel = BuildRelativePositionPriors(scene, m, nav);
-      world_rel.erase(
-          std::remove_if(world_rel.begin(), world_rel.end(),
-                         [&](const RelativePositionPrior& pr) {
-                           const uint32_t cam = scene.images[pr.a].camera;
-                           return imu.available && cam < 2 && imu.verified[cam];
-                         }),
-          world_rel.end());
-      opt.relative_positions = std::move(world_rel);
+      const std::array<bool, 2> skip_verified = {imu.available && imu.verified[0],
+                                                 imu.available && imu.verified[1]};
+      opt.relative_positions = BuildRelativePositionPriors(scene, m, nav, skip_verified);
     }
     return Optimize(m, scene.cameras, stage, opt);
   };
@@ -1179,12 +1173,16 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     }
   }
 
-  // --- Stage 5: Isolated / Unregistered Frame Rescue (PnP + GuidedRegisterStalled) ---
+  // --- Stage 5: Isolated / Starved / Unregistered Frame Rescue (PnP + GuidedRegisterStalled) ---
   size_t pnp_rescued = 0;
   size_t guided_rounds = 0, guided_attempted = 0, guided_registered = 0;
   double guided_rescue_seconds = 0.;
   std::set<uint32_t> recent;
-  if (m.Registered() < m.images.size()) {
+
+  auto rescue_unregistered = [&]() -> size_t {
+    if (m.Registered() >= m.images.size())
+      return 0;
+    const size_t before_reg = m.Registered();
     const auto rescue_started = Clock::now();
     // Pass A: Pure visual PnP (local-nav gated first, high-confidence ungated fallback for POS jumps).
     for (int pass = 0; pass < 2 && m.Registered() < m.images.size(); ++pass) {
@@ -1258,7 +1256,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     registration_seconds += Seconds(rescue_started);
 
     // Pass B: Descriptor-guided 2D-3D rescue for remaining images (if navigation available).
-    while (!nav.empty() && m.Registered() < m.images.size() && guided_rounds < 2) {
+    for (int gr = 0; !nav.empty() && m.Registered() < m.images.size() && gr < 2; ++gr) {
       const auto gr_started = Clock::now();
       ++guided_rounds;
       const size_t n_rescued = GuidedRegisterStalled(
@@ -1269,8 +1267,39 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         break;
       guided_registered += n_rescued;
     }
+    return m.Registered() > before_reg ? (m.Registered() - before_reg) : 0;
+  };
 
-    if (pnp_rescued > 0 || guided_registered > 0) {
+  // Unregister any image whose Global Positioning + triangulation support is starved (< 32 obs or
+  // < 8 coverage cells) so visual PnP / guided rescue cleanly re-localizes it against the refined
+  // global 3D structure instead of carrying a misplaced pose into CalibrationTracks.
+  {
+    std::vector<uint32_t> starved;
+    for (uint32_t id = 0; id < m.images.size(); ++id) {
+      if (!m.images[id].registered || id == m.gauge_image || id == m.scale_image)
+        continue;
+      const auto& im = m.images[id];
+      const auto& cam = scene.cameras[im.camera];
+      size_t obs = 0;
+      std::set<int> cells;
+      for (size_t f = 0; f < im.points.size(); ++f) {
+        if (im.points[f] != NoPoint) {
+          ++obs;
+          cells.insert(cam.CoverageCell(im.pixels[f]));
+        }
+      }
+      if (obs < MinimumImageObservations || cells.size() < MinimumImageCells)
+        starved.push_back(id);
+    }
+    if (!starved.empty()) {
+      Log("Re-localizing " + std::to_string(starved.size()) +
+          " weakly-supported global-SfM image(s) via visual PnP rescue");
+      unregister(starved);
+    }
+  }
+
+  if (m.Registered() < m.images.size()) {
+    if (rescue_unregistered() > 0) {
       completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
       optimization.push_back(ba("fixed", 80, {}, {}, 1e-5));
       filter();
@@ -1297,11 +1326,19 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     }
   }
 
-  // --- Stage 6: Guided Densification, Staged Calibration BA, Seam Audit, Expand ---
+  // --- Stage 6: Initial Radial Calibration, Guided Densification, Final Calibration BA, Seam Audit ---
+  // Calibrate focal + radial distortion BEFORE GuidedDensifyTracks and CalibrationTracks (<= 2 px
+  // gate) so wide-angle tracks distorted under factory .pro intrinsics are triangulated first and
+  // valid frames are not falsely omitted prior to calibration.
+  optimization.push_back(ba("radial", 100, {}, {}, 1e-4));
+  filter();
+  completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
+
   const Json guided_densify_report = GuidedDensifyTracks(
       work, m, pairs, full_adjacency, compaction, colors, graph, active_min_range());
 
   Json calibration_completion = Json::array();
+  std::set<uint32_t> calibration_rescue_tried;
   auto calibrate = [&](const char* stage, int iterations, bool skip_redundant_fixed = false) {
     bool dropped_any = false;
     for (;;) {
@@ -1317,6 +1354,24 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
       } catch (const CalibrationCoverageIncomplete& missing) {
         support["used"] = false;
         calibration_selection.push_back(std::move(support));
+        std::vector<uint32_t> retryable;
+        for (uint32_t id : missing.images) {
+          if (id != m.gauge_image && id != m.scale_image && !calibration_rescue_tried.count(id))
+            retryable.push_back(id);
+        }
+        if (!retryable.empty()) {
+          for (uint32_t id : retryable)
+            calibration_rescue_tried.insert(id);
+          Log("Re-localizing " + std::to_string(retryable.size()) +
+              " low-coverage calibration image(s) via visual PnP rescue");
+          unregister(retryable);
+          if (rescue_unregistered() > 0) {
+            completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
+            optimization.push_back(ba("fixed", 60, {}, {}, 1e-5));
+          }
+          dropped_any = true;
+          continue;
+        }
         if (!allow_partial) {
           WriteJson(work / "cache/unregistered.json", Json(missing.images));
           throw RegistrationIncomplete(missing.images);

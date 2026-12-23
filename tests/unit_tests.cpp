@@ -9910,6 +9910,106 @@ void TestShutterProbabilisticVelocityStationaryAndAccel() {
             "Mean velocity error on constant-accel trajectory must be < 0.05 m/s, got " +
                 std::to_string(sum_err / double(kN - 1)));
   }
+
+  // Subtest 3: 1 Hz curved walking trajectory (dt = 1.0 s, 25 deg/s turn) where 1-second chord
+  // velocity differs from true instantaneous velocity by ~0.25 m/s. Probabilistic shutter BA must
+  // preserve instantaneous ENH velocity without shrinking it or inflating readout_s.
+  {
+    constexpr uint32_t kN = 28;
+    constexpr double kDt = 1.0;
+    constexpr double kR = 2.5;
+    constexpr double kOmega = 0.42;  // rad/s -> speed = 1.05 m/s, ~24 deg/frame turn
+    Scene scene;
+    scene.cameras = {cam, cam};
+    scene.images.resize(kN);
+    Reconstruction model;
+    model.cameras = {cam, cam};
+    model.images.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN);
+    std::vector<Eigen::Vector3d> gt_v_world(kN);
+    ShutterMotion gt_motion;
+    gt_motion.axis = 1;
+    gt_motion.readout = {kTrueReadout, kTrueReadout};
+    gt_motion.rotation.assign(kN, Eigen::Vector3d::Zero());
+    gt_motion.velocity.assign(kN, Eigen::Vector3d::Zero());
+    for (uint32_t i = 0; i < kN; ++i) {
+      const double t = double(i) * kDt;
+      const double th = kOmega * t;
+      const Eigen::Vector3d c(kR * std::cos(th), 0.0, kR * std::sin(th));
+      const Eigen::Vector3d vw(-kR * kOmega * std::sin(th), 0.0, kR * kOmega * std::cos(th));
+      const Eigen::Quaterniond qi(Eigen::AngleAxisd(-th * 0.3, Eigen::Vector3d::UnitY()));
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].seconds = t;
+      scene.images[i].pose_seconds = t;
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      nav[i] = c;
+      gt_v_world[i] = vw;
+      model.images[i].pose.Set(qi, -(qi * c));
+      gt_motion.velocity[i] = qi * vw;
+    }
+    std::mt19937 rng(98765);
+    std::uniform_real_distribution<double> ua(0.0, 2.0 * Pi), uy(-2.0, 2.0), ur(5.0, 8.0);
+    for (int k = 0; k < 450; ++k) {
+      const double a = ua(rng), r = ur(rng);
+      const Eigen::Vector3d pt(r * std::cos(a), uy(rng), r * std::sin(a));
+      ModelPoint mp;
+      mp.xyz = pt;
+      for (uint32_t i = 0; i < kN; ++i) {
+        const Eigen::Vector3d v_ref = model.images[i].pose.Apply(pt);
+        if (v_ref.z() <= 0.4)
+          continue;
+        double s = 0.0;
+        Eigen::Vector2d px = Eigen::Vector2d::Zero();
+        bool ok = true;
+        for (int it = 0; it < 5; ++it) {
+          const Eigen::Vector3d v_exp = gt_motion.Apply(i, 0, s, v_ref);
+          if (v_exp.z() <= 0.25) {
+            ok = false;
+            break;
+          }
+          px = cam.Project(v_exp);
+          s = gt_motion.Fraction(cam, px);
+        }
+        if (!ok || px.x() < 40 || px.x() >= cam.width - 40 || px.y() < 40 ||
+            px.y() >= cam.height - 40)
+          continue;
+        const uint32_t fid = uint32_t(model.images[i].pixels.size());
+        model.images[i].pixels.push_back(px);
+        model.images[i].points.push_back(model.points.size());
+        mp.track.push_back({i, fid});
+      }
+      if (mp.track.size() >= 3)
+        model.points.push_back(std::move(mp));
+    }
+    ShutterMotion solve_motion = gt_motion;
+    solve_motion.readout = {0.0, 0.0};
+    std::vector<ShutterVelocityPrior> vel_priors;
+    std::vector<KinematicVelocityPair> kin_pairs;
+    for (uint32_t i = 0; i < kN; ++i) {
+      vel_priors.push_back({i, gt_v_world[i], 0.035});
+      if (i + 1 < kN)
+        kin_pairs.push_back({i, i + 1, kDt});
+    }
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.iterations = 80;
+    opt.navigation = nav;
+    opt.shutter = &solve_motion;
+    opt.shutter_velocities = vel_priors;
+    opt.kinematic_pairs = kin_pairs;
+    const Json rep = Optimize(model, {cam, cam}, "fixed", opt);
+    Require(rep.at("converged").get<bool>(), "1Hz curved walking shutter BA did not converge");
+    RequireNearScalar(solve_motion.readout[0], kTrueReadout, 0.0015,
+                      "1Hz curved walking readout must stay unbiased within 1.5 ms");
+    std::vector<double> v_errs;
+    for (uint32_t i = 0; i < kN; ++i)
+      v_errs.push_back((solve_motion.velocity[i] - gt_motion.velocity[i]).norm());
+    Require(Quantile(v_errs, 0.5) < 0.03,
+            "1Hz curved walking median velocity drift must stay < 0.03 m/s, got " +
+                std::to_string(Quantile(v_errs, 0.5)));
+  }
 }
 
 void TestExplicitSchurBorderedClusterPrecondSpdAndParity() {
@@ -11210,6 +11310,57 @@ void TestGlobalSfmEndToEndSyncAndAsyncRig() {
   run_synthetic_reconstruct("async_imu_stationary", true, true, false);
   run_synthetic_reconstruct("sync_no_imu", false, false, false);
   run_synthetic_reconstruct("disconnected_guard", false, false, true);
+
+  // Subtest 4: GlobalTriangulateTracks rejects > 4.5 px noisy views, picks the clean feature on
+  // duplicate-image merged DSU tracks, and resists a single extreme-angle outlier endpoint.
+  {
+    Camera tcam;
+    tcam.width = 1600;
+    tcam.height = 1600;
+    tcam.params = {520.0, 520.0, 800.0, 800.0, 0.0, 0.0, 0.0, 0.0};
+    Reconstruction tm;
+    tm.cameras = {tcam, tcam};
+    tm.images.resize(7);
+    const Eigen::Vector3d gt_pt(1.5, 0.2, 4.0);
+    for (uint32_t i = 0; i < 7; ++i) {
+      tm.images[i].camera = 0;
+      tm.images[i].registered = true;
+      const Eigen::Vector3d c(double(i) * 0.5, 0.0, 0.0);
+      tm.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c);
+      const Eigen::Vector2d px = tcam.Project(tm.images[i].pose.Apply(gt_pt));
+      if (i == 0) {
+        // Duplicate-image merged DSU track: feature 0 is a bad landmark (+40 px), feature 1 is true.
+        tm.images[i].pixels = {px + Eigen::Vector2d(40.0, -35.0), px};
+        tm.images[i].points = {NoPoint, NoPoint};
+      } else if (i == 5) {
+        // 5.5 px noisy view: must be rejected by the 4.5 px multi-view gate.
+        tm.images[i].pixels = {px + Eigen::Vector2d(5.5, 0.0)};
+        tm.images[i].points = {NoPoint};
+      } else if (i == 6) {
+        // Extreme outlier endpoint ray (+250 px) that would poison a widest-only pair selector.
+        tm.images[i].pixels = {px + Eigen::Vector2d(-250.0, 180.0)};
+        tm.images[i].points = {NoPoint};
+      } else {
+        tm.images[i].pixels = {px};
+        tm.images[i].points = {NoPoint};
+      }
+    }
+    Tracks graph(tm, {});
+    graph.tracks.push_back({{0, 0}, {0, 1}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}});
+    std::vector<uint64_t> pts;
+    GlobalTriangulateTracks(tm, graph, pts, 2, 0.25);
+    Require(pts.size() == 1 && pts[0] != NoPoint,
+            "GlobalTriangulateTracks must recover clean landmark despite outlier & duplicate");
+    const auto& tr = tm.points[pts[0]].track;
+    Require(tr.size() == 5, "Expected 5 clean observations (images 0..4), got " +
+                                std::to_string(tr.size()));
+    Require(tm.images[0].points[0] == NoPoint && tm.images[0].points[1] == pts[0],
+            "Must select clean feature 1 over noisy feature 0 in duplicate image");
+    Require(tm.images[5].points[0] == NoPoint && tm.images[6].points[0] == NoPoint,
+            "Must reject 5.5 px noisy view and extreme outlier endpoint");
+    Require((tm.points[pts[0]].xyz - gt_pt).norm() < 1e-3,
+            "Recovered 3D point must match ground truth within 1 mm");
+  }
 }
 
 }  // namespace

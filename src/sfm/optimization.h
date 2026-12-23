@@ -126,7 +126,9 @@ struct RigPriorConfig {
   double async_huber_scale = 5.0;  // 0 = quadratic
 };
 inline RigPriorConfig SoftSfMRigConfig() {
-  return {0.5 * Pi / 180.0, 0.02, 0.5 * Pi / 180.0, 0.02, 2.5, 2.5};
+  // Loose enough to avoid fighting 3-5 cm / 0.5-1 deg global-shutter opposite-sign rolling-shutter
+  // pose offsets during fast walking, while still binding sh_LR==0 stationary blocks within ~1 cm.
+  return {1.0 * Pi / 180.0, 0.04, 1.0 * Pi / 180.0, 0.04, 2.0, 2.0};
 }
 struct OptimizationOptions {
   int workers = 4;
