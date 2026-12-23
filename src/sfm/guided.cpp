@@ -483,7 +483,7 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
       if (track != UINT32_MAX)
         touched.insert(track);
     for (uint32_t track : touched)
-      AddPoint(m, graph.tracks[track], points[track]);
+      AddPoint(m, graph.tracks[track], points[track], false, MinMetricRangeM);
     ++registered_now;
     Log("Guided rescue registered " + scene.images[id].name + " (" + std::to_string(attached) +
         " obs)");
@@ -493,7 +493,8 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
 
 Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vector<Pair>& pairs,
                          const std::vector<std::vector<size_t>>& adjacency,
-                         FeatureCompaction& compaction, FeatureColors& colors, Tracks& graph) {
+                         FeatureCompaction& compaction, FeatureColors& colors, Tracks& graph,
+                         double min_range) {
   const auto started = Clock::now();
   Log("Guided densify: building point descriptors...");
   const PointDescriptors pt_descs(work, m, compaction);
@@ -715,7 +716,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
         for (const auto& o : pt.track) {
           const auto& img_o = m.images[o.image];
           const auto v = img_o.pose.Apply(candidate_xyz);
-          if (v.z() <= 1e-4 ||
+          if (v.z() <= 1e-4 || (min_range > 0.0 && v.norm() < min_range) ||
               (m.cameras[img_o.camera].Project(v) - img_o.pixels[o.feature]).norm() > 4.0) {
             all_ok = false;
             break;
@@ -732,7 +733,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
       }
     }
   }
-  m.Filter();
+  m.Filter(6., .5, 0, nullptr, min_range);
   Log("Guided densify: +" + std::to_string(added_observations) + " obs on " +
       std::to_string(touched_points.size()) + " pts (restored " +
       std::to_string(restored_features) + " features, " +

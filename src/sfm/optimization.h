@@ -60,16 +60,18 @@ void RefinePoint(const Reconstruction& model, const std::vector<Observation>& tr
                  Eigen::Vector3d& point);
 void RefineShutterPoint(const Reconstruction& model, const ShutterMotion& motion,
                         const std::vector<Observation>& track, Eigen::Vector3d& point);
-// Global absolute navigation anchor uses redescending Cauchy loss (sigma = 10 cm, gate = 15 cm)
-// so well-aligned frames keep a steady metric gauge while locally bent or jumped SLAM segments
-// (>15 cm) smoothly release without exerting strong tail torque on optically rigid visual geometry.
-constexpr double NavigationGlobalSigma = .10, NavigationGlobalGate = .15;
+// Global absolute navigation anchor uses redescending Cauchy loss (sigma = 4 cm, gate = 12 cm):
+// strong enough in [0, 10 cm] to prevent low-frequency rolling-shutter bow and loop-closure seam
+// tears during global-shutter SfM on long forest/corridor loops, while redescending smoothly on
+// locally bent or jumped SLAM segments (~37x weaker tail torque than 2 cm Huber at 0.5 m, >70x
+// weaker above 1.0 m).
+constexpr double NavigationGlobalSigma = .04, NavigationGlobalGate = .12;
 // Short-window consecutive same-lens relative navigation displacement prior (sigma = 2 cm, Cauchy
 // gate = 8 cm) preserves cm-level local metric scale across drifted segments while redescending on
 // isolated SLAM jumps.
 constexpr double NavigationRelativeSigma = .02, NavigationRelativeGate = .08;
-// Legacy alias for global nav sigma & local relative registration gate radius (25 cm).
-constexpr double NavigationSigma = NavigationGlobalSigma, NavigationGate = .25;
+// Local relative navigation registration gate radius (25 cm).
+constexpr double NavigationGate = .25;
 // LAS plane constraints match crisp LiDAR surface precision (8 mm floor; noisy surfaces stay at
 // their measured local noise) with a redescending Cauchy scale at PlaneGate (2.5 cm): strong pull
 // across real 1-4 cm SfM drift while redescending on >10 cm locally bent LAS regions so drifted
@@ -104,8 +106,11 @@ struct RigFrame {
   uint32_t left = 0, right = 0;
   double dt_seconds = 0;
   bool synchronous = true;
-  // delta_T_w = T_b2w(t_left) * T_b2w(t_right)^(-1), identity when synchronous.
-  // Virtual L pose at t_right is T_w2L(t_left) * delta_T_w, then T_w2R = T_rig * T_w2L_at_tR.
+  // Async rigid-body motion from t_right to t_left (identity/zero when synchronous):
+  //   delta_rotation    = R_b2w(t_left) * R_b2w(t_right)^T
+  //   delta_translation = (p_b(t_left) - p_b(t_right)) + (I - delta_rotation^T) * lever_arm_L(t_left)
+  // Virtual L pose at t_right is R_L_at_tR = R_L * delta_rotation and
+  // c_L_at_tR = c_L - delta_translation, strictly invariant to world origin and local SLAM drift.
   Eigen::Quaterniond delta_rotation = Eigen::Quaterniond::Identity();
   Eigen::Vector3d delta_translation = Eigen::Vector3d::Zero();
 };

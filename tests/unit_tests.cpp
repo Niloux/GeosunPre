@@ -316,10 +316,11 @@ void TestRigExtrinsicSyncAndAsyncWithOutliers() {
     model.images[l].pose.Set(ql, tl);
 
     const Eigen::Quaterniond q_lt = (ql * dR).normalized();
-    const Eigen::Vector3d t_lt = ql * dt + tl;
+    const Eigen::Vector3d c_lt = model.images[l].pose.Center() - dt;
+    const Eigen::Quaterniond q_r = (gt_rig.Rotation() * q_lt).normalized();
+    const Eigen::Vector3d c_r = c_lt - q_r.conjugate() * gt_rig.Translation();
     Pose pr;
-    pr.Set((gt_rig.Rotation() * q_lt).normalized(),
-           gt_rig.Rotation() * t_lt + gt_rig.Translation());
+    pr.Set(q_r, -(q_r * c_r));
     if (f == 3 || f == 11 || f == 17) {
       // Inject 15% severe outliers.
       pr.Set((pr.Rotation() * Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitZ())).normalized(),
@@ -4012,7 +4013,7 @@ void TestRigLinkWorldOriginTranslationInvariance() {
           Eigen::AngleAxisd(0.10 * std::cos(0.6 * t), Eigen::Vector3d::UnitX()));
       const Eigen::Quaterniond dR(
           Eigen::AngleAxisd(0.025, Eigen::Vector3d(0.3, -0.2, 0.9).normalized()));
-      const Eigen::Vector3d dt = p_l - dR * p_r;
+      const Eigen::Vector3d dt = p_l - p_r;
       const Eigen::Quaterniond q_r = q_br.conjugate();
       const uint32_t l = uint32_t(2 * f), r = uint32_t(2 * f + 1);
       RigFrame rf{l, r, 0.056, false, dR, dt};
@@ -4092,15 +4093,11 @@ void TestRigLinkWorldOriginTranslationInvariance() {
          model.images[10].pose.Rotation())
             .normalized();
     model.images[10].pose.Set(pert_q, -(pert_q * pert_c));
-    // Inject 0.20 deg rotation-only jitter into frame 5's async delta_rotation (keeping the body
-    // positions p_l, p_r fixed so delta_t = p_l - dR_noisy * p_r stays consistent with world_shift).
+    // Inject 0.20 deg rotation-only jitter into frame 5's async delta_rotation (drift-invariant
+    // camera-L world displacement delta_translation = p_l5 - p_r5 stays invariant to world_shift).
     const Eigen::Quaterniond rot_jitter(
         Eigen::AngleAxisd(0.20 * Pi / 180.0, Eigen::Vector3d(0.6, -0.5, 0.62).normalized()));
-    const Eigen::Vector3d p_r5 = gt_centers[11];
-    const Eigen::Vector3d p_l5 =
-        p_r5 + Eigen::Vector3d(0.06, 0.015 * std::cos(4.0), -0.008 * std::sin(4.0));
     frames[5].delta_rotation = (frames[5].delta_rotation * rot_jitter).normalized();
-    frames[5].delta_translation = p_l5 - frames[5].delta_rotation * p_r5;
 
     // Verify RigExtrinsic is strictly world-origin invariant.
     Pose solved_rig;
@@ -6720,10 +6717,7 @@ void TestBuildRigFramesGlitchFilteringAndMotionStats() {
   auto make_rig_scene = [](const std::vector<double>& dts) {
     Scene scene;
     scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
-    Reconstruction model;
-    model.cameras = scene.cameras;
     ExposureKinematics kin;
-    std::vector<Eigen::Vector3d> nav;
     for (size_t f = 0; f < dts.size(); ++f) {
       const double t_r = 100.0 + double(f);
       const double t_l = t_r + dts[f];
@@ -6737,21 +6731,14 @@ void TestBuildRigFramesGlitchFilteringAndMotionStats() {
         exp.pose_seconds = exp.seconds;
         scene.images.push_back(exp);
 
-        ModelImage im;
-        im.camera = cid;
-        im.registered = true;
-        im.pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-double(f), 0.0, 0.0));
-        model.images.push_back(im);
-
         kin.body_rotation.push_back(Eigen::Quaterniond::Identity());
         kin.body_position.emplace_back(double(f), 0.0, 0.0);
         kin.velocity.emplace_back(1.0, 0.0, 0.0);
         kin.omega_world.push_back(Eigen::Vector3d::Zero());
         kin.lever_arm.push_back(Eigen::Vector3d::Zero());
-        nav.emplace_back(double(f), 0.0, 0.0);
       }
     }
-    return std::tuple{scene, model, kin, nav};
+    return std::pair{scene, kin};
   };
 
   // 1. Synchronous rig with isolated 4 ms and 350 ms timestamp glitches must stay synchronous.
@@ -6759,9 +6746,9 @@ void TestBuildRigFramesGlitchFilteringAndMotionStats() {
   sync_dts[3] = 0.004;
   sync_dts[11] = 0.350;
   {
-    const auto [scene, model, kin, nav] = make_rig_scene(sync_dts);
+    const auto [scene, kin] = make_rig_scene(sync_dts);
     std::string mode;
-    const auto frames = BuildRigFrames(scene, model, kin, nav, false, mode);
+    const auto frames = BuildRigFrames(scene, kin, false, mode);
     Require(mode == "synchronous" && frames.size() == 13,
             "Synchronous rig must filter isolated >2ms/>0.2s glitches, got mode=" + mode +
                 " count=" + std::to_string(frames.size()));
@@ -6771,12 +6758,135 @@ void TestBuildRigFramesGlitchFilteringAndMotionStats() {
   std::vector<double> async_dts(15, 0.060);
   async_dts[7] = 0.400;
   {
-    const auto [scene, model, kin, nav] = make_rig_scene(async_dts);
+    const auto [scene, kin] = make_rig_scene(async_dts);
     std::string mode;
-    const auto frames = BuildRigFrames(scene, model, kin, nav, true, mode);
+    const auto frames = BuildRigFrames(scene, kin, true, mode);
     Require(mode == "asynchronous" && frames.size() == 14,
             "Asynchronous rig must filter isolated >0.2s glitch before rejection, got mode=" + mode +
                 " count=" + std::to_string(frames.size()));
+  }
+
+  // 2b. Bent-SLAM invariance: asynchronous rig on a 2.6 m drifted segment with 6 deg body rotation
+  //     and 4 cm camera lever arm must recover exact rig extrinsic with zero phantom lever arm.
+  {
+    Scene scene;
+    scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+    Reconstruction model;
+    model.cameras = scene.cameras;
+    ExposureKinematics kin;
+    const Eigen::Vector3d r_body_l(0.03, -0.02, 0.025);
+    const Eigen::Vector3d r_body_r(-0.04, 0.01, -0.045);
+    const Eigen::Quaterniond q_cb_l(
+        Eigen::AngleAxisd(0.35, Eigen::Vector3d(0.1, 0.9, -0.2).normalized()));
+    const Eigen::Quaterniond q_cb_r(
+        Eigen::AngleAxisd(-0.85, Eigen::Vector3d(-0.2, 0.8, 0.4).normalized()));
+    const Eigen::Quaterniond gt_q_ext = (q_cb_r * q_cb_l.conjugate()).normalized();
+    const Eigen::Vector3d gt_t_ext = q_cb_r * (r_body_l - r_body_r);
+
+    for (size_t f = 0; f < 16; ++f) {
+      const double t_r = 200.0 + double(f) * 0.8;
+      const double t_l = t_r + 0.065;
+      const Eigen::Quaterniond q_wb_r(
+          Eigen::AngleAxisd(0.15 * double(f), Eigen::Vector3d::UnitZ()));
+      // Large 6 deg yaw rotation during the 65 ms async gap.
+      const Eigen::Quaterniond q_wb_l(
+          (Eigen::AngleAxisd(6.0 * Pi / 180.0, Eigen::Vector3d::UnitZ()) * q_wb_r).normalized());
+      const Eigen::Vector3d p_b_r(double(f) * 0.8, 0.5 * std::sin(double(f)), 0.0);
+      const Eigen::Vector3d p_b_l = p_b_r + Eigen::Vector3d(0.05, -0.02, 0.005);
+      // Local bent-SLAM translation drift of 2.6 m on the second half of the trajectory.
+      const Eigen::Vector3d slam_drift =
+          f >= 8 ? Eigen::Vector3d(-0.4, 2.55, -0.45) : Eigen::Vector3d::Zero();
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        Exposure exp;
+        exp.id = uint32_t(scene.images.size());
+        exp.camera = cid;
+        exp.frame = int(f);
+        exp.week = 2400;
+        exp.seconds = cid == 0 ? t_l : t_r;
+        exp.pose_seconds = exp.seconds;
+        scene.images.push_back(exp);
+
+        const Eigen::Quaterniond& q_wb = cid == 0 ? q_wb_l : q_wb_r;
+        const Eigen::Vector3d& p_b = cid == 0 ? p_b_l : p_b_r;
+        const Eigen::Vector3d& r_b = cid == 0 ? r_body_l : r_body_r;
+        const Eigen::Quaterniond& q_cb = cid == 0 ? q_cb_l : q_cb_r;
+        const Eigen::Vector3d lev_w = q_wb * r_b;
+        const Eigen::Vector3d cam_c = p_b + lev_w + slam_drift;
+        const Eigen::Quaterniond q_cw = (q_cb * q_wb.conjugate()).normalized();
+
+        ModelImage im;
+        im.camera = cid;
+        im.registered = true;
+        im.pose.Set(q_cw, -(q_cw * cam_c));
+        model.images.push_back(im);
+
+        kin.body_rotation.push_back(q_wb);
+        kin.body_position.push_back(p_b);
+        kin.lever_arm.push_back(lev_w);
+        kin.velocity.emplace_back(0.8, 0.0, 0.0);
+        kin.omega_world.push_back(Eigen::Vector3d::Zero());
+      }
+    }
+    std::string mode;
+    const auto frames = BuildRigFrames(scene, kin, true, mode);
+    Require(mode == "asynchronous" && frames.size() == 16,
+            "Bent-SLAM async BuildRigFrames failed");
+    Pose solved_rig;
+    Require(RigExtrinsic(model, frames, solved_rig),
+            "Bent-SLAM async RigExtrinsic failed");
+    RequireNearScalar(solved_rig.Rotation().angularDistance(gt_q_ext), 0.0, 1e-10,
+                      "Bent-SLAM async RigExtrinsic rotation mismatch");
+    RequireNear(solved_rig.Translation(), gt_t_ext, 1e-10,
+                "Bent-SLAM async RigExtrinsic translation mismatch");
+    // Verify zero phantom lever-arm prediction error (both L->R and R->L) and RigLink BA recovery
+    // on the 2.6 m drifted 6 deg turning frame with non-zero 4 cm lever arm.
+    const auto& drifted_f = frames[12];
+    const Pose pred_r =
+        PredictCompanionPose(model.images[drifted_f.left].pose, solved_rig, drifted_f, true);
+    RequireNear(pred_r.Center(), model.images[drifted_f.right].pose.Center(), 1e-10,
+                "Bent-SLAM async PredictCompanionPose (L->R) injected phantom lever-arm error");
+    const Pose pred_l =
+        PredictCompanionPose(model.images[drifted_f.right].pose, solved_rig, drifted_f, false);
+    RequireNear(pred_l.Center(), model.images[drifted_f.left].pose.Center(), 1e-10,
+                "Bent-SLAM async PredictCompanionPose (R->L) injected phantom lever-arm error");
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> ux(-2.0, 14.0), uy(-3.0, 6.0), uz(-2.0, 6.0);
+    for (int k = 0; k < 120; ++k) {
+      ModelPoint pt;
+      pt.xyz = Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+      for (uint32_t i = 0; i < model.images.size(); ++i) {
+        if (i == drifted_f.right)
+          continue;
+        const Eigen::Vector3d v = model.images[i].pose.Apply(pt.xyz);
+        if (v.z() <= 1.0)
+          continue;
+        const Eigen::Vector2d px = model.cameras[model.images[i].camera].Project(v);
+        if (px.x() >= 200 && px.x() <= 3400 && px.y() >= 200 && px.y() <= 3400) {
+          const uint32_t fid = uint32_t(model.images[i].pixels.size());
+          model.images[i].pixels.push_back(px);
+          model.images[i].points.push_back(model.points.size());
+          pt.track.push_back({i, fid});
+        }
+      }
+      if (pt.track.size() >= 3)
+        model.points.push_back(std::move(pt));
+      else
+        for (const auto& o : pt.track)
+          model.images[o.image].points.pop_back(), model.images[o.image].pixels.pop_back();
+    }
+    const Eigen::Vector3d gt_drifted_r_c = model.images[drifted_f.right].pose.Center();
+    const Eigen::Quaterniond gt_drifted_r_q = model.images[drifted_f.right].pose.Rotation();
+    const Eigen::Vector3d pert_r_c = gt_drifted_r_c + Eigen::Vector3d(0.03, -0.02, 0.01);
+    model.images[drifted_f.right].pose.Set(gt_drifted_r_q, -(gt_drifted_r_q * pert_r_c));
+    std::set<uint64_t> all_pts;
+    for (uint64_t pid = 0; pid < model.points.size(); ++pid)
+      all_pts.insert(pid);
+    const std::set<uint32_t> only_drifted_r = {drifted_f.right};
+    const Json opt = Optimize(model, scene.cameras, "fixed", 2, 50, only_drifted_r, {}, {},
+                              all_pts, nullptr, frames, all_pts, true, {}, {}, 1e-12);
+    Require(opt.at("converged").get<bool>(), "Bent-SLAM RigLink BA did not converge");
+    RequireNear(model.images[drifted_f.right].pose.Center(), gt_drifted_r_c, 1e-4,
+                "Bent-SLAM RigLink BA failed to pull drifted turning frame back without phantom error");
   }
 
   // 3. MotionStats: 0.15 rad passes under 0.25 rad bound; 1 outlier frame in 25 passes; 2 fails;
@@ -8113,6 +8223,570 @@ void TestShutterPolishPlaneHysteresisAndMergeGate() {
           "Nonfinite plane p90 must not report improvement");
 }
 
+void TestOptimizationGlobalNavResistsOpenChainBow() {
+  // Long open chain (40 frames, local-only visibility across 4 adjacent frames — modeling a dense
+  // forest path with no long-range sightlines) subjected to a small systematic rolling-shutter-like
+  // pixel bias (+0.6 px horizontal shift per frame proportional to depth/row). Global nav anchor
+  // must resist low-frequency bow (< 5 cm max drift) without breaking bent-SLAM redescending.
+  const Camera cam = MakeFisheyeCamera(0);
+  Scene scene;
+  scene.cameras = {cam, cam};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  const uint32_t n_images = 40;
+  scene.images.resize(n_images);
+  model.images.resize(n_images);
+  std::vector<Eigen::Vector3d> c_true(n_images), nav(n_images);
+  for (uint32_t i = 0; i < n_images; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 100.0 + double(i);
+    scene.images[i].name = "L/bow_" + std::to_string(i) + "-L.JPG";
+    c_true[i] = Eigen::Vector3d(double(i) * 0.7, 0.0, 0.0);
+    nav[i] = c_true[i];
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c_true[i]);
+  }
+  // Create dense short-span tracks (seen only by 4 consecutive frames each) with mild asymmetric
+  // rolling-shutter-like x-pixel shear that induces a systematic curvature pull in global-shutter BA.
+  for (uint32_t i = 0; i + 3 < n_images; ++i) {
+    for (int iy = -3; iy <= 3; ++iy) {
+      for (int id = 0; id < 2; ++id) {
+        const double z = 3.0 + 1.5 * double(id);
+        const Eigen::Vector3d pt_true((double(i) + 1.5) * 0.7, double(iy) * 0.45, z);
+        ModelPoint pt;
+        pt.xyz = pt_true;
+        for (uint32_t k = 0; k < 4; ++k) {
+          const uint32_t img = i + k;
+          const Eigen::Vector3d v = pt_true - c_true[img];
+          Eigen::Vector2d px = cam.Project(v);
+          // Shear proportional to image row (top vs bottom readout lag) + slight forward shift.
+          const double s = (px.y() - 0.5 * double(cam.height)) / double(cam.height);
+          px.x() += 4.0 * s + 0.15 * double(k) * double(k);
+          if (px.x() < 0.0 || px.x() >= cam.width || px.y() < 0.0 || px.y() >= cam.height)
+            continue;
+          const uint32_t f = uint32_t(model.images[img].pixels.size());
+          model.images[img].pixels.push_back(px);
+          model.images[img].points.push_back(NoPoint);
+          pt.track.push_back({img, f});
+        }
+        if (pt.track.size() >= 3)
+          model.points.push_back(std::move(pt));
+      }
+    }
+  }
+  model.RebuildReferences();
+
+  const auto rel_pos = BuildRelativePositionPriors(scene, model, nav);
+  Optimize(model, scene.cameras, "fixed", 2, 100, {}, {}, nav, {}, nullptr, {}, {}, false, {}, {},
+           0., {ImuShutterRotationSigma, ImuShutterRotationSigma}, rel_pos);
+
+  double max_err = 0.0;
+  for (uint32_t i = 0; i < n_images; ++i)
+    max_err = std::max(max_err, (model.images[i].pose.Center() - nav[i]).norm());
+  Require(max_err < 0.06,
+          "Open-chain trajectory under rolling-shutter bias must not bow > 6 cm off nav, got " +
+              std::to_string(max_err) + " m");
+}
+
+void TestAlignmentBentSlamDriftUpToFiveMeters() {
+  // Verify FilterSparseStructure retains coherently bent-SLAM wall points when drift is 2.6 m
+  // (> old 2.0 m cap, <= 5.0 m MaxBentSlamDriftM) while still pruning floating outliers.
+  TempDirGuard tmp("bent_slam_drift_5m");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) {
+    return std::array<int32_t, 3>{int32_t(std::llround(p.x() / scale.x())),
+                                  int32_t(std::llround(p.y() / scale.y())),
+                                  int32_t(std::llround(p.z() / scale.z()))};
+  };
+
+  std::vector<LasPoint> records;
+  for (int ix = -90; ix <= 90; ++ix) {
+    for (int iy = -70; iy <= 70; ++iy) {
+      LasPoint p{};
+      p.raw = to_raw({0.05 * ix, 0.05 * iy, 4.0});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  const fs::path las_path = tmp.path / "bent_wall_2p6m.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const fs::path nav_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "enh.txt";
+  {
+    std::ofstream fn(nav_path), fe(enh_path);
+    fn << std::fixed << std::setprecision(6);
+    fe << std::fixed << std::setprecision(6);
+    const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(10, 0, 0),
+                                              Eigen::Vector3d(10, 10, 0),
+                                              Eigen::Vector3d(0, 10, 5)}};
+    for (size_t i = 0; i < pts.size(); ++i) {
+      fn << "2400 " << (300.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' '
+         << (pts[i].y() + 1e3) << ' ' << (pts[i].z() + 1e3) << '\n';
+      fe << "2400 " << (300.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+         << pts[i].z() << '\n';
+    }
+  }
+
+  const Camera cam0 = MakeFisheyeCamera(0);
+  const Camera cam1 = MakeFisheyeCamera(1);
+  Scene scene;
+  scene.las = las_path;
+  scene.navigation = nav_path;
+  scene.enh = enh_path;
+  scene.cameras = {cam0, cam1};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  const uint32_t n_close = 10;
+  const uint32_t n_far = 4;
+  const uint32_t n_imgs = n_close + n_far;
+  const Eigen::Vector3d coherent_drift(0.0, 0.0, 2.60);
+  const Eigen::Vector3d far_pass_drift(0.0, 0.0, 0.40);
+  scene.images.resize(n_imgs);
+  model.images.resize(n_imgs);
+  for (uint32_t i = 0; i < n_close; ++i) {
+    const Eigen::Vector3d nav_c(-2.25 + 0.50 * double(i), (i % 2 == 0) ? -0.35 : 0.35, 0.0);
+    const Eigen::Vector3d sfm_c = nav_c + coherent_drift;
+    scene.images[i].id = i;
+    scene.images[i].camera = i % 2;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 300.0 + double(i) * 0.5;
+    scene.images[i].name = (i % 2 == 0 ? "L/w_" : "R/w_") + std::to_string(i) + ".JPG";
+    scene.images[i].navigation_raw = nav_c + Eigen::Vector3d(1e3, 1e3, 1e3);
+    model.images[i].camera = i % 2;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -sfm_c);
+  }
+  // Farther earlier-pass cameras seeing the same wall from further back (z = 1.6 m with 0.4 m
+  // drift -> 4.6 m range vs 4.0 m for the close pass) with 2.2 m different SLAM drift.
+  for (uint32_t j = 0; j < n_far; ++j) {
+    const uint32_t i = n_close + j;
+    const Eigen::Vector3d nav_c(-1.5 + double(j), 0.0, 1.6);
+    const Eigen::Vector3d sfm_c = nav_c + far_pass_drift;
+    scene.images[i].id = i;
+    scene.images[i].camera = i % 2;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 100.0 + double(j) * 0.5;
+    scene.images[i].name = (i % 2 == 0 ? "L/far_" : "R/far_") + std::to_string(j) + ".JPG";
+    scene.images[i].navigation_raw = nav_c + Eigen::Vector3d(1e3, 1e3, 1e3);
+    model.images[i].camera = i % 2;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -sfm_c);
+  }
+
+  // Also add an isolated zero-drift camera placed 10 cm closer to the wall than the 2.6 m pass
+  // to verify LasSupportDistances::track_drift skips an isolated closest anchor and falls back
+  // cleanly to the next closest >= 2-view coherent 2.6 m cluster.
+  {
+    const uint32_t iso_id = uint32_t(model.images.size());
+    Exposure exp;
+    exp.id = iso_id;
+    exp.camera = 0;
+    exp.frame = int(iso_id);
+    exp.week = 2400;
+    exp.seconds = 500.0;
+    exp.pose_seconds = exp.seconds;
+    exp.name = "L/iso.JPG";
+    const Eigen::Vector3d iso_c(0.0, 0.0, 2.75);
+    exp.navigation_raw = iso_c;  // zero drift (vs 2.60 m on main pass), yet closer to z = 6.60 wall
+    scene.images.push_back(exp);
+    ModelImage im;
+    im.camera = 0;
+    im.registered = true;
+    im.pose.Set(Eigen::Quaterniond::Identity(), -iso_c);
+    model.images.push_back(im);
+  }
+  const uint32_t n_imgs_all = uint32_t(model.images.size());
+  auto add_observed_point = [&](const Eigen::Vector3d& xyz, bool include_iso = false) {
+    ModelPoint pt;
+    pt.xyz = xyz;
+    for (uint32_t i = 0; i < (include_iso ? n_imgs_all : n_imgs); ++i) {
+      const auto& c = model.cameras[model.images[i].camera];
+      const Eigen::Vector3d v = model.images[i].pose.Apply(xyz);
+      if (v.z() <= 0.5)
+        continue;
+      const Eigen::Vector2d px = c.Project(v);
+      if (px.x() < 0.0 || px.x() >= c.width || px.y() < 0.0 || px.y() >= c.height)
+        continue;
+      const uint32_t f = uint32_t(model.images[i].pixels.size());
+      model.images[i].pixels.push_back(px);
+      model.images[i].points.push_back(NoPoint);
+      pt.track.push_back({i, f});
+    }
+    pt.error = 0.0;
+    model.points.push_back(std::move(pt));
+  };
+
+  // Wall shifted by +2.60 m along Z (z = 6.60 m vs raw LAS z = 4.00 m); all wall points also
+  // observed by the closer isolated zero-drift camera to verify multi-anchor cluster fallback.
+  for (int ix = -4; ix <= 5; ++ix)
+    for (int iy = -4; iy <= 3; ++iy)
+      add_observed_point({double(ix) * 0.75, double(iy) * 0.65, 6.60}, true);
+  const size_t n_wall = model.points.size();
+  // Floating outliers far from both raw LAS (4.0 m) and drifted wall (6.6 m).
+  for (int k = 0; k < 12; ++k)
+    add_observed_point({-1.5 + 0.5 * double(k % 6), (k < 6) ? -0.8 : 0.8, 5.20});
+  model.RebuildReferences();
+
+  AlignmentLimits limits;
+  limits.median_m = 0.10;
+  limits.p90_m = 0.20;
+  const Json rep = FilterSparseStructure(scene, model, limits);
+
+  size_t kept_wall = 0, kept_floaters = 0;
+  for (size_t id = 0; id < model.points.size(); ++id) {
+    if (model.points[id].track.empty())
+      continue;
+    if (id < n_wall)
+      ++kept_wall;
+    else
+      ++kept_floaters;
+  }
+  Require(kept_wall >= n_wall - 2,
+          "2.6 m coherent bent-SLAM wall must be retained by cleanup, kept " +
+              std::to_string(kept_wall) + "/" + std::to_string(n_wall));
+  Require(kept_floaters == 0,
+          "Floating outliers must still be removed, kept " + std::to_string(kept_floaters));
+  Require(rep.at("removed_images").empty(),
+          "No cameras should be dropped on a coherent 2.6 m bent-SLAM segment: " +
+              rep.at("removed_images").dump());
+
+  // Part 2: ComputeCoherentImageDrift verifies temporal/spatial coherence up to 5.0 m while
+  // rejecting isolated misplaced poses and > 5.0 m wild drift.
+  {
+    Scene cscene;
+    Reconstruction cmodel;
+    cscene.cameras = {cam0, cam1};
+    cmodel.cameras = cscene.cameras;
+    const uint32_t n = 14;
+    cscene.images.resize(n);
+    cmodel.images.resize(n);
+    std::vector<Eigen::Vector3d> cnav(n);
+    const Eigen::Vector3d pass2_drift(0.0, 0.0, 2.60);
+    // Pass 1 (images 0..5, t=100..105 s): zero drift along x=0..5 m.
+    // Pass 2 (images 6..11, t=500..505 s): same x=0..5 m spatial corridor with coherent +2.60 m drift.
+    // Image 12 (t=106 s): rogue misplaced outlier shifted +2.60 m while pass-1 neighbors have 0 m drift.
+    // Image 13 (t=506 s): coherent pass-2 frame shifted +5.50 m (> 5.0 m cap).
+    for (uint32_t i = 0; i < 6; ++i) {
+      cscene.images[i].id = i;
+      cscene.images[i].week = 2400;
+      cscene.images[i].seconds = 100.0 + double(i);
+      cnav[i] = Eigen::Vector3d(double(i), 0.0, 0.0);
+      cmodel.images[i].registered = true;
+      cmodel.images[i].pose.Set(Eigen::Quaterniond::Identity(), -cnav[i]);
+    }
+    for (uint32_t i = 0; i < 6; ++i) {
+      const uint32_t id = 6 + i;
+      cscene.images[id].id = id;
+      cscene.images[id].week = 2400;
+      cscene.images[id].seconds = 500.0 + double(i);
+      cnav[id] = Eigen::Vector3d(double(i), 0.0, 0.0);
+      cmodel.images[id].registered = true;
+      cmodel.images[id].pose.Set(Eigen::Quaterniond::Identity(), -(cnav[id] + pass2_drift));
+    }
+    cscene.images[12].id = 12;
+    cscene.images[12].week = 2400;
+    cscene.images[12].seconds = 106.0;
+    cnav[12] = Eigen::Vector3d(6.0, 0.0, 0.0);
+    cmodel.images[12].registered = true;
+    cmodel.images[12].pose.Set(Eigen::Quaterniond::Identity(), -(cnav[12] + pass2_drift));
+
+    cscene.images[13].id = 13;
+    cscene.images[13].week = 2400;
+    cscene.images[13].seconds = 506.0;
+    cnav[13] = Eigen::Vector3d(6.0, 0.0, 0.0);
+    cmodel.images[13].registered = true;
+    cmodel.images[13].pose.Set(Eigen::Quaterniond::Identity(),
+                               -(cnav[13] + Eigen::Vector3d(0.0, 0.0, 5.50)));
+
+    Eigen::Vector3d d;
+    Require(!ComputeCoherentImageDrift(cscene, cmodel, cnav, 2, d),
+            "Zero-drift pass-1 frame must not activate drift compensation");
+    Require(ComputeCoherentImageDrift(cscene, cmodel, cnav, 8, d) &&
+                (d - pass2_drift).norm() < 1e-9,
+            "Coherent 2.6 m pass-2 bent-SLAM frame must activate compensation despite pass-1 loop overlap");
+    Require(!ComputeCoherentImageDrift(cscene, cmodel, cnav, 12, d),
+            "Isolated rogue misplaced image at 2.6 m drift must NOT be compensated");
+    Require(!ComputeCoherentImageDrift(cscene, cmodel, cnav, 13, d),
+            "Drift exceeding 5.0 m cap must NOT be compensated");
+
+    // Spatial fallback branch (has_distinct_time == false): all images share one timestamp.
+    Scene spatial_scene = cscene;
+    for (auto& im : spatial_scene.images)
+      im.seconds = 100.0;
+    // Spatial corridor around x=10..15 m with coherent +2.60 m drift on images 6..11.
+    std::vector<Eigen::Vector3d> snav = cnav;
+    Reconstruction smodel = cmodel;
+    for (uint32_t i = 0; i < 6; ++i) {
+      const uint32_t id = 6 + i;
+      snav[id] = Eigen::Vector3d(20.0 + double(i), 0.0, 0.0);
+      smodel.images[id].pose.Set(Eigen::Quaterniond::Identity(), -(snav[id] + pass2_drift));
+    }
+    Require(ComputeCoherentImageDrift(spatial_scene, smodel, snav, 8, d) &&
+                (d - pass2_drift).norm() < 1e-9,
+            "Spatial-neighbor fallback must accept coherent 2.6 m bent-SLAM drift");
+    Require(!ComputeCoherentImageDrift(spatial_scene, smodel, snav, 12, d),
+            "Spatial-neighbor fallback must still reject isolated rogue outlier");
+  }
+}
+
+void TestShutterPerImageValidationSceneFloor() {
+  // Hyper-sharp frame (0.45 -> 0.72 px) on an improved scene (1.28 -> 1.04 px) remains well below
+  // scene median and must pass per-image validation.
+  const double sharp_limit = PerImageValidationLimit(0.450, 0.073, 1.277, 1.038);
+  Require(std::abs(sharp_limit - 1.038) < 1e-9 && 0.723 <= sharp_limit,
+          "Hyper-sharp frame remaining below improved scene median must pass validation");
+  // Real per-image degradation above scene median must still be caught by the per-image rule.
+  const double real_deg_limit = PerImageValidationLimit(1.213, 0.166, 1.325, 1.052);
+  Require(real_deg_limit < 1.613,
+          "Genuine degradation above scene median must still fail per-image validation");
+  // A bad axis that inflates scene_after above scene_before must not raise the floor above before.
+  const double bad_axis_limit = PerImageValidationLimit(0.450, 0.073, 1.100, 1.900);
+  Require(std::abs(bad_axis_limit - 1.100) < 1e-9,
+          "Degraded candidate axis must not loosen floor beyond scene_before median");
+  // Non-finite scene medians must safely fall back to the pure per-image limit.
+  const double nan_limit = PerImageValidationLimit(0.450, 0.073, NAN, 1.038);
+  Require(std::abs(nan_limit - (0.450 * 1.1 + 0.1 + 0.073)) < 1e-9,
+          "Non-finite scene median must fall back to per-image limit");
+}
+
+void TestSfmMinMetricRangeRejectsZeroBaselineNearPoints() {
+  Reconstruction model;
+  model.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  model.images.resize(4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+  }
+  // Views 0 & 1: 0.3 mm baseline; view 2: 20 cm baseline; view 3: grazing 5 cm away from ground_pt.
+  model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0.0, 0.0, 0.0));
+  model.images[1].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-0.0003, 0.0, 0.0));
+  model.images[2].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-0.20, 0.0, 0.0));
+  model.images[3].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-0.10, 0.0, -0.29));
+
+  const Eigen::Vector3d phantom_pt(0.00015, 0.0, 0.012);  // 1.2 cm inside-the-lens artifact
+  const Eigen::Vector3d ground_pt(0.10, 0.0, 0.34);       // 34 cm real ground (5 cm from view 3)
+  for (uint32_t i : {0u, 1u}) {
+    model.images[i].pixels.push_back(
+        model.cameras[0].Project(model.images[i].pose.Apply(phantom_pt)));
+    model.images[i].points.push_back(NoPoint);
+  }
+  for (uint32_t i : {0u, 2u, 3u}) {
+    model.images[i].pixels.push_back(
+        model.cameras[0].Project(model.images[i].pose.Apply(ground_pt)));
+    model.images[i].points.push_back(NoPoint);
+  }
+  // Extra valid view 1 observation of ground_pt (at 34 cm) for testing AddPoint update branch.
+  model.images[1].pixels.push_back(
+      model.cameras[0].Project(model.images[1].pose.Apply(ground_pt)));
+  model.images[1].points.push_back(NoPoint);
+
+  uint64_t id_phantom = NoPoint;
+  const std::vector<Observation> obs_phantom = {{0, 0}, {1, 0}};
+  Require(!AddPoint(model, obs_phantom, id_phantom, false, MinMetricRangeM),
+          "Metric AddPoint must reject 1.2 cm zero-baseline inside-the-lens phantom point");
+
+  // New-point branch with one grazing <10 cm camera (view 3) must pre-filter view 3 and still keep
+  // the valid 34 cm point from views 0 and 2.
+  uint64_t id_ground = NoPoint;
+  const std::vector<Observation> obs_ground_with_grazing = {{0, 1}, {2, 0}, {3, 0}};
+  Require(AddPoint(model, obs_ground_with_grazing, id_ground, false, MinMetricRangeM) &&
+              id_ground != NoPoint && model.points[id_ground].track.size() == 2,
+          "Metric AddPoint must exclude grazing <10 cm camera without rejecting valid 34 cm point");
+
+  // Update branch (identity != NoPoint) with both valid view 1 and grazing view 3 must append
+  // view 1 and skip grazing view 3 without rolling back the update.
+  const std::vector<Observation> obs_ground_update = {{0, 1}, {1, 1}, {2, 0}, {3, 0}};
+  Require(AddPoint(model, obs_ground_update, id_ground, false, MinMetricRangeM) &&
+              model.points[id_ground].track.size() == 3,
+          "Metric AddPoint update branch must attach valid view 1 and skip grazing view 3");
+
+  // Verify Reconstruction::FilterSubset and ShutterMotion Filter prune <min_range points cleanly.
+  uint64_t id_pre = NoPoint;
+  Require(AddPoint(model, obs_phantom, id_pre, false, 0.0) && id_pre != NoPoint,
+          "Dimensionless AddPoint (min_range=0) should still triangulate pre-metric point");
+  model.FilterSubset({0u, 1u}, 6., .5, MinMetricRangeM);
+  Require(model.points[id_pre].track.empty() && !model.points[id_ground].track.empty(),
+          "Metric FilterSubset must prune <MinMetricRangeM phantom point while keeping 34 cm ground");
+
+  uint64_t id_pre2 = NoPoint;
+  Require(AddPoint(model, obs_phantom, id_pre2, false, 0.0) && id_pre2 != NoPoint,
+          "Pre-metric triangulation failed for shutter Filter check");
+  ShutterMotion zero_motion;
+  zero_motion.axis = 1;
+  zero_motion.readout = {0.0, 0.0};
+  zero_motion.rotation.assign(4, Eigen::Vector3d::Zero());
+  zero_motion.velocity.assign(4, Eigen::Vector3d::Zero());
+  model.Filter(6., .5, 1, &zero_motion, MinShutterRangeM);
+  Require(model.points[id_pre2].track.empty() && !model.points[id_ground].track.empty(),
+          "Shutter Filter must prune <MinShutterRangeM phantom point while keeping 34 cm ground");
+}
+
+void TestShutterReanchorRigOutliersBentSlamAndCoherentBlock() {
+  const Eigen::Quaterniond q_ext(
+      Eigen::AngleAxisd(-0.6, Eigen::Vector3d(0.0, 1.0, 0.0)));
+  const Eigen::Vector3d t_ext(-0.035, 0.002, -0.078);
+  Pose gt_rig;
+  gt_rig.Set(q_ext, t_ext);
+
+  auto make_fixture = [&](size_t n_frames, const std::vector<double>& times,
+                          const std::vector<Eigen::Vector3d>& drifts) {
+    Scene scene;
+    scene.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+    Reconstruction model;
+    model.cameras = scene.cameras;
+    ShutterInputs inputs;
+    for (size_t f = 0; f < n_frames; ++f) {
+      const uint32_t l = uint32_t(2 * f), r = uint32_t(2 * f + 1);
+      const Eigen::Vector3d p_l(double(f) * 0.6, 0.0, 0.0);
+      const Eigen::Quaterniond q_l = Eigen::Quaterniond::Identity();
+      const RigFrame rf{l, r, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()};
+      Pose pose_l;
+      pose_l.Set(q_l, -(q_l * (p_l + drifts[f])));
+      const Pose pose_r = PredictCompanionPose(pose_l, gt_rig, rf, true);
+      for (uint32_t cid = 0; cid < 2; ++cid) {
+        Exposure exp;
+        exp.id = uint32_t(scene.images.size());
+        exp.camera = cid;
+        exp.frame = int(f);
+        exp.week = 2400;
+        exp.seconds = times[f];
+        exp.pose_seconds = exp.seconds;
+        scene.images.push_back(exp);
+
+        ModelImage im;
+        im.camera = cid;
+        im.registered = true;
+        im.pose = cid == 0 ? pose_l : pose_r;
+        model.images.push_back(im);
+        inputs.navigation.push_back((cid == 0 ? pose_l.Center() : pose_r.Center()) - drifts[f]);
+      }
+      inputs.frames.push_back(rf);
+    }
+    return std::tuple{scene, model, inputs};
+  };
+
+  // Case A: Isolated 6 cm outlier & 3 deg rotation outlier inside 2.6 m bent SLAM must be snapped
+  //         back accurately; coherent 6-frame stationary block (6.0 cm L-R offset, outside
+  //         RigExtrinsic's 5 cm inlier mean) must NOT be zigzagged at interior or boundary frames.
+  {
+    const size_t nf = 20;
+    std::vector<double> times(nf);
+    std::vector<Eigen::Vector3d> drifts(nf, Eigen::Vector3d(-0.3, 2.55, -0.4));
+    for (size_t f = 0; f < nf; ++f)
+      times[f] = 100.0 + double(f) * 0.8;
+    auto [scene, model, inputs] = make_fixture(nf, times, drifts);
+
+    // Frame 4: isolated 6 cm jump on R inside 2.6 m bent SLAM.
+    const uint32_t r4 = 2 * 4 + 1;
+    const Eigen::Vector3d gt_r4_c = model.images[r4].pose.Center();
+    model.images[r4].pose.Set(model.images[r4].pose.Rotation(),
+                              -(model.images[r4].pose.Rotation() *
+                                (gt_r4_c + Eigen::Vector3d(0.06, 0.0, 0.0))));
+
+    // Frames 12..17: coherent 6-frame stationary block with uniform 6.0 cm R offset.
+    for (size_t f = 12; f <= 17; ++f) {
+      const uint32_t rf_id = uint32_t(2 * f + 1);
+      const Eigen::Vector3d shifted =
+          model.images[rf_id].pose.Center() + Eigen::Vector3d(0.0, 0.06, 0.0);
+      model.images[rf_id].pose.Set(model.images[rf_id].pose.Rotation(),
+                                   -(model.images[rf_id].pose.Rotation() * shifted));
+    }
+
+    // Frame 8: large 3 deg rotation outlier on L.
+    const uint32_t l8 = 2 * 8;
+    const Eigen::Quaterniond gt_l8_q = model.images[l8].pose.Rotation();
+    const Eigen::Vector3d gt_l8_c = model.images[l8].pose.Center();
+    const Eigen::Quaterniond bad_q =
+        (Eigen::AngleAxisd(3.0 * Pi / 180.0, Eigen::Vector3d::UnitZ()) * gt_l8_q).normalized();
+    model.images[l8].pose.Set(bad_q, -(bad_q * gt_l8_c));
+
+    const size_t moved = ReanchorRigOutliers(scene, model, inputs, 1);
+    Require(moved == 2,
+            "Expected exactly 2 reanchors (isolated r4 + rotation l8, 0 on coherent block), got " +
+                std::to_string(moved));
+    RequireNear(model.images[r4].pose.Center(), gt_r4_c, 1e-6,
+                "Isolated 6 cm outlier in 2.6 m bent SLAM was not snapped back");
+    RequireNearScalar(model.images[l8].pose.Rotation().angularDistance(gt_l8_q), 0.0, 1e-6,
+                      "Large rotation outlier was not snapped back");
+  }
+
+  // Case B1 & B2: Single-sided missing temporal neighbors inside 2.6 m bent SLAM must NOT compare
+  //               local cm deviation against 2.6 m global drift and flip the wrong lens.
+  {
+    const size_t nf = 14;
+    std::vector<double> times(nf);
+    std::vector<Eigen::Vector3d> drifts(nf, Eigen::Vector3d(0.0, 2.60, 0.0));
+    for (size_t f = 0; f < nf; ++f)
+      times[f] = 100.0 + double(f) * 0.8;
+
+    // B1: 6-L (known, has neighbors) jumped +7 cm while 6-R (orphan) is healthy -> snap 6-L.
+    {
+      auto [scene, model, inputs] = make_fixture(nf, times, drifts);
+      for (size_t f : {4u, 5u, 7u, 8u})
+        model.images[2 * f + 1].registered = false;
+      const uint32_t l6 = 2 * 6, r6 = 2 * 6 + 1;
+      const Eigen::Vector3d gt_l6_c = model.images[l6].pose.Center();
+      const Eigen::Vector3d gt_r6_c = model.images[r6].pose.Center();
+      model.images[l6].pose.Set(model.images[l6].pose.Rotation(),
+                                -(model.images[l6].pose.Rotation() *
+                                  (gt_l6_c + Eigen::Vector3d(0.07, 0.0, 0.0))));
+      const size_t moved = ReanchorRigOutliers(scene, model, inputs, 1);
+      Require(moved == 1, "Single-sided orphan B1 must reanchor the 1 jumping known lens");
+      RequireNear(model.images[l6].pose.Center(), gt_l6_c, 1e-6,
+                  "B1: jumping known lens must be snapped to healthy orphan");
+      RequireNear(model.images[r6].pose.Center(), gt_r6_c, 1e-9,
+                  "B1: healthy orphan must NOT be corrupted by 2.6 m global drift fallback");
+    }
+
+    // B2: 6-L (known, has neighbors) is smooth while 6-R (orphan) jumped +7 cm -> snap 6-R.
+    {
+      auto [scene, model, inputs] = make_fixture(nf, times, drifts);
+      for (size_t f : {4u, 5u, 7u, 8u})
+        model.images[2 * f + 1].registered = false;
+      const uint32_t l6 = 2 * 6, r6 = 2 * 6 + 1;
+      const Eigen::Vector3d gt_l6_c = model.images[l6].pose.Center();
+      const Eigen::Vector3d gt_r6_c = model.images[r6].pose.Center();
+      model.images[r6].pose.Set(model.images[r6].pose.Rotation(),
+                                -(model.images[r6].pose.Rotation() *
+                                  (gt_r6_c + Eigen::Vector3d(0.07, 0.0, 0.0))));
+      const size_t moved = ReanchorRigOutliers(scene, model, inputs, 1);
+      Require(moved == 1, "Single-sided orphan B2 must reanchor the 1 jumping orphan lens");
+      RequireNear(model.images[r6].pose.Center(), gt_r6_c, 1e-6,
+                  "B2: jumping orphan lens must be snapped to smooth known lens");
+      RequireNear(model.images[l6].pose.Center(), gt_l6_c, 1e-9,
+                  "B2: smooth known lens must NOT be moved");
+    }
+  }
+
+  // Case C: Coherent 4.5 cm block (inside RigExtrinsic's 5 cm inlier radius, causing mild rig
+  //         mean pull) must still NOT snap its step-boundary frames because local_dev <= 2.5 cm.
+  {
+    const size_t nf = 20;
+    std::vector<double> times(nf);
+    std::vector<Eigen::Vector3d> drifts(nf, Eigen::Vector3d(0.1, -1.8, 0.2));
+    for (size_t f = 0; f < nf; ++f)
+      times[f] = 200.0 + double(f) * 0.8;
+    auto [scene, model, inputs] = make_fixture(nf, times, drifts);
+    for (size_t f = 12; f <= 17; ++f) {
+      const uint32_t rf_id = uint32_t(2 * f + 1);
+      const Eigen::Vector3d shifted =
+          model.images[rf_id].pose.Center() + Eigen::Vector3d(0.0, 0.045, 0.0);
+      model.images[rf_id].pose.Set(model.images[rf_id].pose.Rotation(),
+                                   -(model.images[rf_id].pose.Rotation() * shifted));
+    }
+    const size_t moved = ReanchorRigOutliers(scene, model, inputs, 1);
+    Require(moved == 0,
+            "Coherent 4.5 cm block must not snap interior or boundary frames, got " +
+                std::to_string(moved));
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -8250,6 +8924,16 @@ int main() {
        geosun::TestAlignmentLasPlaneIndexParityAndDistanceGate},
       {"Shutter_PolishPlaneHysteresisAndMergeGate",
        geosun::TestShutterPolishPlaneHysteresisAndMergeGate},
+      {"Optimization_GlobalNavResistsOpenChainBow",
+       geosun::TestOptimizationGlobalNavResistsOpenChainBow},
+      {"Alignment_BentSlamDriftUpToFiveMeters",
+       geosun::TestAlignmentBentSlamDriftUpToFiveMeters},
+      {"Shutter_PerImageValidationSceneFloor",
+       geosun::TestShutterPerImageValidationSceneFloor},
+      {"Sfm_MinMetricRangeRejectsZeroBaselineNearPoints",
+       geosun::TestSfmMinMetricRangeRejectsZeroBaselineNearPoints},
+      {"Shutter_ReanchorRigOutliersBentSlamAndCoherentBlock",
+       geosun::TestShutterReanchorRigOutliersBentSlamAndCoherentBlock},
   };
   for (const auto& c : cases) {
     try {

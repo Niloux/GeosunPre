@@ -281,10 +281,11 @@ struct RelativePositionCost {
     return true;
   }
 };
-// A rig frame: the R pose is the rig extrinsic applied to the L pose (propagated by delta_T_w
-// across asynchronous L/R trigger offsets). Residuals are the rotation (rad) and translation
-// (m, R camera frame, strictly world-origin invariant via camera centers) differences over their
-// sigmas.
+// A rig frame: the R pose is the rig extrinsic applied to the virtual L pose at t_right
+// (R_L_tilde = R_L * delta_q, c_L_tilde = c_L - delta_t, where delta_t is camera L's world-frame
+// center displacement from t_right to t_left). Residuals are the rotation (rad) and translation
+// (m, R camera frame, strictly invariant to both world origin and arbitrary local SLAM drift)
+// differences over their sigmas.
 struct RigLink {
   Eigen::Quaterniond delta_q = Eigen::Quaterniond::Identity();
   Eigen::Vector3d delta_t = Eigen::Vector3d::Zero();
@@ -295,23 +296,19 @@ struct RigLink {
     const T ql[] = {left[3], left[0], left[1], left[2]},
             qr[] = {right[3], right[0], right[1], right[2]},
             qe[] = {rig[3], rig[0], rig[1], rig[2]},
-            dq[] = {T(delta_q.w()), T(delta_q.x()), T(delta_q.y()), T(delta_q.z())},
-            dq_inv[] = {T(delta_q.w()), T(-delta_q.x()), T(-delta_q.y()), T(-delta_q.z())};
+            dq[] = {T(delta_q.w()), T(delta_q.x()), T(delta_q.y()), T(delta_q.z())};
     T ql_tilde[4], predicted[4], difference[4];
     ceres::QuaternionProduct(ql, dq, ql_tilde);
     ceres::QuaternionProduct(qe, ql_tilde, predicted);
     const T inverse[] = {predicted[0], -predicted[1], -predicted[2], -predicted[3]};
     ceres::QuaternionProduct(qr, inverse, difference);
     const T sign = difference[0] < T(0) ? T(-2) : T(2);
-    T cl[3], cr[3], cl_shifted[3], cl_tilde[3], baseline_w[3], baseline_r[3];
+    T cl[3], cr[3], baseline_w[3], baseline_r[3];
     Center(left, cl);
     Center(right, cr);
-    cl_shifted[0] = cl[0] - T(delta_t.x());
-    cl_shifted[1] = cl[1] - T(delta_t.y());
-    cl_shifted[2] = cl[2] - T(delta_t.z());
-    ceres::QuaternionRotatePoint(dq_inv, cl_shifted, cl_tilde);
-    for (int i = 0; i < 3; ++i)
-      baseline_w[i] = cl_tilde[i] - cr[i];
+    baseline_w[0] = (cl[0] - T(delta_t.x())) - cr[0];
+    baseline_w[1] = (cl[1] - T(delta_t.y())) - cr[1];
+    baseline_w[2] = (cl[2] - T(delta_t.z())) - cr[2];
     ceres::QuaternionRotatePoint(qr, baseline_w, baseline_r);
     for (int i = 0; i < 3; ++i) {
       r[i] = sign * difference[i + 1] / T(rot_sigma);
@@ -495,8 +492,7 @@ bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, 
     const Eigen::Quaterniond dq = f.delta_rotation.normalized();
     const Eigen::Quaterniond q_l_tilde = (left.pose.Rotation() * dq).normalized();
     const Eigen::Quaterniond q = (right.pose.Rotation() * q_l_tilde.conjugate()).normalized();
-    const Eigen::Vector3d c_l_tilde =
-        dq.conjugate() * (left.pose.Center() - f.delta_translation);
+    const Eigen::Vector3d c_l_tilde = left.pose.Center() - f.delta_translation;
     rotations.push_back(q);
     translations.push_back(right.pose.Rotation() * (c_l_tilde - right.pose.Center()));
   }
@@ -814,8 +810,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           m.points[p.point].xyz.data());
     }
   if (!nav.empty()) {
-    // Redescending Cauchy global position anchor (sigma = 10 cm, gate = 15 cm) anchors the metric
-    // coordinate frame while releasing smoothly on locally bent or jumped SLAM segments (>15 cm).
+    // Redescending Cauchy global position anchor (sigma = 4 cm, gate = 12 cm) resists low-frequency
+    // rolling-shutter bow on long loops while releasing smoothly on >0.5 m bent SLAM segments.
     auto* nav_loss = new ceres::CauchyLoss(NavigationGlobalGate / NavigationGlobalSigma);
     for (uint32_t id : used_images) {
       if (shutter)

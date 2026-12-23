@@ -64,6 +64,8 @@ Json MergeShutterTracks(const std::filesystem::path& work, Reconstruction& model
 size_t PolishMinExtraMerges(size_t total_tracks);
 bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool plane_improved);
 bool PolishPlaneFitImproved(double before_p90, double after_p90);
+double PerImageValidationLimit(double before_median, double allowance, double scene_before_median,
+                               double scene_after_median);
 std::vector<PlaneConstraint> UpdatePolishPlanes(const LasPlaneIndex& index,
                                                 const Reconstruction& model,
                                                 const std::set<uint64_t>& eligible_tracks,
@@ -74,10 +76,12 @@ Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMo
                                     int workers, std::vector<double>& shift);
 bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
                  std::vector<double>& rotation, std::vector<double>& translation);
-std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
-                                     const ExposureKinematics& kinematics,
-                                     const std::vector<Eigen::Vector3d>& navigation,
+RigFrame MakeAsyncRigFrame(uint32_t left, uint32_t right, double dt_seconds,
+                           const ExposureKinematics& kinematics);
+std::vector<RigFrame> BuildRigFrames(const Scene& scene, const ExposureKinematics& kinematics,
                                      bool imu_attitude_verified, std::string& rig_mode);
+size_t ReanchorRigOutliers(const Scene& scene, Reconstruction& model, const ShutterInputs& inputs,
+                           int workers);
 void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,
                          ShutterMotion& motion, uint32_t id);
 void RescueRigFrames(const Scene& scene, const std::filesystem::path& work,

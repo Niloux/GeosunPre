@@ -10,9 +10,17 @@
 #include <vector>
 
 namespace geosun {
+// Maximum locally coherent SLAM drift compensated in alignment / cleanup (matches SfM 5.0 m cap).
+inline constexpr double MaxBentSlamDriftM = 5.0;
 inline double PlaneTrackBoost(size_t track_size) {
   return std::sqrt(std::clamp<double>(double(track_size), 3.0, 9.0) / 3.0);
 }
+// Returns true and writes pose.Center() - navigation[id] into out_drift when image id lies on a
+// locally coherent bent-SLAM segment (0.15 m < ||drift|| <= MaxBentSlamDriftM, agreeing within
+// 30 cm with >= 2 temporal/spatial neighbors). Rejects isolated misplaced outlier poses.
+bool ComputeCoherentImageDrift(const Scene& scene, const Reconstruction& model,
+                               const std::vector<Eigen::Vector3d>& navigation, uint32_t id,
+                               Eigen::Vector3d& out_drift);
 struct LasPlaneIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl;

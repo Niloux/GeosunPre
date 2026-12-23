@@ -538,45 +538,85 @@ std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction
   sample.Index();
   // Coherent per-track camera drift compensation: in locally bent SLAM/LAS regions (>= 3.5 cm),
   // optically consistent visual points map onto raw unwarped LAS at xyz - drift_local, preventing
-  // cleanup from stripping valid bent-wall points before LasDriftWarp runs.
+  // cleanup from stripping valid bent-wall points before LasDriftWarp runs. Anchor on the closest
+  // observing camera's coherent drift cluster so long multi-pass building tracks spanning >15 cm
+  // of smooth SLAM bend still resolve to the LiDAR scan pass that observed the surface.
   std::vector<Eigen::Vector3d> img_drift;
+  std::vector<Eigen::Vector3d> img_center;
   if (!scene.navigation.empty() && !scene.enh.empty()) {
     try {
       const auto nav = NavigationPositions(scene);
       if (nav.size() == model.images.size()) {
         img_drift.assign(model.images.size(), Eigen::Vector3d::Constant(INFINITY));
+        img_center.assign(model.images.size(), Eigen::Vector3d::Zero());
         for (size_t i = 0; i < model.images.size(); ++i)
-          if (model.images[i].registered && nav[i].allFinite())
-            img_drift[i] = model.images[i].pose.Center() - nav[i];
+          if (model.images[i].registered && nav[i].allFinite()) {
+            const Eigen::Vector3d c = model.images[i].pose.Center();
+            img_center[i] = c;
+            img_drift[i] = c - nav[i];
+          }
       }
     } catch (const std::runtime_error&) {
     }
   }
   auto track_drift = [&](const ModelPoint& p, Eigen::Vector3d& out_drift) -> bool {
-    if (img_drift.empty())
+    if (img_drift.empty() || !p.xyz.allFinite())
       return false;
-    std::array<std::vector<double>, 3> axes;
-    std::vector<Eigen::Vector3d> vecs;
+    struct ObsDrift {
+      double range_sq = INFINITY;
+      uint32_t image = 0;
+      Eigen::Vector3d dv = Eigen::Vector3d::Zero();
+    };
+    std::vector<ObsDrift> obs;
+    obs.reserve(p.track.size());
     for (const auto& o : p.track) {
       if (o.image >= img_drift.size() || !img_drift[o.image].allFinite())
         continue;
-      vecs.push_back(img_drift[o.image]);
-      for (int k = 0; k < 3; ++k)
-        axes[size_t(k)].push_back(img_drift[o.image][k]);
+      const Eigen::Vector3d& dv = img_drift[o.image];
+      if (dv.norm() > MaxBentSlamDriftM)
+        continue;
+      const double rsq = (p.xyz - img_center[o.image]).squaredNorm();
+      if (!std::isfinite(rsq))
+        continue;
+      obs.push_back({rsq, o.image, dv});
     }
-    if (vecs.size() < 2)
+    if (obs.size() < 2)
       return false;
-    Eigen::Vector3d med;
-    for (int k = 0; k < 3; ++k)
-      med[k] = Quantile(axes[size_t(k)], 0.5);
-    const double mag = med.norm();
-    if (mag < 0.035 || mag > 2.0)
-      return false;
-    for (const auto& v : vecs)
-      if ((v - med).norm() > 0.15)
-        return false;
-    out_drift = med;
-    return true;
+    std::sort(obs.begin(), obs.end(), [](const ObsDrift& a, const ObsDrift& b) {
+      return a.range_sq != b.range_sq ? a.range_sq < b.range_sq : a.image < b.image;
+    });
+    constexpr double kClusterRadiusM = 0.25;
+    constexpr size_t kMaxClusterObs = 8;
+    std::vector<ObsDrift> cluster;
+    cluster.reserve(std::min(obs.size(), kMaxClusterObs));
+    for (size_t anchor = 0; anchor < obs.size(); ++anchor) {
+      const Eigen::Vector3d& d_ref = obs[anchor].dv;
+      cluster.clear();
+      for (const auto& item : obs) {
+        if ((item.dv - d_ref).norm() <= kClusterRadiusM) {
+          cluster.push_back(item);
+          if (cluster.size() == kMaxClusterObs)
+            break;
+        }
+      }
+      if (cluster.size() < 2)
+        continue;
+      std::array<std::vector<double>, 3> axes;
+      for (int k = 0; k < 3; ++k)
+        axes[size_t(k)].reserve(cluster.size());
+      for (const auto& item : cluster)
+        for (int k = 0; k < 3; ++k)
+          axes[size_t(k)].push_back(item.dv[k]);
+      Eigen::Vector3d med;
+      for (int k = 0; k < 3; ++k)
+        med[k] = Quantile(axes[size_t(k)], 0.5);
+      const double mag = med.norm();
+      if (mag >= 0.035 && mag <= MaxBentSlamDriftM) {
+        out_drift = med;
+        return true;
+      }
+    }
+    return false;
   };
   std::vector<double> distances(model.points.size(), INFINITY);
   std::vector<uint64_t> unresolved;
@@ -833,9 +873,10 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
                max_sigma = std::max(.5 * limits.median_m, 3 * header.scale.maxCoeff()),
                max_distance = std::max(limits.median_m, 3 * header.scale.maxCoeff());
   size_t before = 0, short_tracks = 0, uncertain = 0, unsupported = 0, retained = 0;
+  const double min_range = motion ? MinShutterRangeM : MinMetricRangeM;
   for (const auto& p : model.points)
     before += !p.track.empty();
-  model.Filter(max_error, minimum_parallax_degrees, 0, motion);
+  model.Filter(max_error, minimum_parallax_degrees, 0, motion, min_range);
   for (auto& point : model.points) {
     if (point.track.empty())
       continue;
@@ -911,7 +952,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
         refined_any = true;
       }
     }
-    model.Filter(max_error, minimum_parallax_degrees, 0, motion);
+    model.Filter(max_error, minimum_parallax_degrees, 0, motion, min_range);
     for (auto& point : model.points) {
       if (point.track.empty())
         continue;
@@ -1115,12 +1156,7 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
       continue;
     const Eigen::Vector3d center = im.pose.Center();
     Eigen::Vector3d drift = Eigen::Vector3d::Zero();
-    bool has_drift = false;
-    if (id < navigation.size() && navigation[id].allFinite()) {
-      drift = center - navigation[id];
-      const double dmag = drift.norm();
-      has_drift = std::isfinite(dmag) && dmag > 0.15 && dmag <= 2.0;
-    }
+    const bool has_drift = ComputeCoherentImageDrift(scene, model, navigation, id, drift);
     size_t evaluated = 0;
     size_t hits = 0;
     std::vector<std::pair<uint64_t, double>> missed;
@@ -1302,6 +1338,84 @@ Json CheckLasSurfaceHitRate(const Scene& scene, Reconstruction& model, const Las
           {"dropped_images", dropped}};
 }
 }  // namespace
+bool ComputeCoherentImageDrift(const Scene& scene, const Reconstruction& model,
+                               const std::vector<Eigen::Vector3d>& navigation, uint32_t id,
+                               Eigen::Vector3d& out_drift) {
+  out_drift.setZero();
+  if (id >= model.images.size() || id >= navigation.size() || !model.images[id].registered ||
+      !navigation[id].allFinite())
+    return false;
+  const Eigen::Vector3d drift = model.images[id].pose.Center() - navigation[id];
+  const double dmag = drift.norm();
+  if (!std::isfinite(dmag) || dmag <= 0.15 || dmag > MaxBentSlamDriftM)
+    return false;
+
+  const bool has_scene = scene.images.size() == model.images.size();
+  const double t_id = has_scene ? ExposureTime(scene.images[id]) : 0.0;
+  bool has_distinct_time = false;
+  if (has_scene) {
+    for (uint32_t v = 0; v < model.images.size(); ++v) {
+      if (v == id || !model.images[v].registered || v >= navigation.size() ||
+          !navigation[v].allFinite())
+        continue;
+      if (std::abs(ExposureTime(scene.images[v]) - t_id) > 1e-3) {
+        has_distinct_time = true;
+        break;
+      }
+    }
+  }
+
+  struct Neighbor {
+    double primary = 0.0;
+    double secondary = 0.0;
+    uint32_t image = 0;
+    Eigen::Vector3d dv = Eigen::Vector3d::Zero();
+  };
+  std::vector<Neighbor> neighbors;
+  for (uint32_t v = 0; v < model.images.size(); ++v) {
+    if (v == id || !model.images[v].registered || v >= navigation.size() ||
+        !navigation[v].allFinite())
+      continue;
+    const Eigen::Vector3d dv = model.images[v].pose.Center() - navigation[v];
+    if (!dv.allFinite() || dv.norm() > MaxBentSlamDriftM)
+      continue;
+    const double dist_sq = (navigation[v] - navigation[id]).squaredNorm();
+    if (!std::isfinite(dist_sq))
+      continue;
+    if (has_distinct_time) {
+      const double dt = std::abs(ExposureTime(scene.images[v]) - t_id);
+      if (std::isfinite(dt) && dt <= 12.0)
+        neighbors.push_back({dt, dist_sq, v, dv});
+    } else if (dist_sq <= 144.0) {
+      neighbors.push_back({dist_sq, 0.0, v, dv});
+    }
+  }
+  if (neighbors.size() < 2)
+    return false;
+  std::sort(neighbors.begin(), neighbors.end(), [](const Neighbor& a, const Neighbor& b) {
+    if (a.primary != b.primary)
+      return a.primary < b.primary;
+    if (a.secondary != b.secondary)
+      return a.secondary < b.secondary;
+    return a.image < b.image;
+  });
+  constexpr size_t kMaxNeighbors = 8;
+  const size_t use_n = std::min(neighbors.size(), kMaxNeighbors);
+  std::array<std::vector<double>, 3> axes;
+  for (int k = 0; k < 3; ++k)
+    axes[size_t(k)].reserve(use_n);
+  for (size_t i = 0; i < use_n; ++i)
+    for (int k = 0; k < 3; ++k)
+      axes[size_t(k)].push_back(neighbors[i].dv[k]);
+  Eigen::Vector3d nb_med;
+  for (int k = 0; k < 3; ++k)
+    nb_med[k] = Quantile(axes[size_t(k)], 0.5);
+  constexpr double kMaxNeighborDeviationM = 0.30;
+  if ((drift - nb_med).norm() > kMaxNeighborDeviationM)
+    return false;
+  out_drift = drift;
+  return true;
+}
 Json Align(const Scene& scene, Reconstruction& model, int workers, const AlignmentLimits& limits,
            int ba_workers, const fs::path& las_sample_cache) {
   if (!ba_workers)

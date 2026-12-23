@@ -91,6 +91,13 @@ struct CropWindow {
   int x = 0, y = 0, width = 0, height = 0;
   Json ToJson() const { return {{"x", x}, {"y", y}, {"width", width}, {"height", height}}; }
 };
+// Minimum physical radial distances (m) from a camera optical center:
+// - MinMetricRangeM (10 cm) guards metric SfM / cleanup against zero-baseline inside-the-lens
+//   phantom points (e.g., 0.6-3 cm artifacts from <1 mm stationary baselines).
+// - MinShutterRangeM (20 cm) is shared by rolling-shutter training, validation, refit, and export.
+inline constexpr double MinMetricRangeM = 0.10;
+inline constexpr double MinShutterRangeM = 0.20;
+
 struct Reconstruction {
   std::array<Camera, 2> cameras;
   std::vector<ModelImage> images;
@@ -102,9 +109,9 @@ struct Reconstruction {
   void Apply(const Similarity& transform);
   void RebuildReferences();
   void Filter(double max_error = 6, double min_angle_degrees = .5, int workers = 0,
-              const ShutterMotion* motion = nullptr);
+              const ShutterMotion* motion = nullptr, double min_range = 0.);
   void FilterSubset(const std::set<uint32_t>& subset_images, double max_error = 6,
-                    double min_angle_degrees = .5);
+                    double min_angle_degrees = .5, double min_range = 0.);
   // Mean reprojection distance of a point over its track, 0 for an empty track.
   double PointError(const ModelPoint& point) const;
 };

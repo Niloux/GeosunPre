@@ -89,7 +89,7 @@ std::vector<Pair> VerifyPairs(const Scene& scene, const Reconstruction& model,
                               ImuPriorContext& imu);
 
 bool AddPoint(Reconstruction& model, const std::vector<Observation>& observations,
-              uint64_t& identity, bool refine = false);
+              uint64_t& identity, bool refine = false, double min_range = 0.0);
 
 size_t Correspondences(const Reconstruction& model, const std::vector<Pair>& pairs,
                        const std::vector<size_t>& neighbors, uint32_t id,
@@ -144,6 +144,7 @@ size_t GuidedRegisterStalled(const std::filesystem::path& work, const Scene& sce
 Json GuidedDensifyTracks(const std::filesystem::path& work, Reconstruction& m,
                          const std::vector<Pair>& pairs,
                          const std::vector<std::vector<size_t>>& adjacency,
-                         FeatureCompaction& compaction, FeatureColors& colors, Tracks& graph);
+                         FeatureCompaction& compaction, FeatureColors& colors, Tracks& graph,
+                         double min_range = 0.0);
 
 }  // namespace geosun

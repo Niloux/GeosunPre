@@ -44,7 +44,7 @@ void Reconstruction::RebuildReferences() {
   }
 }
 void Reconstruction::Filter(double threshold, double min_angle, int workers,
-                            const ShutterMotion* motion) {
+                            const ShutterMotion* motion, double min_range) {
   const double cosine = std::cos(min_angle * Pi / 180);
   std::vector<Eigen::Matrix3d> rotations(images.size());
   std::vector<Eigen::Vector3d> translations(images.size()), centers(images.size());
@@ -72,14 +72,15 @@ void Reconstruction::Filter(double threshold, double min_angle, int workers,
         const auto& image = images[o.image];
         const auto& c = cameras[image.camera];
         const auto v_ref = rotations[o.image] * p.xyz + translations[o.image];
-        if (v_ref.z() <= 1e-4 || !v_ref.allFinite())
+        if (v_ref.z() <= 1e-4 || !v_ref.allFinite() ||
+            (min_range > 0. && v_ref.norm() < min_range))
           continue;
         Eigen::Vector3d v = v_ref;
         Eigen::Vector3d cam_center = centers[o.image];
         if (motion) {
           const double s = motion->Fraction(c, image.pixels[o.feature]);
           v = motion->Apply(o.image, image.camera, s, v_ref);
-          if (v.z() <= 1e-4 || !v.allFinite())
+          if (v.z() <= 1e-4 || !v.allFinite() || (min_range > 0. && v.norm() < min_range))
             continue;
           cam_center += s * motion->readout[image.camera] *
                         (rotations[o.image].transpose() * motion->velocity[o.image]);
@@ -121,7 +122,7 @@ void Reconstruction::Filter(double threshold, double min_angle, int workers,
   RebuildReferences();
 }
 void Reconstruction::FilterSubset(const std::set<uint32_t>& subset_images, double threshold,
-                                  double min_angle) {
+                                  double min_angle, double min_range) {
   if (subset_images.empty())
     return;
   std::vector<uint64_t> pids;
@@ -167,7 +168,8 @@ void Reconstruction::FilterSubset(const std::set<uint32_t>& subset_images, doubl
       const auto xyz = rotations[o.image] * p.xyz + translations[o.image];
       const auto& c = cameras[image.camera];
       const double e = (c.Project(xyz) - image.pixels[o.feature]).norm();
-      if (xyz.z() > 1e-4 && xyz.allFinite() && std::isfinite(e) && e <= threshold) {
+      if (xyz.z() > 1e-4 && xyz.allFinite() && (min_range <= 0. || xyz.norm() >= min_range) &&
+          std::isfinite(e) && e <= threshold) {
         track.push_back(o);
         error += e;
         directions.push_back((p.xyz - centers[o.image]).normalized());

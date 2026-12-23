@@ -279,48 +279,33 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
   Reconstruction model = accepted_axis.unfinalized;
   ShutterMotion motion = accepted_axis.correction.motion;
   std::vector<RigFrame> rescue_frames = inputs.frames;
-  if (inputs.rig_mode == "asynchronous" && inputs.imu_attitude_verified) {
+  if (inputs.rig_mode == "asynchronous" && inputs.imu_attitude_verified &&
+      inputs.kinematics.body_rotation.size() == scene.images.size() &&
+      inputs.kinematics.body_position.size() == scene.images.size()) {
     std::set<std::pair<uint32_t, uint32_t>> existing_pairs;
     for (const auto& f : rescue_frames)
       existing_pairs.emplace(f.left, f.right);
-    std::array<std::vector<double>, 3> offsets;
-    for (uint32_t i = 0; i < model.images.size(); ++i)
-      if (model.images[i].registered) {
-        const Eigen::Vector3d diff = model.images[i].pose.Center() - inputs.navigation[i];
-        for (int k = 0; k < 3; ++k)
-          offsets[k].push_back(diff[k]);
-      }
-    if (!offsets[0].empty()) {
-      const Eigen::Vector3d c_offset(Quantile(offsets[0], .5), Quantile(offsets[1], .5),
-                                     Quantile(offsets[2], .5));
-      std::map<int, std::array<uint32_t, 2>> lenses;
-      for (uint32_t i = 0; i < scene.images.size(); ++i)
-        lenses.try_emplace(scene.images[i].frame,
-                           std::array<uint32_t, 2>{UINT32_MAX, UINT32_MAX})
-            .first->second[scene.images[i].camera] = i;
-      for (const auto& [frame, ids] : lenses) {
-        (void)frame;
-        if (ids[0] == UINT32_MAX || ids[1] == UINT32_MAX ||
-            existing_pairs.count({ids[0], ids[1]}))
-          continue;
-        const uint32_t l = ids[0], r = ids[1];
-        if (model.images[l].registered == model.images[r].registered)
-          continue;
-        const auto& a = scene.images[l];
-        const auto& b = scene.images[r];
-        if (a.week != b.week)
-          continue;
-        const double dt_s = ExposureTime(a) - ExposureTime(b);
-        if (std::abs(dt_s) > .2)
-          continue;
-        const Eigen::Quaterniond dR =
-            (inputs.kinematics.body_rotation[l] * inputs.kinematics.body_rotation[r].conjugate())
-                .normalized();
-        const Eigen::Vector3d p_l = inputs.kinematics.body_position[l] + c_offset;
-        const Eigen::Vector3d p_r = inputs.kinematics.body_position[r] + c_offset;
-        const Eigen::Vector3d dt = p_l - dR * p_r;
-        rescue_frames.push_back({l, r, dt_s, false, dR, dt});
-      }
+    std::map<int, std::array<uint32_t, 2>> lenses;
+    for (uint32_t i = 0; i < scene.images.size(); ++i)
+      lenses.try_emplace(scene.images[i].frame,
+                         std::array<uint32_t, 2>{UINT32_MAX, UINT32_MAX})
+          .first->second[scene.images[i].camera] = i;
+    for (const auto& [frame, ids] : lenses) {
+      (void)frame;
+      if (ids[0] == UINT32_MAX || ids[1] == UINT32_MAX ||
+          existing_pairs.count({ids[0], ids[1]}))
+        continue;
+      const uint32_t l = ids[0], r = ids[1];
+      if (model.images[l].registered == model.images[r].registered)
+        continue;
+      const auto& a = scene.images[l];
+      const auto& b = scene.images[r];
+      if (a.week != b.week)
+        continue;
+      const double dt_s = ExposureTime(a) - ExposureTime(b);
+      if (std::abs(dt_s) > .2)
+        continue;
+      rescue_frames.push_back(MakeAsyncRigFrame(l, r, dt_s, inputs.kinematics));
     }
   }
   Pose rig;

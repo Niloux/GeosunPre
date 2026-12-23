@@ -216,7 +216,7 @@ Tracks::Tracks(const Reconstruction& model, const std::vector<Pair>& pairs) {
 }
 
 bool AddPoint(Reconstruction& model, const std::vector<Observation>& observations,
-              uint64_t& identity, bool refine) {
+              uint64_t& identity, bool refine, double min_range) {
   auto point_within_range = [&](const std::vector<Observation>& obs, const Eigen::Vector3d& pt) {
     if (obs.size() < 2 || !pt.allFinite())
       return false;
@@ -232,7 +232,8 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
       if (!image.registered)
         return false;
       const Eigen::Vector3d v = image.pose.Apply(pt);
-      if (v.z() <= 1e-4 || (pt - image.pose.Center()).norm() > max_dist)
+      const double range = v.norm();
+      if (v.z() <= 1e-4 || (min_range > 0.0 && range < min_range) || range > max_dist)
         return false;
     }
     return true;
@@ -250,7 +251,7 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
           (image.points[o.feature] != NoPoint && image.points[o.feature] != identity))
         continue;
       const auto v = image.pose.Apply(point.xyz);
-      if (v.z() > 1e-4 &&
+      if (v.z() > 1e-4 && (min_range <= 0.0 || v.norm() >= min_range) &&
           (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm() <= 4.5) {
         point.track.push_back(o);
         model.images[o.image].points[o.feature] = identity;
@@ -304,7 +305,8 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
   for (const auto& o : track) {
     const auto& im = model.images[o.image];
     const auto v = im.pose.Apply(point);
-    if (v.z() > 1e-4 && (model.cameras[im.camera].Project(v) - im.pixels[o.feature]).norm() <= 6)
+    if (v.z() > 1e-4 && (min_range <= 0.0 || v.norm() >= min_range) &&
+        (model.cameras[im.camera].Project(v) - im.pixels[o.feature]).norm() <= 6)
       good.push_back(o);
   }
   if (!point_within_range(good, point))
@@ -325,7 +327,8 @@ bool AddPoint(Reconstruction& model, const std::vector<Observation>& observation
 }
 
 namespace {
-Json CompleteTracks(Reconstruction& model, const Tracks& graph, std::vector<uint64_t>& identities) {
+Json CompleteTracks(Reconstruction& model, const Tracks& graph, std::vector<uint64_t>& identities,
+                    double min_range = 0.0) {
   const auto started = Clock::now();
   const size_t before = model.Observations();
   size_t merged = 0;
@@ -360,7 +363,7 @@ Json CompleteTracks(Reconstruction& model, const Tracks& graph, std::vector<uint
       for (const auto& o : track) {
         const auto& image = model.images[o.image];
         const auto v = image.pose.Apply(point);
-        valid = valid && v.z() > 1e-4 &&
+        valid = valid && v.z() > 1e-4 && (min_range <= 0.0 || v.norm() >= min_range) &&
                 (model.cameras[image.camera].Project(v) - image.pixels[o.feature]).norm() <= 4.5;
       }
       if (!valid)
@@ -376,16 +379,16 @@ Json CompleteTracks(Reconstruction& model, const Tracks& graph, std::vector<uint
         model.images[o.image].points[o.feature] = winner;
       identities[i] = winner;
     }
-    AddPoint(model, graph.tracks[i], identities[i], true);
+    AddPoint(model, graph.tracks[i], identities[i], true, min_range);
   }
   const size_t completed = model.Observations();
-  model.Filter();
+  model.Filter(6., .5, 0, nullptr, min_range);
   return {{"added_observations", completed - before},
           {"removed_observations", completed - model.Observations()},
           {"merged_points", merged},
           {"seconds", Seconds(started)}};
 }
-Json CompleteUnassignedTracks(Reconstruction& model, const Tracks& graph) {
+Json CompleteUnassignedTracks(Reconstruction& model, const Tracks& graph, double min_range = 0.0) {
   const auto started = Clock::now();
   constexpr int maximum_rounds = 3;
   const size_t before_points = std::count_if(model.points.begin(), model.points.end(),
@@ -404,9 +407,9 @@ Json CompleteUnassignedTracks(Reconstruction& model, const Tracks& graph) {
       if (unassigned.size() < 2)
         continue;
       uint64_t identity = NoPoint;
-      AddPoint(model, unassigned, identity);
+      AddPoint(model, unassigned, identity, false, min_range);
     }
-    model.Filter();
+    model.Filter(6., .5, 0, nullptr, min_range);
     if (model.Observations() == before)
       break;
   }
@@ -1044,14 +1047,18 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   const auto checkpoint = work / "cache/incremental.bin";
   double selection_seconds = 0, registration_seconds = 0, triangulation_seconds = 0,
          filter_seconds = 0, checkpoint_seconds = 0;
+  // Empty until the model is moved into the navigation frame; then every BA holds the camera
+  // centres to navigation, registration is gated by it, and metric range bounds apply.
+  std::vector<Eigen::Vector3d> nav;
+  auto active_min_range = [&] { return nav.empty() ? 0.0 : MinMetricRangeM; };
   auto filter = [&] {
     const auto phase = Clock::now();
-    m.Filter();
+    m.Filter(6., .5, 0, nullptr, active_min_range());
     filter_seconds += Seconds(phase);
   };
   auto filter_subset = [&](const std::set<uint32_t>& subset) {
     const auto phase = Clock::now();
-    m.FilterSubset(subset);
+    m.FilterSubset(subset, 6., .5, active_min_range());
     filter_seconds += Seconds(phase);
   };
   FeatureCompaction compaction;
@@ -1107,9 +1114,6 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   Json navigation_frame = {{"used", false}};
   const double graph_seconds = Seconds(graph_started);
   const auto positions = NavigationPositions(scene);
-  // Empty until the model is moved into the navigation frame; then every BA holds the camera
-  // centres to navigation and registration is gated by it.
-  std::vector<Eigen::Vector3d> nav;
   // SfM bundle adjustment, with the navigation prior once it applies. Synchronous L/R poses are
   // not tied here: a global-shutter pose absorbs its own lens's readout distortion, so they are
   // not rigid (on 展厅 a rig-constrained SfM left the L readout time at zero later on, and a rig
@@ -1572,7 +1576,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         if (track != UINT32_MAX)
           touched.insert(track);
       for (uint32_t track : touched)
-        AddPoint(m, graph.tracks[track], points[track]);
+        AddPoint(m, graph.tracks[track], points[track], false, active_min_range());
       triangulation_seconds += Seconds(triangulation_started);
       if (nav.empty())
         to_navigation(m.Registered() >= 24);
@@ -1611,10 +1615,10 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         realign_to_navigation();
         optimization.push_back(ba("focal", 100, {}, {}, 5e-4));
         filter();
-        completion.push_back(CompleteTracks(m, graph, points));
+        completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
         optimization.push_back(ba("radial", 100, {}, {}, 5e-4));
         filter();
-        completion.push_back(CompleteTracks(m, graph, points));
+        completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
         calibrated = true;
         last_global = registered;
       } else if (registered >= std::max(last_global + 40, size_t(last_global * 1.35))) {
@@ -1624,7 +1628,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         realign_to_navigation();
         optimization.push_back(ba(growth_stage(), 100, {}, {}, 5e-4));
         filter();
-        completion.push_back(CompleteTracks(m, graph, points));
+        completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
         last_global = registered;
       }
       if (registered % 16 == 0)
@@ -1642,7 +1646,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         realign_to_navigation();
         optimization.push_back(ba(growth_stage(), 150, {}, {}, 5e-4));
         filter();
-        completion.push_back(CompleteTracks(m, graph, points));
+        completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
         last_global = m.Registered();
         continue;
       }
@@ -1655,7 +1659,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         realign_to_navigation();
         optimization.push_back(ba("principal", 150, {}, {}, 1e-4));
         filter();
-        completion.push_back(CompleteTracks(m, graph, points));
+        completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
         realign_to_navigation();
         continue;
       }
@@ -1795,7 +1799,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
               if (track != UINT32_MAX)
                 touched.insert(track);
             for (uint32_t track : touched)
-              AddPoint(m, graph.tracks[track], points[track]);
+              AddPoint(m, graph.tracks[track], points[track], false, active_min_range());
             std::set<uint32_t> local = recent;
             for (const size_t pidx : adjacency[id]) {
               const uint32_t nb = pairs[pidx].a == id ? pairs[pidx].b : pairs[pidx].a;
@@ -1867,10 +1871,10 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   }
   if (resumed && m.Registered() == m.images.size()) {
     filter();
-    completion.push_back(CompleteTracks(m, graph, points));
+    completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
   }
-  const Json guided_densify_report =
-      GuidedDensifyTracks(work, m, pairs, adjacency, compaction, colors, graph);
+  const Json guided_densify_report = GuidedDensifyTracks(work, m, pairs, adjacency, compaction,
+                                                         colors, graph, active_min_range());
   // Growth has already refined focal length and distortion. Calibrate the
   // registered image set once, hold intrinsics while incorporating new tracks,
   // then check the calibration support again and refine cameras and points with
@@ -1882,7 +1886,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     for (;;) {
       filter();
       const size_t obs_before = m.Observations();
-      auto unassigned = CompleteUnassignedTracks(m, graph);
+      auto unassigned = CompleteUnassignedTracks(m, graph, active_min_range());
       const size_t added_obs = unassigned.at("added_observations").get<size_t>();
       calibration_completion.push_back(std::move(unassigned));
       Json support;
@@ -1928,7 +1932,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     const size_t before = m.Observations();
     filter();
     const size_t removed = before - m.Observations();
-    auto completed = CompleteTracks(m, graph, points);
+    auto completed = CompleteTracks(m, graph, points, active_min_range());
     const size_t total_removed = removed + completed.at("removed_observations").get<size_t>();
     const size_t changed = total_removed + completed.at("added_observations").get<size_t>();
     completed["removed_observations"] = total_removed;
@@ -1942,7 +1946,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
   if (stable_calibration)
     optimization.push_back(ba("fixed", 200));
   filter();
-  const auto unassigned_completion = CompleteUnassignedTracks(m, graph);
+  const auto unassigned_completion = CompleteUnassignedTracks(m, graph, active_min_range());
   const auto color_started = Clock::now();
   ColorPoints(m, colors);
   const double color_seconds = Seconds(color_started);

@@ -20,18 +20,22 @@ constexpr double MinimumExplainedRotation = .1;
 
 namespace {
 bool HasPositiveReferenceDepth(const Reconstruction& model, const ModelPoint& point,
-                               double min_depth = 1e-3) {
+                               double min_depth = 1e-3, double min_range = MinShutterRangeM) {
   return point.xyz.allFinite() &&
          std::all_of(point.track.begin(), point.track.end(), [&](const Observation& o) {
-           return model.images[o.image].registered &&
-                  model.images[o.image].pose.Apply(point.xyz).z() > min_depth;
+           if (!model.images[o.image].registered)
+             return false;
+           const Eigen::Vector3d v = model.images[o.image].pose.Apply(point.xyz);
+           return v.allFinite() && v.z() > min_depth && v.norm() >= min_range;
          });
 }
 bool HasPositiveShutterDepth(const Reconstruction& model, const ShutterMotion& motion,
-                             const ModelPoint& point, double min_depth = 1e-3) {
-  return HasPositiveReferenceDepth(model, point, min_depth) &&
+                             const ModelPoint& point, double min_depth = 1e-3,
+                             double min_range = MinShutterRangeM) {
+  return HasPositiveReferenceDepth(model, point, min_depth, min_range) &&
          std::all_of(point.track.begin(), point.track.end(), [&](const Observation& o) {
-           return Exposed(model, motion, o, point.xyz).z() > min_depth;
+           const Eigen::Vector3d v = Exposed(model, motion, o, point.xyz);
+           return v.allFinite() && v.z() > min_depth && v.norm() >= min_range;
          });
 }
 }  // namespace
@@ -163,9 +167,26 @@ std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
 }
 }  // namespace
 
-std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
-                                     const ExposureKinematics& kinematics,
-                                     const std::vector<Eigen::Vector3d>& navigation,
+RigFrame MakeAsyncRigFrame(uint32_t l, uint32_t r, double dt_s,
+                           const ExposureKinematics& kinematics) {
+  if (l >= kinematics.body_rotation.size() || r >= kinematics.body_rotation.size() ||
+      l >= kinematics.body_position.size() || r >= kinematics.body_position.size())
+    throw std::invalid_argument("Exposure kinematics missing async rig pair entries");
+  const Eigen::Quaterniond dR =
+      (kinematics.body_rotation[l] * kinematics.body_rotation[r].conjugate()).normalized();
+  const Eigen::Vector3d lev_l =
+      (l < kinematics.lever_arm.size() && kinematics.lever_arm[l].allFinite())
+          ? kinematics.lever_arm[l]
+          : Eigen::Vector3d::Zero();
+  // World-frame displacement of camera L's optical center from t_R to t_L:
+  //   c_L(t_L) - c_L(t_R) = (p_b(t_L) - p_b(t_R)) + (I - dR^T) * lever_arm_L(t_L)
+  // Strictly invariant to world origin and arbitrary local SLAM translation drift.
+  const Eigen::Vector3d dc_l = (kinematics.body_position[l] - kinematics.body_position[r]) +
+                               (lev_l - dR.conjugate() * lev_l);
+  return {l, r, dt_s, false, dR, dc_l};
+}
+
+std::vector<RigFrame> BuildRigFrames(const Scene& scene, const ExposureKinematics& kinematics,
                                      bool imu_attitude_verified, std::string& rig_mode) {
   rig_mode = "none";
   std::map<int, std::array<uint32_t, 2>> lenses;
@@ -225,38 +246,21 @@ std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& m
     rig_mode = "synchronous";
     return frames;
   }
-  if (!imu_attitude_verified || max_abs_dt > .2)
+  if (!imu_attitude_verified || max_abs_dt > .2 ||
+      kinematics.body_rotation.size() != scene.images.size() ||
+      kinematics.body_position.size() != scene.images.size())
     return {};
-  std::array<std::vector<double>, 3> offsets;
-  for (uint32_t i = 0; i < model.images.size(); ++i)
-    if (model.images[i].registered) {
-      const Eigen::Vector3d diff = model.images[i].pose.Center() - navigation[i];
-      for (int k = 0; k < 3; ++k)
-        offsets[k].push_back(diff[k]);
-    }
-  if (offsets[0].empty())
-    return {};
-  const Eigen::Vector3d c_offset(Quantile(offsets[0], .5), Quantile(offsets[1], .5),
-                                 Quantile(offsets[2], .5));
   rig_mode = "asynchronous";
-  for (size_t i = 0; i < clean_paired.size(); ++i) {
-    const uint32_t l = clean_paired[i][0], r = clean_paired[i][1];
-    const double dt_s = clean_dts[i];
-    const Eigen::Quaterniond dR =
-        (kinematics.body_rotation[l] * kinematics.body_rotation[r].conjugate()).normalized();
-    const Eigen::Vector3d p_l = kinematics.body_position[l] + c_offset;
-    const Eigen::Vector3d p_r = kinematics.body_position[r] + c_offset;
-    const Eigen::Vector3d dt = p_l - dR * p_r;
-    frames.push_back({l, r, dt_s, false, dR, dt});
-  }
+  for (size_t i = 0; i < clean_paired.size(); ++i)
+    frames.push_back(MakeAsyncRigFrame(clean_paired[i][0], clean_paired[i][1], clean_dts[i],
+                                       kinematics));
   return frames;
 }
 
 namespace {
-std::vector<RigFrame> BuildRigFrames(const Scene& scene, const Reconstruction& model,
-                                     const ShutterInputs& inputs, std::string& rig_mode) {
-  return BuildRigFrames(scene, model, inputs.kinematics, inputs.navigation,
-                        inputs.imu_attitude_verified, rig_mode);
+std::vector<RigFrame> BuildRigFrames(const Scene& scene, const ShutterInputs& inputs,
+                                     std::string& rig_mode) {
+  return BuildRigFrames(scene, inputs.kinematics, inputs.imu_attitude_verified, rig_mode);
 }
 }  // namespace
 
@@ -266,31 +270,32 @@ Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
   if (missing_is_right) {
     const Eigen::Quaterniond q_r =
         (rig.Rotation() * known.Rotation() * f.delta_rotation).normalized();
-    const Eigen::Vector3d c_lt =
-        f.delta_rotation.conjugate() * (known.Center() - f.delta_translation);
+    const Eigen::Vector3d c_lt = known.Center() - f.delta_translation;
     const Eigen::Vector3d c_r = c_lt - q_r.conjugate() * rig.Translation();
     predicted.Set(q_r, -(q_r * c_r));
   } else {
     const Eigen::Quaterniond q_l =
         (rig.Rotation().conjugate() * known.Rotation() * f.delta_rotation.conjugate()).normalized();
     const Eigen::Vector3d c_lt = known.Center() + known.Rotation().conjugate() * rig.Translation();
-    const Eigen::Vector3d c_l = f.delta_rotation * c_lt + f.delta_translation;
+    const Eigen::Vector3d c_l = c_lt + f.delta_translation;
     predicted.Set(q_l, -(q_l * c_l));
   }
   return predicted;
 }
 
-namespace {
-size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, int workers) {
+size_t ReanchorRigOutliers(const Scene& scene, Reconstruction& model, const ShutterInputs& inputs,
+                           int workers) {
   Pose rig;
-  if (inputs.frames.empty() || !RigExtrinsic(model, inputs.frames, rig))
+  if (inputs.frames.empty() || inputs.navigation.size() != model.images.size() ||
+      scene.images.size() != model.images.size() || !RigExtrinsic(model, inputs.frames, rig))
     return 0;
   std::array<Eigen::Vector3d, 2> nav_bias{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
   std::array<bool, 2> has_bias{false, false};
   for (uint32_t cam = 0; cam < 2; ++cam) {
     std::array<std::vector<double>, 3> diffs;
     for (uint32_t i = 0; i < model.images.size(); ++i)
-      if (model.images[i].registered && model.images[i].camera == cam) {
+      if (model.images[i].registered && model.images[i].camera == cam &&
+          inputs.navigation[i].allFinite()) {
         const Eigen::Vector3d d =
             model.images[i].pose.Rotation() * (model.images[i].pose.Center() - inputs.navigation[i]);
         for (int k = 0; k < 3; ++k)
@@ -301,8 +306,50 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
       has_bias[cam] = true;
     }
   }
-  auto nav_dev = [&](uint32_t id) {
-    const Eigen::Vector3d raw = model.images[id].pose.Center() - inputs.navigation[id];
+  // Measure per-image outlier deviation relative to same-lens temporal neighbors when available so
+  // bent-SLAM segments (>0.2 m smooth drift) still identify which lens actually jumped off-rig.
+  std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
+  std::vector<Eigen::Vector3d> img_drift(model.images.size(), Eigen::Vector3d::Zero());
+  for (uint32_t i = 0; i < model.images.size(); ++i) {
+    if (!model.images[i].registered || !inputs.navigation[i].allFinite())
+      continue;
+    img_drift[i] = model.images[i].pose.Center() - inputs.navigation[i];
+    if (model.images[i].camera < 2)
+      by_lens[model.images[i].camera].emplace_back(ExposureTime(scene.images[i]), i);
+  }
+  std::vector<double> local_dev(model.images.size(), -1.0);
+  std::vector<Eigen::Vector3d> local_med(model.images.size(), Eigen::Vector3d::Zero());
+  std::vector<uint8_t> has_local_med(model.images.size(), 0);
+  for (uint32_t cam = 0; cam < 2; ++cam) {
+    auto& seq = by_lens[cam];
+    std::sort(seq.begin(), seq.end());
+    for (size_t k = 0; k < seq.size(); ++k) {
+      const uint32_t id = seq[k].second;
+      const double t_id = seq[k].first;
+      std::array<std::vector<double>, 3> nb_axes;
+      for (int off = -2; off <= 2; ++off) {
+        if (off == 0)
+          continue;
+        const int j = int(k) + off;
+        if (j < 0 || size_t(j) >= seq.size())
+          continue;
+        if (std::abs(seq[size_t(j)].first - t_id) > 10.0)
+          continue;
+        const Eigen::Vector3d& dv = img_drift[seq[size_t(j)].second];
+        for (int a = 0; a < 3; ++a)
+          nb_axes[size_t(a)].push_back(dv[a]);
+      }
+      if (nb_axes[0].size() >= 2) {
+        const Eigen::Vector3d med(Quantile(nb_axes[0], .5), Quantile(nb_axes[1], .5),
+                                  Quantile(nb_axes[2], .5));
+        local_med[id] = med;
+        has_local_med[id] = 1;
+        local_dev[id] = (img_drift[id] - med).norm();
+      }
+    }
+  }
+  auto global_dev = [&](uint32_t id) {
+    const Eigen::Vector3d raw = img_drift[id];
     const uint32_t cam = model.images[id].camera;
     if (!has_bias[cam])
       return raw.norm();
@@ -311,17 +358,57 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
   std::set<uint32_t> moved;
   double max_shift = 0;
   for (const auto& f : inputs.frames) {
-    if (!model.images[f.left].registered || !model.images[f.right].registered)
+    if (!model.images[f.left].registered || !model.images[f.right].registered ||
+        !inputs.navigation[f.left].allFinite() || !inputs.navigation[f.right].allFinite())
       continue;
     const Pose pred_r = PredictCompanionPose(model.images[f.left].pose, rig, f, true);
     const double err_pos = (model.images[f.right].pose.Center() - pred_r.Center()).norm();
     const double err_rot = model.images[f.right].pose.Rotation().angularDistance(pred_r.Rotation());
-    if (err_pos <= .025 && err_rot <= 1.5 * Pi / 180)
+    const bool large_rot = err_rot > 1.5 * Pi / 180;
+    if (err_pos <= .025 && !large_rot)
       continue;
-    const bool move_right = nav_dev(f.right) > nav_dev(f.left);
+    // Never mix local neighbor deviation (cm scale) against global drift (up to 5 m on bent SLAM):
+    // compare local-vs-local when both have same-lens neighbors, inspect the known side directly
+    // when only one lens has neighbors, and fall back to global-vs-global only when neither does.
+    bool move_right = false;
+    Pose snapped;
+    const bool has_l = has_local_med[f.left] != 0;
+    const bool has_r = has_local_med[f.right] != 0;
+    if (has_l && has_r) {
+      move_right = local_dev[f.right] > local_dev[f.left];
+      const uint32_t target = move_right ? f.right : f.left;
+      const uint32_t anchor = move_right ? f.left : f.right;
+      snapped = PredictCompanionPose(model.images[anchor].pose, rig, f, move_right);
+      if (!large_rot) {
+        const double after_dev =
+            ((snapped.Center() - inputs.navigation[target]) - local_med[target]).norm();
+        if (local_dev[target] <= .025 || after_dev >= 0.75 * local_dev[target])
+          continue;
+      }
+    } else if (has_l != has_r) {
+      const bool known_is_right = has_r;
+      const uint32_t known = known_is_right ? f.right : f.left;
+      const uint32_t orphan = known_is_right ? f.left : f.right;
+      const Pose snap_known =
+          PredictCompanionPose(model.images[orphan].pose, rig, f, known_is_right);
+      const double after_known =
+          ((snap_known.Center() - inputs.navigation[known]) - local_med[known]).norm();
+      if (local_dev[known] > .025 && after_known < 0.75 * local_dev[known]) {
+        move_right = known_is_right;
+        snapped = snap_known;
+      } else if (local_dev[known] <= .025 || large_rot) {
+        move_right = !known_is_right;
+        snapped = PredictCompanionPose(model.images[known].pose, rig, f, move_right);
+      } else {
+        continue;
+      }
+    } else {
+      move_right = global_dev(f.right) > global_dev(f.left);
+      const uint32_t anchor = move_right ? f.left : f.right;
+      snapped = PredictCompanionPose(model.images[anchor].pose, rig, f, move_right);
+    }
     const uint32_t target = move_right ? f.right : f.left;
     const uint32_t anchor = move_right ? f.left : f.right;
-    const Pose snapped = PredictCompanionPose(model.images[anchor].pose, rig, f, move_right);
     const Eigen::Vector3d dv_anchor =
         model.images[anchor].pose.Center() - inputs.navigation[anchor];
     if (((snapped.Center() - inputs.navigation[target]) - dv_anchor).norm() < NavigationGate) {
@@ -355,11 +442,13 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
       RefinePoint(model, p.track, candidate);
       if (candidate.allFinite() && (candidate - p.xyz).norm() <= max_point_shift) {
         accepted = true;
-        for (const auto& o : p.track)
-          if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3) {
+        for (const auto& o : p.track) {
+          const Eigen::Vector3d v = model.images[o.image].pose.Apply(candidate);
+          if (!v.allFinite() || v.z() <= 1e-3 || v.norm() < MinShutterRangeM) {
             accepted = false;
             break;
           }
+        }
       }
     } catch (const std::runtime_error&) {
       accepted = false;
@@ -370,6 +459,7 @@ size_t ReanchorRigOutliers(Reconstruction& model, const ShutterInputs& inputs, i
   });
   return moved.size();
 }
+namespace {
 void RotateVelocitiesForReanchored(const Reconstruction& source, const Reconstruction& model,
                                    std::vector<Eigen::Vector3d>& velocity) {
   for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -573,8 +663,10 @@ Json MergeShutterTracksWithIndex(const fs::path& matches_path, const MatchArchiv
     if (!candidate.allFinite())
       return;
     for (const auto& o : track) {
-      if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3 ||
-          Exposed(model, motion, o, candidate).z() <= 1e-3)
+      const Eigen::Vector3d ref = model.images[o.image].pose.Apply(candidate);
+      const Eigen::Vector3d exp = Exposed(model, motion, o, candidate);
+      if (!ref.allFinite() || !exp.allFinite() || ref.z() <= 1e-3 ||
+          ref.norm() < MinShutterRangeM || exp.z() <= 1e-3 || exp.norm() < MinShutterRangeM)
         return;
       const double err = ShutterError(model, motion, o, candidate);
       if (!std::isfinite(err) || err > VerifyGatePx)
@@ -627,7 +719,6 @@ Json MergeShutterTracks(const fs::path& work, Reconstruction& model, const Shutt
 // between exposed and reference-pose projections.
 Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMotion& motion,
                                     int workers, std::vector<double>& shift) {
-  constexpr double MinShutterRangeM = 0.20;
   Reconstruction finalized = model;
   const size_t n = model.images.size();
   std::vector<std::vector<double>> shifts(n);
@@ -813,8 +904,10 @@ void RefitExcludedShutterTracks(Reconstruction& model, const ShutterMotion& moti
     if (!candidate.allFinite())
       return;
     for (const auto& o : p.track) {
-      if (model.images[o.image].pose.Apply(candidate).z() <= 1e-3 ||
-          Exposed(model, motion, o, candidate).z() <= 1e-3)
+      const Eigen::Vector3d ref = model.images[o.image].pose.Apply(candidate);
+      const Eigen::Vector3d exp = Exposed(model, motion, o, candidate);
+      if (!ref.allFinite() || !exp.allFinite() || ref.z() <= 1e-3 ||
+          ref.norm() < MinShutterRangeM || exp.z() <= 1e-3 || exp.norm() < MinShutterRangeM)
         return;
     }
     ModelPoint trial = p;
@@ -868,7 +961,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   EvaluatedAxis evaluated;
   auto& result = evaluated.correction;
   auto model = source;
-  const size_t reanchored = ReanchorRigOutliers(model, inputs, workers);
+  const size_t reanchored = ReanchorRigOutliers(scene, model, inputs, workers);
   std::vector<PlaneConstraint> active_planes = inputs.training_planes;
   if (reanchored) {
     Log("Re-anchored " + std::to_string(reanchored) + " rig-outlier poses before shutter BA");
@@ -926,6 +1019,8 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
     }
   Json degraded = Json::array();
   size_t compared_images = 0;
+  const double scene_before_med = Quantile(held_before.all, .5);
+  const double scene_after_med = Quantile(held_after.all, .5);
   for (const auto& [image, errors] : held_before.images) {
     if (errors.size() < MinimumImageHoldout)
       continue;
@@ -934,7 +1029,9 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
     // Per image only the median is held to the limit: with a few hundred held-out observations
     // an image's P90 follows its outliers. The P90 is checked over all held-out observations.
     // The limit also admits the sampling error of the image's median, the half-width of its 95%
-    // distribution-free interval (order statistics l and n - l + 1).
+    // distribution-free interval (order statistics l and n - l + 1), floored at the scene's own
+    // min(before, after) held-out median so an abnormally sharp frame that remains better than
+    // scene quality cannot veto the entire scene.
     const double a = Quantile(errors, .5), b = Quantile(after, .5), c = Quantile(errors, .9),
                  d = Quantile(after, .9);
     auto sorted = errors;
@@ -942,7 +1039,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
     const size_t count = sorted.size(),
                  low = size_t(std::max(1., std::floor((count - 1.96 * std::sqrt(count)) / 2)));
     const double allowance = (sorted[count - low] - sorted[low - 1]) / 2,
-                 limit = a * 1.1 + .1 + allowance;
+                 limit = PerImageValidationLimit(a, allowance, scene_before_med, scene_after_med);
     if (b > limit)
       degraded.push_back({{"image_index", image},
                           {"name", scene.images[image].name},
@@ -1001,12 +1098,17 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   report["degraded_validation_images"] = degraded;
   report["plane_before_m"] = plane_before;
   report["plane_after_m"] = plane_after;
+  const double scene_median_floor =
+      (std::isfinite(scene_before_med) && std::isfinite(scene_after_med))
+          ? std::min(scene_before_med, scene_after_med)
+          : 0.;
   report["limits"] = {{"minimum_image_holdout", MinimumImageHoldout},
                       {"validation_relative_increase", 1.1},
                       {"validation_absolute_increase_px", .1},
                       {"validation_median_allowance",
                        "half-width of the 95% order-statistic interval of the image's held-out "
                        "median before correction"},
+                      {"validation_median_scene_floor_px", scene_median_floor},
                       {"minimum_explained_rotation", MinimumExplainedRotation},
                       {"rotation_bound_rad", RotationBound},
                       {"readout_bound_s", ReadoutBound}};
@@ -1075,7 +1177,7 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
                        int ba_workers, ShutterCorrection& correction) {
   const auto started = Clock::now();
   auto model = source;
-  const size_t reanchored = ReanchorRigOutliers(model, inputs, workers);
+  const size_t reanchored = ReanchorRigOutliers(scene, model, inputs, workers);
   if (reanchored)
     Log("Re-anchored " + std::to_string(reanchored) + " rig-outlier poses for global rig fallback");
   const auto active_planes =
@@ -1156,6 +1258,15 @@ bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool p
 bool PolishPlaneFitImproved(double before_p90, double after_p90) {
   return std::isfinite(before_p90) && std::isfinite(after_p90) && after_p90 > .02 &&
          (before_p90 - after_p90) > .003;
+}
+double PerImageValidationLimit(double before_median, double allowance, double scene_before_median,
+                               double scene_after_median) {
+  const double per_image = before_median * 1.1 + .1 + allowance;
+  const double scene_floor =
+      (std::isfinite(scene_before_median) && std::isfinite(scene_after_median))
+          ? std::min(scene_before_median, scene_after_median)
+          : 0.;
+  return std::max(per_image, scene_floor);
 }
 
 std::vector<PlaneConstraint> UpdatePolishPlanes(const LasPlaneIndex& index,
@@ -1241,8 +1352,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
       polish_omega = polish_kinematics.omega_world;
       if (inputs.rig_mode == "asynchronous" && !inputs.frames.empty()) {
         std::string ignored_mode;
-        auto candidate_frames = BuildRigFrames(scene, model, polish_kinematics, inputs.navigation,
-                                               true, ignored_mode);
+        auto candidate_frames = BuildRigFrames(scene, polish_kinematics, true, ignored_mode);
         if (candidate_frames.size() == inputs.frames.size())
           polish_frames = std::move(candidate_frames);
       }
@@ -1470,7 +1580,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
     else
       inputs.training.insert(id);
   }
-  inputs.frames = BuildRigFrames(scene, source, inputs, inputs.rig_mode);
+  inputs.frames = BuildRigFrames(scene, inputs, inputs.rig_mode);
   Log("Rolling-shutter rig mode: " + inputs.rig_mode + " (" +
       std::to_string(inputs.frames.size()) + " pairs), imu_attitude=" +
       std::string(inputs.imu_attitude_verified ? "verified" : "unavailable"));
@@ -1481,7 +1591,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   // once before screening both axes so cost_drop_ratio isolates pure rolling-shutter improvement.
   const auto screen_tracks = SelectScreenTracks(source, inputs.training);
   auto screen_base = source;
-  const size_t screen_reanchored = ReanchorRigOutliers(screen_base, inputs, workers);
+  const size_t screen_reanchored = ReanchorRigOutliers(scene, screen_base, inputs, workers);
   std::vector<PlaneConstraint> screen_planes;
   if (screen_reanchored) {
     for (const auto& plane :
