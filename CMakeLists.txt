@@ -103,7 +103,7 @@ add_library(geosunpre_stages STATIC
   src/geometry/static_masks.cpp src/geometry/static_masks_sky.cpp
   src/geometry/static_masks_detectors.cpp
   src/geometry/supervision.cpp
-  src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/reconstruction.cpp
+  src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/rig.cpp src/sfm/reconstruction.cpp
   src/sfm/optimization.cpp src/sfm/structure.cpp
   src/sfm/rig_rescue.cpp src/sfm/shutter.cpp
   src/alignment/alignment.cpp

@@ -23,7 +23,9 @@
 #include "io/scene.h"
 #include "io/scene_bundle.h"
 #include "sfm/optimization.h"
+#include "sfm/rig.h"
 #include "sfm/sfm_internal.h"
+#include "sfm/structure.h"
 #ifdef ERROR
 #undef ERROR
 #endif
@@ -9335,6 +9337,295 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
   }
 }
 
+void TestOptimizationPlaneDepthGuardAndConsecutiveSeamAudit() {
+  Camera cam;
+  cam.width = 1200;
+  cam.height = 1200;
+  cam.params = {420.0, 420.0, 600.0, 600.0, 0.0, 0.0, 0.0, 0.0};
+  const Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+
+  // Subtest A: PlaneConstraint pulling a track_len=3 point toward z <= 0 must be protected by the
+  // unified plane depth guard (zero depth-flip step failures; reports max_linear_solver_iterations).
+  {
+    Reconstruction m;
+    m.cameras = {cam, cam};
+    m.images.resize(4);
+    std::vector<Eigen::Vector3d> nav(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+      m.images[i].camera = 0;
+      m.images[i].registered = true;
+      nav[i] = Eigen::Vector3d(double(i) * 0.8, 0.0, 0.0);
+      m.images[i].pose.Set(q, -(q * nav[i]));
+    }
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<double> ux(-0.5, 3.0), uy(-1.5, 1.5), uz(1.5, 5.0);
+    for (int k = 0; k < 80; ++k) {
+      const Eigen::Vector3d pt = (k == 0) ? Eigen::Vector3d(1.2, 0.0, 1.2) : Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+      ModelPoint mp;
+      mp.xyz = pt;
+      for (uint32_t i = 0; i < 4; ++i) {
+        const Eigen::Vector3d v = m.images[i].pose.Apply(pt);
+        if (v.z() <= 0.2)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if (px.x() < 20 || px.x() >= cam.width - 20 || px.y() < 20 || px.y() >= cam.height - 20)
+          continue;
+        const uint32_t fid = uint32_t(m.images[i].pixels.size());
+        m.images[i].pixels.push_back(px);
+        m.images[i].points.push_back(m.points.size());
+        mp.track.push_back({i, fid});
+      }
+      if (mp.track.size() >= 3)
+        m.points.push_back(std::move(mp));
+    }
+    // Adversarial plane constraint behind the cameras (z = -0.5) on track_len >= 3 point 0!
+    std::vector<PlaneConstraint> planes = {
+        {0, Eigen::Vector3d(1.2, 0.0, -0.5), Eigen::Vector3d(0.0, 0.0, 1.0), 0.008}};
+    const Json rep = Optimize(m, {cam, cam}, "fixed", 2, 20, {}, planes, nav);
+    Require(rep.contains("max_linear_solver_iterations") &&
+                rep.contains("cg_truncated_termination"),
+            "Optimize report must expose CG budget and truncation fields");
+    Require(!rep.at("cg_truncated_termination").get<bool>(),
+            "Small direct solve must not set cg_truncated_termination");
+    Require(m.points[0].xyz.z() > 0.01,
+            "Plane depth guard must keep plane-constrained point in front of camera");
+  }
+
+  // Subtest B: AuditConsecutiveVisualSeams catches a 0.8 m torn seam in matches.bin and passes once repaired.
+  {
+    const fs::path tmp_dir = fs::temp_directory_path() / "geosunpre_test_seam_audit";
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path matches_file = tmp_dir / "matches.bin";
+
+    constexpr uint32_t kN = 6;
+    Scene scene;
+    scene.cameras = {cam, cam};
+    scene.images.resize(kN);
+    Reconstruction m;
+    m.cameras = {cam, cam};
+    m.images.resize(kN);
+    std::vector<Pose> gt_poses(kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].name = "L/s_" + std::to_string(i) + "-L.JPG";
+      scene.images[i].seconds = double(i);
+      scene.images[i].pose_seconds = double(i);
+      const Eigen::Vector3d c_gt(double(i), 0.0, 0.0);
+      gt_poses[i].Set(q, -(q * c_gt));
+      m.images[i].camera = 0;
+      m.images[i].registered = true;
+      // Tear at 2->3: shift frames 3..5 by +0.8 m!
+      const Eigen::Vector3d c_torn = c_gt + (i >= 3 ? Eigen::Vector3d(0.8, 0.0, 0.0) : Eigen::Vector3d::Zero());
+      m.images[i].pose.Set(q, -(q * c_torn));
+    }
+    std::mt19937 rng(321);
+    std::uniform_real_distribution<double> ux(-1.0, 7.0), uy(-2.5, 2.5), uz(2.0, 6.0);
+    std::vector<std::map<uint32_t, uint32_t>> gt_obs;
+    for (int k = 0; k < 220; ++k) {
+      const Eigen::Vector3d pt(ux(rng), uy(rng), uz(rng));
+      std::map<uint32_t, uint32_t> om;
+      for (uint32_t i = 0; i < kN; ++i) {
+        const Eigen::Vector3d v = gt_poses[i].Apply(pt);
+        if (v.z() <= 0.4)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if (px.x() < 30 || px.x() >= cam.width - 30 || px.y() < 30 || px.y() >= cam.height - 30)
+          continue;
+        const uint32_t fid = uint32_t(m.images[i].pixels.size());
+        m.images[i].pixels.push_back(px);
+        m.images[i].points.push_back(NoPoint);
+        om[i] = fid;
+      }
+      // Arm A = [0..2], Arm B = [3..5] (zero shared 3D points across 2->3!)
+      std::vector<Observation> tr_a, tr_b;
+      for (const auto& [im, fid] : om)
+        (im < 3 ? tr_a : tr_b).push_back({im, fid});
+      if (tr_a.size() >= 2) {
+        const uint64_t pid = m.points.size();
+        ModelPoint mp;
+        mp.xyz = pt;
+        mp.track = tr_a;
+        for (const auto& o : tr_a)
+          m.images[o.image].points[o.feature] = pid;
+        m.points.push_back(std::move(mp));
+      }
+      if (tr_b.size() >= 2) {
+        const uint64_t pid = m.points.size();
+        ModelPoint mp;
+        mp.xyz = pt + Eigen::Vector3d(0.8, 0.0, 0.0);
+        mp.track = tr_b;
+        for (const auto& o : tr_b)
+          m.images[o.image].points[o.feature] = pid;
+        m.points.push_back(std::move(mp));
+      }
+      gt_obs.push_back(std::move(om));
+    }
+    {
+      MatchArchiveWriter writer(matches_file);
+      for (uint32_t a = 0; a + 1 < kN; ++a) {
+        MatchSet ms{a, a + 1, {}};
+        for (const auto& om : gt_obs) {
+          auto ia = om.find(a), ib = om.find(a + 1);
+          if (ia != om.end() && ib != om.end())
+            ms.matches.push_back({ia->second, ib->second, 0.9f});
+        }
+        writer.Append(ms);
+      }
+      writer.Flush();
+    }
+
+    const Json audit_torn = AuditConsecutiveVisualSeams(scene, m, matches_file, nullptr, 2, 0.20);
+    Require(!audit_torn.at("passed").get<bool>(),
+            "AuditConsecutiveVisualSeams must reject 0.8 m torn seam at 2->3");
+    Require(audit_torn.at("severe_seams").get<size_t>() == 1,
+            "AuditConsecutiveVisualSeams must report exactly 1 severe seam");
+    Require(audit_torn.at("max_gap_m").get<double>() > 0.65,
+            "AuditConsecutiveVisualSeams must measure ~0.8 m gap");
+
+    // Repair frames 3..5 and Arm B points back to truth -> audit must now pass cleanly!
+    for (uint32_t i = 3; i < kN; ++i)
+      m.images[i].pose = gt_poses[i];
+    for (auto& pt : m.points)
+      if (!pt.track.empty() && pt.track[0].image >= 3)
+        pt.xyz -= Eigen::Vector3d(0.8, 0.0, 0.0);
+    const Json audit_clean = AuditConsecutiveVisualSeams(scene, m, matches_file, nullptr, 2, 0.20);
+    Require(audit_clean.at("passed").get<bool>() &&
+                audit_clean.at("severe_seams").get<size_t>() == 0,
+            "Repaired trajectory must pass AuditConsecutiveVisualSeams");
+
+    fs::remove_all(tmp_dir);
+  }
+}
+
+void TestRigHeaderAndVerifiedPairSeamAudit() {
+  Camera cam;
+  cam.width = 1200;
+  cam.height = 1200;
+  cam.params = {420.0, 420.0, 600.0, 600.0, 0.0, 0.0, 0.0, 0.0};
+  const Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+
+  // Verify shared Rig API from sfm/rig.h (PredictCompanionPose + RigExtrinsic).
+  {
+    Reconstruction rm;
+    rm.cameras = {cam, cam};
+    rm.images.resize(8);
+    Pose true_rig;
+    true_rig.Set(Eigen::Quaterniond(Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitY())),
+                 Eigen::Vector3d(0.08, -0.01, 0.005));
+    std::vector<RigFrame> frames;
+    for (uint32_t f = 0; f < 4; ++f) {
+      const uint32_t l = 2 * f, r = 2 * f + 1;
+      rm.images[l].camera = 0;
+      rm.images[l].registered = true;
+      rm.images[r].camera = 1;
+      rm.images[r].registered = true;
+      const Eigen::Vector3d c_l(double(f), 0.2 * double(f), 0.0);
+      rm.images[l].pose.Set(q, -(q * c_l));
+      RigFrame rf{l, r, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()};
+      rm.images[r].pose = PredictCompanionPose(rm.images[l].pose, true_rig, rf, true);
+      frames.push_back(rf);
+    }
+    Pose est_rig;
+    Require(RigExtrinsic(rm, frames, est_rig), "RigExtrinsic from sfm/rig.h must succeed");
+    Require((est_rig.Translation() - true_rig.Translation()).norm() < 1e-6,
+            "RigExtrinsic translation must match ground truth");
+  }
+
+  // Non-consecutive loop-revisit seam (dt = 20 s) torn by 0.65 m: AuditVerifiedPairSeams must catch
+  // it without navigation/IMU or PGO, and pass once healed.
+  constexpr uint32_t kN = 6;
+  Scene scene;
+  scene.cameras = {cam, cam};
+  scene.images.resize(kN);
+  Reconstruction m;
+  m.cameras = {cam, cam};
+  m.images.resize(kN);
+  std::vector<Pose> gt_poses(kN);
+  std::vector<Eigen::Vector3d> gt_c(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    scene.images[i].id = i;
+    scene.images[i].camera = 0;
+    scene.images[i].name = "L/loop_" + std::to_string(i) + ".JPG";
+    // Frames 0..2 at t=0..2 s; frames 3..5 revisit the same spot at t=20..22 s (non-consecutive dt=20 s!).
+    scene.images[i].seconds = (i < 3) ? double(i) : (20.0 + double(i - 3));
+    scene.images[i].pose_seconds = scene.images[i].seconds;
+    gt_c[i] = Eigen::Vector3d(double(i % 3) * 0.8, 0.0, 0.0);
+    gt_poses[i].Set(q, -(q * gt_c[i]));
+    m.images[i].camera = 0;
+    m.images[i].registered = true;
+    const Eigen::Vector3d c_torn = gt_c[i] + (i >= 3 ? Eigen::Vector3d(0.65, 0.0, 0.0) : Eigen::Vector3d::Zero());
+    m.images[i].pose.Set(q, -(q * c_torn));
+  }
+  std::mt19937 rng(654);
+  std::uniform_real_distribution<double> ux(-1.0, 3.0), uy(-2.0, 2.0), uz(2.0, 6.0);
+  std::vector<std::map<uint32_t, uint32_t>> obs;
+  for (int k = 0; k < 220; ++k) {
+    const Eigen::Vector3d pt(ux(rng), uy(rng), uz(rng));
+    std::map<uint32_t, uint32_t> om;
+    for (uint32_t i = 0; i < kN; ++i) {
+      const Eigen::Vector3d v = gt_poses[i].Apply(pt);
+      if (v.z() <= 0.4)
+        continue;
+      const Eigen::Vector2d px = cam.Project(v);
+      if (px.x() < 30 || px.x() >= cam.width - 30 || px.y() < 30 || px.y() >= cam.height - 30)
+        continue;
+      const uint32_t fid = uint32_t(m.images[i].pixels.size());
+      m.images[i].pixels.push_back(px);
+      m.images[i].points.push_back(NoPoint);
+      om[i] = fid;
+    }
+    std::vector<Observation> tr_a, tr_b;
+    for (const auto& [im, fid] : om)
+      (im < 3 ? tr_a : tr_b).push_back({im, fid});
+    if (tr_a.size() >= 3) {
+      const uint64_t pid = m.points.size();
+      ModelPoint mp;
+      mp.xyz = pt;
+      mp.track = tr_a;
+      for (const auto& o : tr_a)
+        m.images[o.image].points[o.feature] = pid;
+      m.points.push_back(std::move(mp));
+    }
+    if (tr_b.size() >= 3) {
+      const uint64_t pid = m.points.size();
+      ModelPoint mp;
+      mp.xyz = pt + Eigen::Vector3d(0.65, 0.0, 0.0);
+      mp.track = tr_b;
+      for (const auto& o : tr_b)
+        m.images[o.image].points[o.feature] = pid;
+      m.points.push_back(std::move(mp));
+    }
+    obs.push_back(std::move(om));
+  }
+  Pair loop_pair;
+  loop_pair.a = 1;
+  loop_pair.b = 4;  // Revisiting same spot 20 s later
+  loop_pair.relative.Set(q, Eigen::Vector3d::Zero());
+  for (const auto& om : obs) {
+    auto ia = om.find(1), ib = om.find(4);
+    if (ia != om.end() && ib != om.end())
+      loop_pair.inliers.push_back({ia->second, ib->second, 0.9f});
+  }
+  std::vector<Pair> pairs{loop_pair};
+
+  const Json torn = AuditVerifiedPairSeams(scene, m, pairs, 2, 0.20);
+  Require(!torn.at("passed").get<bool>() && torn.at("severe_seams").get<size_t>() == 1,
+          "AuditVerifiedPairSeams must catch non-consecutive 0.65 m loop tear");
+  Require(torn.at("max_gap_m").get<double>() > 0.50,
+          "AuditVerifiedPairSeams must report ~0.65 m gap");
+
+  for (uint32_t i = 3; i < kN; ++i)
+    m.images[i].pose = gt_poses[i];
+  for (auto& pt : m.points)
+    if (!pt.track.empty() && pt.track[0].image >= 3)
+      pt.xyz -= Eigen::Vector3d(0.65, 0.0, 0.0);
+  const Json healed = AuditVerifiedPairSeams(scene, m, pairs, 2, 0.20);
+  Require(healed.at("passed").get<bool>() && healed.at("severe_seams").get<size_t>() == 0,
+          "Healed loop revisit must pass AuditVerifiedPairSeams");
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -9486,6 +9777,10 @@ int main() {
        geosun::TestShutterReanchorRigOutliersBentSlamAndCoherentBlock},
       {"Monocular_PhotometricBlindLasVerificationAndNormalFusion",
        geosun::TestPhotometricBlindLasVerificationAndNormalFusion},
+      {"Optimization_PlaneDepthGuardAndConsecutiveSeamAudit",
+       geosun::TestOptimizationPlaneDepthGuardAndConsecutiveSeamAudit},
+      {"Rig_HeaderAndVerifiedPairSeamAudit",
+       geosun::TestRigHeaderAndVerifiedPairSeamAudit},
   };
   for (const auto& c : cases) {
     try {

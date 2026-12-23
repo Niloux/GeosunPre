@@ -305,7 +305,6 @@ std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work
       }
       if (deficient.empty() || repair >= max_repairs)
         throw std::runtime_error("Visual acceptance rejected: " + quality.at("failures").dump());
-      WriteModel(work / "cache/incremental.bin", model);
     } catch (const RegistrationIncomplete& missing) {
       if (repair >= max_repairs)
         throw;
@@ -384,10 +383,24 @@ std::vector<fs::path> CleanSelected(const Scene& scene, const fs::path& work, co
     motion = MotionFromJson(ReadJson(work / "cache/shutter.json").at("motion"), model.images.size());
   const ShutterMotion* active_motion = rolling ? &motion : nullptr;
   auto cleanup = CleanSparseStructure(scene, model, settings.at("workers"), Limits(settings),
-                                      work / "cache/las_sample.bin", active_motion);
+                                      work / "cache/las_sample.bin", active_motion,
+                                      MatchesPath(work));
   cleanup.report["source_model"] = original.value("selected_model", std::string("aligned"));
   const auto& selected = cleanup.accepted ? cleanup.candidate : model;
   auto result = PostprocessResult(scene, selected, original, "cleaned", active_motion);
+  const char* seam_key = cleanup.accepted ? "visual_seams_after" : "visual_seams_before";
+  if (cleanup.report.contains(seam_key)) {
+    const auto& seam_audit = cleanup.report.at(seam_key);
+    result["quality"]["visual_seams"] = seam_audit;
+    if (!seam_audit.at("passed").get<bool>()) {
+      result["quality"]["passed"] = false;
+      result["quality"]["failures"].push_back("Unresolved visual trajectory seam tear");
+      Log("WARNING: Selected model has " +
+          std::to_string(seam_audit.at("severe_seams").get<size_t>()) +
+          " unresolved visual seam(s), max gap " +
+          std::to_string(seam_audit.at("max_gap_m").get<double>()) + " m");
+    }
+  }
   result["cleanup"] = cleanup.report;
   WriteModel(work / "cache/cleaned.bin", selected);
   WriteJson(work / "cache/cleanup.json", cleanup.report);

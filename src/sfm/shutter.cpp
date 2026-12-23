@@ -167,121 +167,12 @@ std::array<double, 2> VerifyImuAttitude(const Reconstruction& model,
 }
 }  // namespace
 
-RigFrame MakeAsyncRigFrame(uint32_t l, uint32_t r, double dt_s,
-                           const ExposureKinematics& kinematics) {
-  if (l >= kinematics.body_rotation.size() || r >= kinematics.body_rotation.size() ||
-      l >= kinematics.body_position.size() || r >= kinematics.body_position.size())
-    throw std::invalid_argument("Exposure kinematics missing async rig pair entries");
-  const Eigen::Quaterniond dR =
-      (kinematics.body_rotation[l] * kinematics.body_rotation[r].conjugate()).normalized();
-  const Eigen::Vector3d lev_l =
-      (l < kinematics.lever_arm.size() && kinematics.lever_arm[l].allFinite())
-          ? kinematics.lever_arm[l]
-          : Eigen::Vector3d::Zero();
-  // World-frame displacement of camera L's optical center from t_R to t_L:
-  //   c_L(t_L) - c_L(t_R) = (p_b(t_L) - p_b(t_R)) + (I - dR^T) * lever_arm_L(t_L)
-  // Strictly invariant to world origin and arbitrary local SLAM translation drift.
-  const Eigen::Vector3d dc_l = (kinematics.body_position[l] - kinematics.body_position[r]) +
-                               (lev_l - dR.conjugate() * lev_l);
-  return {l, r, dt_s, false, dR, dc_l};
-}
-
-std::vector<RigFrame> BuildRigFrames(const Scene& scene, const ExposureKinematics& kinematics,
-                                     bool imu_attitude_verified, std::string& rig_mode) {
-  rig_mode = "none";
-  std::map<int, std::array<uint32_t, 2>> lenses;
-  for (uint32_t i = 0; i < scene.images.size(); ++i)
-    lenses.try_emplace(scene.images[i].frame, std::array<uint32_t, 2>{UINT32_MAX, UINT32_MAX})
-        .first->second[scene.images[i].camera] = i;
-  std::vector<std::array<uint32_t, 2>> paired;
-  std::vector<double> pair_dts;
-  for (const auto& [frame, ids] : lenses) {
-    (void)frame;
-    if (ids[0] == UINT32_MAX || ids[1] == UINT32_MAX)
-      continue;
-    const auto& a = scene.images[ids[0]];
-    const auto& b = scene.images[ids[1]];
-    if (a.week != b.week)
-      continue;
-    paired.push_back(ids);
-    pair_dts.push_back(ExposureTime(a) - ExposureTime(b));
-  }
-  if (paired.empty())
-    return {};
-  const double dt_med = Quantile(pair_dts, .5);
-  const double dt_iqr = Quantile(pair_dts, .75) - Quantile(pair_dts, .25);
-  const bool filter_dt_glitches = pair_dts.size() >= 10 && dt_iqr <= .005;
-  std::vector<std::array<uint32_t, 2>> clean_paired;
-  std::vector<double> clean_dts;
-  clean_paired.reserve(paired.size());
-  clean_dts.reserve(paired.size());
-  double max_abs_dt = 0.0;
-  size_t sync_count = 0;
-  for (size_t i = 0; i < paired.size(); ++i) {
-    const double dt_s = pair_dts[i];
-    if (std::abs(dt_s) <= .002)
-      ++sync_count;
-    if (filter_dt_glitches && std::abs(dt_s - dt_med) > .005)
-      continue;
-    clean_paired.push_back(paired[i]);
-    clean_dts.push_back(dt_s);
-    max_abs_dt = std::max(max_abs_dt, std::abs(dt_s));
-  }
-  if (clean_paired.empty())
-    return {};
-  std::vector<RigFrame> frames;
-  frames.reserve(clean_paired.size());
-  const bool is_sync =
-      max_abs_dt <= .002 ||
-      (pair_dts.size() >= 10 && std::abs(dt_med) <= .002 && sync_count * 5 >= pair_dts.size() * 4);
-  if (is_sync) {
-    for (size_t i = 0; i < clean_paired.size(); ++i) {
-      if (std::abs(clean_dts[i]) > .002)
-        continue;
-      frames.push_back({clean_paired[i][0], clean_paired[i][1], clean_dts[i], true,
-                        Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
-    }
-    if (frames.empty())
-      return {};
-    rig_mode = "synchronous";
-    return frames;
-  }
-  if (!imu_attitude_verified || max_abs_dt > .2 ||
-      kinematics.body_rotation.size() != scene.images.size() ||
-      kinematics.body_position.size() != scene.images.size())
-    return {};
-  rig_mode = "asynchronous";
-  for (size_t i = 0; i < clean_paired.size(); ++i)
-    frames.push_back(MakeAsyncRigFrame(clean_paired[i][0], clean_paired[i][1], clean_dts[i],
-                                       kinematics));
-  return frames;
-}
-
 namespace {
 std::vector<RigFrame> BuildRigFrames(const Scene& scene, const ShutterInputs& inputs,
                                      std::string& rig_mode) {
   return BuildRigFrames(scene, inputs.kinematics, inputs.imu_attitude_verified, rig_mode);
 }
 }  // namespace
-
-Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
-                          bool missing_is_right) {
-  Pose predicted;
-  if (missing_is_right) {
-    const Eigen::Quaterniond q_r =
-        (rig.Rotation() * known.Rotation() * f.delta_rotation).normalized();
-    const Eigen::Vector3d c_lt = known.Center() - f.delta_translation;
-    const Eigen::Vector3d c_r = c_lt - q_r.conjugate() * rig.Translation();
-    predicted.Set(q_r, -(q_r * c_r));
-  } else {
-    const Eigen::Quaterniond q_l =
-        (rig.Rotation().conjugate() * known.Rotation() * f.delta_rotation.conjugate()).normalized();
-    const Eigen::Vector3d c_lt = known.Center() + known.Rotation().conjugate() * rig.Translation();
-    const Eigen::Vector3d c_l = c_lt + f.delta_translation;
-    predicted.Set(q_l, -(q_l * c_l));
-  }
-  return predicted;
-}
 
 size_t ReanchorRigOutliers(const Scene& scene, Reconstruction& model, const ShutterInputs& inputs,
                            int workers) {

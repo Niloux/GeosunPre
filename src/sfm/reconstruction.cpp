@@ -1,4 +1,5 @@
 #include "sfm/sfm_internal.h"
+#include "sfm/structure.h"
 #include "geometry/solvers.h"
 #include "io/cache.h"
 #include <Eigen/SVD>
@@ -814,15 +815,18 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
                                       const std::vector<Pair>& pairs,
                                       const std::vector<size_t>& neighbors,
                                       const std::vector<Eigen::Vector3d>& positions, uint32_t id,
-                                      Eigen::Vector3d* out_offset) {
+                                      Eigen::Vector3d* out_offset, double* out_spread) {
   if (out_offset)
     out_offset->setZero();
+  if (out_spread)
+    *out_spread = 0.0;
   if (id >= positions.size() || !positions[id].allFinite())
     return Eigen::Vector3d::Zero();
   constexpr double kMaxSaneDriftM = 5.0;
   std::array<std::vector<double>, 3> axes;
+  std::vector<Eigen::Vector3d> pair_dvs;
   std::set<uint32_t> used;
-  auto push_neighbor = [&](uint32_t v) {
+  auto push_neighbor = [&](uint32_t v, bool from_pair) {
     if (v >= model.images.size() || v >= positions.size() || !model.images[v].registered ||
         !positions[v].allFinite() || !used.insert(v).second)
       return;
@@ -831,10 +835,12 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
       return;
     for (int k = 0; k < 3; ++k)
       axes[size_t(k)].push_back(dv[k]);
+    if (from_pair)
+      pair_dvs.push_back(dv);
   };
   for (const size_t pidx : neighbors) {
     const auto& pr = pairs[pidx];
-    push_neighbor(pr.a == id ? pr.b : pr.a);
+    push_neighbor(pr.a == id ? pr.b : pr.a, true);
   }
   if (axes[0].size() < 2 && id < scene.images.size()) {
     const double t_id = ExposureTime(scene.images[id]);
@@ -843,13 +849,25 @@ Eigen::Vector3d LocalNavigationTarget(const Scene& scene, const Reconstruction& 
         continue;
       if ((positions[v] - positions[id]).squaredNorm() <= 144.0 ||
           std::abs(ExposureTime(scene.images[v]) - t_id) <= 12.0)
-        push_neighbor(v);
+        push_neighbor(v, false);
     }
   }
   Eigen::Vector3d offset = Eigen::Vector3d::Zero();
   if (!axes[0].empty()) {
     for (int k = 0; k < 3; ++k)
       offset[k] = Quantile(axes[size_t(k)], 0.5);
+  }
+  if (out_spread && pair_dvs.size() >= 2) {
+    // Robust arm-collision spread over visual pair neighbors: on smooth bent SLAM all visual
+    // neighbors share nearly the same drift (spread < 0.15 m); when two drifted arms meet,
+    // neighbors split into two clusters with large deviation from the median. Taking the
+    // 2nd-largest deviation when >= 4 neighbors exist ignores any single outlier neighbor.
+    std::vector<double> devs;
+    devs.reserve(pair_dvs.size());
+    for (const auto& dv : pair_dvs)
+      devs.push_back((dv - offset).norm());
+    std::sort(devs.rbegin(), devs.rend());
+    *out_spread = devs.size() >= 4 ? devs[1] : devs[0];
   }
   if (out_offset)
     *out_offset = offset;
@@ -1611,6 +1629,8 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         }
       }
       const auto counts = lens_counts();
+      const size_t next_global =
+          std::max(last_global + 40, std::min(size_t(last_global * 1.35), last_global + 600));
       if (registered >= 32 && !calibrated && counts[0] >= 8 && counts[1] >= 8) {
         realign_to_navigation();
         optimization.push_back(ba("focal", 100, {}, {}, 5e-4));
@@ -1621,7 +1641,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
         completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
         calibrated = true;
         last_global = registered;
-      } else if (registered >= std::max(last_global + 40, size_t(last_global * 1.35))) {
+      } else if (registered >= next_global) {
         if (!nav.empty() && calibrated && !principal_calibrated && counts[0] >= 32 &&
             counts[1] >= 32)
           principal_calibrated = true;
@@ -1873,6 +1893,13 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     filter();
     completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
   }
+  if (m.Registered() >= 1500) {
+    // Settle poses and points with fixed intrinsics before unlocking global intrinsics under
+    // ITERATIVE_SCHUR (avoids SCHUR_JACOBI ill-conditioning from unconverged poses + shared cams).
+    optimization.push_back(ba("fixed", 80, {}, {}, 1e-5));
+    filter();
+    completion.push_back(CompleteTracks(m, graph, points, active_min_range()));
+  }
   const Json guided_densify_report = GuidedDensifyTracks(work, m, pairs, adjacency, compaction,
                                                          colors, graph, active_min_range());
   // Growth has already refined focal length and distortion. Calibrate the
@@ -1947,6 +1974,13 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
     optimization.push_back(ba("fixed", 200));
   filter();
   const auto unassigned_completion = CompleteUnassignedTracks(m, graph, active_min_range());
+  const Json visual_seams_audit = AuditVerifiedPairSeams(scene, m, pairs, workers);
+  if (!visual_seams_audit.at("passed").get<bool>()) {
+    Log("WARNING: SfM finished with " +
+        std::to_string(visual_seams_audit.at("severe_seams").get<size_t>()) +
+        " unresolved visual seam(s), max gap " +
+        std::to_string(visual_seams_audit.at("max_gap_m").get<double>()) + " m");
+  }
   const auto color_started = Clock::now();
   ColorPoints(m, colors);
   const double color_seconds = Seconds(color_started);
@@ -2011,6 +2045,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
               {"pnp_rejected", imu.pnp_rejected}}},
             {"calibration_tracks", stable_calibration ? "stable" : "all"},
             {"calibration_selection", calibration_selection},
+            {"visual_seams", visual_seams_audit},
             {"optimization", optimization}};
   if (m.Registered() == m.images.size())
     fs::remove(work / "cache/unregistered.json");

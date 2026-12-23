@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry/model.h"
+#include "sfm/rig.h"
 #include <set>
 
 namespace geosun {
@@ -102,21 +103,6 @@ struct RelativePositionPrior {
 std::vector<RelativePositionPrior> BuildRelativePositionPriors(
     const Scene& scene, const Reconstruction& model,
     const std::vector<Eigen::Vector3d>& navigation);
-struct RigFrame {
-  uint32_t left = 0, right = 0;
-  double dt_seconds = 0;
-  bool synchronous = true;
-  // Async rigid-body motion from t_right to t_left (identity/zero when synchronous):
-  //   delta_rotation    = R_b2w(t_left) * R_b2w(t_right)^T
-  //   delta_translation = (p_b(t_left) - p_b(t_right)) + (I - delta_rotation^T) * lever_arm_L(t_left)
-  // Virtual L pose at t_right is R_L_at_tR = R_L * delta_rotation and
-  // c_L_at_tR = c_L - delta_translation, strictly invariant to world origin and local SLAM drift.
-  Eigen::Quaterniond delta_rotation = Eigen::Quaterniond::Identity();
-  Eigen::Vector3d delta_translation = Eigen::Vector3d::Zero();
-};
-// Robust mean extrinsic (R from L) of the frames with both exposures registered; false with
-// fewer than four such frames.
-bool RigExtrinsic(const Reconstruction& model, const std::vector<RigFrame>& frames, Pose& rig);
 // Navigation positions give the metric gauge: without them the gauge image is held and the
 // gauge baseline kept.
 Json Optimize(Reconstruction& model, const std::array<Camera, 2>& initial, const std::string& stage,

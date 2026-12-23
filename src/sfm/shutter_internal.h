@@ -2,6 +2,7 @@
 #include "alignment/alignment.h"
 #include "sfm/shutter.h"
 #include "sfm/optimization.h"
+#include "sfm/rig.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
 #include "io/scene.h"
@@ -57,8 +58,6 @@ struct EvaluatedAxis {
 Json ReadoutConsistency(const Scene& scene, const Reconstruction& model,
                         const ShutterMotion& motion,
                         const std::vector<Eigen::Vector3d>& imu_omega, bool& consistent);
-Pose PredictCompanionPose(const Pose& known, const Pose& rig, const RigFrame& f,
-                          bool missing_is_right);
 Json MergeShutterTracks(const std::filesystem::path& work, Reconstruction& model,
                         const ShutterMotion& motion, int workers);
 size_t PolishMinExtraMerges(size_t total_tracks);
@@ -76,10 +75,6 @@ Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMo
                                     int workers, std::vector<double>& shift);
 bool MotionStats(const Reconstruction& model, const ShutterMotion& motion,
                  std::vector<double>& rotation, std::vector<double>& translation);
-RigFrame MakeAsyncRigFrame(uint32_t left, uint32_t right, double dt_seconds,
-                           const ExposureKinematics& kinematics);
-std::vector<RigFrame> BuildRigFrames(const Scene& scene, const ExposureKinematics& kinematics,
-                                     bool imu_attitude_verified, std::string& rig_mode);
 size_t ReanchorRigOutliers(const Scene& scene, Reconstruction& model, const ShutterInputs& inputs,
                            int workers);
 void UpdateImageVelocity(const Reconstruction& model, const ShutterInputs& inputs,

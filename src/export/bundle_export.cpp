@@ -514,12 +514,21 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   }
   timed("PLY and supervision");
   const auto registration = ModelRegistration(model, scene);
-  auto quality = report.at("quality");
+  const auto& report_quality = report.at("quality");
+  auto quality = report_quality;
   if (rolling) {
     const double median = quality.at("limits").at("median_px"),
                  p90 = quality.at("limits").at("p90_px");
     quality = ModelQuality(model, windows ? CropScene(scene, *windows) : scene, median, p90,
                            &motion);
+    if (report_quality.contains("visual_seams")) {
+      const auto& seam_audit = report_quality.at("visual_seams");
+      quality["visual_seams"] = seam_audit;
+      if (!seam_audit.at("passed").get<bool>()) {
+        quality["passed"] = false;
+        quality["failures"].push_back("Unresolved visual trajectory seam tear");
+      }
+    }
   }
   if (!quality.at("passed").get<bool>())
     throw std::runtime_error("Bundle geometry failed acceptance");

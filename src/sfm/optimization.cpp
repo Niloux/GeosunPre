@@ -481,78 +481,6 @@ void RefinePose(const Camera& camera, Pose& pose, const std::vector<Eigen::Vecto
   if (!summary.IsSolutionUsable())
     throw std::runtime_error("Pose refinement failed: " + summary.BriefReport());
 }
-bool RigExtrinsic(const Reconstruction& m, const std::vector<RigFrame>& frames, Pose& rig) {
-  std::vector<Eigen::Quaterniond> rotations;
-  std::vector<Eigen::Vector3d> translations;
-  for (const auto& f : frames) {
-    const auto& left = m.images[f.left];
-    const auto& right = m.images[f.right];
-    if (!left.registered || !right.registered)
-      continue;
-    const Eigen::Quaterniond dq = f.delta_rotation.normalized();
-    const Eigen::Quaterniond q_l_tilde = (left.pose.Rotation() * dq).normalized();
-    const Eigen::Quaterniond q = (right.pose.Rotation() * q_l_tilde.conjugate()).normalized();
-    const Eigen::Vector3d c_l_tilde = left.pose.Center() - f.delta_translation;
-    rotations.push_back(q);
-    translations.push_back(right.pose.Rotation() * (c_l_tilde - right.pose.Center()));
-  }
-  if (rotations.size() < 4)
-    return false;
-  // Start from the per-axis median translation and the highest-consensus sample rotation (within
-  // 5 deg and 25 cm), then iteratively refine with the Markley mean inside 1 degree and 5 cm.
-  Eigen::Vector3d t;
-  for (int k = 0; k < 3; ++k) {
-    std::vector<double> values;
-    for (const auto& x : translations)
-      values.push_back(x[k]);
-    t[k] = Quantile(values, .5);
-  }
-  size_t best_support = 0;
-  size_t best_idx = 0;
-  for (size_t i = 0; i < rotations.size(); ++i) {
-    if ((translations[i] - t).norm() > .25)
-      continue;
-    size_t support = 0;
-    for (size_t j = 0; j < rotations.size(); ++j)
-      if (rotations[j].angularDistance(rotations[i]) <= 5.0 * Pi / 180.0 &&
-          (translations[j] - t).norm() <= .25)
-        ++support;
-    if (support > best_support) {
-      best_support = support;
-      best_idx = i;
-    }
-  }
-  std::vector<uint8_t> inlier(rotations.size(), 1);
-  if (best_support >= 4) {
-    for (size_t i = 0; i < rotations.size(); ++i)
-      inlier[i] = rotations[i].angularDistance(rotations[best_idx]) <= 5.0 * Pi / 180.0 &&
-                  (translations[i] - t).norm() <= .25;
-  }
-  Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
-  for (int pass = 0; pass < 3; ++pass) {
-    Eigen::Matrix4d sum = Eigen::Matrix4d::Zero();
-    Eigen::Vector3d total = Eigen::Vector3d::Zero();
-    size_t count = 0;
-    for (size_t i = 0; i < rotations.size(); ++i)
-      if (inlier[i]) {
-        sum += rotations[i].coeffs() * rotations[i].coeffs().transpose();
-        total += translations[i];
-        ++count;
-      }
-    if (count < 4)
-      return false;
-    const Eigen::Vector4d mean =
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d>(sum).eigenvectors().col(3);
-    q = Eigen::Quaterniond(mean[3], mean[0], mean[1], mean[2]).normalized();
-    if (pass)
-      t = total / double(count);
-    for (size_t i = 0; i < rotations.size(); ++i)
-      inlier[i] =
-          rotations[i].angularDistance(q) <= Pi / 180 && (translations[i] - t).norm() <= .05;
-  }
-  rig.Set(q, t);
-  return true;
-}
 std::vector<RelativePositionPrior> BuildRelativePositionPriors(
     const Scene& scene, const Reconstruction& model,
     const std::vector<Eigen::Vector3d>& navigation) {
@@ -645,6 +573,10 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       active_points = &candidate_points;
     }
   }
+  std::vector<uint8_t> has_plane(m.points.size(), 0);
+  for (const auto& pl : planes)
+    if (pl.point < has_plane.size() && pl.sigma > 0.)
+      has_plane[pl.point] = 1;
   auto add_point = [&](uint64_t pid) {
     if (pid >= m.points.size())
       return;
@@ -664,7 +596,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       if (depth <= 1e-6)
         throw std::runtime_error("BA requires initial depth > 1e-6 (point " + std::to_string(pid) +
                                  ", image " + std::to_string(o.image) + ")");
-      const bool need_depth_guard = !point_fixed && (!metric || (p.track.size() == 2 && depth < 1.0));
+      const bool need_depth_guard =
+          !point_fixed && (!metric || (p.track.size() == 2 && depth < 1.0) || has_plane[pid]);
       const Eigen::Vector2d pixel = image.pixels[o.feature];
       if (shutter) {
         const double s = shutter->Fraction(m.cameras[image.camera], pixel);
@@ -998,6 +931,10 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     options.use_mixed_precision_solves = (schur_cols > 6000);
   } else if (iterative) {
     options.preconditioner_type = ceres::SCHUR_JACOBI;
+    // Scale GPU explicit Schur CG budget with problem size so low-frequency chain modes converge
+    // instead of truncating at Ceres's 500-iteration CPU default and faking |dcost|/cost exit.
+    options.max_linear_solver_iterations =
+        std::clamp(int(used_images.size() / 2), 1000, 3000);
   }
   options.use_explicit_schur_complement = iterative;
   options.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
@@ -1126,6 +1063,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
     options.linear_solver_type = ceres::ITERATIVE_SCHUR;
     options.preconditioner_type = ceres::SCHUR_JACOBI;
     options.use_explicit_schur_complement = true;
+    options.max_linear_solver_iterations =
+        std::clamp(int(used_images.size() / 2), 1000, 3000);
     summary = ceres::Solver::Summary();
     ceres::Solve(options, &problem, &summary);
   }
@@ -1172,6 +1111,18 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         std::to_string(summary.jacobian_evaluation_time_in_seconds) + " s, residual " +
         std::to_string(summary.residual_evaluation_time_in_seconds) + " s, linear iterations " +
         std::to_string(linear_iterations));
+  bool cg_truncated_termination = false;
+  if ((iterative || cuda_fallback_iterative) && summary.termination_type == ceres::CONVERGENCE &&
+      !summary.iterations.empty()) {
+    const auto& last_it = summary.iterations.back();
+    if (last_it.linear_solver_iterations >= options.max_linear_solver_iterations &&
+        last_it.gradient_max_norm > 1e4) {
+      cg_truncated_termination = true;
+      Log("BA warning: terminated at CG limit (" +
+          std::to_string(last_it.linear_solver_iterations) + ") with gradient_max_norm=" +
+          std::to_string(last_it.gradient_max_norm));
+    }
+  }
   return {{"stage", stage},
           {"seconds", elapsed},
           {"iterations", summary.iterations.size()},
@@ -1214,8 +1165,10 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           {"linear_iterations", linear_iterations},
           {"maximum_linear_iterations", maximum_linear_iterations},
           {"linear_iteration_limit_hits", linear_limit_hits},
+          {"max_linear_solver_iterations", options.max_linear_solver_iterations},
+          {"cg_truncated_termination", cg_truncated_termination},
           {"function_tolerance", options.function_tolerance},
           {"iteration_profile", iteration_profile},
-          {"converged", summary.termination_type == ceres::CONVERGENCE}};
+          {"converged", summary.termination_type == ceres::CONVERGENCE && !cg_truncated_termination}};
 }
 }  // namespace geosun
