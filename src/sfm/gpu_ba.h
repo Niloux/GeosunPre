@@ -128,4 +128,43 @@ GpuBaDebugSnapshot InspectCeresNormalEquationsForTest(
     const OptimizationOptions& opt, double radius,
     const std::vector<Eigen::Vector3d>* shifted_points = nullptr);
 
+struct GpuBaSolverTestReport {
+  bool ok = false;
+  Eigen::MatrixXd S;
+  Eigen::VectorXd g_z;
+  Eigen::VectorXd g_red;
+  Eigen::VectorXd spmv_x;
+  Eigen::VectorXd spmv_y;
+  GpuBaLinearStatus dense_status = GpuBaLinearStatus::NumericalFailure;
+  Eigen::VectorXd dz_dense;
+  Eigen::VectorXd dy_dense;
+  double dm_dense = 0.0;
+  GpuBaLinearStatus pcg_status = GpuBaLinearStatus::NumericalFailure;
+  int pcg_iters = 0;
+  Eigen::VectorXd dz_pcg;
+  Eigen::VectorXd s_dz_pcg;
+  GpuBaLinearStatus pcg_inexact_status = GpuBaLinearStatus::NumericalFailure;
+  int pcg_inexact_iters = 0;
+  Eigen::VectorXd dz_inexact;
+  Eigen::VectorXd s_dz_inexact;
+  Eigen::VectorXd dy_inexact;
+  double dm_inexact = 0.0;
+  GpuBaLinearStatus non_spd_dense_status = GpuBaLinearStatus::Success;
+};
+
+struct CeresBackSubReference {
+  bool ok = false;
+  Eigen::VectorXd dy;
+  double model_cost_change = 0.0;
+};
+
+GpuBaSolverTestReport InspectGpuBaSolversForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius, int pcg_max_iters, double pcg_r_tol,
+    int inexact_max_iters, bool test_non_spd = false);
+
+CeresBackSubReference ComputeCeresBackSubReferenceForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius, const Eigen::VectorXd& dz_scaled);
+
 }  // namespace geosun

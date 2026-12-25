@@ -54,6 +54,8 @@ class BorderedClusterJacobiCore {
   int CsrNnz() const { return static_cast<int>(csr_values_.size()); }
   // Column-major N x g matrix V (size num_rows_ * global_dim_).
   const std::vector<double>& BorderFactorV() const { return border_V_; }
+  const std::vector<Cluster>& Clusters() const { return clusters_; }
+  const std::vector<int>& GlobalBlocks() const { return global_blocks_; }
 
   // Convenience structure builder from dense BlockEntry upper-triangle list (unit tests).
   void BuildStructure(const std::vector<int>& block_sizes, const std::vector<int>& block_pos,

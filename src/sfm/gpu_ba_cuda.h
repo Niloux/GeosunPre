@@ -103,6 +103,17 @@ struct GpuBaUpperCsrHost {
 
 struct GpuBaCudaState;
 
+enum class GpuBaLinearStatus : int {
+  Success = 0,
+  NoConvergence = 1,
+  NumericalFailure = 2,
+};
+
+struct GpuBaLinearResult {
+  GpuBaLinearStatus status = GpuBaLinearStatus::NumericalFailure;
+  int iterations = 0;
+};
+
 bool GpuBaCudaRuntimeReady();
 
 GpuBaCudaState* GpuBaCreateState();
@@ -138,6 +149,44 @@ bool GpuBaLinearizeAndEliminate(GpuBaCudaState* st, double radius, bool reuse_di
                                 int num_prior_blocks, const double* prior_vals,
                                 int total_prior_vals, const double* prior_grad_scaled,
                                 const double* prior_diag_scaled, double* out_obs_cost);
+
+// Computes FP64 Frobenius norms of all upper-triangle blocks in S_upper for BCJ clustering.
+void GpuBaComputeBlockFrobeniusNorms(GpuBaCudaState* st, double* out_norms);
+
+// Host-facing Symmetric Block-CSR SpMV (y = S * x) for unit testing.
+void GpuBaSymmetricBlockCsrSpMvHost(GpuBaCudaState* st, const double* h_x, double* h_y);
+
+// Path 1: Unpacks S_upper to column-major upper NxN buffer and solves S*dz = -g_red in FP64
+// via cusolverDnDpotrf/potrs. Returns NumericalFailure cleanly if S is not SPD (devInfo > 0).
+GpuBaLinearResult GpuBaSolveDenseCholeskyFp64(GpuBaCudaState* st);
+
+// Path 2 BCJ setup: uploads fixed block gather indices and BCJ CSR sparsity structure.
+void GpuBaInitBcjGpu(GpuBaCudaState* st, const int64_t* gather_s_offsets,
+                     const int* gather_dst_offsets, const int* gather_lengths, int num_gather,
+                     int total_gather_doubles, const int* csr_rows, const int* csr_cols,
+                     int csr_nnz, int global_dim);
+
+// Gathers the BCJ-required subset of S_upper blocks into a contiguous host buffer (~15-20 MB).
+void GpuBaGatherBcjBlocks(GpuBaCudaState* st, double* out_gather_buf);
+
+// Uploads updated CPU BCJ CSR values and column-major N x g border factor V to GPU.
+void GpuBaUploadBcjValues(GpuBaCudaState* st, const double* csr_values, const double* border_V);
+
+// Path 2: Pure-FP64 GPU Preconditioned CG on S_upper using SymmetricBlockCsrSpMv + BCJ.
+// Populates d_dz and exact d_S_dz = S * d_dz even on NoConvergence.
+GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double q_tolerance,
+                                       double r_tolerance);
+
+// Zero-Jacobian-storage GPU BackSubstitute: recomputes E^T F dz across observations, solves
+// dy = -inv_ED * (g_y + E^T F dz), and computes exact algebraic model_cost_change.
+bool GpuBaBackSubstituteAndModelCostChange(GpuBaCudaState* st, double radius,
+                                           double* out_model_cost_change);
+
+void GpuBaDownloadLinearStep(const GpuBaCudaState* st, double* out_dz, double* out_s_dz,
+                             double* out_dy);
+
+// Test-only helper: adds delta to scalar (0,0) of block 0 diagonal in d_S_vals to induce non-SPD.
+void GpuBaPerturbFirstDiagForTest(GpuBaCudaState* st, double delta);
 
 void GpuBaDownloadDebugState(const GpuBaCudaState* st, double* out_s_vals, double* out_g_z,
                              double* out_g_red, double* out_diag_ftf);

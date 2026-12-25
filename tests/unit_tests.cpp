@@ -12251,6 +12251,218 @@ void TestGpuBaNormalEquationsMatchCeres6DAnd12D() {
   }
 }
 
+void TestGpuBaSpMvSolversAndBackSubstituteParity() {
+  Camera cam0;
+  cam0.width = 3000;
+  cam0.height = 4000;
+  cam0.params = {970.0, 970.0, 1500.0, 2000.0, -0.03, 0.002, -0.001, 0.0002};
+  Camera cam1 = cam0;
+  cam1.params[0] = 965.0;
+  cam1.params[1] = 965.0;
+  cam1.params[2] = 1492.0;
+  cam1.params[3] = 2010.0;
+
+  auto run_solver_suite = [&](const Reconstruction& m, const std::array<Camera, 2>& init_cams,
+                              const std::string& stage, const OptimizationOptions& opt,
+                              double radius, bool test_non_spd, const std::string& label) {
+    const GpuBaSolverTestReport rep =
+        InspectGpuBaSolversForTest(m, init_cams, stage, opt, radius, 500, 1e-10, 3, test_non_spd);
+    Require(rep.ok, label + ": solver test setup must succeed");
+
+    // 1. SymmetricBlockCsrSpMv parity against dense S * x (< 1e-12)
+    const Eigen::VectorXd y_ref = rep.S * rep.spmv_x;
+    const double spmv_rel = (rep.spmv_y - y_ref).norm() / std::max(1.0, y_ref.norm());
+    Require(spmv_rel < 1e-12, label + ": SpMV mismatch rel=" + std::to_string(spmv_rel));
+
+    // 2. Dense Cholesky FP64 residual (< 1e-11)
+    Require(rep.dense_status == GpuBaLinearStatus::Success,
+            label + ": Dense Cholesky must succeed");
+    const double dense_res =
+        (rep.S * rep.dz_dense + rep.g_red).norm() / std::max(1.0, rep.g_red.norm());
+    Require(dense_res < 1e-11, label + ": Dense Cholesky residual=" + std::to_string(dense_res));
+
+    // 3. BCJ-PCG parity against Dense Cholesky (< 1e-8) & S*dz exactness (< 1e-12)
+    Require(rep.pcg_status == GpuBaLinearStatus::Success, label + ": BCJ-PCG must converge");
+    const double pcg_diff =
+        (rep.dz_pcg - rep.dz_dense).norm() / std::max(1.0, rep.dz_dense.norm());
+    Require(pcg_diff < 1e-8, label + ": BCJ-PCG vs Dense diff=" + std::to_string(pcg_diff));
+    const Eigen::VectorXd s_dz_pcg_ref = rep.S * rep.dz_pcg;
+    const double s_dz_pcg_rel =
+        (rep.s_dz_pcg - s_dz_pcg_ref).norm() / std::max(1.0, s_dz_pcg_ref.norm());
+    Require(s_dz_pcg_rel < 1e-12,
+            label + ": PCG S*dz mismatch=" + std::to_string(s_dz_pcg_rel));
+
+    // 4. Forced max_iters=3 inexact PCG returns NoConvergence with usable dz & exact S*dz
+    Require(rep.pcg_inexact_status == GpuBaLinearStatus::NoConvergence ||
+                rep.pcg_inexact_status == GpuBaLinearStatus::Success,
+            label + ": 3-iter PCG must return usable status");
+    Require(rep.pcg_inexact_iters <= 3 && rep.dz_inexact.allFinite() &&
+                rep.dz_inexact.norm() > 0.0,
+            label + ": 3-iter PCG must return finite non-zero dz");
+    const Eigen::VectorXd s_dz_inexact_ref = rep.S * rep.dz_inexact;
+    const double s_dz_inexact_rel =
+        (rep.s_dz_inexact - s_dz_inexact_ref).norm() / std::max(1.0, s_dz_inexact_ref.norm());
+    Require(s_dz_inexact_rel < 1e-12,
+            label + ": Inexact PCG S*dz mismatch=" + std::to_string(s_dz_inexact_rel));
+
+    // 5. Forced non-SPD Cholesky must cleanly report NumericalFailure without throwing
+    if (test_non_spd) {
+      Require(rep.non_spd_dense_status == GpuBaLinearStatus::NumericalFailure,
+              label + ": non-SPD Cholesky must return NumericalFailure");
+    }
+
+    // 6. BackSubstitute dy & exact algebraic model_cost_change parity vs Ceres for BOTH exact
+    //    Dense dz AND inexact 3-iter PCG dz (< 1e-10 relative error)!
+    const CeresBackSubReference ref_dense =
+        ComputeCeresBackSubReferenceForTest(m, init_cams, stage, opt, radius, rep.dz_dense);
+    Require(ref_dense.ok, label + ": Ceres Dense BackSub ref failed");
+    const double dy_dense_rel =
+        (rep.dy_dense - ref_dense.dy).norm() / std::max(1.0, ref_dense.dy.norm());
+    Require(dy_dense_rel < 1e-10,
+            label + ": Dense BackSub dy mismatch=" + std::to_string(dy_dense_rel));
+    const double dm_dense_rel = std::abs(rep.dm_dense - ref_dense.model_cost_change) /
+                                std::max(1.0, std::abs(ref_dense.model_cost_change));
+    Require(dm_dense_rel < 1e-10,
+            label + ": Dense model_cost_change mismatch=" + std::to_string(dm_dense_rel));
+    Require(rep.dm_dense > 0.0, label + ": Dense model_cost_change must be positive");
+
+    const CeresBackSubReference ref_inexact =
+        ComputeCeresBackSubReferenceForTest(m, init_cams, stage, opt, radius, rep.dz_inexact);
+    Require(ref_inexact.ok, label + ": Ceres Inexact BackSub ref failed");
+    const double dy_inexact_rel =
+        (rep.dy_inexact - ref_inexact.dy).norm() / std::max(1.0, ref_inexact.dy.norm());
+    Require(dy_inexact_rel < 1e-10,
+            label + ": Inexact BackSub dy mismatch=" + std::to_string(dy_inexact_rel));
+    const double dm_inexact_rel = std::abs(rep.dm_inexact - ref_inexact.model_cost_change) /
+                                  std::max(1.0, std::abs(ref_inexact.model_cost_change));
+    Require(dm_inexact_rel < 1e-10,
+            label + ": Inexact model_cost_change mismatch=" + std::to_string(dm_inexact_rel));
+    Require(rep.dm_inexact > 0.0, label + ": Inexact model_cost_change must be positive");
+  };
+
+  // Case A: 6D 40-image scene (N = 256) with rig, non-metric gauge constant block, planes, fixed pt
+  {
+    constexpr uint32_t kN = 40;
+    Reconstruction m;
+    m.cameras = {cam0, cam1};
+    m.gauge_image = 0;
+    m.scale_image = 1;
+    m.gauge_baseline = 0.12;
+    m.images.resize(kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      m.images[i].camera = i % 2;
+      m.images[i].registered = true;
+      const Eigen::Vector3d center(0.15 * double(i / 2), 0.12 * double(i % 2),
+                                   0.03 * std::sin(0.3 * double(i)));
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.02 * std::sin(0.25 * double(i)),
+                            Eigen::Vector3d(0.2, 1.0, -0.1).normalized()));
+      m.images[i].pose.Set(q, -(q * center));
+    }
+    std::mt19937 rng(20261225);
+    std::uniform_real_distribution<double> ux(-0.5, 3.5), uy(-1.2, 1.2), uz(3.5, 8.0),
+        noise(-2.4, 2.4);
+    for (int pi = 0; pi < 80; ++pi) {
+      ModelPoint pt;
+      pt.xyz = Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+      const uint32_t start = uint32_t((pi * 2) % (kN - 8));
+      const uint32_t len = (pi % 7 == 0) ? 16 : 6;
+      const uint32_t end = std::min(kN, start + len);
+      for (uint32_t id = start; id < end; ++id) {
+        const Eigen::Vector3d v = m.images[id].pose.Apply(pt.xyz);
+        if (v.z() <= 0.5)
+          continue;
+        const Eigen::Vector2d px =
+            m.cameras[m.images[id].camera].Project(v) + Eigen::Vector2d(noise(rng), noise(rng));
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(uint64_t(pi));
+        pt.track.push_back({id, fid});
+      }
+      m.points.push_back(std::move(pt));
+    }
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.fixed_points.insert(0);
+    for (uint32_t i = 0; i + 1 < kN; i += 2)
+      opt.frames.push_back(
+          {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    opt.planes.push_back({1, m.points[1].xyz + Eigen::Vector3d(0, 0, 0.04),
+                          Eigen::Vector3d(0, 0, 1), 0.015});
+    run_solver_suite(m, {cam0, cam1}, "principal", opt, 1e3, true, "6D_40img_principal");
+    run_solver_suite(m, {cam0, cam1}, "fixed", opt, 50.0, false, "6D_40img_fixed");
+  }
+
+  // Case B: 12D 80-image rolling-shutter scene (N ~ 980) with mixed 12D/9D blocks, Bucket 0/1/2,
+  // global border (cameras + rig), and all shutter priors.
+  {
+    constexpr uint32_t kN = 80;
+    Reconstruction m;
+    m.cameras = {cam0, cam1};
+    m.images.resize(kN);
+    ShutterMotion motion;
+    motion.axis = 0;
+    motion.readout = {0.021, -0.019};
+    motion.rotation.resize(kN);
+    motion.velocity.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN), imu_omega(kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      m.images[i].camera = i % 2;
+      m.images[i].registered = true;
+      nav[i] = Eigen::Vector3d(0.08 * double(i / 2), 0.12 * double(i % 2),
+                               0.02 * std::cos(0.15 * double(i)));
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.015 * std::sin(0.2 * double(i)),
+                            Eigen::Vector3d(0.3, 1.0, 0.1).normalized()));
+      m.images[i].pose.Set(q, -(q * nav[i]));
+      motion.rotation[i] = Eigen::Vector3d(0.006 * std::sin(double(i)), -0.005, 0.003);
+      motion.velocity[i] = Eigen::Vector3d(0.45, -0.04, 0.08);
+      imu_omega[i] = Eigen::Vector3d(0.22, -0.15, 0.09);
+    }
+    std::mt19937 rng(20261226);
+    std::uniform_real_distribution<double> ux(-0.5, 3.8), uy(-1.1, 1.1), uz(4.0, 9.0),
+        noise(-2.5, 2.5);
+    for (int pi = 0; pi < 90; ++pi) {
+      ModelPoint pt;
+      pt.xyz = Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+      const uint32_t len = (pi < 3) ? 44 : ((pi % 5 == 0) ? 16 : 6);
+      const uint32_t start = (pi < 3) ? uint32_t(pi * 8) : uint32_t((pi * 3) % (kN - len));
+      for (uint32_t id = start; id < start + len; ++id) {
+        const auto& c = m.cameras[m.images[id].camera];
+        const Eigen::Vector3d v_ref = m.images[id].pose.Apply(pt.xyz);
+        Eigen::Vector2d px = c.Project(v_ref);
+        const double s = motion.Fraction(c, px);
+        const Eigen::Vector3d v_exp = motion.Apply(id, m.images[id].camera, s, v_ref);
+        if (v_exp.z() <= 0.5)
+          continue;
+        px = c.Project(v_exp) + Eigen::Vector2d(noise(rng), noise(rng));
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(uint64_t(pi));
+        pt.track.push_back({id, fid});
+      }
+      m.points.push_back(std::move(pt));
+    }
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.navigation = nav;
+    opt.shutter = &motion;
+    opt.imu_omega = imu_omega;
+    opt.fixed_points.insert(10);
+    for (uint32_t i = 0; i + 1 < kN; i += 2)
+      opt.frames.push_back(
+          {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    // Images 76..79 stay 9D tangent -> mixed 12D/9D/9D/6D block sizes!
+    for (uint32_t i = 0; i < kN - 4; ++i)
+      opt.shutter_velocities.push_back({i, Eigen::Vector3d(0.42, -0.02, 0.06), 0.035});
+    for (uint32_t i = 0; i + 2 < kN - 4; i += 2)
+      opt.kinematic_pairs.push_back({i, i + 2, 0.5});
+    opt.planes.push_back({0, m.points[0].xyz + Eigen::Vector3d(0, 0.03, 0),
+                          Eigen::Vector3d(0, 1, 0), 0.015});
+    run_solver_suite(m, {cam0, cam1}, "principal", opt, 200.0, true, "12D_80img_principal");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -12421,6 +12633,8 @@ int main() {
        geosun::TestGpuBaPackingAndPriorSubproblemParity},
       {"GpuBa_NormalEquationsMatchCeres6DAnd12D",
        geosun::TestGpuBaNormalEquationsMatchCeres6DAnd12D},
+      {"GpuBa_SpMvSolversAndBackSubstituteParity",
+       geosun::TestGpuBaSpMvSolversAndBackSubstituteParity},
   };
   for (const auto& c : cases) {
     try {
