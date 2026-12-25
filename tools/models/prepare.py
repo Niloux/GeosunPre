@@ -695,7 +695,7 @@ def same_target(manifest, settings):
 def verify_package(root, settings, shapes, images):
     manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
     names = PACKAGE_MODELS
-    if manifest.get('grounding_classes') != GROUNDING_CLASSES or not same_target(manifest, settings) or manifest.get('detector_profile') != settings['detector_profile']:
+    if not same_target(manifest, settings) or manifest.get('detector_profile') != settings['detector_profile']:
         raise RuntimeError('Existing model GPU/hardware level/profile differs. Choose a new -Models directory.')
     if matcher_precisions(manifest) != matcher_precisions(settings):
         raise RuntimeError('Existing matcher calculation/scoring precision differs. Choose a new -Models directory; use -OnnxFrom to reuse exported graphs.')
@@ -704,6 +704,7 @@ def verify_package(root, settings, shapes, images):
     if manifest.get('geometry_size') != GEOMETRY_SIZE or manifest.get('geometry_source') != GEOMETRY_SOURCE:
         raise RuntimeError('Existing geometry contract/source differs. Choose a new -Models directory.')
     if (manifest.get('grounding_size') != GROUNDING_SIZE or
+            manifest.get('grounding_classes') != GROUNDING_CLASSES or
             manifest.get('grounding_precision') != settings['grounding_precision'] or
             manifest.get('grounding_source') != GROUNDING_SOURCE):
         raise RuntimeError('Existing grounding contract/source differs. Choose a new -Models directory.')

@@ -770,7 +770,7 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
     for (size_t i = 0; i < total_px; ++i) {
       const float* n = normals + 3 * i;
       const float n2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-      if (std::abs(n2 - 1.f) > 5e-3f)
+      if (std::abs(n2 - 1.f) > 2e-3f)
         throw std::runtime_error("Model verification: nonunit geometry normal");
       if (sky[i] < -1e-3f || sky[i] > 1.001f || see_through[i] < -1e-3f ||
           see_through[i] > 1.001f || valid[i] < -1e-3f || valid[i] > 1.001f)
@@ -874,6 +874,8 @@ size_t GrowRimPeopleFromProb(Image& people, Image& out_rim_person, Image& out_se
     queue.reserve(1024);
     added.reserve(1024);
 
+    const size_t dom_area = std::max<size_t>(1, CountNonZero(roi_domain));
+    const size_t max_grow = size_t(std::lround(max_grow_share * double(dom_area)));
     for (size_t i = 0; i < cells; ++i) {
       const int lbl = ppl_cc.labels[i];
       const bool inst_seed = (lbl > 0 && touches_rim[size_t(lbl)] != 0);
@@ -882,14 +884,15 @@ size_t GrowRimPeopleFromProb(Image& people, Image& out_rim_person, Image& out_se
       if (inst_seed || sem_seed) {
         visited[i] = 1;
         queue.push_back(uint32_t(i));
-        if (people.bytes[i] == 0)
+        if (people.bytes[i] == 0) {
           added.push_back(uint32_t(i));
+          if (added.size() > max_grow)
+            break;
+        }
       }
     }
 
-    const size_t dom_area = std::max<size_t>(1, CountNonZero(roi_domain));
-    const size_t max_grow = size_t(std::lround(max_grow_share * double(dom_area)));
-    for (size_t head = 0; head < queue.size(); ++head) {
+    for (size_t head = 0; head < queue.size() && added.size() <= max_grow; ++head) {
       const uint32_t idx = queue[head];
       const int cx = int(idx % uint32_t(w));
       const int cy = int(idx / uint32_t(w));
@@ -1410,11 +1413,15 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
         next ? ExposureDeltaSeconds(next->record, curr.record) : -1.0;
     Image next_prev_rim = std::move(curr.res.rim_person);
     if (curr.write_output) {
+      const bool had_people =
+          CountNonZero(curr.res.people_aux) > 0 || CountNonZero(curr.res.person_core_full) > 0;
       if (ApplyRimTemporalFill(curr.res.people_aux, next_prev_rim, curr.res.sem_weak,
                                has_prev[cam_id] ? &prev_rim[cam_id] : nullptr, dt_prev,
                                next ? &next->res.rim_person : nullptr, dt_next,
                                outer_bands_aux[cam_id].View(), kRimTemporalMarginAux)) {
         ++stats.rim_temporal_filled_frames;
+        if (!had_people)
+          ++stats.person_frames;
       }
       temp_fill_seconds += Seconds(fill_started);
     }

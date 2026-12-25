@@ -93,7 +93,10 @@ if (-not $Output) {
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output).TrimEnd([char[]]'\/')
 if (Test-Path -LiteralPath $destination) { throw 'Output already exists. Choose a new -Output directory.' }
 if (-not $Image) {
-    $Image = @((Join-Path $PSScriptRoot 'packages\onnx-bundle-v1\images\A.jpg'),
+    $bundleImages = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'packages') -Directory -Filter 'onnx-bundle*' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending |
+        ForEach-Object { Join-Path $_.FullName 'images\A.jpg' })
+    $Image = @($bundleImages +
         (Join-Path $PSScriptRoot '.cache\model-prepare\source\LoMa-8fb59c458f2a2ef44314f462467b229c27786bf0\assets\0015_A.jpg')) |
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }

@@ -154,7 +154,7 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
     DynamicLasFilter* dynamic_filter = nullptr, const LasDriftWarp* drift_warp = nullptr);
 // Exports sparse verified LAS depth and decoupled OpenCV camera-frame normal maps. With motion,
-// faces are rectified along omega and fused normals are rotated back to each pixel's readout-line camera.
+// LAS pre-projection and ray-based sky/OOB masks evaluate exact rolling-shutter readout lines.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion = nullptr,

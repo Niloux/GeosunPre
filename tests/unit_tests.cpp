@@ -2411,11 +2411,11 @@ void TestSupervisionOutdoorBelowHorizonNoLasValleyGuard() {
   // 3. Shallow below-horizon near foreground without LAS must remain Solid Keep (255).
   Require(!IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 0.f, false, 6.f, &box),
           "Near foreground without LAS must remain solid");
-  // 4. Shallow below-horizon distant valley without LAS (or invalid MoGe) must stay Transition (192).
+  // 4. Shallow below-horizon distant valley without LAS (or invalid monocular depth) must stay Transition (192).
   Require(IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 0.f, false, 25.f, &box),
           "Distant no-LAS valley below horizon must stay in Transition band");
   Require(IsDistantNoLasBelowHorizon(pose, dir_z(-0.15), 0.f, true, 0.f, &box),
-          "Invalid MoGe no-LAS valley below horizon must stay in Transition band");
+          "Invalid monocular no-LAS valley below horizon must stay in Transition band");
 }
 
 void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
@@ -2446,7 +2446,7 @@ void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
     }
   }
 
-  // Region B: Glass window (d = 2.0 m smooth MoGe, surrounded by solid wall frame,
+  // Region B: Glass window (d = 2.0 m smooth monocular depth, surrounded by solid wall frame,
   // interior [22..42, 78..106) has through-glass LAS hits at 6.5 m + occasional stray dust at 2.0 m).
   for (int y = 12; y < 52; ++y) {
     for (int x = 68; x < 116; ++x) {
@@ -2546,7 +2546,7 @@ void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
             "1-px wire (r=2) and 2-px vertical strip (r=4) must stay 0% Solid");
   }
 
-  // 6) moge_invalid=255 suppresses metric-depth bridging while preserving dense LAS las_eroded.
+  // 6) geo_invalid=255 suppresses metric-depth bridging while preserving dense LAS las_eroded.
   {
     Image dense_las = Image::Create(32, 32, 1, PixelType::F32, true);
     Image dense_md = Image::Create(32, 32, 1, PixelType::F32, true);
@@ -2560,7 +2560,7 @@ void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
       }
     }
     const Image sparse_blocked = BuildLasSolidGrid(&las, &md, Image::Create(W, H, 1, PixelType::U8, true), 320.0);
-    Require(CountNonZero(sparse_blocked) > 0, "Empty-zero moge_invalid allows sparse wall bridging");
+    Require(CountNonZero(sparse_blocked) > 0, "Empty-zero geo_invalid allows sparse wall bridging");
     Image all_inv_full = Image::Create(W, H, 1, PixelType::U8, true);
     for (int y = 0; y < H; ++y)
       for (int x = 0; x < W; ++x)
@@ -2571,10 +2571,10 @@ void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
       for (int x = 16; x < 48; ++x)
         if (blocked_wall.At<uint8_t>(y, x) != 0)
           ++blocked_a;
-    Require(blocked_a == 0, "moge_invalid=255 must block metric-depth bridging on sparse wall");
+    Require(blocked_a == 0, "geo_invalid=255 must block metric-depth bridging on sparse wall");
     const Image dense_kept = BuildLasSolidGrid(&dense_las, &dense_md, all_inv, 320.0);
     Require(dense_kept.At<uint8_t>(16, 16) == 255,
-            "moge_invalid=255 must preserve dense continuous LAS core");
+            "geo_invalid=255 must preserve dense continuous LAS core");
   }
 
   // 7) Edge cases: nullptr metric_depth, non-positive/infinite focal_px, +inf las_depth, and
@@ -2620,11 +2620,11 @@ void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
     expect_throw([&] { return BuildLasSolidGrid(&las, &bad_type, inv, 320.0); },
                  "Wrong metric_depth pixel type must throw");
     expect_throw([&] { return BuildLasSolidGrid(&las, &md, las, 320.0); },
-                 "Wrong moge_invalid pixel type must throw");
+                 "Wrong geo_invalid pixel type must throw");
     expect_throw([&] { return BuildLasSolidGrid(&las, &bad_size, inv, 320.0); },
                  "Mismatched metric_depth dimensions must throw");
     expect_throw([&] { return BuildLasSolidGrid(&las, &md, bad_inv, 320.0); },
-                 "Mismatched moge_invalid dimensions must throw");
+                 "Mismatched geo_invalid dimensions must throw");
   }
 }
 
@@ -9179,19 +9179,19 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
                     "Blind pixels must not skew monocular LAS scale fit");
   // Patch 1 interior (20, 20): verified raw LAS preserved (> 10 m) AND normal replaced by n_side.
   Require(res.verified_las_depth.At<float>(20, 20) > 10.0f && res.depth_u16.At<uint16_t>(20, 20) >= 1311,
-          "Dark-blind dense LiDAR tunnel wall must bypass MoGe veto");
+          "Dark-blind dense LiDAR tunnel wall must bypass monocular veto");
   const Eigen::Vector3d n_tunnel = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(20, 20, 0));
   Require(n_tunnel.dot(n_side.cast<double>()) > 0.98,
-          "Dark-blind coplanar LiDAR surfel normal must replace hallucinated MoGe flat-wall normal");
+          "Dark-blind coplanar LiDAR surfel normal must replace hallucinated monocular flat-wall normal");
   // Patch 2 isolated 2x2 cluster (19, 47): only 3 coherent neighbors < 6 -> MUST still be rejected.
   Require(res.verified_las_depth.At<float>(19, 47) == 0.0f,
           "Isolated sparse LiDAR returns in dark zone (< 6 neighbors) must stay rejected");
-  // Patch 3 bright glass (20, 76): non-blind -> MoGe depth ratio veto MUST still reject see-through.
+  // Patch 3 bright glass (20, 76): non-blind -> monocular depth ratio veto MUST still reject see-through.
   Require(res.verified_las_depth.At<float>(20, 76) == 0.0f,
-          "Non-blind bright glass see-through must remain rejected by MoGe depth veto");
+          "Non-blind bright glass see-through must remain rejected by monocular depth veto");
   // Patch 4 overexposed doorway (70, 20): dense coherent 12 m LiDAR preserved.
   RequireNearScalar(res.verified_las_depth.At<float>(70, 20), 12.0, 1e-4,
-                    "Overexposed blind dense LiDAR must bypass MoGe veto");
+                    "Overexposed blind dense LiDAR must bypass monocular veto");
   Require(res.report.at("las_alignment").at("blind_bypass_las_pixels").get<size_t>() > 200,
           "Report must record blind_bypass_las_pixels");
   Require(res.report.at("las_normal_fusion").at("blind_fused_pixels").get<size_t>() > 50,
