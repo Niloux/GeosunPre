@@ -4,7 +4,6 @@ import gc
 import hashlib
 import importlib.metadata
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -15,12 +14,12 @@ import torch
 import onnx
 import tensorrt as trt
 
-from resources import (CACHE, GEOMETRY_REVISION, GROUNDING_SHA256, LOMA_COMMIT, MOGE_COMMIT, SAM3_COMMIT,
-                       geometry_weights, grounding_weights, loma_source, moge_source, sam3_source, sha256,
-                       torch_weights)
-from networks import (Detector, Descriptor, Geometry, Grounding, Matcher,
-                      TextOnlyGeometryEncoder, fix_descriptor_positions,
-                      fix_geometry_positions, freeze_grounding_rotary, fuse_grounding_attention)
+from resources import (CACHE, GEOMETRY_SHA256, GROUNDING_SHA256, LOMA_COMMIT,
+                       SPIRULA_VISION_RELEASE, geometry_weights, grounding_weights,
+                       loma_source, sha256, torch_weights)
+from ssnet import SsnetModel
+from networks import (GROUNDING_CLASSES as _GROUNDING_CLASSES, Detector, Descriptor, Geometry,
+                      Grounding, Matcher, fix_descriptor_positions)
 
 TRT_VERSION = '10.13.3.9'
 MAX_FEATURES = 3072
@@ -29,34 +28,39 @@ MATCHER_MAX_BATCH = 8
 DETECTOR_PROFILE = {'min': [16, 16], 'opt': [1152, 1536], 'max': [1536, 1536]}
 DETECTOR_CHECK_SIZES = ((1152, 1536), (1536, 1152), (1536, 864), (1000, 1536),
                         (1536, 1536), (16, 1536), (1536, 16))
-# MoGe-2 runs on square pinhole faces: 40x40 ViT tokens, inside the suggested 1200-2500.
-GEOMETRY_SIZE = 560
-GEOMETRY_TOKENS = 1600
-GEOMETRY_OPT_BATCH = 7
-GEOMETRY_MAX_BATCH = 8
-# SAM3 runs on the whole photo stretched to its native square input in FP16 with fused 4D attention.
+# Spirula geometry-base and masks-small both run single-pass at static 1008x1008 (B=1, RGB/255).
+GEOMETRY_SIZE = 1008
 GROUNDING_SIZE = 1008
-GROUNDING_MASK_SIZE = 288
 GROUNDING_PRECISION = 'fp16'
-GROUNDING_PROMPTS = ['person', 'shadow', 'robot', 'sky']
-GROUNDING_TOP_K = 20
-GROUNDING_SOURCE = {'model': 'facebook/sam3', 'sam3_commit': SAM3_COMMIT, 'checkpoint_sha256': GROUNDING_SHA256}
+GROUNDING_CLASSES = list(_GROUNDING_CLASSES)
+GEOMETRY_SOURCE = {
+    'model': 'spirula-vision-models/geometry-base',
+    'release': SPIRULA_VISION_RELEASE,
+    'license': 'Apache-2.0',
+    'weight_sha256': GEOMETRY_SHA256,
+}
+GROUNDING_SOURCE = {
+    'model': 'spirula-vision-models/masks-small',
+    'release': SPIRULA_VISION_RELEASE,
+    'license': 'Apache-2.0',
+    'weight_sha256': GROUNDING_SHA256,
+}
 LOGGER = trt.Logger(trt.Logger.WARNING)
 CONTRACTS = {
     'detector': (['image'], ['logits']),
     'descriptor': (['image', 'keypoints'], ['descriptors']),
     'matcher': (['ka', 'kb', 'da', 'db', 'mask_a', 'mask_b'], ['matches', 'confidence']),
-    'geometry': (['image'], ['points', 'normal', 'mask', 'metric_scale']),
-    'grounding': (['image'], ['scores', 'boxes', 'masks', 'semantic']),
+    'geometry': (['image'], ['normal', 'logd', 'sky', 'see_through', 'valid', 'log_scale']),
+    'grounding': (['image'], ['probs']),
 }
-# A package holds all five models. Bundles hold the checkpoint-independent four.
-BASE_MODELS = [name for name in CONTRACTS if name != 'grounding']
-BUNDLE ='onnx-bundle.json'
-RECIPE_FILES = ('prepare.py', 'networks.py', 'resources.py', 'requirements.txt')
+PACKAGE_MODELS = list(CONTRACTS)
+BUNDLE = 'onnx-bundle.json'
+RECIPE_FILES = ('prepare.py', 'networks.py', 'ssnet.py', 'resources.py', 'requirements.txt')
 # Hardware compatibility trades some tactics for one engine set on every Ampere+ GPU.
 HARDWARE_LEVELS = {'none': None, 'ampere_plus': (8, 0)}
-REFERENCES = [f'{name}.npz' for name in BASE_MODELS] + [
-    f'detector_{width}x{height}.npz' for width, height in DETECTOR_CHECK_SIZES] + ['geometry_B.npz']
+REFERENCES = [f'{name}.npz' for name in PACKAGE_MODELS] + [
+    f'detector_{width}x{height}.npz' for width, height in DETECTOR_CHECK_SIZES] + [
+    'geometry_B.npz', 'grounding_B.npz']
 
 
 def write_json(path, value):
@@ -120,80 +124,13 @@ def load_loma(source):
 
 
 def load_geometry():
-    os.environ['XFORMERS_DISABLED'] = '1'
-    sys.path.insert(0, str(moge_source()))
-    from moge.model.v2 import MoGeModel
-    model = MoGeModel.from_pretrained(str(geometry_weights())).eval().float().cuda()
-    generator = torch.Generator('cuda').manual_seed(0)
-    image = torch.rand((1, 3, GEOMETRY_SIZE, GEOMETRY_SIZE), device='cuda', generator=generator)
-    with torch.inference_mode():
-        upstream = Geometry(model, GEOMETRY_TOKENS)(image)
-        fix_geometry_positions(model, GEOMETRY_SIZE)
-        exported = Geometry(model, GEOMETRY_TOKENS)(image)
-    # At the fixed size the ONNX-mode resize is an identity; the frozen positions must match upstream.
-    for before, after in zip(upstream, exported):
-        if not torch.allclose(before, after, atol=1e-5, rtol=1e-4):
-            raise RuntimeError('Export-mode geometry model differs from upstream inference')
-    return Geometry(model, GEOMETRY_TOKENS)
+    model = SsnetModel(geometry_weights(), input_size=GEOMETRY_SIZE).eval().float().cuda()
+    return Geometry(model).eval().cuda()
 
 
-def load_grounding(weights):
-    """Official SAM3 with baked prompt embeddings and the real-valued rotary encoding used for export."""
-    source = sam3_source()
-    if str(source) not in sys.path:
-        sys.path.insert(0, str(source))
-    from sam3.model_builder import build_sam3_image_model
-    import sam3.model.encoder as encoder
-    import sam3.model.vitdet as vitdet
-    import sam3.model.model_misc as model_misc
-    from sam3.model.data_misc import FindStage
-    from sam3.model.geometry_encoders import Prompt
-
-    # sam3.model_builder enables TF32 at import time; keep deterministic FP32 reference math.
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    # multi_head_attention_forward enables flash/mem_efficient SDP; keep Math SDP pinned for export.
-    orig_flash = torch.backends.cuda.enable_flash_sdp
-    orig_mem = torch.backends.cuda.enable_mem_efficient_sdp
-    torch.backends.cuda.enable_flash_sdp = lambda *_: None
-    torch.backends.cuda.enable_mem_efficient_sdp = lambda *_: None
-    orig_flash(False)
-    orig_mem(False)
-    torch.backends.cuda.enable_math_sdp(True)
-
-    # Replace fused bfloat16 _addmm_activation with standard FP32 linear + activation for ONNX export.
-    vitdet.addmm_act = lambda act_cls, linear, x: act_cls()(linear(x))
-
-    bpe_path = source / 'sam3' / 'assets' / 'bpe_simple_vocab_16e6.txt.gz'
-    model = build_sam3_image_model(
-        bpe_path=str(bpe_path),
-        device='cuda',
-        eval_mode=True,
-        checkpoint_path=str(weights),
-        load_from_HF=False,
-        enable_segmentation=True,
-        enable_inst_interactivity=False,
-        compile=False,
-    ).float().eval().cuda().requires_grad_(False)
-    module = Grounding(model, GROUNDING_PROMPTS, GROUNDING_TOP_K, FindStage, Prompt).cuda().eval()
-    generator = torch.Generator('cuda').manual_seed(0)
-    image = torch.rand((1, 3, GROUNDING_SIZE, GROUNDING_SIZE), device='cuda', generator=generator) * 2 - 1
-    with torch.no_grad():
-        upstream = module(image)
-        freeze_grounding_rotary(model, vitdet)
-        fuse_grounding_attention(model, vitdet, encoder, model_misc)
-        # Skip empty point/box operations that the legacy ONNX exporter cannot lower.
-        model.geometry_encoder = TextOnlyGeometryEncoder(model.geometry_encoder).eval()
-        exported = module(image)
-    # Mask logits are unbounded; scores and boxes carry the detections.
-    for before, after, tolerance in zip(upstream, exported, (1e-4, 1e-3, .5, .5)):
-        if before.shape != after.shape or (before - after).abs().max() > tolerance:
-            raise RuntimeError('Export-mode SAM3 (real rotary, 4D attention) differs from upstream inference')
-    return module
-
-
-def grounding_tensor(path):
-    return image_tensor(path, GROUNDING_SIZE, GROUNDING_SIZE) * 2 - 1
+def load_grounding():
+    model = SsnetModel(grounding_weights(), input_size=GROUNDING_SIZE).eval().float().cuda()
+    return Grounding(model).eval().cuda()
 
 
 def detector_size(width, height):
@@ -210,7 +147,7 @@ def expected_shapes():
         'matcher': [[-1, MAX_FEATURES, 2], [-1, MAX_FEATURES, 2],
                     [-1, MAX_FEATURES, 256], [-1, MAX_FEATURES, 256],
                     [-1, MAX_FEATURES], [-1, MAX_FEATURES]],
-        'geometry': [[-1, 3, GEOMETRY_SIZE, GEOMETRY_SIZE]],
+        'geometry': [[1, 3, GEOMETRY_SIZE, GEOMETRY_SIZE]],
         'grounding': [[1, 3, GROUNDING_SIZE, GROUNDING_SIZE]],
     }
 
@@ -257,20 +194,17 @@ def export_graph(name, module, inputs, directory, shapes, references):
     dynamic = {'keypoints': {1: 'N'}, 'descriptors': {1: 'N'}} if name == 'descriptor' else None
     if name == 'detector':
         dynamic = {'image': {2: 'H', 3: 'W'}, 'logits': {2: 'H', 3: 'W'}}
-    elif name in ('matcher', 'geometry'):
+    elif name == 'matcher':
         dynamic = {tensor_name: {0: 'B'} for tensor_name in CONTRACTS[name][0] + CONTRACTS[name][1]}
-    # SAM3 keeps position tables on the CPU, which PyTorch constant folding cannot mix with CUDA
-    # weights; TensorRT folds the constants instead.
-    grounding = name == 'grounding'
-    with torch.no_grad() if grounding else torch.inference_mode():
+    with torch.inference_mode():
         expected = module(*inputs)
         expected = expected if isinstance(expected, tuple) else (expected,)
         reference = {f'input{i}': value.cpu().numpy() for i, value in enumerate(inputs)}
         reference.update({f'output{i}': value.cpu().numpy() for i, value in enumerate(expected)})
         np.savez(references / f'{name}.npz', **reference)
-        torch.onnx.export(module.eval(), inputs, str(temporary), opset_version=18 if grounding else 17,
+        torch.onnx.export(module.eval(), inputs, str(temporary), opset_version=17,
                           input_names=CONTRACTS[name][0], output_names=CONTRACTS[name][1],
-                          dynamic_axes=dynamic, dynamo=False, do_constant_folding=not grounding)
+                          dynamic_axes=dynamic, dynamo=False, do_constant_folding=True)
     check_onnx(temporary, name, shapes)
     # Reject incompatible exports before spending time tuning any engines.
     parsed = parse_network(temporary)
@@ -278,7 +212,7 @@ def export_graph(name, module, inputs, directory, shapes, references):
     temporary.replace(path)
 
 
-def export_models(directory, names, shapes, source, images, references, sam3=None):
+def export_models(directory, names, shapes, source, images, references):
     required = [name for name in names if not (directory / f'{name}.onnx').is_file()]
     if any(name in ('detector', 'descriptor', 'matcher') for name in required):
         if source is None:
@@ -326,86 +260,101 @@ def export_models(directory, names, shapes, source, images, references, sam3=Non
         gc.collect()
         torch.cuda.empty_cache()
     if 'grounding' in required:
-        module = load_grounding(grounding_weights(sam3))
-        export_graph('grounding', module, (grounding_tensor(images[0]),), directory, shapes['grounding'], references)
-        with torch.no_grad():
-            pixels = grounding_tensor(images[1])
+        module = load_grounding()
+        pixels = image_tensor(images[0], GROUNDING_SIZE, GROUNDING_SIZE)
+        export_graph('grounding', module, (pixels,), directory, shapes['grounding'], references)
+        with torch.inference_mode():
+            pixels = image_tensor(images[1], GROUNDING_SIZE, GROUNDING_SIZE)
             np.savez(references / 'grounding_B.npz', input0=pixels.cpu().numpy(),
-                     **{f'output{i}': value.cpu().numpy() for i, value in enumerate(module(pixels))})
+                     output0=module(pixels).cpu().numpy())
         del module, pixels
         gc.collect()
         torch.cuda.empty_cache()
 
 
-def pin_non_fmha_attention_logits(network):
-    """Keep windowed, masked, cross, and decoder softmax chains in FP32 while letting 5184-token global self-attentions fuse FMHA."""
-    global_trunk = frozenset(f'/trunk/blocks.{i}/attn/Softmax' for i in (7, 15, 23, 31))
-    producer = {}
-    for index in range(network.num_layers):
-        layer = network.get_layer(index)
-        for i in range(layer.num_outputs):
-            producer[layer.get_output(i).name] = layer
-    pinned = {}
-    fmha_skipped = 0
-    for index in range(network.num_layers):
-        layer = network.get_layer(index)
-        if layer.type != trt.LayerType.SOFTMAX:
-            continue
-        if (layer.name in global_trunk or
-                (layer.name.startswith('/encoder/layers.') and '/self_attn/' in layer.name)):
-            fmha_skipped += 1
-            continue
-        stack = [(layer, 0)]
-        while stack:
-            current, depth = stack.pop()
-            pinned[current.name] = current
-            if current.type == trt.LayerType.MATRIX_MULTIPLY or depth >= 6:
-                continue
-            for i in range(current.num_inputs):
-                tensor = current.get_input(i)
-                if (tensor is not None and tensor.name in producer and
-                        producer[tensor.name].type != trt.LayerType.CONSTANT):
-                    stack.append((producer[tensor.name], depth + 1))
-    if fmha_skipped != 10 or not pinned:
-        raise RuntimeError(
-            f'Unexpected SAM3 softmax layout: fmha_skipped={fmha_skipped}, pinned={len(pinned)}')
-    for layer in pinned.values():
-        floating = [i for i in range(layer.num_outputs) if layer.get_output(i).dtype == trt.float32]
-        if floating:
-            layer.precision = trt.float32
-            for output in floating:
-                layer.set_output_type(output, trt.float32)
+def _pin_layer_fp32(layer):
+    if layer.type in (trt.LayerType.CONSTANT, trt.LayerType.SHAPE, trt.LayerType.SHUFFLE,
+                      trt.LayerType.SLICE, trt.LayerType.CONCATENATION, trt.LayerType.IDENTITY):
+        return False
+    floating = [i for i in range(layer.num_outputs) if layer.get_output(i).dtype == trt.float32]
+    if not floating:
+        return False
+    layer.precision = trt.float32
+    for output in floating:
+        layer.set_output_type(output, trt.float32)
+    return True
 
 
-def pin_geometry_normalization(network):
-    """Keep the final MoGe normal normalization in FP32 for unit-length output."""
+def _collect_producers(network):
     producers = {}
     for index in range(network.num_layers):
         layer = network.get_layer(index)
         for i in range(layer.num_outputs):
             producers[layer.get_output(i).name] = layer
+    return producers
 
-    normalization = producers['normal']
-    if normalization.type == trt.LayerType.CAST:
-        normalization = producers[normalization.get_input(0).name]
-    if normalization.type != trt.LayerType.ELEMENTWISE or not normalization.name.startswith('/model/Div'):
-        raise RuntimeError('MoGe normal output is missing the final normalization division')
 
-    raw_normal = normalization.get_input(0).name
-    pending = [normalization.get_output(0)]
-    visited = {raw_normal}
-    while pending:
-        tensor = pending.pop()
-        if tensor is None or tensor.name in visited or tensor.dtype != trt.float32:
+def _pin_tail_from_outputs(network, output_names, stop_prefixes):
+    producers = _collect_producers(network)
+    pinned = {}
+    stack = []
+    for out_name in output_names:
+        if out_name not in producers:
+            raise RuntimeError(f'ONNX network is missing expected output producer: {out_name}')
+        stack.append(producers[out_name])
+    while stack:
+        layer = stack.pop()
+        if layer.name in pinned or layer.type == trt.LayerType.CONSTANT:
             continue
-        visited.add(tensor.name)
-        layer = producers[tensor.name]
-        if layer.type == trt.LayerType.CONSTANT:
+        pinned[layer.name] = layer
+        if any(layer.name.startswith(prefix) for prefix in stop_prefixes):
             continue
-        if layer.type in (trt.LayerType.ELEMENTWISE, trt.LayerType.REDUCE, trt.LayerType.UNARY):
-            layer.precision = trt.float32
-            layer.set_output_type(0, trt.float32)
-        pending.extend(layer.get_input(i) for i in range(layer.num_inputs))
+        for i in range(layer.num_inputs):
+            tensor = layer.get_input(i)
+            if tensor is not None and tensor.name in producers:
+                stack.append(producers[tensor.name])
+    count = 0
+    for layer in pinned.values():
+        if _pin_layer_fp32(layer):
+            count += 1
+    return count, pinned
+
+
+def pin_ssnet_geometry_head(network):
+    """Keep geometry head, scale_head, and post-head normal/logd/sigmoid ops in FP32."""
+    head_layers = 0
+    scale_layers = 0
+    for index in range(network.num_layers):
+        layer = network.get_layer(index)
+        if layer.name.startswith('/model/head/'):
+            if _pin_layer_fp32(layer):
+                head_layers += 1
+        elif layer.name.startswith('/model/scale_head'):
+            if _pin_layer_fp32(layer):
+                scale_layers += 1
+    tail_count, _ = _pin_tail_from_outputs(
+        network,
+        CONTRACTS['geometry'][1],
+        ('/model/head/', '/model/scale_head_0/'),
+    )
+    if head_layers == 0 or scale_layers < 2 or tail_count == 0:
+        raise RuntimeError(
+            f'Unexpected Spirula geometry head layout: head={head_layers}, scale={scale_layers}, tail={tail_count}')
+
+
+def pin_ssnet_masks_head(network):
+    """Keep masks final 1x1 head and Sigmoid in FP32 for exact [0, 1] probabilities."""
+    head_layers = 0
+    for index in range(network.num_layers):
+        layer = network.get_layer(index)
+        if layer.name.startswith('/model/head/'):
+            if _pin_layer_fp32(layer):
+                head_layers += 1
+    tail_count, pinned = _pin_tail_from_outputs(network, CONTRACTS['grounding'][1], ('/model/head/',))
+    has_sigmoid = any(layer.type == trt.LayerType.ACTIVATION for layer in pinned.values())
+    if head_layers == 0 or tail_count == 0 or not has_sigmoid:
+        raise RuntimeError(
+            f'Unexpected Spirula masks head layout: head={head_layers}, tail={tail_count}, sigmoid={has_sigmoid}')
 
 
 def build_engine(path, name, shapes, matcher_precision, geometry_precision, hardware):
@@ -416,7 +365,7 @@ def build_engine(path, name, shapes, matcher_precision, geometry_precision, hard
     onnx_path = path.parent.parent / 'onnx' / f'{name}.onnx'
     builder, network, parser = parse_network(onnx_path)
     config = builder.create_builder_config()
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, (12 if name == 'grounding' else 2) << 30)
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     if (name not in ('matcher', 'geometry') or
             (name == 'geometry' and geometry_precision == 'fp16')):
         config.set_flag(trt.BuilderFlag.FP16)
@@ -446,12 +395,12 @@ def build_engine(path, name, shapes, matcher_precision, geometry_precision, hard
                     layer.set_output_type(output, trt.float32)
         if not scoring:
             raise RuntimeError('FP16 matcher ONNX is missing the final scoring projection')
-    if name == 'grounding':
-        config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
-        pin_non_fmha_attention_logits(network)
     if name == 'geometry' and geometry_precision == 'fp16':
         config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
-        pin_geometry_normalization(network)
+        pin_ssnet_geometry_head(network)
+    if name == 'grounding':
+        config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+        pin_ssnet_masks_head(network)
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if hardware == 'ampere_plus':
         config.hardware_compatibility_level = trt.HardwareCompatibilityLevel.AMPERE_PLUS
@@ -469,13 +418,6 @@ def build_engine(path, name, shapes, matcher_precision, geometry_precision, hard
         for label, shape in zip(CONTRACTS['matcher'][0], shapes):
             tail = tuple(shape[1:])
             profile.set_shape(label, (1, *tail), (MATCHER_OPT_BATCH, *tail), (MATCHER_MAX_BATCH, *tail))
-        config.add_optimization_profile(profile)
-    if name == 'geometry':
-        profile = builder.create_optimization_profile()
-        profile.set_shape('image',
-                          (1, 3, GEOMETRY_SIZE, GEOMETRY_SIZE),
-                          (GEOMETRY_OPT_BATCH, 3, GEOMETRY_SIZE, GEOMETRY_SIZE),
-                          (GEOMETRY_MAX_BATCH, 3, GEOMETRY_SIZE, GEOMETRY_SIZE))
         config.add_optimization_profile(profile)
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
@@ -516,13 +458,6 @@ class Engine:
             expected = [(1, MAX_FEATURES, 2), (MATCHER_OPT_BATCH, MAX_FEATURES, 2), (MATCHER_MAX_BATCH, MAX_FEATURES, 2)]
             if profile != expected:
                 raise RuntimeError(f'Matcher optimization profile differs: {profile}')
-        if name == 'geometry':
-            profile = [tuple(dims) for dims in self.engine.get_tensor_profile_shape('image', 0)]
-            expected = [(1, 3, GEOMETRY_SIZE, GEOMETRY_SIZE),
-                        (GEOMETRY_OPT_BATCH, 3, GEOMETRY_SIZE, GEOMETRY_SIZE),
-                        (GEOMETRY_MAX_BATCH, 3, GEOMETRY_SIZE, GEOMETRY_SIZE)]
-            if profile != expected:
-                raise RuntimeError(f'Geometry optimization profile differs: {profile}')
 
     def __call__(self, *inputs):
         inputs = [value.contiguous() for value in inputs]
@@ -548,31 +483,31 @@ class Engine:
 
 
 def geometry_errors(expected, actual):
-    """Depth, normal, mask and scale differences where the PyTorch mask is valid."""
-    valid = expected[2][0] > .5
-    if valid.sum() < 1000:
-        raise RuntimeError('Geometry reference has too few valid pixels')
-    depth = (actual[0][0, ..., 2].clamp_min(1e-6).log() - expected[0][0, ..., 2].log()).abs()[valid]
-    cosine = (actual[1][0] * expected[1][0]).sum(-1).clamp(-1, 1)[valid]
-    return {'log_depth_p99': float(depth.quantile(.99)),
-            'normal_degrees_p99': float(torch.rad2deg(cosine.acos()).quantile(.99)),
-            'mask_p99': float((actual[2] - expected[2]).abs().flatten().quantile(.99)),
-            'scale': float(((actual[3] - expected[3]).abs() / expected[3]).max())}
+    """Depth, normal, probability, and log_scale differences where PyTorch predicts valid non-sky."""
+    # Outputs: (normal, logd, sky, see_through, valid, log_scale)
+    keep = (expected[4][0] > .5) & (expected[2][0] < .5)
+    if keep.sum() < 1000:
+        raise RuntimeError('Geometry reference has too few valid non-sky pixels')
+    log_depth = (actual[1][0] - expected[1][0]).abs()[keep]
+    cosine = (actual[0][0] * expected[0][0]).sum(-1).clamp(-1, 1)[keep]
+    return {
+        'log_depth_p99': float(log_depth.quantile(.99)),
+        'normal_degrees_p99': float(torch.rad2deg(cosine.acos()).quantile(.99)),
+        'sky_p99': float((actual[2] - expected[2]).abs().flatten().quantile(.99)),
+        'see_through_p99': float((actual[3] - expected[3]).abs().flatten().quantile(.99)),
+        'valid_p99': float((actual[4] - expected[4]).abs().flatten().quantile(.99)),
+        'log_scale_abs': float((actual[5] - expected[5]).abs().max()),
+    }
 
 
 def grounding_errors(expected, actual):
-    """Score error over all queries and the mask IoU of every reference detection above 0.3.
-
-    Near-tied queries may swap their top-k order, so each reference mask is matched to the best
-    engine mask of the same prompt."""
-    error = float((expected[0] - actual[0]).abs().max())
-    iou = 1.
-    for prompt, query in (expected[0] > .3).nonzero().tolist():
-        reference = expected[2][prompt, query] > 0
-        engine = actual[2][prompt] > 0
-        overlap = (reference & engine).flatten(1).sum(1) / (reference | engine).flatten(1).sum(1).clamp_min(1)
-        iou = min(iou, float(overlap.max()))
-    return {'score_max': error, 'mask_iou_min': iou, 'detections': int((expected[0] > .3).sum())}
+    """Probability p99 difference and 0.5-threshold sign flip rate over all 9 classes."""
+    diff = (actual[0] - expected[0]).abs().flatten()
+    flips = ((actual[0] >= .5) != (expected[0] >= .5)).float().mean()
+    return {
+        'prob_p99': float(diff.quantile(.99)),
+        'sign_flip_rate': float(flips),
+    }
 
 
 def compare_reference(root, name, shapes, references, matcher_precision, geometry_precision):
@@ -595,7 +530,14 @@ def compare_reference(root, name, shapes, references, matcher_precision, geometr
                 errors = geometry_errors(expected, outputs)
                 scale_limit = .01 if geometry_precision == 'fp16' else .005
                 normal_limit = 2. if geometry_precision == 'fp16' else 1.
-                limits = {'log_depth_p99': .01, 'normal_degrees_p99': normal_limit, 'mask_p99': .05, 'scale': scale_limit}
+                limits = {
+                    'log_depth_p99': .01,
+                    'normal_degrees_p99': normal_limit,
+                    'sky_p99': .02,
+                    'see_through_p99': .02,
+                    'valid_p99': .02,
+                    'log_scale_abs': scale_limit,
+                }
                 if any(errors[key] >= limit for key, limit in limits.items()):
                     raise RuntimeError(f'TensorRT geometry differs from PyTorch: {path.stem}: {errors}')
                 print(f'PyTorch/TensorRT comparison: {path.stem}: ' +
@@ -606,7 +548,7 @@ def compare_reference(root, name, shapes, references, matcher_precision, geometr
                 if [value.shape for value in expected] != [value.shape for value in outputs]:
                     raise RuntimeError(f'Engine output differs from the export reference: {path.stem}')
                 errors = grounding_errors(expected, outputs)
-                if errors['score_max'] >= .05 or errors['mask_iou_min'] < .95:
+                if errors['prob_p99'] >= .02 or errors['sign_flip_rate'] >= .005:
                     raise RuntimeError(f'TensorRT grounding differs from PyTorch: {path.stem}: {errors}')
                 print(f'PyTorch/TensorRT comparison: {path.stem}: ' +
                       ', '.join(f'{key}={value:.6g}' for key, value in errors.items()), flush=True)
@@ -703,49 +645,36 @@ def verify(root, shapes, images):
         del matcher
         geometry = Engine(root, 'geometry', shapes['geometry'])
         size = GEOMETRY_SIZE
-        geo_imgs = []
-        geo_singles = []
         for path in images:
-            img = image_tensor(path, size, size)
-            geo_imgs.append(img)
-            points, normal, mask, scale = geometry(img)
-            geo_singles.append((points, normal, mask, scale))
-            if (tuple(points.shape) != (1, size, size, 3) or tuple(normal.shape) != (1, size, size, 3) or
-                    tuple(mask.shape) != (1, size, size) or tuple(scale.shape) != (1,)):
+            normal, logd, sky, see_through, valid_map, log_scale = geometry(image_tensor(path, size, size))
+            if (tuple(normal.shape) != (1, size, size, 3) or
+                    tuple(logd.shape) != (1, size, size) or
+                    tuple(sky.shape) != (1, size, size) or
+                    tuple(see_through.shape) != (1, size, size) or
+                    tuple(valid_map.shape) != (1, size, size) or
+                    tuple(log_scale.shape) != (1,)):
                 raise RuntimeError('Geometry output contract differs')
-            valid = mask[0] > .5
-            if valid.float().mean() < .5 or (points[0, ..., 2][valid] <= 0).any() or scale.item() <= 0:
-                raise RuntimeError('Geometry output is not a valid point map')
-            if ((normal.norm(dim=-1) - 1).abs() > 1e-3).any() or (mask < 0).any() or (mask > 1).any():
-                raise RuntimeError('Geometry normals or mask are out of range')
-        for batch_n, indices in ((2, [0, 1]), (GEOMETRY_OPT_BATCH, [0, 1, 0, 1, 0, 1, 0])):
-            batch_in = torch.cat([geo_imgs[i] for i in indices], dim=0)
-            b_outs = geometry(batch_in)
-            if (tuple(b_outs[0].shape) != (batch_n, size, size, 3) or
-                    tuple(b_outs[1].shape) != (batch_n, size, size, 3) or
-                    tuple(b_outs[2].shape) != (batch_n, size, size) or
-                    tuple(b_outs[3].shape) != (batch_n,)):
-                raise RuntimeError(f'Batched geometry output shape differs for B={batch_n}')
-            for b_i, src_i in enumerate(indices):
-                ref = geo_singles[src_i]
-                if (not torch.allclose(b_outs[0][b_i], ref[0][0], atol=2e-3, rtol=1e-3) or
-                        not torch.allclose(b_outs[1][b_i], ref[1][0], atol=5e-3, rtol=1e-3) or
-                        not torch.allclose(b_outs[2][b_i], ref[2][0], atol=5e-3, rtol=1e-3) or
-                        not torch.allclose(b_outs[3][b_i], ref[3][0], atol=5e-3, rtol=1e-3)):
-                    raise RuntimeError(f'Batched geometry B={batch_n} differs from B=1 at item {b_i}')
+            if ((normal.norm(dim=-1) - 1).abs() > 1e-3).any():
+                raise RuntimeError('Geometry normals are not unit length')
+            for prob in (sky, see_through, valid_map):
+                if (prob < 0).any() or (prob > 1).any():
+                    raise RuntimeError('Geometry probability map is out of [0, 1]')
+            if (valid_map[0] > .5).float().mean().item() < .5:
+                raise RuntimeError('Geometry valid map covers less than half of the image')
+            if not (-10.0 <= log_scale.item() <= 10.0):
+                raise RuntimeError(f'Geometry log_scale out of range: {log_scale.item()}')
         del geometry
         grounding = Engine(root, 'grounding', shapes['grounding'])
-        prompts, k, size = len(GROUNDING_PROMPTS), GROUNDING_TOP_K, GROUNDING_MASK_SIZE
+        gsize = GROUNDING_SIZE
         for path in images:
-            scores, boxes, masks, semantic = grounding(grounding_tensor(path))
-            if (tuple(scores.shape) != (prompts, k) or tuple(boxes.shape) != (prompts, k, 4) or
-                    tuple(masks.shape) != (prompts, k, size, size) or tuple(semantic.shape) != (prompts, 1, size, size)):
+            probs, = grounding(image_tensor(path, gsize, gsize))
+            if tuple(probs.shape) != (1, len(GROUNDING_CLASSES), gsize, gsize):
                 raise RuntimeError('Grounding output contract differs')
-            if (scores < 0).any() or (scores > 1).any() or (scores[:, 1:] > scores[:, :-1]).any():
-                raise RuntimeError('Grounding scores are out of range or unsorted')
-            if (boxes < 0).any() or (boxes > 1).any():
-                raise RuntimeError('Grounding boxes are not normalized')
-    print(f'Verified: five engines; dynamic detector shapes; descriptor N=32/127/3072; matcher unequal counts and padding; real pair matches={matched}; geometry point maps; grounding detections', flush=True)
+            if (probs < 0).any() or (probs > 1).any():
+                raise RuntimeError('Grounding probabilities are out of [0, 1]')
+            if probs[0, GROUNDING_CLASSES.index('valid')].mean().item() < .5:
+                raise RuntimeError('Grounding valid channel mean is below 0.5')
+    print(f'Verified: five engines; dynamic detector shapes; descriptor N=32/127/3072; matcher unequal counts and padding; real pair matches={matched}; Spirula geometry & 9-class masks', flush=True)
 
 
 def matcher_precisions(manifest):
@@ -763,24 +692,23 @@ def same_target(manifest, settings):
     return settings['hardware_compatibility'] != 'none' or manifest.get('gpu') == settings['gpu']
 
 
-PACKAGE_MODELS = BASE_MODELS + ['grounding']
-
-
 def verify_package(root, settings, shapes, images):
     manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
     names = PACKAGE_MODELS
-    if manifest.get('grounding_prompts') != GROUNDING_PROMPTS or not same_target(manifest, settings) or manifest.get('detector_profile') != settings['detector_profile']:
+    if manifest.get('grounding_classes') != GROUNDING_CLASSES or not same_target(manifest, settings) or manifest.get('detector_profile') != settings['detector_profile']:
         raise RuntimeError('Existing model GPU/hardware level/profile differs. Choose a new -Models directory.')
     if matcher_precisions(manifest) != matcher_precisions(settings):
         raise RuntimeError('Existing matcher calculation/scoring precision differs. Choose a new -Models directory; use -OnnxFrom to reuse exported graphs.')
     if manifest.get('geometry_precision') != settings['geometry_precision']:
         raise RuntimeError('Existing geometry precision differs. Choose a new -Models directory; use -OnnxFrom to reuse exported graphs.')
-    if manifest.get('geometry_size') != GEOMETRY_SIZE or manifest.get('geometry_tokens') != GEOMETRY_TOKENS:
-        raise RuntimeError('Existing geometry input resolution differs. Choose a new -Models directory.')
-    if manifest.get('grounding_precision') != settings['grounding_precision']:
-        raise RuntimeError('Existing grounding precision differs. Choose a new -Models directory.')
-    if manifest.get('matcher_max_batch') != MATCHER_MAX_BATCH or manifest.get('geometry_max_batch') != GEOMETRY_MAX_BATCH:
-        raise RuntimeError('Existing model batch limits differ. Choose a new -Models directory.')
+    if manifest.get('geometry_size') != GEOMETRY_SIZE or manifest.get('geometry_source') != GEOMETRY_SOURCE:
+        raise RuntimeError('Existing geometry contract/source differs. Choose a new -Models directory.')
+    if (manifest.get('grounding_size') != GROUNDING_SIZE or
+            manifest.get('grounding_precision') != settings['grounding_precision'] or
+            manifest.get('grounding_source') != GROUNDING_SOURCE):
+        raise RuntimeError('Existing grounding contract/source differs. Choose a new -Models directory.')
+    if manifest.get('matcher_max_batch') != MATCHER_MAX_BATCH:
+        raise RuntimeError('Existing matcher batch limit differs. Choose a new -Models directory.')
     if sorted(manifest['models']) != sorted(names):
         raise RuntimeError('Existing model package holds different models. Choose a new -Models directory.')
     for name in names:
@@ -799,9 +727,13 @@ def read_bundle(root):
     bundle = json.loads((root / BUNDLE).read_text(encoding='utf-8'))
     if bundle.get('detector_profile') != DETECTOR_PROFILE or bundle.get('max_features') != MAX_FEATURES:
         raise RuntimeError(f'ONNX bundle profile differs from this preparation tool: {root}')
-    if bundle.get('geometry_size') != GEOMETRY_SIZE or bundle.get('geometry_tokens') != GEOMETRY_TOKENS:
-        raise RuntimeError(f'ONNX bundle geometry input differs from this preparation tool: {root}')
-    required = [f'onnx/{name}.onnx' for name in BASE_MODELS] + [f'references/{name}' for name in REFERENCES] + bundle['images']
+    if (bundle.get('geometry_size') != GEOMETRY_SIZE or
+            bundle.get('grounding_size') != GROUNDING_SIZE or
+            bundle.get('grounding_classes') != GROUNDING_CLASSES or
+            bundle.get('geometry_source') != GEOMETRY_SOURCE or
+            bundle.get('grounding_source') != GROUNDING_SOURCE):
+        raise RuntimeError(f'ONNX bundle Spirula model contract differs from this preparation tool: {root}')
+    required = [f'onnx/{name}.onnx' for name in PACKAGE_MODELS] + [f'references/{name}' for name in REFERENCES] + bundle['images']
     files = bundle['files']
     if len(bundle['images']) != 2 or any(name not in files for name in required):
         raise RuntimeError(f'ONNX bundle is incomplete: {root}')
@@ -812,7 +744,7 @@ def read_bundle(root):
 
 
 def export_bundle(root, shapes, source, images):
-    """Export the GPU-independent ONNX graphs with PyTorch references and validation images."""
+    """Export all five GPU-independent ONNX graphs with PyTorch references and validation images."""
     if root.exists():
         raise RuntimeError(f'ONNX bundle output already exists: {root}. Choose a new -OnnxBundle directory.')
     pending = root.with_name(root.name + '.pending')
@@ -828,22 +760,24 @@ def export_bundle(root, shapes, source, images):
     for directory in ('onnx', 'references', 'images'):
         (pending / directory).mkdir(parents=True, exist_ok=True)
     write_json(settings_path, settings)
-    export_models(pending / 'onnx', BASE_MODELS, shapes, source, images, pending / 'references')
+    export_models(pending / 'onnx', PACKAGE_MODELS, shapes, source, images, pending / 'references')
     missing = [name for name in REFERENCES if not (pending / 'references' / name).is_file()]
     if missing:
         raise RuntimeError(f'Unfinished ONNX bundle lacks PyTorch references {missing}. Choose a new -OnnxBundle directory.')
-    for name in BASE_MODELS:
+    for name in PACKAGE_MODELS:
         check_onnx(pending / 'onnx' / f'{name}.onnx', name, shapes[name])
     names = []
     for letter, path in zip('AB', images):
         names.append(f'images/{letter}{path.suffix.lower()}')
         shutil.copy2(path, pending / names[-1])
-    files = [f'onnx/{name}.onnx' for name in BASE_MODELS] + [f'references/{name}' for name in REFERENCES] + names
+    files = [f'onnx/{name}.onnx' for name in PACKAGE_MODELS] + [f'references/{name}' for name in REFERENCES] + names
     write_json(pending / BUNDLE, {
-        'recipe': settings['recipe'], 'loma_commit': LOMA_COMMIT, 'moge_commit': MOGE_COMMIT,
-        'geometry_revision': GEOMETRY_REVISION, 'detector_profile': DETECTOR_PROFILE,
-        'max_features': MAX_FEATURES, 'geometry_size': GEOMETRY_SIZE,
-        'geometry_tokens': GEOMETRY_TOKENS, 'images': names,
+        'recipe': settings['recipe'], 'loma_commit': LOMA_COMMIT,
+        'spirula_vision_release': SPIRULA_VISION_RELEASE,
+        'geometry_source': GEOMETRY_SOURCE, 'grounding_source': GROUNDING_SOURCE,
+        'detector_profile': DETECTOR_PROFILE, 'max_features': MAX_FEATURES,
+        'geometry_size': GEOMETRY_SIZE, 'grounding_size': GROUNDING_SIZE,
+        'grounding_classes': GROUNDING_CLASSES, 'images': names,
         'files': {name: sha256(pending / name) for name in files}})
     read_bundle(pending)
     print(f'ONNX bundle verified: {pending}', flush=True)
@@ -852,23 +786,18 @@ def export_bundle(root, shapes, source, images):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--models', type=Path)
-    parser.add_argument('--bundle', type=Path, help='export a GPU-independent ONNX bundle instead of engines')
+    parser.add_argument('--bundle', type=Path, help='export a GPU-independent 5-model ONNX bundle instead of engines')
     parser.add_argument('--matcher-precision', choices=('fp32', 'tf32', 'fp16'), default='fp16',
                         help='matcher engine precision (default: %(default)s)')
     parser.add_argument('--geometry-precision', choices=('fp32', 'fp16'), default='fp16',
-                        help='MoGe engine precision (default: %(default)s)')
+                        help='geometry engine precision (default: %(default)s)')
     parser.add_argument('--hardware-compatibility', choices=tuple(HARDWARE_LEVELS), default='none',
                         help='TensorRT engine hardware compatibility (default: %(default)s)')
     parser.add_argument('--onnx-from', type=Path)
     parser.add_argument('--images', type=Path, nargs=2)
-    parser.add_argument('--sam3', type=Path, help='SAM3 checkpoint (facebook/sam3 sam3.pt), cached for later runs')
     args = parser.parse_args()
     if bool(args.models) == bool(args.bundle) or (args.bundle and args.onnx_from):
         raise RuntimeError('Use either --models (optionally with --onnx-from) or --bundle')
-    if args.bundle and args.sam3:
-        raise RuntimeError('--sam3 adds the grounding model; ONNX bundles hold the four base graphs')
-    # Model packages include SAM3 grounding; bundles stay GPU- and checkpoint-independent.
-    args.sam3 = None if args.bundle else grounding_weights(args.sam3 and args.sam3.resolve())
     if trt.__version__ != TRT_VERSION:
         raise RuntimeError(f'Requires TensorRT {TRT_VERSION}, found {trt.__version__}')
     if not torch.cuda.is_available():
@@ -895,9 +824,12 @@ def main():
                 'geometry_precision': args.geometry_precision,
                 'grounding_precision': GROUNDING_PRECISION,
                 'matcher_max_batch': MATCHER_MAX_BATCH,
-                'geometry_max_batch': GEOMETRY_MAX_BATCH,
-                'recipe': hashlib.sha256(recipe.encode('ascii')).hexdigest(),
-                'grounding': GROUNDING_SHA256, 'grounding_prompts': GROUNDING_PROMPTS}
+                'geometry_size': GEOMETRY_SIZE,
+                'grounding_size': GROUNDING_SIZE,
+                'geometry_source': GEOMETRY_SOURCE,
+                'grounding_source': GROUNDING_SOURCE,
+                'grounding_classes': GROUNDING_CLASSES,
+                'recipe': hashlib.sha256(recipe.encode('ascii')).hexdigest()}
     names = PACKAGE_MODELS
     reuse_manifest = bundle = None
     if args.onnx_from:
@@ -908,25 +840,22 @@ def main():
             bundle = read_bundle(origin.parent)
         if (origin.parent / 'manifest.json').is_file():
             reuse_manifest = json.loads((origin.parent / 'manifest.json').read_text(encoding='utf-8'))
-        # Reuse exported ONNX only when resolution, attention structure, and precision contract match.
-        prompts = (reuse_manifest or {}).get('grounding_prompts')
-        grounding_precision = (reuse_manifest or {}).get('grounding_precision')
-        blocks = (reuse_manifest or {}).get('grounding_attention_block')
-        grounding_source = (reuse_manifest or {}).get('grounding_source')
         geometry_ok = bool(bundle) or (
             (reuse_manifest or {}).get('geometry_size') == GEOMETRY_SIZE and
-            (reuse_manifest or {}).get('geometry_tokens') == GEOMETRY_TOKENS
+            (reuse_manifest or {}).get('geometry_source') == GEOMETRY_SOURCE
         )
-        grounding_ok = (
-            prompts == GROUNDING_PROMPTS and
-            grounding_precision == settings['grounding_precision'] and
-            blocks is None and
-            grounding_source == GROUNDING_SOURCE
+        grounding_ok = bool(bundle) or (
+            (reuse_manifest or {}).get('grounding_size') == GROUNDING_SIZE and
+            (reuse_manifest or {}).get('grounding_classes') == GROUNDING_CLASSES and
+            (reuse_manifest or {}).get('grounding_precision') == settings['grounding_precision'] and
+            (reuse_manifest or {}).get('grounding_source') == GROUNDING_SOURCE
         )
         settings['onnx_from'] = {
             name: sha256(origin / f'{name}.onnx')
             for name in names
-            if (name != 'geometry' or geometry_ok) and (name != 'grounding' or grounding_ok)
+            if (origin / f'{name}.onnx').is_file()
+            and (name != 'geometry' or geometry_ok)
+            and (name != 'grounding' or grounding_ok)
         }
     # A bundle carries its own validation images; no upstream source download is needed.
     source = None if args.images or bundle else loma_source()
@@ -983,7 +912,7 @@ def main():
             elif sha256(destination) != settings['onnx_from'][name]:
                 raise RuntimeError(f'Unfinished ONNX differs from the requested source: {destination}')
             copied.add(name)
-    export_models(pending / 'onnx', names, shapes, source, images, references, args.sam3)
+    export_models(pending / 'onnx', names, shapes, source, images, references)
     # Reuse unchanged engines only from the complete package supplying these ONNX files.
     if reuse_manifest and not same_target(reuse_manifest, settings):
         reuse_manifest = None
@@ -1013,26 +942,34 @@ def main():
     for name in names:
         compare_reference(pending, name, shapes, references, args.matcher_precision, args.geometry_precision)
     verify(pending, shapes, images)
-    manifest = {'tensorrt': TRT_VERSION, 'gpu': settings['gpu'],
-                'hardware_compatibility': args.hardware_compatibility,
-                'matcher_precision': args.matcher_precision,
-                'matcher_score_precision': settings['matcher_score_precision'],
-                'geometry_precision': settings['geometry_precision'],
-                'detector_profile': DETECTOR_PROFILE, 'descriptor_size': [784, 784],
-                'max_features': MAX_FEATURES, 'descriptor_dimension': 256,
-                'geometry_size': GEOMETRY_SIZE, 'geometry_tokens': GEOMETRY_TOKENS,
-                'matcher_max_batch': MATCHER_MAX_BATCH,
-                'geometry_max_batch': GEOMETRY_MAX_BATCH,
-                'geometry_source': {'moge_commit': MOGE_COMMIT, 'model': 'Ruicheng/moge-2-vitl-normal',
-                                    'revision': GEOMETRY_REVISION},
-                'models': {name: {'inputs': CONTRACTS[name][0], 'outputs': CONTRACTS[name][1],
-                                  'shapes': shapes[name],
-                                  'sha256': sha256(pending / 'engines' / f'{name}.engine')}
-                           for name in names},
-                'grounding_size': GROUNDING_SIZE, 'grounding_mask_size': GROUNDING_MASK_SIZE,
-                'grounding_precision': GROUNDING_PRECISION,
-                'grounding_prompts': GROUNDING_PROMPTS, 'grounding_top_k': GROUNDING_TOP_K,
-                'grounding_source': GROUNDING_SOURCE}
+    manifest = {
+        'tensorrt': TRT_VERSION,
+        'gpu': settings['gpu'],
+        'hardware_compatibility': args.hardware_compatibility,
+        'matcher_precision': args.matcher_precision,
+        'matcher_score_precision': settings['matcher_score_precision'],
+        'geometry_precision': settings['geometry_precision'],
+        'detector_profile': DETECTOR_PROFILE,
+        'descriptor_size': [784, 784],
+        'max_features': MAX_FEATURES,
+        'descriptor_dimension': 256,
+        'geometry_size': GEOMETRY_SIZE,
+        'matcher_max_batch': MATCHER_MAX_BATCH,
+        'geometry_source': GEOMETRY_SOURCE,
+        'models': {
+            name: {
+                'inputs': CONTRACTS[name][0],
+                'outputs': CONTRACTS[name][1],
+                'shapes': shapes[name],
+                'sha256': sha256(pending / 'engines' / f'{name}.engine'),
+            }
+            for name in names
+        },
+        'grounding_size': GROUNDING_SIZE,
+        'grounding_precision': GROUNDING_PRECISION,
+        'grounding_classes': GROUNDING_CLASSES,
+        'grounding_source': GROUNDING_SOURCE,
+    }
     write_json(pending / 'manifest.json', manifest)
     # Publish in PowerShell after this process releases any Windows file handles.
     print(f'Model package verified: {pending}', flush=True)

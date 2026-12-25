@@ -1,10 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $tools = Join-Path $PSScriptRoot 'tools\windows'
 if ($args[0] -eq 'prepare-models') {
-    if ($args.Count -gt 2) { throw 'Usage: .\run.ps1 prepare-models [path-to-sam3.pt]' }
-    $options = @{}
-    if ($args.Count -eq 2) { $options.Sam3 = (Resolve-Path -LiteralPath $args[1]).Path }
-    & (Join-Path $tools 'prepare-models.ps1') @options
+    if ($args.Count -gt 1) { throw 'Usage: .\run.ps1 prepare-models' }
+    & (Join-Path $tools 'prepare-models.ps1')
     return
 }
 

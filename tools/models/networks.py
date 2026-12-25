@@ -1,9 +1,13 @@
-"""Adapters for the pinned LoMa, MoGe and SAM3 native tensor contracts."""
+"""Adapters for the pinned LoMa and Spirula Vision Models native tensor contracts."""
 from types import MethodType
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+GROUNDING_CLASSES = (
+    'person', 'vehicle', 'animal', 'sky', 'water', 'glass', 'mirror', 'screen', 'valid'
+)
 
 
 class Detector(nn.Module):
@@ -111,160 +115,50 @@ class Matcher(nn.Module):
         return torch.where(valid, index, -1).to(torch.int32), torch.where(mutual, confidence, 0.).float()
 
 
-def fix_geometry_positions(model, size):
-    """Freeze upstream DINOv2 positions at the fixed input before ONNX mode changes their interpolation."""
-    vit = model.encoder.backbone
-    with torch.inference_mode():
-        tokens = torch.zeros((1, (size // 14) ** 2 + 1, vit.embed_dim), device='cuda')
-        vit.register_buffer('_export_positions', vit.interpolate_pos_encoding(tokens, size, size).clone())
-
-    def positions(self, x, width, height):
-        return self._export_positions.to(x.dtype)
-
-    vit.interpolate_pos_encoding = MethodType(positions, vit)
-    model.onnx_compatible_mode = True
-
-
 class Geometry(nn.Module):
-    """MoGe-2 raw forward at a fixed square size and token count; post-processing stays native."""
-    def __init__(self, model, tokens):
+    """Spirula geometry-base single-pass adapter at fixed 1008x1008 RGB/255.
+
+    Drops raw rays (channels 0..2); decodes residual normal (nx, ny, nz - 1.0) into
+    unit-length HWC OpenCV camera-frame normals alongside raw logd, sigmoid probabilities,
+    and global log_scale.
+    """
+    def __init__(self, model):
         super().__init__()
+        if model.task != 'geometry' or not model.has_scale_head:
+            raise ValueError('Geometry wrapper requires a Spirula geometry model with scale_head')
+        expected = {'rays': (0, 3), 'normal': (3, 3), 'logd': (6, 1),
+                    'sky': (7, 1), 'see_through': (8, 1), 'valid': (9, 1)}
+        for key, spec in expected.items():
+            if model.output_map.get(key) != spec:
+                raise ValueError(f'Unexpected geometry output layout for {key}: {model.output_map}')
         self.model = model
-        self.tokens = tokens
 
     def forward(self, image):
-        output = self.model(image, self.tokens)
-        return tuple(output[key].float() for key in ('points', 'normal', 'mask', 'metric_scale'))
-
-
-def freeze_grounding_rotary(model, vitdet):
-    """Use SAM3's real-valued rotary path with constants prepared before tracing."""
-    for attention in model.modules():
-        if isinstance(attention, vitdet.Attention) and attention.freqs_cis is not None:
-            frequencies = attention.freqs_cis
-            attention.register_buffer('freqs_cis_real', frequencies.real.contiguous())
-            attention.register_buffer('freqs_cis_imag', frequencies.imag.contiguous())
-            # _apply_rope checks for this buffer before selecting the real-valued path.
-            attention.freqs_cis = attention.freqs_cis_real
-            attention.use_rope_real = True
-
-
-def plain_attention(q, k, v):
-    """Unblocked 4D (B, H, S, D) SDPA structured for TensorRT Myelin FMHA fusion."""
-    scale = q.shape[-1] ** -0.25
-    return torch.softmax((q * scale) @ (k * scale).transpose(-2, -1), dim=-1) @ v
-
-
-def plain_sdpa(q, k, v, **options):
-    if options:
-        raise RuntimeError(f'Plain attention supports unmasked attention only: {sorted(options)}')
-    return plain_attention(q, k, v)
-
-
-class PlainSelfAttention(nn.Module):
-    """nn.MultiheadAttention without masks, lowered to 4D SDPA for TensorRT FMHA fusion."""
-    def __init__(self, attention):
-        super().__init__()
-        if (not attention._qkv_same_embed_dim or attention.in_proj_bias is None or
-                attention.bias_k is not None):
-            raise RuntimeError('Plain self-attention expects packed self-attention with input bias')
-        self.attention = attention
-
-    def forward(self, query, key, value, attn_mask=None, key_padding_mask=None, need_weights=True, **_):
-        if attn_mask is not None or key_padding_mask is not None:
-            raise RuntimeError('Plain self-attention does not support attention masks')
-        a = self.attention
-        w, b = a.in_proj_weight.chunk(3), a.in_proj_bias.chunk(3)
-
-        def split(x, i):
-            x = F.linear(x if a.batch_first else x.transpose(0, 1), w[i], b[i])
-            return x.unflatten(-1, (a.num_heads, -1)).transpose(1, 2)
-
-        x = a.out_proj(plain_attention(split(query, 0), split(key, 1), split(value, 2))
-                       .transpose(1, 2).flatten(2))
-        return (x if a.batch_first else x.transpose(0, 1)), None
-
-
-def fuse_grounding_attention(model, vitdet, encoder, model_misc):
-    """Route SAM3 trunk and DETR encoder self-attention through 4D SDPA for TensorRT FMHA."""
-    class Functional:
-        scaled_dot_product_attention = staticmethod(plain_sdpa)
-
-        def __getattr__(self, name):
-            return getattr(F, name)
-
-    vitdet.F = Functional()
-    layers = [m for m in model.transformer.encoder.modules()
-              if isinstance(m, encoder.TransformerEncoderLayer)
-              and isinstance(m.self_attn, (nn.MultiheadAttention, model_misc.MultiheadAttention))]
-    if not layers:
-        raise RuntimeError('SAM3 has no encoder self-attention to rewrite')
-    for layer in layers:
-        layer.self_attn = PlainSelfAttention(layer.self_attn)
-
-
-class TextOnlyGeometryEncoder(nn.Module):
-    """Encode the geometry CLS token for grounding with fixed text-only prompts."""
-    def __init__(self, encoder):
-        super().__init__()
-        self.encoder = encoder
-
-    def forward(self, geo_prompt, img_feats, img_sizes, img_pos_embeds):
-        encoder = self.encoder
-        features, positions = img_feats[-1], img_pos_embeds[-1]
-        batch = features.shape[1]
-        token = encoder.cls_embed.weight.view(1, 1, encoder.d_model).expand(-1, batch, -1)
-        mask = torch.zeros((batch, 1), dtype=torch.bool, device=features.device)
-        token = encoder.norm(encoder.final_proj(token))
-        for layer in encoder.encode:
-            token = layer(tgt=token, memory=features, tgt_key_padding_mask=mask, pos=positions)
-        return encoder.encode_norm(token), mask
+        raw, scale = self.model(image)
+        raw = raw.float()
+        n_xy = raw[:, 3:5]
+        n_z = raw[:, 5:6] - 1.0
+        normal = F.normalize(torch.cat((n_xy, n_z), dim=1), dim=1, eps=1e-12)
+        normal = normal.permute(0, 2, 3, 1).contiguous()
+        logd = raw[:, 6]
+        sky = torch.sigmoid(raw[:, 7])
+        see_through = torch.sigmoid(raw[:, 8])
+        valid = torch.sigmoid(raw[:, 9])
+        log_scale = scale.float().reshape(1)
+        return normal, logd, sky, see_through, valid, log_scale
 
 
 class Grounding(nn.Module):
-    """SAM3 concept detection for fixed prompts whose text embeddings are baked into the graph.
-
-    Per prompt: the top-k joint scores (query score times presence), their normalized cxcywh
-    boxes and mask logits, and the semantic logits of the prompt."""
-    def __init__(self, model, prompts, top_k, find_stage_cls, prompt_cls):
+    """Spirula masks-small adapter at fixed 1008x1008 RGB/255 returning 9-class CHW probabilities."""
+    def __init__(self, model):
         super().__init__()
+        if model.task != 'masks':
+            raise ValueError('Grounding wrapper requires a Spirula masks model')
+        names = tuple(name for name, _, _ in model.outputs)
+        if names != GROUNDING_CLASSES:
+            raise ValueError(f'Unexpected masks class order: {names}')
         self.model = model
-        self.top_k = top_k
-        self._find_stage_cls = find_stage_cls
-        self._prompt_cls = prompt_cls
-        with torch.no_grad():
-            text_outputs = model.backbone.forward_text(prompts, device='cuda')
-        self.register_buffer('language_features', text_outputs['language_features'].float())
-        self.register_buffer('language_mask', text_outputs['language_mask'])
-        self.register_buffer('img_ids', torch.zeros(len(prompts), dtype=torch.long, device='cuda'))
-        self.register_buffer('text_ids', torch.arange(len(prompts), dtype=torch.long, device='cuda'))
-        self.register_buffer('box_embeddings', torch.zeros(0, len(prompts), 4, dtype=torch.float32, device='cuda'))
-        self.register_buffer('box_mask', torch.zeros(len(prompts), 0, dtype=torch.bool, device='cuda'))
 
     def forward(self, image):
-        backbone_out = self.model.backbone.forward_image(image)
-        backbone_out.pop('sam2_backbone_out', None)
-        backbone_out['language_features'] = self.language_features
-        backbone_out['language_mask'] = self.language_mask
-        find_input = self._find_stage_cls(
-            img_ids=self.img_ids,
-            text_ids=self.text_ids,
-            input_boxes=None,
-            input_boxes_mask=None,
-            input_boxes_label=None,
-            input_points=None,
-            input_points_mask=None,
-        )
-        geo_prompt = self._prompt_cls(box_embeddings=self.box_embeddings, box_mask=self.box_mask)
-        out = self.model.forward_grounding(
-            backbone_out=backbone_out,
-            find_input=find_input,
-            find_target=None,
-            geometric_prompt=geo_prompt,
-        )
-        scores = out['pred_logits'].sigmoid().squeeze(-1) * out['presence_logit_dec'].sigmoid()
-        scores, index = scores.topk(self.top_k, dim=1)
-        boxes = out['pred_boxes'].gather(1, index[..., None].expand(-1, -1, 4))
-        masks = out['pred_masks']
-        masks = masks.gather(1, index[..., None, None].expand(-1, -1, *masks.shape[-2:]))
-        return scores.float(), boxes.float(), masks.float(), out['semantic_seg'].float()
+        raw, _ = self.model(image)
+        return torch.sigmoid(raw.float())

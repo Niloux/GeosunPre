@@ -59,10 +59,10 @@ if (-not $Models) {
     $localModels = Join-Path $PSScriptRoot 'models'
     $localManifest = Join-Path $localModels 'manifest.json'
     if (-not (Test-Path -LiteralPath $localManifest -PathType Leaf)) {
-        throw 'Run .\run.ps1 prepare-models [path-to-sam3.pt] first so delivery can reuse the ONNX graphs.'
+        throw 'Run .\run.ps1 prepare-models first so delivery can reuse the ONNX graphs.'
     }
     # Keep a separate delivery model directory for each set of local models and export recipe.
-    $recipePaths = @('prepare.py', 'networks.py', 'resources.py', 'requirements.txt') |
+    $recipePaths = @('prepare.py', 'networks.py', 'ssnet.py', 'resources.py', 'requirements.txt') |
         ForEach-Object { Join-Path $PSScriptRoot "tools\models\$_" }
     $combined = ((@($localManifest) + $recipePaths) |
         ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant() }) -join ''

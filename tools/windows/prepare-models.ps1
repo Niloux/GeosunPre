@@ -6,15 +6,14 @@ param(
     [string]$OnnxFrom,
     [string]$OnnxBundle,
     [string[]]$Images,
-    [string]$Sam3,
     [ValidateSet('fp16', 'fp32')][string]$GeometryPrecision = 'fp16'
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Models) { $Models = Join-Path $projectRoot 'models' }
 if ($Images -and $Images.Count -ne 2) { throw '-Images requires two real image paths.' }
-if ($OnnxBundle -and ($Sam3 -or $OnnxFrom -or $PSBoundParameters.ContainsKey('Models') -or $PSBoundParameters.ContainsKey('MatcherPrecision') -or $PSBoundParameters.ContainsKey('GeometryPrecision') -or $PSBoundParameters.ContainsKey('HardwareCompatibility'))) {
-    throw '-OnnxBundle exports GPU-independent ONNX only; it cannot be combined with -Models, -OnnxFrom, -Sam3, -MatcherPrecision, -GeometryPrecision or -HardwareCompatibility.'
+if ($OnnxBundle -and ($OnnxFrom -or $PSBoundParameters.ContainsKey('Models') -or $PSBoundParameters.ContainsKey('MatcherPrecision') -or $PSBoundParameters.ContainsKey('GeometryPrecision') -or $PSBoundParameters.ContainsKey('HardwareCompatibility'))) {
+    throw '-OnnxBundle exports GPU-independent ONNX only; it cannot be combined with -Models, -OnnxFrom, -MatcherPrecision, -GeometryPrecision or -HardwareCompatibility.'
 }
 
 function Invoke-Tool([string]$Program, [string[]]$Arguments) {
@@ -67,7 +66,6 @@ try {
     if ($OnnxBundle) { $arguments += @('--bundle', $modelRoot) }
     else { $arguments += @('--models', $modelRoot, '--matcher-precision', $MatcherPrecision, '--geometry-precision', $GeometryPrecision, '--hardware-compatibility', $HardwareCompatibility) }
     if ($OnnxFrom) { $arguments += @('--onnx-from', $OnnxFrom) }
-    if ($Sam3) { $arguments += @('--sam3', $Sam3) }
     if ($Images) {
         $arguments += @('--images') + $Images
     }
