@@ -23,6 +23,7 @@
 #include "io/scene.h"
 #include "io/scene_bundle.h"
 #include "sfm/global_sfm.h"
+#include "sfm/gpu_ba.h"
 #include "sfm/optimization.h"
 #include "sfm/rig.h"
 #include "sfm/sfm_internal.h"
@@ -11863,6 +11864,187 @@ void TestCorePrepareSquareModelInput() {
   }
 }
 
+void TestGpuBaPackingAndPriorSubproblemParity() {
+  Camera cam0;
+  cam0.width = 3000;
+  cam0.height = 4000;
+  cam0.params = {970.0, 970.0, 1500.0, 2000.0, -0.03, 0.002, -0.001, 0.0002};
+  Camera cam1 = cam0;
+  cam1.params[0] = 965.0;
+  cam1.params[1] = 965.0;
+
+  // Case A: 6D non-metric (gauge_image=0 constant), stage="focal", fixed_points, prior-only pair.
+  {
+    Reconstruction m;
+    m.cameras = {cam0, cam1};
+    m.gauge_image = 0;
+    m.scale_image = 1;
+    m.gauge_baseline = 0.5;
+    m.images.resize(8);
+    for (uint32_t i = 0; i < 8; ++i) {
+      m.images[i].camera = i % 2;
+      m.images[i].registered = true;
+      const Eigen::Vector3d center(0.5 * double(i / 2), 0.1 * double(i % 2), 0.0);
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.05 * double(i / 2), Eigen::Vector3d::UnitY()));
+      m.images[i].pose.Set(q, -(q * center));
+    }
+    // Add 3 points observed by images {0..3} and {4..7} separately -> pair (3,5) coupled ONLY
+    // by RelativePositionPrior with zero shared 3D points!
+    auto add_pt = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& imgs) {
+      ModelPoint pt;
+      pt.xyz = xyz;
+      const uint64_t pid = m.points.size();
+      for (uint32_t id : imgs) {
+        const Eigen::Vector3d v = m.images[id].pose.Apply(xyz);
+        const Eigen::Vector2d px = m.cameras[m.images[id].camera].Project(v);
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(pid);
+        pt.track.push_back({id, fid});
+      }
+      m.points.push_back(std::move(pt));
+    };
+    add_pt({0.2, 0.1, 4.0}, {3, 1, 0, 2});  // unsorted images -> packer must sort by f_blk
+    add_pt({-0.3, 0.2, 5.0}, {0, 2, 3});
+    add_pt({1.2, -0.1, 4.5}, {4, 5, 6, 7});
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.fixed_points.insert(0);
+    opt.frames = {{0, 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()},
+                  {2, 3, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()},
+                  {4, 5, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()},
+                  {6, 7, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()}};
+    opt.relative_positions = {{3, 5, Eigen::Vector3d(0.6, 0.0, 0.0), 0.02}};
+    opt.body_relative_positions = {{1, 3, Eigen::Vector3d(0.45, 0.05, 0.0), 0.02}};
+    opt.relative_rotations = {{0, 2, Eigen::Quaterniond::Identity(), 0.01}};
+    opt.planes = {{1, Eigen::Vector3d(-0.3, 0.2, 5.02), Eigen::Vector3d(0, 0, 1), 0.01},
+                  {1, Eigen::Vector3d(-0.32, 0.2, 5.0), Eigen::Vector3d(1, 0, 0), 0.02}};
+
+    const GpuBaPackedProblem packed = PackGpuBaProblem(m, {cam0, cam1}, "focal", opt);
+    Require(!packed.shutter, "Case A must be non-shutter");
+    Require(packed.images[0].f_blk == -1 && packed.images[0].tangent_dim == 0,
+            "Gauge image 0 in non-metric BA must be constant (f_blk == -1)");
+    Require(packed.images[1].f_blk == 0 && packed.images[1].tangent_dim == 6,
+            "Image 1 must have 6D tangent");
+    Require(packed.cameras[0].tangent_dim == 4 && packed.cameras[1].tangent_dim == 4,
+            "Focal stage must expose 4 camera tangent dims per camera");
+    Require(packed.rig_f_blk >= 0, "Rig block must be active");
+    Require(packed.tracks.size() == 3, "Expected 3 packed tracks");
+    bool saw_fixed = false, saw_multi_plane = false;
+    for (const auto& tr : packed.tracks) {
+      if (tr.is_fixed)
+        saw_fixed = true;
+      if (tr.plane_count == 2)
+        saw_multi_plane = true;
+      for (int k = 1; k < tr.obs_count; ++k) {
+        Require(packed.obs[tr.obs_begin + k - 1].img_f_blk <=
+                    packed.obs[tr.obs_begin + k].img_f_blk,
+                "Observations within a track must be sorted by img_f_blk");
+      }
+    }
+    Require(saw_fixed, "Fixed point flag missing in packed tracks");
+    Require(saw_multi_plane, "Multi-plane CSR missing in packed tracks");
+
+    GpuBaPriorSubproblem prior(packed, m, {cam0, cam1}, "focal", opt);
+    std::vector<double> ones(packed.total_f_tangent_dim, 1.0);
+    double cost_prior = 0.0;
+    std::vector<double> grad_prior, diag_prior;
+    GpuBaPriorHessianBlocks h_blocks;
+    Require(prior.EvaluateLinearized(ones, &cost_prior, &grad_prior, &diag_prior, &h_blocks),
+            "PriorSubproblem EvaluateLinearized failed");
+    Require(int(grad_prior.size()) == packed.total_f_tangent_dim,
+            "PriorSubproblem gradient size mismatch");
+    const int fb3 = packed.images[3].f_blk;
+    const int fb5 = packed.images[5].f_blk;
+    const auto pair35 = std::make_pair(std::min(fb3, fb5), std::max(fb3, fb5));
+    const auto& pairs = prior.BlockPairs();
+    Require(std::find(pairs.begin(), pairs.end(), pair35) != pairs.end(),
+            "PriorSubproblem BlockPairs must include prior-only coupled pair (3,5)");
+    Require(cost_prior > 0.0 && std::isfinite(cost_prior), "PriorSubproblem cost invalid");
+  }
+
+  // Case B: 12D rolling-shutter with 38 images -> tracks spanning Buckets 0 (k=3), 1 (k=12),
+  // 2 (k=36), mixed v_var (image 37 unconstrained -> 9D tangent vs 12D), and full shutter priors.
+  {
+    constexpr uint32_t kN = 38;
+    Reconstruction m;
+    m.cameras = {cam0, cam1};
+    m.images.resize(kN);
+    ShutterMotion motion;
+    motion.axis = 0;
+    motion.readout = {0.02, -0.02};
+    motion.rotation.assign(kN, Eigen::Vector3d(0.005, -0.003, 0.002));
+    motion.velocity.assign(kN, Eigen::Vector3d(0.4, 0.0, 0.1));
+    std::vector<Eigen::Vector3d> nav(kN);
+    std::vector<Eigen::Vector3d> imu_omega(kN, Eigen::Vector3d(0.2, -0.1, 0.05));
+    for (uint32_t i = 0; i < kN; ++i) {
+      m.images[i].camera = i % 2;
+      m.images[i].registered = true;
+      nav[i] = Eigen::Vector3d(0.08 * double(i / 2), 0.12 * double(i % 2), 0.0);
+      m.images[i].pose.Set(Eigen::Quaterniond::Identity(), -nav[i]);
+    }
+    auto add_shutter_pt = [&](const Eigen::Vector3d& xyz, uint32_t count) {
+      ModelPoint pt;
+      pt.xyz = xyz;
+      const uint64_t pid = m.points.size();
+      for (uint32_t id = 0; id < count; ++id) {
+        const auto& c = m.cameras[m.images[id].camera];
+        const Eigen::Vector3d v = m.images[id].pose.Apply(xyz);
+        const Eigen::Vector2d px = c.Project(v);
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(pid);
+        pt.track.push_back({id, fid});
+      }
+      m.points.push_back(std::move(pt));
+    };
+    add_shutter_pt({0.5, 0.1, 6.0}, 3);   // Bucket 0
+    add_shutter_pt({0.8, -0.2, 7.0}, 12); // Bucket 1
+    add_shutter_pt({1.0, 0.0, 9.0}, 36);  // Bucket 2
+    // Ensure images 36 & 37 are also used
+    add_shutter_pt({1.4, 0.1, 8.0}, 38);  // Bucket 2
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.navigation = nav;
+    opt.shutter = &motion;
+    opt.imu_omega = imu_omega;
+    for (uint32_t i = 0; i + 1 < kN; i += 2)
+      opt.frames.push_back(
+          {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    // Constrain velocity on 0..36 only -> image 37 stays 9D tangent!
+    for (uint32_t i = 0; i < kN - 1; ++i)
+      opt.shutter_velocities.push_back({i, Eigen::Vector3d(0.45, 0.0, 0.1), 0.035});
+    for (uint32_t i = 0; i + 2 < kN - 1; i += 2)
+      opt.kinematic_pairs.push_back({i, i + 2, 0.5});
+
+    const GpuBaPackedProblem packed = PackGpuBaProblem(m, {cam0, cam1}, "principal", opt);
+    Require(packed.shutter, "Case B must be shutter");
+    Require(packed.images[0].tangent_dim == 12, "Constrained velocity image must be 12D");
+    Require(packed.images[kN - 1].tangent_dim == 9, "Unconstrained velocity image must be 9D");
+    Require(packed.cameras[0].tangent_dim == 9 && packed.cameras[1].tangent_dim == 9,
+            "Principal shutter camera must be 9D");
+    Require(packed.bucket_counts[0] == 1 && packed.bucket_counts[1] == 1 &&
+                packed.bucket_counts[2] == 2,
+            "Expected bucket counts (1, 1, 2)");
+    Require(CanUseGpuBa(packed), "Small synthetic shutter problem must fit GPU VRAM");
+
+    GpuBaPriorSubproblem prior(packed, m, {cam0, cam1}, "principal", opt);
+    std::vector<double> ones(packed.total_f_tangent_dim, 1.0);
+    double cost_prior = 0.0;
+    std::vector<double> grad_prior, diag_prior;
+    GpuBaPriorHessianBlocks h_blocks;
+    Require(prior.EvaluateLinearized(ones, &cost_prior, &grad_prior, &diag_prior, &h_blocks),
+            "Case B PriorSubproblem EvaluateLinearized failed");
+    double cost_only = 0.0;
+    Require(prior.EvaluateCost(&cost_only), "Case B PriorSubproblem EvaluateCost failed");
+    RequireNearScalar(cost_only, cost_prior, 1e-12 * std::max(1.0, std::abs(cost_prior)),
+                      "Cost-only must match linearized cost");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -12029,6 +12211,8 @@ int main() {
       {"Core_PrepareSquareModelInput", geosun::TestCorePrepareSquareModelInput},
       {"Frontend_MasksSmallProbPostProcessAndClassIsolation",
        geosun::TestFrontendMasksSmallProbPostProcessAndClassIsolation},
+      {"GpuBa_PackingAndPriorSubproblemParity",
+       geosun::TestGpuBaPackingAndPriorSubproblemParity},
   };
   for (const auto& c : cases) {
     try {

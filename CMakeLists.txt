@@ -105,11 +105,12 @@ add_library(geosunpre_stages STATIC
   src/geometry/supervision.cpp
   src/sfm/verification.cpp src/sfm/guided.cpp src/sfm/rig.cpp src/sfm/global_sfm.cpp
   src/sfm/reconstruction.cpp
-  src/sfm/optimization.cpp src/sfm/structure.cpp
+  src/sfm/optimization.cpp src/sfm/gpu_ba.cpp src/sfm/gpu_ba_cuda.cu src/sfm/structure.cpp
   src/sfm/rig_rescue.cpp src/sfm/shutter.cpp
   src/alignment/alignment.cpp
   src/export/bundle_export.cpp)
-target_link_libraries(geosunpre_stages PUBLIC geosunpre_io Ceres::ceres nanoflann::nanoflann)
+target_link_libraries(geosunpre_stages PUBLIC geosunpre_io Ceres::ceres nanoflann::nanoflann
+  CUDA::cublas CUDA::cusolver CUDA::cusparse)
 
 # Layer 4: CLI pipeline orchestration.
 add_library(geosunpre_app STATIC
