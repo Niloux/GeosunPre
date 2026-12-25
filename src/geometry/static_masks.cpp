@@ -396,9 +396,7 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
         DownsampleMaskPredicateArea(labelled.mask, nullptr, 128, true, depth.width, depth.height);
     const ConnectedComponents sky_cc = ConnectedComponentsWithStats(GtU8(sky_down, 0), 8);
     const int k_sky = 2 * SkyCoreErosion + 1;
-    const Image valid_las = GtF32(depth, 0.f);
-    context.las_interior[id] =
-        Erode(valid_las, k_sky, k_sky, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+    context.las_sky_guard[id] = BuildLasSkyGuard(depth);
     for (int k = 1; k < sky_cc.count; ++k) {
       const auto& st = sky_cc.stats[size_t(k)];
       SkyComponent comp;
@@ -623,27 +621,34 @@ ApplyCounts Apply(Context& context, const std::array<Image, 2>& rig_full_masks, 
         }
       }
       counts.sky_cleared = cleared;
-    } else if (std::any_of(sky_info.components.begin(), sky_info.components.end(),
-                           [](const SkyComponent& c) { return c.surface; })) {
-      const Image sky_down = DownsampleMaskPredicateArea(mask, nullptr, 128, true, grid.x, grid.y);
-      const ConnectedComponents sky_cc = ConnectedComponentsWithStats(GtU8(sky_down, 0), 8);
-      Image sky_restored = Image::Create(grid.x, grid.y, 1, PixelType::U8, true);
-      for (const auto& comp : sky_info.components)
-        if (comp.surface)
-          SetMaskWhere(sky_restored, LabelEq(sky_cc, comp.label), 255);
-      sky_restored = Dilate(sky_restored, 3, 3, MorphShape::Rect);
-      const Image full_sky_restored =
-          Resize(sky_restored, camera.width, camera.height, ResizeMode::Nearest);
+    } else {
       uint64_t cleared = 0;
-      uint8_t* mp = mask.bytes.data();
-      const uint8_t* sr = full_sky_restored.bytes.data();
-      const size_t n = mask.bytes.size();
-      for (size_t i = 0; i < n; ++i) {
-        if (sr[i] && mp[i] == 128) {
-          mp[i] = 255;
-          ++cleared;
+      if (std::any_of(sky_info.components.begin(), sky_info.components.end(),
+                      [](const SkyComponent& c) { return c.surface; })) {
+        const Image sky_down = DownsampleMaskPredicateArea(mask, nullptr, 128, true, grid.x, grid.y);
+        const ConnectedComponents sky_cc = ConnectedComponentsWithStats(GtU8(sky_down, 0), 8);
+        Image sky_restored = Image::Create(grid.x, grid.y, 1, PixelType::U8, true);
+        for (const auto& comp : sky_info.components)
+          if (comp.surface)
+            SetMaskWhere(sky_restored, LabelEq(sky_cc, comp.label), 255);
+        sky_restored = Dilate(sky_restored, 3, 3, MorphShape::Rect);
+        const Image full_sky_restored =
+            Resize(sky_restored, camera.width, camera.height, ResizeMode::Nearest);
+        uint8_t* mp = mask.bytes.data();
+        const uint8_t* sr = full_sky_restored.bytes.data();
+        const size_t n = mask.bytes.size();
+        for (size_t i = 0; i < n; ++i) {
+          if (sr[i] && mp[i] == 128) {
+            mp[i] = 255;
+            ++cleared;
+          }
         }
       }
+      // Also rescue mask == 128 pixels backed by solid depth-continuous LAS interior (2 grid-px
+      // inset from any LAS edge/discontinuity), recovering sunlit white concrete surfaces that
+      // merged into the main open-sky component without spilling into open sky or foliage pores.
+      if (!context.las_sky_guard[id].Empty())
+        cleared += RescueLasInteriorSky(context.las_sky_guard[id], mask);
       counts.sky_cleared = cleared;
     }
   }
@@ -727,6 +732,8 @@ Json StaticMaskRules() {
           {"sky_scene_images_minimum", SkySceneMinImages},
           {"sky_edge_guided_filter_radius_4k", SkyEdgeGuidedRadius4k},
           {"sky_edge_alpha_threshold", SkyEdgeAlphaThreshold},
+          {"sky_edge_mode", "rescue_static_and_canopy_pores_v2"},
+          {"sky_las_interior_rescue", true},
           {"sky_canopy_pore_max_area_4k", SkyCanopyPoreMaxArea4k},
           {"sky_canopy_foliage_border_share", SkyCanopyFoliageBorderShare},
           {"photo_grid_size", PhotoGridSize},
@@ -753,7 +760,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const auto started = Clock::now();
   Context context{scene, model, motion, source, destination};
   context.thumbs.resize(model.images.size());
-  context.las_interior.resize(model.images.size());
+  context.las_sky_guard.resize(model.images.size());
   context.candidates.resize(model.images.size());
   context.skies.resize(model.images.size());
   context.photo_data.resize(model.images.size());

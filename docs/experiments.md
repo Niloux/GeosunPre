@@ -696,4 +696,39 @@
   - 注*：v1 仅漏过 1 条零相位周期像对 `(113, 121)`（`p50` 视差角 `1.05° < 2°`）；v2/v3 补齐 3D 垂直射线距离校验后 `sfm` 断缝彻底清零；v3 受益于独立匹配单票防误杀，SfM 直接保留 `738/740`（`shutter` 救回 2/2 达 `740/740`），最终重投影进一步收紧至 `0.701 / 2.115 px`、导航误差 `6.02 / 8.34 cm`（`polish` 仅因单帧 `00237-R` 单图 P90 `3.31 vs 3.17 px` 保守回退，基座卷帘平面已达 `4.56 / 25.45 mm`）；原 `278..282` 约 `50 cm` 相对导航偏移经 LAS 核验属真实局部 POS 漂移（`shutter` 对 LAS 近邻 `7.64 / 20.0 cm` 显著优于强拉回导航的 `11.39 / 41.7 cm`）。
   - **未验证项**：尚未对 `日本`、`南非展会`、`公园` 等其余大型实景单独重跑端到端回归（弯曲 SLAM / 非偏航漂移 / POS 跳变零误杀已由新增合成单测覆盖），也尚未将 `output/电力-aliasfix-v3` 送入下游 `GeosunSplat` 训练。
 
+## 54. 上球面实心白柱半透根因修复：LAS 针孔回填、全分辨率天空边与单向天空边界精修（2026-12-25）
+
+- **问题现象与根因定位（`output/电力-aliasfix-v2/output`）**：
+  - 变电站门型架白色混凝土柱体下段（贴地 `Z=[1,5)`）实心正常（`opacity p50 = 0.90–0.94`），但上段背衬亮白天空的白色混凝土柱体（`Z=[9,13)`）呈半透明玻璃态（右腿 `p50 = 0.616`、`<0.7` 占比 `60.8%`，左腿 `p50 = 0.698`、`<0.7` 占比 `50.1%`）；紧邻其上的深色金属顶接头（`Z=[13,15)`）在相同掩码比例下反升回 `0.83–0.90`。
+  - 经离线 4 视角评测与逐像素排查确认：**天空盒本身与下游 `GeosunSplat` `255` 实心屏障均正常**（原生 `255` 区域上球面 `alpha < 0.5` 仅 `0.27%–0.62%`），真正诱因是“白柱撞白天空”时 `|C_fg - C_sky| ≈ 0` 导致 `192`（无强制实心屏障）区在单向不透明度衰减下发生颜色-透明度简并，而**上游 `GeosunPre` 存在三处历史遗留根因将大量有 LAS 覆盖的实心白柱/白墙错误降级为 `192` 甚至啃成 `128` 天空**：
+    1. **`BuildLasSolidGrid`（[supervision.cpp](../src/geometry/supervision.cpp)）**：要求 `3×3` 全 8 邻域无空洞后叠加 `5×5` 椭圆腐蚀，把每个 1-px LAS 扫描线针孔放大为约 `20×20` 全分辨率像素的 `192` 黄色波点（`电力 00254-R` 近景白柱与 `小场景 00064-R` 白墙均成波点海），并将中远距 `8–12 m` 窄混凝土柱左右各削 `3` 监督格（`~8.3` px/侧）；同时四象限单目桥接容差 `0.12*md` 对单尺度 `geometry-base` 近景偏移过严；
+    2. **`FuseGeoSkyMask` 粗网格 `5×5` 天空膨胀（[supervision.cpp](../src/geometry/supervision.cpp)）**：在 `1018×1024` 监督网格上做 `Footprint-OR` 后叠加 `5×5` 椭圆膨胀，每侧额外吞掉约 `7–9` 全分辨率像素，把 `25–45` px 宽门型架柱体两侧大部分转为 `192`（`00067-L` 右腿 `25` px 宽仅剩 `8` px `255`）；
+    3. **`RefineOutdoorSkyBoundary` SAM3 时代颜色高斯 `255 -> 128`（[static_masks_sky.cpp](../src/geometry/static_masks_sky.cpp) / [static_masks.cpp](../src/geometry/static_masks.cpp)）**：在偏天空阈值 `0.35` 与 `5×5` 腐蚀 `las_interior` 下，把受光照亮白柱边/逆光白构架/中庭白混凝土天窗梁误判为 `128` 天空（`电力` 全局 `37.3M` px `255 -> 128`），且合并入开放天空连通块的 LAS 实心白墙无法被 `comp.surface` 救回。
+- **第一性原理上游修复（零改动 `GeosunSplat`，拒绝在 `192` 上打实心惩罚补丁；[supervision.h](../src/geometry/supervision.h)、[supervision.cpp](../src/geometry/supervision.cpp)、[static_masks_internal.h](../src/geometry/static_masks_internal.h)、[static_masks.cpp](../src/geometry/static_masks.cpp)、[static_masks_sky.cpp](../src/geometry/static_masks_sky.cpp)、[unit_tests.cpp](../tests/unit_tests.cpp)、[docs/supervision.md](supervision.md)）**：
+  1. **`BuildLasSolidGrid`**：新增非级联纯 LAS 1-px 内部针孔深度一致回填（`>= 5/8` 邻域有效 + 左右与上下四向正交夹持 `(L&R)&&(U&D)` + 同一深度面 `d_max - d_min <= max(0.15*d_min, 0.25)`，严格不填平行导线/细桁架 1-px 空气缝、玻璃窗 L 角与 25% 稀疏网格）；将 `5×5` 椭圆腐蚀替换为按典型致密面元半径（`~1.5 cm`）自适应护边（`d < 0.015 * f_eff` 近距用 `3×3` 矩形腐蚀护住玻璃窗框，`d >= 0.015 * f_eff` 中远距保留 `las_cont` 1 监督格边界不吞窄柱）；四象限单目深度一致容差放宽至 `max(0.25*md, 0.20)`（仍严格拦截穿玻璃回波）。
+  2. **`FuseGeoSkyMask`（`GeoSkyFusionVersion = 5`）**：移除粗监督网格 `5×5` 天空膨胀，改为 O(1)/像素可分离全分辨率紧致天空边掩码 `BuildFullResSkyRimMask`（半径 `clamp(round(3.5 * max(W,H) / 3600), 1, 4)`，`2816–3599` 分辨率下精确 `3` px、`3600` 下 `4` px，保证 `resize_factor=2` 训练至少留存 `1` px 纯 `192` 抗锯齿过渡带而不削薄柱体）。
+  3. **`static_masks` 与 `RefineOutdoorSkyBoundary`（`sky_edge_mode = "rescue_static_and_canopy_pores_v2"`）**：单字节位掩码 `las_sky_guard`（原始 `LasGuardValid = 0x01` + 经同口径 1-px 内部针孔回填、`3×3` 深度连续再经 `3×3` 腐蚀的内芯 `LasGuardInterior = 0x02`，零额外内存）；`Apply`（`RescueLasInteriorSky`）对落入开放天空连通块但被 `LasGuardInterior` 实证的 `128` 像素直接救回 `255`；边缘 GuidedFilter 改为**单向 `128 -> 255` 抢救**（继续救回细暗电线/桁架，绝不以颜色高斯啃食 `255` 白柱，且不以 1-px 原始 LAS 锚定 `p0=0` 防止在平白天空区外扩光晕）；`RefineCanopyPores` 覆盖 `sky_canopy \ sky_roi` 并受原始 `LasGuardValid == 0` 保护。
+- **单测、实景掩码与下游 `GeosunSplat` 端到端 A/B 验收（基线 `*-aliasfix-v2` 全量只读保留，新结果隔离输出至 `*-solidfix-v2`）**：
+  - **编译与单测**：Dev Release（`-Tests`）与 Delivery（`-Delivery` `gs_pre.exe`）均 `/W4` 零新增警告；CTest **2/2 `[PASS]`**（新增 `Supervision_LasSolidPinholeMidRangeAndFullResSkyRim` 与 `StaticMasks_SkyBoundaryProtectsWhitePillarsAndRescuesWires`，覆盖 1-px 针孔、中远距窄柱、19% 单目漂移、全分辨率天空边、白柱零啃食、细线抢救、树冠孔洞 LAS 保护与平白天无光晕回归）。
+  - **实景掩码对比（`export` + `geosunpre check` 均 `passed: true`）**：
+    - `电力-solidfix-v2`（740 图）：`edge_to_sky` `37.28M -> 0.126M`、`edge_to_static` `35.12M -> 43.84M`、`cleared` `5.15M -> 11.23M`、`solid_keep` `1.905B -> 2.097B`、`depth_pixels` `215.65M -> 219.11M`；`00067-L` 门型架腿宽（`y=800`）实心 `255` 由 `22/23/11/8 px` 增至 **`35/40/20/19 px`（`1.6×–2.4×`）** 且每侧精确保留 `3 px` `192` 过渡带，`00256-R`/`00249-R` 逆光白柱不再被啃成天空。
+    - `小场景-solidfix-v2`（296 图）：`edge_to_sky` `961k -> 0`、`edge_to_static` `97.6k -> 69.3k`、`solid_keep` `1.483B -> 1.587B`；`00064-R` 曲面白色中庭墙波点基本清零，`00044-R` 右侧整排玻璃窗与中央树冠保持 `192` 零泄漏，且屋顶过曝白女儿墙（实测 LAS `15.7 m`）被 `LasGuardInterior` 准确救回。
+  - **下游 `GeosunSplat` A/B 训练验收（`output/电力-solidfix-v2/output`，`36,000` 步全默认同配置，`10m46s`，基线 `output/电力-aliasfix-v2/output`）**：
+
+| 指标（`电力` 同配置 36k 步，基线掩码同口径 4 视角评测 `00065/00067/00068-L, 00067-R`） | `aliasfix-v2`（基线） | `solidfix-v2`（上游根因修复后） | 变化 |
+| --- | ---: | ---: | ---: |
+| 左门型架上段白柱 `(-51,-62) Z=[9,13)` 不透明度 `p50` / `<0.7` / `>=0.9`（splats） | `0.698` / `50.1%` / `26.2%` (`1,701`) | **`0.894` / `28.4%` / `48.9%` (`2,380`)** | **`+0.196` / `-21.7 pp` / `+22.7 pp`** |
+| 右门型架上段白柱 `(-65,-62) Z=[9,13)` 不透明度 `p50` / `<0.5` / `<0.7` / `>=0.9` | `0.616` / `32.1%` / `60.8%` / `17.6%` | **`0.894` / `12.8%` / `26.8%` / `48.9%`** | **`+0.278` / `-19.3 pp` / `-34.0 pp` / `+31.3 pp`** |
+| 顶部横梁 `Z=[13,15)` splats / `p50` / `>=0.9` | `1,674` / `0.871` / `44.9%` | **`3,641` (`2.2×`) / `0.925` / `55.1%`** | **`+0.054` / `+10.2 pp`** |
+| FG on black（`255+192`）上球面 `a<0.5` / `a<0.9` / `depth_absrel` / `PSNR` | `21.49%` / `37.62%` / `0.0679` / `15.04` | **`16.83%` / `29.03%` / `0.0370` / `15.15`** | **`-4.66 pp` / `-8.59 pp` / `-45.5%` / `+0.10 dB`** |
+| FG on black（原生 `255`）上球面 `a<0.5` / `a<0.9` / `SSIM` | `0.42%` / `3.41%` / `0.6039` | **`0.27%` / `1.42%` / `0.6131`** | **`-36%` / `-58%` / `+0.0092`** |
+| WithBG（`255+192`）`SSIM` / `depth_absrel`（天空穿透污染） | `0.6945` / `1.4270` | **`0.7097` / `0.8524`** | **`+0.0151` / `-40.3%`** |
+| 4 视角新救回 `->255` 像素透天率（`rbg-rfg > 0.20`） | `16.41%–18.60%` | **`8.14%–8.91%`** | **透天率减半** |
+| 训练期 `BilateralGrid drift` / EMA loss `p95` | `0.1474` / `0.3038` | **`0.1060` / `0.2992`** | **`-28%` / `-0.0046`** |
+
+  - 视觉放大对比（`work/debug-skybox-pillars/ab_compare/`）确认：门型架上段双白柱从毛糙半透恢复为平滑实心不透明混凝土，顶部绝缘子跳线与 `00067-R` 高压导线完整度同步明显提升，且无天空盒白边晕染；未改动 `GeosunSplat`。
+  - **独立代码审查与收口**：Senior Code Reviewer 审查全量 diff（`0 Critical, 4 Important, 5 Minor`），已全部闭环修复：① `BuildLasSolidGrid` 针孔回填收紧为四向正交夹持 `(has_lr && has_ud)`，彻底杜绝平行双导线/2-px 细桁架间 1-px 空气缝级联为 `255`；② `BuildLasSkyGuard` 为 `LasGuardInterior` 补齐同口径 1-px 针孔回填（`LasGuardValid` 保持原始 LAS 不变），避免过曝白墙出现 `5×5` 格天空洞；③ 同步修正 `docs/output.md`（`version = 5` 与新掩码契约）、`docs/cache.md`、`BuildFullResSkyRimMask` `INT_MAX` 夹紧与无天行早退及行尾规范；④ 单元测试增补平行双线/2-px 桁架空气缝、`BuildLasSkyGuard` 1-px 针孔、`RescueLasInteriorSky`、`sky_outer \ sky_roi` 边沿树冠孔洞以及 `2240×320` 半分辨率（`use_half == true`）生产路径全覆盖，Dev（`-Tests` 2/2 PASS）与 Delivery（`-Delivery` `gs_pre.exe`）均 `/W4` 零新增警告。
+  - **未验证项**：`小场景-solidfix-v2` 已完成 `export`、`check` 与掩码视觉验收，尚未单独跑下游 `GeosunSplat` 全程训练；另有首次调试中间目录 `work/*-solidfix` 与 `output/*-solidfix` 及诊断图目录 `work/debug-skybox-pillars/` 留在本地供复核。
+
+
 

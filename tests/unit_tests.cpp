@@ -2794,6 +2794,180 @@ void TestSupervisionLasSolidBridgesCloseWallsGuardsGlassAndFoliage() {
   }
 }
 
+void TestSupervisionLasSolidPinholeMidRangeAndFullResSkyRim() {
+  // 1) Pure-LAS isolated 1-px interior pinholes on a close wall must heal to 100% Solid even when
+  //    metric_depth is absent or geo_invalid=255, while L-corners of glass panes stay 0% Solid.
+  {
+    constexpr int W = 96, H = 96;
+    Image las = Image::Create(W, H, 1, PixelType::F32, true);
+    Image all_inv = Image::Create(W, H, 1, PixelType::U8, false);
+    std::fill(all_inv.bytes.begin(), all_inv.bytes.end(), uint8_t(255));
+    // Close solid wall [6..46, 6..46) at d=2.0m with scattered 1-px pinholes every 3 px.
+    for (int y = 6; y < 46; ++y) {
+      for (int x = 6; x < 46; ++x) {
+        if ((x % 3 == 0) && (y % 3 == 0))
+          continue;  // 1-px pinhole surrounded by 8 valid neighbors
+        las.At<float>(y, x) = 2.0f + 0.002f * float(x - 26);
+      }
+    }
+    // Glass window [16..36, 62..82) inside a 2.0m wall [8..44, 54..90): L-corner (62, 16) has
+    // 5 wall neighbors and must never be pinhole-filled or marked Solid.
+    for (int y = 8; y < 44; ++y) {
+      for (int x = 54; x < 90; ++x) {
+        const bool in_glass = (y >= 16 && y < 36 && x >= 62 && x < 82);
+        if (!in_glass)
+          las.At<float>(y, x) = 2.0f;
+      }
+    }
+    const Image solid_no_md = BuildLasSolidGrid(&las, nullptr, all_inv, 320.0);
+    int wall_tot = 0, wall_solid = 0;
+    for (int y = 10; y < 42; ++y) {
+      for (int x = 10; x < 42; ++x) {
+        ++wall_tot;
+        if (solid_no_md.At<uint8_t>(y, x) != 0)
+          ++wall_solid;
+      }
+    }
+    Require(wall_solid == wall_tot,
+            "Isolated 1-px interior LAS pinholes must heal to 100% Solid without metric_depth");
+    int glass_solid = 0;
+    for (int y = 16; y < 36; ++y)
+      for (int x = 61; x < 82; ++x)
+        if (solid_no_md.At<uint8_t>(y, x) != 0)
+          ++glass_solid;
+    Require(glass_solid == 0,
+            "Glass pane, L-corner, and wall-to-glass border x=61 must remain 0% Solid");
+  }
+
+  // 2) Mid-range narrow concrete pillar (d=8.0m >= 0.015*320=4.8m, 7-grid-px wide) preserves
+  //    5/7 width Solid (1-grid-px margin), while 1-px wire and 2-px strip at d=8.0m stay 0% Solid.
+  {
+    constexpr int W = 80, H = 64;
+    Image las = Image::Create(W, H, 1, PixelType::F32, true);
+    Image zero_inv = Image::Create(W, H, 1, PixelType::U8, true);
+    for (int y = 8; y < 56; ++y) {
+      for (int x = 16; x < 23; ++x)
+        las.At<float>(y, x) = 8.0f;  // 7-grid-px concrete pillar
+      las.At<float>(y, 44) = 8.0f;   // 1-px wire
+      las.At<float>(y, 56) = 8.0f;   // 2-px strip
+      las.At<float>(y, 57) = 8.0f;
+    }
+    const Image solid = BuildLasSolidGrid(&las, nullptr, zero_inv, 320.0);
+    int pillar_solid = 0;
+    for (int x = 16; x < 23; ++x)
+      if (solid.At<uint8_t>(32, x) != 0)
+        ++pillar_solid;
+    Require(pillar_solid == 5,
+            "7-grid-px mid-range concrete pillar at d=8m must preserve 5/7 grid width Solid");
+    int wire_solid = 0;
+    for (int y = 8; y < 56; ++y)
+      for (int x = 35; x < 70; ++x)
+        if (solid.At<uint8_t>(y, x) != 0)
+          ++wire_solid;
+    Require(wire_solid == 0, "1-px wire and 2-px strip at d=8m must remain 0% Solid");
+  }
+
+  // 2b) Parallel 1-px wires (d=8m) and parallel 2-px struts (d=2m) separated by a 1-px empty air
+  //     slit must stay 0% Solid (air slit must never cascade through las_filled into las_cont).
+  {
+    constexpr int W = 80, H = 64;
+    Image las = Image::Create(W, H, 1, PixelType::F32, true);
+    Image zero_inv = Image::Create(W, H, 1, PixelType::U8, true);
+    for (int y = 8; y < 56; ++y) {
+      // Twin 1-px wires at x=12, 14 with 1-px air slit at x=13 (d=8m >= close_overhang_d)
+      las.At<float>(y, 12) = 8.0f;
+      las.At<float>(y, 14) = 8.0f;
+      // Twin 2-px struts at x=40,41 and x=43,44 with 1-px air slit at x=42 (d=2m < close_overhang_d)
+      las.At<float>(y, 40) = 2.0f;
+      las.At<float>(y, 41) = 2.0f;
+      las.At<float>(y, 43) = 2.0f;
+      las.At<float>(y, 44) = 2.0f;
+    }
+    const Image solid = BuildLasSolidGrid(&las, nullptr, zero_inv, 320.0);
+    Require(CountNonZero(solid) == 0,
+            "1-px air slits between parallel 1-px wires or 2-px struts must remain 0% Solid");
+  }
+
+  // 3) Single-scale monocular drift (~19% scale offset) still bridges sparse close wall via
+  //    4-quadrant enclosure, while 3.0m behind-glass LAS over 2.0m md (50% offset) stays 0% Solid.
+  {
+    constexpr int W = 128, H = 64;
+    Image las = Image::Create(W, H, 1, PixelType::F32, true);
+    Image md = Image::Create(W, H, 1, PixelType::F32, true);
+    Image zero_inv = Image::Create(W, H, 1, PixelType::U8, true);
+    for (int y = 8; y < 56; ++y) {
+      for (int x = 8; x < 56; ++x) {
+        md.At<float>(y, x) = 1.68f;  // |2.0 - 1.68| / 1.68 = 19% <= 25%
+        if ((x % 2 == 0) && (y % 2 == 0))
+          las.At<float>(y, x) = 2.0f;
+      }
+      for (int x = 72; x < 120; ++x) {
+        md.At<float>(y, x) = 2.0f;
+        const bool in_glass = (y >= 18 && y < 46 && x >= 82 && x < 110);
+        if (!in_glass)
+          las.At<float>(y, x) = 2.0f;
+        else if ((x % 2 == 0) && (y % 2 == 0))
+          las.At<float>(y, x) = 3.0f;  // 50% behind-glass return > 25% tolerance
+      }
+    }
+    const Image solid = BuildLasSolidGrid(&las, &md, zero_inv, 320.0);
+    int drift_tot = 0, drift_solid = 0;
+    for (int y = 16; y < 48; ++y) {
+      for (int x = 16; x < 48; ++x) {
+        ++drift_tot;
+        if (solid.At<uint8_t>(y, x) != 0)
+          ++drift_solid;
+      }
+    }
+    Require(drift_solid * 20 >= drift_tot * 19,
+            "19% single-scale monocular drift on sparse close wall must bridge >= 95% Solid");
+    int glass_solid = 0;
+    for (int y = 18; y < 46; ++y)
+      for (int x = 81; x < 110; ++x)
+        if (solid.At<uint8_t>(y, x) != 0)
+          ++glass_solid;
+    Require(glass_solid == 0, "Behind-glass 3.0m LAS over 2.0m md must remain 0% Solid");
+  }
+
+  // 4) BuildFullResSkyRimMask produces exact Chebyshev-radius rim and empty on no-sky masks.
+  {
+    Image full = Image::Create(64, 64, 1, PixelType::U8, false);
+    std::fill(full.bytes.begin(), full.bytes.end(), uint8_t(255));
+    Require(BuildFullResSkyRimMask(full, 3).Empty(), "No-sky mask must return empty rim");
+    for (int y = 16; y < 26; ++y)
+      for (int x = 20; x < 30; ++x)
+        full.At<uint8_t>(y, x) = 128;
+    const Image rim = BuildFullResSkyRimMask(full, 3);
+    Require(rim.width == 64 && rim.height == 64, "Sky rim dimensions must match input");
+    int inside = 0, outside = 0;
+    for (int y = 0; y < 64; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        const bool expected = (y >= 13 && y < 29 && x >= 17 && x < 33);
+        const bool got = rim.At<uint8_t>(y, x) != 0;
+        if (expected) {
+          Require(got, "Pixel within Chebyshev radius 3 of sky must be marked in rim");
+          ++inside;
+        } else {
+          Require(!got, "Pixel beyond Chebyshev radius 3 of sky must stay outside rim");
+          ++outside;
+        }
+      }
+    }
+    Require(inside == 16 * 16 && outside == 64 * 64 - 16 * 16, "Exact rim pixel count mismatch");
+    // INT_MAX radius must clamp safely without signed overflow and cover entire image.
+    const Image rim_max = BuildFullResSkyRimMask(full, std::numeric_limits<int>::max());
+    Require(CountNonZero(rim_max) == 64 * 64, "INT_MAX sky rim radius must clamp safely");
+    bool threw = false;
+    try {
+      Image bad = Image::Create(16, 16, 1, PixelType::F32, true);
+      (void)BuildFullResSkyRimMask(bad, 2);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    Require(threw, "BuildFullResSkyRimMask must throw on non-U8 pixel type");
+  }
+}
+
 void TestLasPlyParallelAndInMemoryRecolorParity() {
   TempDirGuard tmp("las_ply_recolor_parity");
   const Eigen::Vector3d origin(10.0, -5.0, 0.0);
@@ -4785,6 +4959,356 @@ void TestStaticMasksJudgeSpanShareAndRestoreDilation() {
                     "span_share_minimum must be 0.60");
   Require(rules.at("restore_dilation").get<std::string>() == "adaptive_scale_ceil",
           "restore_dilation rule must be adaptive_scale_ceil");
+}
+
+void TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires() {
+  using namespace static_masks_internal;
+  // 1) BuildLasSkyGuard marks raw valid LAS with LasGuardValid, heals isolated 1-px interior
+  //    pinholes for LasGuardInterior only, and rejects borders, isolated hits, and foliage.
+  {
+    Image depth = Image::Create(64, 64, 1, PixelType::F32, true);
+    for (int y = 8; y < 28; ++y)
+      for (int x = 8; x < 28; ++x)
+        depth.At<float>(y, x) = 5.0f;
+    depth.At<float>(18, 18) = 0.0f;  // isolated 1-px interior LAS scanline pinhole
+    depth.At<float>(40, 12) = 5.0f;  // isolated 1-px return
+    for (int y = 36; y < 56; ++y)
+      for (int x = 36; x < 56; ++x)
+        depth.At<float>(y, x) = (((x / 2) + (y / 2)) % 2 == 0) ? 3.0f : 8.0f;
+    const Image guard = BuildLasSkyGuard(depth);
+    Require(guard.At<uint8_t>(18, 18) == LasGuardInterior,
+            "Isolated 1-px pinhole must heal LasGuardInterior while keeping raw LasGuardValid == 0");
+    Require((guard.At<uint8_t>(16, 16) & (LasGuardValid | LasGuardInterior)) ==
+                (LasGuardValid | LasGuardInterior),
+            "Solid LAS block interior must set both LasGuardValid and LasGuardInterior");
+    Require(guard.At<uint8_t>(8, 18) == LasGuardValid && guard.At<uint8_t>(9, 18) == LasGuardValid,
+            "Outer 2 grid-px border of LAS block must set LasGuardValid only (not Interior)");
+    Require(guard.At<uint8_t>(40, 12) == LasGuardValid,
+            "Isolated 1-px LAS return must set LasGuardValid only");
+    int foliage_interior = 0;
+    for (int y = 36; y < 56; ++y)
+      for (int x = 36; x < 56; ++x)
+        if (guard.At<uint8_t>(y, x) & LasGuardInterior)
+          ++foliage_interior;
+    Require(foliage_interior == 0, "Depth-discontinuous foliage must never set LasGuardInterior");
+
+    // Verify RescueLasInteriorSky: rescues 128->255 only where LasGuardInterior is set, leaves
+    // LasGuardValid-only 128 pixels untouched, and never alters 0 ignore pixels.
+    Image m = Image::Create(128, 128, 1, PixelType::U8, false);
+    std::fill(m.bytes.begin(), m.bytes.end(), uint8_t(128));
+    m.At<uint8_t>(36, 36) = 0;  // ignore pixel overlaid on LasGuardInterior
+    const uint64_t rescued = RescueLasInteriorSky(guard, m);
+    Require(rescued > 0, "RescueLasInteriorSky must rescue LasGuardInterior sky pixels");
+    Require(m.At<uint8_t>(32, 32) == 255, "LasGuardInterior sky pixel must rescue to 255");
+    Require(m.At<uint8_t>(36, 36) == 0, "RescueLasInteriorSky must never alter 0 ignore pixels");
+    Require(m.At<uint8_t>(16, 36) == 128 && m.At<uint8_t>(80, 24) == 128,
+            "LasGuardValid-only border and isolated LAS pixels must stay 128");
+  }
+
+  // 2) RefineOutdoorSkyBoundary:
+  //    - Bright white concrete pillar (mask=255, no LAS) adjacent to bright white sky must NOT
+  //      lose any pixel to 128 sky.
+  //    - Thin dark wire (mask=128) in the sky edge band IS rescued back to 255.
+  //    - Enclosed sky pore inside dark green foliage IS opened to 128 when valid LAS == 0, while
+  //      an identical pore backed by raw LasGuardValid stays 255.
+  {
+    TempDirGuard tmp("static_masks_sky_boundary");
+    constexpr int W = 400, H = 400;
+    Image bgr = Image::Create(W, H, 3, PixelType::U8, false);
+    Image mask = Image::Create(W, H, 1, PixelType::U8, false);
+    Image guard = Image::Create(W, H, 1, PixelType::U8, true);
+    for (int y = 0; y < H; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      uint8_t* mp = mask.Row<uint8_t>(y);
+      for (int x = 0; x < W; ++x) {
+        if (y < 220) {
+          bp[3 * x] = 245;
+          bp[3 * x + 1] = 245;
+          bp[3 * x + 2] = 245;
+          mp[x] = 128;
+        } else {
+          bp[3 * x] = 45;
+          bp[3 * x + 1] = 50;
+          bp[3 * x + 2] = 55;
+          mp[x] = 255;
+        }
+      }
+    }
+    // Bright white concrete pillar [x=60..108, y=40..220), mask=255, zero LAS!
+    for (int y = 40; y < 220; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      uint8_t* mp = mask.Row<uint8_t>(y);
+      for (int x = 60; x < 108; ++x) {
+        bp[3 * x] = 242;
+        bp[3 * x + 1] = 243;
+        bp[3 * x + 2] = 244;
+        mp[x] = 255;
+      }
+    }
+    // Thin dark wire inside sky edge band (dist_in <= r_in=9 from y=220), wrongly marked 128.
+    for (int y = 213; y < 217; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      for (int x = 140; x < 220; ++x) {
+        bp[3 * x] = 20;
+        bp[3 * x + 1] = 20;
+        bp[3 * x + 2] = 20;
+      }
+    }
+    // Dark green foliage canopy [x=250..360, y=160..220), mask=255, with two 6x6 bright sky pores.
+    for (int y = 160; y < 220; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      uint8_t* mp = mask.Row<uint8_t>(y);
+      for (int x = 250; x < 360; ++x) {
+        bp[3 * x] = 28;
+        bp[3 * x + 1] = 58;
+        bp[3 * x + 2] = 25;
+        mp[x] = 255;
+      }
+    }
+    // Pore 1 [x=274..280, y=164..170): strictly inside sky_outer \ sky_roi (dist_out = 4..10 <
+    //        r_out = 14) with zero LAS -> tests expanded canopy_zone opening to 128.
+    // Pore 2 [x=320..326, y=164..170): same outer zone but covered by raw LasGuardValid -> stays 255.
+    for (int y = 164; y < 170; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      for (int x = 274; x < 280; ++x) {
+        bp[3 * x] = 245;
+        bp[3 * x + 1] = 245;
+        bp[3 * x + 2] = 245;
+      }
+      for (int x = 320; x < 326; ++x) {
+        bp[3 * x] = 245;
+        bp[3 * x + 1] = 245;
+        bp[3 * x + 2] = 245;
+        guard.At<uint8_t>(y, x) = LasGuardValid;
+      }
+    }
+    // Isolated 1-px LAS return inside flat white sky (e.g., stray hit on thin cable junction)
+    // must NOT box-blur a 128->255 halo into surrounding empty white sky.
+    guard.At<uint8_t>(215, 25) = LasGuardValid;
+    const fs::path photo_path = tmp.path / "synthetic_sky.png";
+    WriteImage(photo_path, bgr, 1);
+
+    Scene scene;
+    Exposure si;
+    si.id = 0;
+    si.camera = 0;
+    si.name = "L/synthetic_sky.png";
+    si.source = photo_path;
+    scene.images.push_back(si);
+
+    Reconstruction model;
+    Camera cam;
+    cam.label = "L";
+    cam.width = W;
+    cam.height = H;
+    cam.params = {150.0, 150.0, 200.0, 200.0, 0.0, 0.0, 0.0, 0.0};
+    model.cameras = {cam, cam};
+    model.images.resize(1);
+    model.images[0].camera = 0;
+    model.images[0].registered = true;
+
+    std::function<fs::path(uint32_t)> dummy = [](uint32_t) { return fs::path{}; };
+    Context ctx{scene, model, nullptr, dummy, dummy};
+    Image dom = Image::Create(W, H, 1, PixelType::U8, false);
+    std::fill(dom.bytes.begin(), dom.bytes.end(), uint8_t(255));
+    ctx.full_domains[0] = dom;
+    ctx.full_domains[1] = dom;
+    ctx.las_sky_guard.push_back(std::move(guard));
+
+    ApplyCounts counts;
+    RefineOutdoorSkyBoundary(ctx, 0, mask, counts);
+
+    int pillar_eaten = 0;
+    for (int y = 40; y < 220; ++y)
+      for (int x = 60; x < 108; ++x)
+        if (mask.At<uint8_t>(y, x) != 255)
+          ++pillar_eaten;
+    Require(pillar_eaten == 0,
+            "Bright white concrete pillar next to white sky must lose 0 pixels to 128 sky");
+
+    int wire_rescued = 0;
+    for (int y = 213; y < 217; ++y)
+      for (int x = 145; x < 215; ++x)
+        if (mask.At<uint8_t>(y, x) == 255)
+          ++wire_rescued;
+    Require(wire_rescued > 100 && counts.sky_edge_to_static > 0,
+            "Dark thin wire inside sky edge band must be rescued from 128 to 255");
+
+    int pore1_sky = 0, pore2_sky = 0;
+    for (int y = 164; y < 170; ++y) {
+      for (int x = 274; x < 280; ++x)
+        if (mask.At<uint8_t>(y, x) == 128)
+          ++pore1_sky;
+      for (int x = 320; x < 326; ++x)
+        if (mask.At<uint8_t>(y, x) == 128)
+          ++pore2_sky;
+    }
+    Require(pore1_sky == 36 && counts.sky_edge_to_sky >= 36,
+            "Un-guarded canopy sky pore inside sky_outer \\ sky_roi must open to 128");
+    Require(pore2_sky == 0,
+            "LAS-guarded canopy pore (LasGuardValid) must never flip to 128");
+    int flat_sky_halo = 0;
+    for (int y = 210; y < 219; ++y)
+      for (int x = 20; x < 31; ++x)
+        if (mask.At<uint8_t>(y, x) != 128)
+          ++flat_sky_halo;
+    Require(flat_sky_halo == 0,
+            "1-px raw LasGuardValid hit in flat white sky must not bleed a 128->255 halo");
+  }
+
+  // 2b) Half-res production path (max(W,H) = 2240 > 2200 -> use_half == true): verifies identical
+  //     invariants through ColorHalf decode, half-res guided filter, simultaneous b!=0 && p!=0
+  //     write-back inside sky_outer \ sky_roi, and full-res LasGuardValid locking.
+  {
+    TempDirGuard tmp("static_masks_sky_boundary_half");
+    constexpr int W = 2240, H = 320;
+    Image bgr = Image::Create(W, H, 3, PixelType::U8, false);
+    Image mask = Image::Create(W, H, 1, PixelType::U8, false);
+    Image guard = Image::Create(W / 2, H / 2, 1, PixelType::U8, true);
+    for (int y = 0; y < H; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      uint8_t* mp = mask.Row<uint8_t>(y);
+      for (int x = 0; x < W; ++x) {
+        if (y < 180) {
+          bp[3 * x] = 245;
+          bp[3 * x + 1] = 245;
+          bp[3 * x + 2] = 245;
+          mp[x] = 128;
+        } else {
+          bp[3 * x] = 45;
+          bp[3 * x + 1] = 50;
+          bp[3 * x + 2] = 55;
+          mp[x] = 255;
+        }
+      }
+    }
+    // Bright white concrete pillar [x=200..300, y=40..180), mask=255, zero LAS.
+    for (int y = 40; y < 180; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      uint8_t* mp = mask.Row<uint8_t>(y);
+      for (int x = 200; x < 300; ++x) {
+        bp[3 * x] = 242;
+        bp[3 * x + 1] = 243;
+        bp[3 * x + 2] = 244;
+        mp[x] = 255;
+      }
+    }
+    // Dark wire inside half-res sky edge band (dist_in = 2..8 <= 2*r_in=10), marked 128.
+    for (int y = 172; y < 178; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      for (int x = 500; x < 660; ++x) {
+        bp[3 * x] = 20;
+        bp[3 * x + 1] = 20;
+        bp[3 * x + 2] = 20;
+      }
+    }
+    // Dark green foliage [x=900..1200, y=100..180), mask=255, with two 8x8 bright pores inside
+    // sky_outer \ sky_roi (dist_out = 4..12 full-res px < 2*r_out = 16).
+    for (int y = 100; y < 180; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      uint8_t* mp = mask.Row<uint8_t>(y);
+      for (int x = 900; x < 1200; ++x) {
+        bp[3 * x] = 28;
+        bp[3 * x + 1] = 58;
+        bp[3 * x + 2] = 25;
+        mp[x] = 255;
+      }
+    }
+    for (int y = 104; y < 112; ++y) {
+      uint8_t* bp = bgr.Row<uint8_t>(y);
+      for (int x = 980; x < 988; ++x) {
+        bp[3 * x] = 245;
+        bp[3 * x + 1] = 245;
+        bp[3 * x + 2] = 245;
+      }
+      for (int x = 1080; x < 1088; ++x) {
+        bp[3 * x] = 245;
+        bp[3 * x + 1] = 245;
+        bp[3 * x + 2] = 245;
+        guard.At<uint8_t>(y / 2, x / 2) = LasGuardValid;
+      }
+    }
+    // Stray 1-px raw LAS hit in flat white sky.
+    guard.At<uint8_t>(175 / 2, 1500 / 2) = LasGuardValid;
+
+    const fs::path photo_path = tmp.path / "synthetic_sky_half.png";
+    WriteImage(photo_path, bgr, 1);
+
+    Scene scene;
+    Exposure si;
+    si.id = 0;
+    si.camera = 0;
+    si.name = "L/synthetic_sky_half.png";
+    si.source = photo_path;
+    scene.images.push_back(si);
+
+    Reconstruction model;
+    Camera cam;
+    cam.label = "L";
+    cam.width = W;
+    cam.height = H;
+    cam.params = {600.0, 600.0, 1120.0, 160.0, 0.0, 0.0, 0.0, 0.0};
+    model.cameras = {cam, cam};
+    model.images.resize(1);
+    model.images[0].camera = 0;
+    model.images[0].registered = true;
+
+    std::function<fs::path(uint32_t)> dummy = [](uint32_t) { return fs::path{}; };
+    Context ctx{scene, model, nullptr, dummy, dummy};
+    Image dom = Image::Create(W, H, 1, PixelType::U8, false);
+    std::fill(dom.bytes.begin(), dom.bytes.end(), uint8_t(255));
+    ctx.full_domains[0] = dom;
+    ctx.full_domains[1] = dom;
+    ctx.las_sky_guard.push_back(std::move(guard));
+
+    ApplyCounts counts;
+    RefineOutdoorSkyBoundary(ctx, 0, mask, counts);
+
+    int pillar_eaten = 0;
+    for (int y = 40; y < 180; ++y)
+      for (int x = 200; x < 300; ++x)
+        if (mask.At<uint8_t>(y, x) != 255)
+          ++pillar_eaten;
+    Require(pillar_eaten == 0,
+            "Half-res sky refinement must lose 0 white concrete pillar pixels to 128");
+
+    int wire_rescued = 0;
+    for (int y = 172; y < 178; ++y)
+      for (int x = 510; x < 650; ++x)
+        if (mask.At<uint8_t>(y, x) == 255)
+          ++wire_rescued;
+    Require(wire_rescued > 400 && counts.sky_edge_to_static > 0,
+            "Half-res sky refinement must rescue dark wire from 128 to 255");
+
+    int pore1_sky = 0, pore2_sky = 0;
+    for (int y = 104; y < 112; ++y) {
+      for (int x = 980; x < 988; ++x)
+        if (mask.At<uint8_t>(y, x) == 128)
+          ++pore1_sky;
+      for (int x = 1080; x < 1088; ++x)
+        if (mask.At<uint8_t>(y, x) == 128)
+          ++pore2_sky;
+    }
+    Require(pore1_sky == 64 && counts.sky_edge_to_sky >= 64,
+            "Half-res sky refinement must open un-guarded outer canopy pore (b!=0 && p!=0) to 128");
+    Require(pore2_sky == 0,
+            "Half-res sky refinement must keep LasGuardValid canopy pore at 255");
+
+    int flat_sky_halo = 0;
+    for (int y = 168; y < 179; ++y)
+      for (int x = 1490; x < 1510; ++x)
+        if (mask.At<uint8_t>(y, x) != 128)
+          ++flat_sky_halo;
+    Require(flat_sky_halo == 0,
+            "Half-res sky refinement must not bleed 1-px raw LAS hit into flat white sky");
+  }
+
+  // 3) StaticMaskRules exports sky_edge_mode and sky_las_interior_rescue for cache invalidation.
+  const Json rules = StaticMaskRules();
+  Require(rules.at("sky_edge_mode").get<std::string>() == "rescue_static_and_canopy_pores_v2",
+          "StaticMaskRules must export sky_edge_mode=rescue_static_and_canopy_pores_v2");
+  Require(rules.at("sky_las_interior_rescue").get<bool>(),
+          "StaticMaskRules must export sky_las_interior_rescue=true");
 }
 
 void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
@@ -13907,6 +14431,10 @@ int main() {
        geosun::TestStaticMasksRigOccluderUnitSobelScale},
       {"StaticMasks_JudgeSpanShareAndRestoreDilation",
        geosun::TestStaticMasksJudgeSpanShareAndRestoreDilation},
+      {"Supervision_LasSolidPinholeMidRangeAndFullResSkyRim",
+       geosun::TestSupervisionLasSolidPinholeMidRangeAndFullResSkyRim},
+      {"StaticMasks_SkyBoundaryProtectsWhitePillarsAndRescuesWires",
+       geosun::TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires},
       {"DynamicLasFilter_SyncMaskNearCamAndClockFallback",
        geosun::TestDynamicLasFilterSyncMaskNearCamAndClockFallback},
       {"SupervisionGpu_SurfelPlaneSnapReducesShallowBias",

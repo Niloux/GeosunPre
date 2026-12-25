@@ -417,6 +417,127 @@ Image GuidedFilterColor(ImageView bgr_roi, ImageView p, ImageView band, int radi
 }
 }  // namespace
 
+Image BuildLasSkyGuard(ImageView depth) {
+  if (depth.Empty() || depth.type != PixelType::F32 || depth.channels != 1)
+    return {};
+  const int w = depth.width, h = depth.height;
+  Image guard = Image::Create(w, h, 1, PixelType::U8, true);
+  // Keep LasGuardValid strictly from raw depth > 0 so canopy-pore locking stays exact.
+  Image las_filled = Image::Create(w, h, 1, PixelType::F32, false);
+  for (int y = 0; y < h; ++y) {
+    const float* row = depth.Row<float>(y);
+    uint8_t* grow = guard.Row<uint8_t>(y);
+    float* frow = las_filled.Row<float>(y);
+    for (int x = 0; x < w; ++x) {
+      const float d = row[x];
+      if (d > 0.f && std::isfinite(d)) {
+        grow[x] = LasGuardValid;
+        frow[x] = d;
+      } else {
+        frow[x] = 0.f;
+      }
+    }
+  }
+  // Heal isolated 1-px interior LAS pinholes (non-cascading, >= 5/8 neighbors + L&R and U&D
+  // orthogonal bracket + same depth surface) for LasGuardInterior only, so a single scanline
+  // pinhole inside an overexposed white wall does not punch a 5x5 grid-px 128 sky hole.
+  for (int y = 1; y + 1 < h; ++y) {
+    const float* r_prev = depth.Row<float>(y - 1);
+    const float* r_curr = depth.Row<float>(y);
+    const float* r_next = depth.Row<float>(y + 1);
+    float* dst_row = las_filled.Row<float>(y);
+    for (int x = 1; x + 1 < w; ++x) {
+      if (dst_row[x] > 0.f)
+        continue;
+      const bool has_lr = (r_curr[x - 1] > 0.f && std::isfinite(r_curr[x - 1]) &&
+                           r_curr[x + 1] > 0.f && std::isfinite(r_curr[x + 1]));
+      const bool has_ud = (r_prev[x] > 0.f && std::isfinite(r_prev[x]) &&
+                           r_next[x] > 0.f && std::isfinite(r_next[x]));
+      if (!(has_lr && has_ud))
+        continue;
+      const float* rows[3] = {r_prev, r_curr, r_next};
+      int valid_n = 0;
+      float d_min = std::numeric_limits<float>::infinity();
+      float d_max = 0.f;
+      for (int dy = 0; dy < 3; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (dy == 1 && dx == 0)
+            continue;
+          const float dn = rows[dy][x + dx];
+          if (dn > 0.f && std::isfinite(dn)) {
+            ++valid_n;
+            d_min = std::min(d_min, dn);
+            d_max = std::max(d_max, dn);
+          }
+        }
+      }
+      if (valid_n >= 5 && d_max - d_min <= std::max(0.15f * d_min, 0.25f))
+        dst_row[x] = 0.5f * (d_min + d_max);
+    }
+  }
+  Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
+  for (int y = 1; y + 1 < h; ++y) {
+    const float* row_prev = las_filled.Row<float>(y - 1);
+    const float* row_curr = las_filled.Row<float>(y);
+    const float* row_next = las_filled.Row<float>(y + 1);
+    uint8_t* crow = las_cont.Row<uint8_t>(y);
+    for (int x = 1; x + 1 < w; ++x) {
+      const float d = row_curr[x];
+      if (!(d > 0.f) || !std::isfinite(d))
+        continue;
+      const float tol = std::max(0.15f * d, 0.25f);
+      const float* rows[3] = {row_prev, row_curr, row_next};
+      bool continuous = true;
+      for (int dy = 0; dy < 3 && continuous; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (dy == 1 && dx == 0)
+            continue;
+          const float dn = rows[dy][x + dx];
+          if (!(dn > 0.f) || !std::isfinite(dn) || std::abs(dn - d) > tol) {
+            continuous = false;
+            break;
+          }
+        }
+      }
+      if (continuous)
+        crow[x] = 255;
+    }
+  }
+  const Image interior = Erode(las_cont, 3, 3, MorphShape::Rect, BorderMode::Constant, 0.0);
+  const size_t n = guard.Pixels();
+  for (size_t i = 0; i < n; ++i)
+    if (interior.bytes[i])
+      guard.bytes[i] |= LasGuardInterior;
+  return guard;
+}
+
+uint64_t RescueLasInteriorSky(ImageView las_sky_guard, Image& mask) {
+  if (las_sky_guard.Empty() || mask.Empty() || las_sky_guard.type != PixelType::U8 ||
+      las_sky_guard.channels != 1 || mask.type != PixelType::U8 || mask.channels != 1)
+    return 0;
+  const int w = mask.width, h = mask.height;
+  const double sx = double(las_sky_guard.width) / double(w);
+  const double sy = double(las_sky_guard.height) / double(h);
+  std::vector<int> gx_map(static_cast<size_t>(w));
+  for (int x = 0; x < w; ++x)
+    gx_map[size_t(x)] = std::min(int(std::floor(x * sx)), las_sky_guard.width - 1);
+  uint64_t cleared = 0;
+  for (int y = 0; y < h; ++y) {
+    uint8_t* mrow = mask.Row<uint8_t>(y);
+    if (!std::memchr(mrow, 128, size_t(w)))
+      continue;
+    const int gy = std::min(int(std::floor(y * sy)), las_sky_guard.height - 1);
+    const uint8_t* grow = las_sky_guard.Row<uint8_t>(gy);
+    for (int x = 0; x < w; ++x) {
+      if (mrow[x] == 128 && (grow[gx_map[size_t(x)]] & LasGuardInterior)) {
+        mrow[x] = 255;
+        ++cleared;
+      }
+    }
+  }
+  return cleared;
+}
+
 void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
                               ApplyCounts& counts) {
   const uint32_t cam_idx = context.model.images[id].camera;
@@ -463,21 +584,25 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     if (bgr.width != camera.width || bgr.height != camera.height || bgr.channels != 3)
       throw std::runtime_error("Photo size differs from its camera: " + context.scene.images[id].name);
     Image las_lock = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
-    if (!context.las_interior[id].Empty()) {
-      const auto& li = context.las_interior[id];
-      const double sx = double(li.width) / double(camera.width);
-      const double sy = double(li.height) / double(camera.height);
+    if (!context.las_sky_guard[id].Empty()) {
+      const auto& lg = context.las_sky_guard[id];
+      const double sx = double(lg.width) / double(camera.width);
+      const double sy = double(lg.height) / double(camera.height);
       for (int y = 0; y < roi.height; ++y) {
-        const int ly = std::min(int(std::floor((roi.y + y) * sy)), li.height - 1);
-        const uint8_t* lrow = li.Row<uint8_t>(ly);
+        const int ly = std::min(int(std::floor((roi.y + y) * sy)), lg.height - 1);
+        const uint8_t* lrow = lg.Row<uint8_t>(ly);
         uint8_t* dst = las_lock.Row<uint8_t>(y);
         for (int x = 0; x < roi.width; ++x)
-          dst[x] = lrow[std::min(int(std::floor((roi.x + x) * sx)), li.width - 1)];
+          dst[x] = (lrow[std::min(int(std::floor((roi.x + x) * sx)), lg.width - 1)] &
+                    LasGuardValid)
+                       ? uint8_t(255)
+                       : uint8_t(0);
       }
     }
     Image mask_roi = Crop(mask, roi);
     const Image dom_roi = Crop(context.full_domains[cam_idx], roi);
-    const Image editable = AndU8(AndU8(NeqU8(dom_roi, 0), NeqU8(mask_roi, 0)), EqU8(las_lock, 0));
+    const Image active_roi = AndU8(NeqU8(dom_roi, 0), NeqU8(mask_roi, 0));
+    const Image editable_to_sky = AndU8(active_roi, EqU8(las_lock, 0));
     const Image dist_out = DistanceTransformL2(EqU8(sky_roi, 0));
     const Image sky_outer = LeF32(dist_out, float(r_out));
     const Image sky_fg_shell = LeF32(dist_out, float(r_fg));
@@ -495,14 +620,13 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     LocalColorStats(bgr_roi, fg_seed, 2 * r_stat + 1, .05f * .05f, mu_fg_ds, var_fg_ds);
     const Image p_prior =
         BoxFilterF32(sky_roi, 2 * r_gf + 1, 2 * r_gf + 1, true, BorderMode::Reflect101);
-    const Image band = AndU8(AndNotU8(sky_outer, sky_core), editable);
+    const Image band = AndU8(AndNotU8(sky_outer, sky_core), active_roi);
     const auto ds_x_axes = BuildResizeAxis(mu_sky_ds[0].width, roi.width);
     const auto ds_y_axes = BuildResizeAxis(mu_sky_ds[0].height, roi.height);
     const auto& lut = ByteToFloatLut();
     Image p0 = Image::Create(roi.width, roi.height, 1, PixelType::F32, false);
     for (int y = 0; y < roi.height; ++y) {
       const uint8_t* bp = band.Row<uint8_t>(y);
-      const uint8_t* lp = las_lock.Row<uint8_t>(y);
       const uint8_t* mp = mask_roi.Row<uint8_t>(y);
       const uint8_t* dp = dom_roi.Row<uint8_t>(y);
       const uint8_t* sp = sky_roi.Row<uint8_t>(y);
@@ -511,7 +635,9 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       const AxisSample& ys = ds_y_axes[size_t(y)];
       float* out = p0.Row<float>(y);
       for (int x = 0; x < roi.width; ++x) {
-        if (bp[x]) {
+        if (!mp[x] || !dp[x]) {
+          out[x] = 0.f;
+        } else if (bp[x]) {
           const AxisSample& xs = ds_x_axes[size_t(x)];
           const uint8_t* px = bgr_p + 3 * x;
           const float c0 = lut[px[0]], c1 = lut[px[1]], c2 = lut[px[2]];
@@ -535,33 +661,32 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
           const float logit =
               std::clamp(std::log(prior / (1.f - prior)) + .5f * (d_fg2 - d_sky2), -20.f, 20.f);
           out[x] = 1.f / (1.f + std::exp(-logit));
-        } else if (lp[x] || !mp[x] || !dp[x]) {
-          out[x] = 0.f;
         } else {
           out[x] = sp[x] ? 1.f : 0.f;
         }
       }
     }
     const Image alpha_sky = GuidedFilterColor(bgr_roi, p0, band, r_gf, 1e-3f, true);
+    // One-way edge rescue (128 -> 255 only): preserves thin wires/poles dropped into 128 without
+    // letting color-only sky Gaussians erode bright white concrete pillars/beams into 128 sky.
     for (int y = 0; y < roi.height; ++y) {
       const uint8_t* bp = band.Row<uint8_t>(y);
       const float* ap = alpha_sky.Row<float>(y);
       uint8_t* mp = mask_roi.Row<uint8_t>(y);
       uint8_t* dst_full = mask.Row<uint8_t>(roi.y + y) + roi.x;
       for (int x = 0; x < roi.width; ++x) {
-        if (!bp[x])
+        if (!bp[x] || mp[x] != 128)
           continue;
-        const uint8_t next = ap[x] >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
-        if (mp[x] == 255 && next == 128)
-          ++counts.sky_edge_to_sky;
-        else if (mp[x] == 128 && next == 255)
+        if (ap[x] < float(SkyEdgeAlphaThreshold)) {
+          mp[x] = 255;
+          dst_full[x] = 255;
           ++counts.sky_edge_to_static;
-        mp[x] = next;
-        dst_full[x] = next;
+        }
       }
     }
     const Image mask_is_255 = EqU8(mask_roi, 255);
-    const Image canopy_zone = AndU8(AndNotU8(sky_canopy, sky_outer), AndU8(editable, mask_is_255));
+    const Image canopy_zone =
+        AndU8(AndNotU8(sky_canopy, sky_roi), AndU8(editable_to_sky, mask_is_255));
     Image pore_cand = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
     for (int y = 0; y < roi.height; ++y) {
       const uint8_t* cz = canopy_zone.Row<uint8_t>(y);
@@ -598,7 +723,7 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       return;
     const ConnectedComponents cc = ConnectedComponentsWithStats(pore_cand, 8);
     Image pore_to_sky = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
-    RefineCanopyPores(cc, editable, mask_is_255, bgr_roi, lut, roi.width, roi.height, 4,
+    RefineCanopyPores(cc, editable_to_sky, mask_is_255, bgr_roi, lut, roi.width, roi.height, 4,
                       max_pore_area, 5, 4, 12, SkyCanopyFoliageBorderShare, pore_to_sky);
     const Image new_pore_sky = AndU8(pore_to_sky, mask_is_255);
     counts.sky_edge_to_sky += uint64_t(CountNonZero(new_pore_sky));
@@ -640,16 +765,16 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       std::min(camera.height, ((roi_w.y + roi_w.height) * camera.height + work_h - 1) / work_h);
   const Rect roi_full{fx0, fy0, fx1 - fx0, fy1 - fy0};
 
-  const bool has_las_interior = !context.las_interior[id].Empty();
-  const auto& li = context.las_interior[id];
-  const double las_sx_scale = has_las_interior ? double(li.width) / double(camera.width) : 0.0;
-  const double las_sy_scale = has_las_interior ? double(li.height) / double(camera.height) : 0.0;
+  const bool has_las_guard = !context.las_sky_guard[id].Empty();
+  const auto& lg = context.las_sky_guard[id];
+  const double las_sx_scale = has_las_guard ? double(lg.width) / double(camera.width) : 0.0;
+  const double las_sy_scale = has_las_guard ? double(lg.height) / double(camera.height) : 0.0;
   std::vector<int> las_sx_full;
-  if (has_las_interior) {
+  if (has_las_guard) {
     las_sx_full.resize(static_cast<size_t>(roi_full.width));
     for (int x = 0; x < roi_full.width; ++x)
       las_sx_full[size_t(x)] =
-          std::min(int(std::floor((roi_full.x + x) * las_sx_scale)), li.width - 1);
+          std::min(int(std::floor((roi_full.x + x) * las_sx_scale)), lg.width - 1);
   }
   const Image& full_dom = context.full_domains[cam_idx];
 
@@ -666,9 +791,9 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     const uint8_t* mrow = mask.Row<uint8_t>(roi_full.y + fy) + roi_full.x;
     const uint8_t* drow = full_dom.Row<uint8_t>(roi_full.y + fy) + roi_full.x;
     const uint8_t* lrow =
-        has_las_interior
-            ? li.Row<uint8_t>(
-                  std::min(int(std::floor((roi_full.y + fy) * las_sy_scale)), li.height - 1))
+        has_las_guard
+            ? lg.Row<uint8_t>(
+                  std::min(int(std::floor((roi_full.y + fy) * las_sy_scale)), lg.height - 1))
             : nullptr;
     uint8_t* mw = mask_roi_w.Row<uint8_t>(y);
     uint8_t* dw = dom_roi_w.Row<uint8_t>(y);
@@ -677,7 +802,7 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       const int fx = full_sx[size_t(x)];
       mw[x] = mrow[fx];
       dw[x] = drow[fx];
-      lw[x] = lrow ? lrow[las_sx_full[size_t(fx)]] : uint8_t(0);
+      lw[x] = (lrow && (lrow[las_sx_full[size_t(fx)]] & LasGuardValid)) ? uint8_t(255) : uint8_t(0);
     }
   }
 
@@ -687,8 +812,8 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
   const Image sky_core_w = GtF32(Crop(dist_in_w, {1, 1, roi_w.width, roi_w.height}), float(r_in));
   if (CountNonZero(sky_core_w) < 16)
     return;
-  const Image editable_w =
-      AndU8(AndU8(NeqU8(dom_roi_w, 0), NeqU8(mask_roi_w, 0)), EqU8(las_lock_w, 0));
+  const Image active_w = AndU8(NeqU8(dom_roi_w, 0), NeqU8(mask_roi_w, 0));
+  const Image editable_to_sky_w = AndU8(active_w, EqU8(las_lock_w, 0));
   const Image dist_out_w = DistanceTransformL2(EqU8(sky_roi_w, 0));
   const Image sky_outer_w = LeF32(dist_out_w, float(r_out));
   const Image sky_fg_shell_w = LeF32(dist_out_w, float(r_fg));
@@ -707,14 +832,13 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
   LocalColorStats(bgr_roi_w, fg_seed_w, 2 * r_stat + 1, .05f * .05f, mu_fg_ds, var_fg_ds);
   const Image p_prior_w =
       BoxFilterF32(sky_roi_w, 2 * r_gf + 1, 2 * r_gf + 1, true, BorderMode::Reflect101);
-  const Image band_w = AndU8(AndNotU8(sky_outer_w, sky_core_w), editable_w);
+  const Image band_w = AndU8(AndNotU8(sky_outer_w, sky_core_w), active_w);
   const auto ds_x_axes = BuildResizeAxis(mu_sky_ds[0].width, roi_w.width);
   const auto ds_y_axes = BuildResizeAxis(mu_sky_ds[0].height, roi_w.height);
   const auto& lut = ByteToFloatLut();
   Image p0_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::F32, false);
   for (int y = 0; y < roi_w.height; ++y) {
     const uint8_t* bp = band_w.Row<uint8_t>(y);
-    const uint8_t* lp = las_lock_w.Row<uint8_t>(y);
     const uint8_t* mp = mask_roi_w.Row<uint8_t>(y);
     const uint8_t* dp = dom_roi_w.Row<uint8_t>(y);
     const uint8_t* sp = sky_roi_w.Row<uint8_t>(y);
@@ -723,7 +847,9 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     const AxisSample& ys = ds_y_axes[size_t(y)];
     float* out = p0_w.Row<float>(y);
     for (int x = 0; x < roi_w.width; ++x) {
-      if (bp[x]) {
+      if (!mp[x] || !dp[x]) {
+        out[x] = 0.f;
+      } else if (bp[x]) {
         const AxisSample& xs = ds_x_axes[size_t(x)];
         const uint8_t* px = bgr_p + 3 * x;
         const float c0 = lut[px[0]], c1 = lut[px[1]], c2 = lut[px[2]];
@@ -747,8 +873,6 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
         const float logit =
             std::clamp(std::log(prior / (1.f - prior)) + .5f * (d_fg2 - d_sky2), -20.f, 20.f);
         out[x] = 1.f / (1.f + std::exp(-logit));
-      } else if (lp[x] || !mp[x] || !dp[x]) {
-        out[x] = 0.f;
       } else {
         out[x] = sp[x] ? 1.f : 0.f;
       }
@@ -760,13 +884,13 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     const float* ap = alpha_sky_w.Row<float>(y);
     uint8_t* mp = mask_roi_w.Row<uint8_t>(y);
     for (int x = 0; x < roi_w.width; ++x)
-      if (bp[x])
-        mp[x] = ap[x] >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
+      if (bp[x] && mp[x] == 128 && ap[x] < float(SkyEdgeAlphaThreshold))
+        mp[x] = 255;
   }
 
   const Image mask_is_255_w = EqU8(mask_roi_w, 255);
   const Image canopy_zone_w =
-      AndU8(AndNotU8(sky_canopy_w, sky_outer_w), AndU8(editable_w, mask_is_255_w));
+      AndU8(AndNotU8(sky_canopy_w, sky_roi_w), AndU8(editable_to_sky_w, mask_is_255_w));
   Image pore_cand_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, true);
   for (int y = 0; y < roi_w.height; ++y) {
     const uint8_t* cz = canopy_zone_w.Row<uint8_t>(y);
@@ -803,8 +927,9 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
   if (CountNonZero(pore_cand_w) > 0) {
     const ConnectedComponents cc = ConnectedComponentsWithStats(pore_cand_w, 8);
     Image pore_to_sky_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::U8, true);
-    RefineCanopyPores(cc, editable_w, mask_is_255_w, bgr_roi_w, lut, roi_w.width, roi_w.height, 2,
-                      max_pore_area, 3, 2, 6, SkyCanopyFoliageBorderShare, pore_to_sky_w);
+    RefineCanopyPores(cc, editable_to_sky_w, mask_is_255_w, bgr_roi_w, lut, roi_w.width,
+                      roi_w.height, 2, max_pore_area, 3, 2, 6, SkyCanopyFoliageBorderShare,
+                      pore_to_sky_w);
     if (CountNonZero(pore_to_sky_w) > 0)
       new_pore_sky_w = AndU8(pore_to_sky_w, mask_is_255_w);
   }
@@ -837,9 +962,9 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     const AxisSample& ay = alpha_y_axes[size_t(y)];
     const uint8_t* df = full_dom.Row<uint8_t>(roi_full.y + y) + roi_full.x;
     const uint8_t* lrow =
-        has_las_interior
-            ? li.Row<uint8_t>(
-                  std::min(int(std::floor((roi_full.y + y) * las_sy_scale)), li.height - 1))
+        has_las_guard
+            ? lg.Row<uint8_t>(
+                  std::min(int(std::floor((roi_full.y + y) * las_sy_scale)), lg.height - 1))
             : nullptr;
     uint8_t* dst = mask.Row<uint8_t>(roi_full.y + y) + roi_full.x;
     for (int x = 0; x < roi_full.width; ++x) {
@@ -848,17 +973,15 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       const uint8_t p = pr ? pr[wx] : uint8_t(0);
       if (!b && !p)
         continue;
-      if (!df[x] || !dst[x] || (lrow && lrow[las_sx_full[size_t(x)]]))
+      if (!df[x] || !dst[x])
         continue;
-      if (b) {
+      if (b && dst[x] == 128) {
         const float af = SampleGrid(alpha_sky_w, ay, alpha_x_axes[size_t(x)]);
-        const uint8_t next = af >= float(SkyEdgeAlphaThreshold) ? 128 : 255;
-        if (dst[x] == 255 && next == 128)
-          ++counts.sky_edge_to_sky;
-        else if (dst[x] == 128 && next == 255)
+        if (af < float(SkyEdgeAlphaThreshold)) {
+          dst[x] = 255;
           ++counts.sky_edge_to_static;
-        dst[x] = next;
-      } else if (dst[x] == 255) {
+        }
+      } else if (p && dst[x] == 255 && !(lrow && (lrow[las_sx_full[size_t(x)]] & LasGuardValid))) {
         dst[x] = 128;
         ++counts.sky_edge_to_sky;
       }

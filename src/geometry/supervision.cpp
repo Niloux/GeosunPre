@@ -45,7 +45,7 @@ constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
-constexpr int GeoSkyFusionVersion = 4;
+constexpr int GeoSkyFusionVersion = 5;
 constexpr double GeoSkyMinWorldRayZ = -0.02;
 constexpr int GeoSkyIgnoreMarginGridPx = 2;
 constexpr double FarHorizonMinWorldRayZ = -0.35;
@@ -1614,14 +1614,20 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  // Compute sky_grid AFTER geometry sky promotion so newly promoted sky pixels expand the solid-band rim.
-  const Image sky_grid = DownsampleEqMaskOrRoi(full_mask, 0, 0, full_w, full_h, 128, w, h);
-  const Image sky_dilated = Dilate(sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
   const bool has_oob = oob_grid && !oob_grid->Empty();
-  for (size_t i = 0; i < solid_grid.Pixels(); ++i) {
-    if (sky_dilated.bytes[i] || (has_oob && oob_grid->bytes[i]))
-      solid_grid.bytes[i] = 0;
+  if (has_oob) {
+    for (size_t i = 0; i < solid_grid.Pixels(); ++i) {
+      if (oob_grid->bytes[i])
+        solid_grid.bytes[i] = 0;
+    }
   }
+  // Compute a crisp full-resolution sky rim AFTER geometry sky promotion so newly promoted sky
+  // pixels also keep a >=1 training-pixel Transition (192) border at 2x downsample without
+  // stripping narrow pillars/frames via coarse supervision-grid dilation.
+  const int sky_rim_radius =
+      std::clamp(int(std::lround(3.5 * double(std::max(full_w, full_h)) / 3600.0)), 1, 4);
+  const Image sky_rim_full = BuildFullResSkyRimMask(full_mask, sky_rim_radius);
+  const bool has_sky_rim = !sky_rim_full.Empty();
 
   const double sx_scale = double(w) / double(full_w);
   const double sy_scale = double(h) / double(full_h);
@@ -1633,10 +1639,11 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
   for (int y = 0; y < full_h; ++y) {
     const int sy = std::min(int(std::floor(y * sy_scale)), h - 1);
     const uint8_t* solid_row = solid_grid.Row<uint8_t>(sy);
+    const uint8_t* rim_row = has_sky_rim ? sky_rim_full.Row<uint8_t>(y) : nullptr;
     uint8_t* row = full_mask.Row<uint8_t>(y);
     for (int x = 0; x < full_w; ++x) {
       if (row[x] == 255) {
-        if (solid_row[near_sx[size_t(x)]] == 0) {
+        if (solid_row[near_sx[size_t(x)]] == 0 || (rim_row && rim_row[x] != 0)) {
           row[x] = 192;
           ++transition_keep;
         } else {
@@ -1852,6 +1859,70 @@ void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u1
     out_max_d = 0.0;
   }
 }
+Image BuildFullResSkyRimMask(ImageView full_mask, int radius) {
+  if (full_mask.Empty() || radius <= 0)
+    return {};
+  if (full_mask.type != PixelType::U8 || full_mask.channels != 1)
+    throw std::runtime_error("BuildFullResSkyRimMask: full_mask must be 1-channel U8");
+  const size_t n = full_mask.Pixels();
+  if (std::memchr(full_mask.TypedData<uint8_t>(), 128, n) == nullptr)
+    return {};
+  const int w = full_mask.width, h = full_mask.height;
+  radius = std::min(radius, std::max(w, h));
+  std::vector<uint8_t> horiz(n, 0);
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* srow = full_mask.Row<uint8_t>(y);
+    if (!std::memchr(srow, 128, size_t(w)))
+      continue;
+    uint8_t* hrow = horiz.data() + size_t(y) * size_t(w);
+    int dist = radius + 1;
+    for (int x = 0; x < w; ++x) {
+      if (srow[x] == 128)
+        dist = 0;
+      else if (dist <= radius)
+        ++dist;
+      if (dist <= radius)
+        hrow[x] = 255;
+    }
+    dist = radius + 1;
+    for (int x = w - 1; x >= 0; --x) {
+      if (srow[x] == 128)
+        dist = 0;
+      else if (dist <= radius)
+        ++dist;
+      if (dist <= radius)
+        hrow[x] = 255;
+    }
+  }
+  Image out = Image::Create(w, h, 1, PixelType::U8, true);
+  std::vector<int> dist_col(static_cast<size_t>(w), radius + 1);
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* hrow = horiz.data() + size_t(y) * size_t(w);
+    uint8_t* orow = out.Row<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      if (hrow[x])
+        dist_col[size_t(x)] = 0;
+      else if (dist_col[size_t(x)] <= radius)
+        ++dist_col[size_t(x)];
+      if (dist_col[size_t(x)] <= radius)
+        orow[x] = 255;
+    }
+  }
+  std::fill(dist_col.begin(), dist_col.end(), radius + 1);
+  for (int y = h - 1; y >= 0; --y) {
+    const uint8_t* hrow = horiz.data() + size_t(y) * size_t(w);
+    uint8_t* orow = out.Row<uint8_t>(y);
+    for (int x = 0; x < w; ++x) {
+      if (hrow[x])
+        dist_col[size_t(x)] = 0;
+      else if (dist_col[size_t(x)] <= radius)
+        ++dist_col[size_t(x)];
+      if (dist_col[size_t(x)] <= radius)
+        orow[x] = 255;
+    }
+  }
+  return out;
+}
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
                         const Image& geo_invalid, double focal_px) {
   const bool has_las = las_depth && !las_depth->Empty();
@@ -1873,12 +1944,66 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
   if (has_inv && (geo_invalid.width != w || geo_invalid.height != h))
     throw std::runtime_error("BuildLasSolidGrid: geo_invalid dimensions mismatch");
 
-  Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
+  const double f_eff = (std::isfinite(focal_px) && focal_px > 0.0)
+                           ? focal_px
+                           : (0.3125 * double(std::max(w, h)));
+
+  Image solid = Image::Create(w, h, 1, PixelType::U8, true);
   if (has_las) {
+    // 0) Fill isolated 1-px interior LAS scanline pinholes (non-cascading, pure LAS) when >= 5 of
+    //    8 neighbors are valid, BOTH orthogonal opposite pairs (L&R AND U&D) bracket the pinhole,
+    //    and all valid neighbors lie on one depth-continuous surface. Requiring both orthogonal
+    //    pairs prevents 1-px empty air slits between parallel wires/struts from cascading into
+    //    las_cont, while also rejecting glass L-corners and 25% sparse grids.
+    Image las_filled = Image::Create(w, h, 1, PixelType::F32, false);
+    std::memcpy(las_filled.bytes.data(), las_depth->bytes.data(), las_depth->ByteSize());
     for (int y = 1; y + 1 < h; ++y) {
-      const float* row_prev = las_depth->Row<float>(y - 1);
-      const float* row_curr = las_depth->Row<float>(y);
-      const float* row_next = las_depth->Row<float>(y + 1);
+      const float* r_prev = las_depth->Row<float>(y - 1);
+      const float* r_curr = las_depth->Row<float>(y);
+      const float* r_next = las_depth->Row<float>(y + 1);
+      float* dst_row = las_filled.Row<float>(y);
+      for (int x = 1; x + 1 < w; ++x) {
+        const float d0 = r_curr[x];
+        if (d0 > 0.f && std::isfinite(d0))
+          continue;
+        const bool has_lr = (r_curr[x - 1] > 0.f && std::isfinite(r_curr[x - 1]) &&
+                             r_curr[x + 1] > 0.f && std::isfinite(r_curr[x + 1]));
+        const bool has_ud = (r_prev[x] > 0.f && std::isfinite(r_prev[x]) &&
+                             r_next[x] > 0.f && std::isfinite(r_next[x]));
+        if (!(has_lr && has_ud))
+          continue;
+        const float* rows[3] = {r_prev, r_curr, r_next};
+        int valid_n = 0;
+        float d_min = std::numeric_limits<float>::infinity();
+        float d_max = 0.f;
+        for (int dy = 0; dy < 3; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 1 && dx == 0)
+              continue;
+            const float dn = rows[dy][x + dx];
+            if (dn > 0.f && std::isfinite(dn)) {
+              ++valid_n;
+              d_min = std::min(d_min, dn);
+              d_max = std::max(d_max, dn);
+            }
+          }
+        }
+        if (valid_n < 5)
+          continue;
+        if (d_max - d_min <= std::max(0.15f * d_min, 0.25f))
+          dst_row[x] = 0.5f * (d_min + d_max);
+      }
+    }
+
+    // 3x3 all-8 depth continuity already enforces a 1-grid-px margin from every depth edge, thin
+    // wire, foliage discontinuity, and wall-to-glass border. Add a 2nd grid-px guard (3x3 erosion)
+    // at close range where a typical dense planar surfel radius (~1.5 cm, half of the 3 cm
+    // MaxFootprint cap) exceeds 1 grid px.
+    Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
+    for (int y = 1; y + 1 < h; ++y) {
+      const float* row_prev = las_filled.Row<float>(y - 1);
+      const float* row_curr = las_filled.Row<float>(y);
+      const float* row_next = las_filled.Row<float>(y + 1);
       uint8_t* dst_row = las_cont.Row<uint8_t>(y);
       for (int x = 1; x + 1 < w; ++x) {
         const float d = row_curr[x];
@@ -1902,8 +2027,20 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
           dst_row[x] = 255;
       }
     }
+    const Image las_eroded3 =
+        Erode(las_cont, 3, 3, MorphShape::Rect, BorderMode::Constant, 0.0);
+    const float close_overhang_d = float(0.015 * f_eff);
+    for (int y = 0; y < h; ++y) {
+      const uint8_t* c_row = las_cont.Row<uint8_t>(y);
+      const uint8_t* e_row = las_eroded3.Row<uint8_t>(y);
+      const float* d_row = las_filled.Row<float>(y);
+      uint8_t* dst_row = solid.Row<uint8_t>(y);
+      for (int x = 0; x < w; ++x) {
+        if (c_row[x] && (d_row[x] >= close_overhang_d || e_row[x]))
+          dst_row[x] = 255;
+      }
+    }
   }
-  Image solid = Erode(las_cont, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
 
   if (!has_las || !has_md)
     return solid;
@@ -1951,8 +2088,9 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
   const Image md_smooth_eroded =
       Erode(md_smooth, 3, 3, MorphShape::Rect, BorderMode::Constant, 0.0);
 
-  // 2) Integral image of depth-consistent LAS hits (|las - md| <= max(0.12 * md, 0.15 m)).
-  //    Rejects missing-LAS glass panes, behind-glass laser bleed-through, and no-LAS far buildings.
+  // 2) Integral image of depth-consistent LAS hits (|las - md| <= max(0.25 * md, 0.20 m)).
+  //    Accommodates single-scale monocular drift on close curved pillars/walls while still
+  //    rejecting missing-LAS glass panes, behind-glass laser bleed-through, and no-LAS facades.
   const size_t sat_w = size_t(w + 1);
   std::vector<int32_t> sat(size_t(h + 1) * sat_w, 0);
   for (int y = 0; y < h; ++y) {
@@ -1968,7 +2106,7 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
         const float ld = las_row[x];
         const float md = md_row[x];
         if (ld > 0.f && md > 0.f && std::isfinite(ld) && std::isfinite(md) &&
-            std::abs(ld - md) <= std::max(0.12f * md, 0.15f)) {
+            std::abs(ld - md) <= std::max(0.25f * md, 0.20f)) {
           hit = 1;
         }
       }
@@ -1992,9 +2130,6 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
   //    clamped to [2, 8] px): excludes center row y and column x so thin 1-2 px wires/poles and
   //    wall-to-glass border pixels cannot double-count hits into opposite quadrants, while
   //    area-scaled min_q blocks isolated dust hits on glass panes.
-  const double f_eff = (std::isfinite(focal_px) && focal_px > 0.0)
-                           ? focal_px
-                           : (0.3125 * double(std::max(w, h)));
   for (int y = 0; y < h; ++y) {
     const uint8_t* sm_row = md_smooth_eroded.Row<uint8_t>(y);
     const float* md_row = metric_depth->Row<float>(y);

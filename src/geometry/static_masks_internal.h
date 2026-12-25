@@ -48,6 +48,8 @@ inline constexpr int SkyEdgeGuidedRadius4k = 12;
 inline constexpr double SkyEdgeAlphaThreshold = .35;
 inline constexpr int SkyCanopyPoreMaxArea4k = 2500;
 inline constexpr double SkyCanopyFoliageBorderShare = .65;
+inline constexpr uint8_t LasGuardValid = 0x01;
+inline constexpr uint8_t LasGuardInterior = 0x02;
 inline constexpr int PhotoGridSize = 320;
 inline constexpr double PhotoMinDepthM = 0.35;
 inline constexpr double PhotoMaxDepthM = 12.0;
@@ -112,7 +114,7 @@ struct Context {
   std::vector<Eigen::Vector3d> translations, centers;
   std::vector<double> seconds;
   std::vector<Image> thumbs;
-  std::vector<Image> las_interior;
+  std::vector<Image> las_sky_guard;
   std::vector<std::vector<Candidate>> candidates;
   std::array<int, 2> full_domain_grid_pixels{0, 0};
   std::vector<SkyImage> skies;
@@ -261,6 +263,8 @@ Image DownsampleMaskPredicateArea(ImageView mask, const Image* optional_domain, 
 std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_span,
                                     double total_seen_span, double flagged_spread_m);
 int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h);
+Image BuildLasSkyGuard(ImageView depth);
+uint64_t RescueLasInteriorSky(ImageView las_sky_guard, Image& mask);
 
 void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                     const Image& depth_1024);

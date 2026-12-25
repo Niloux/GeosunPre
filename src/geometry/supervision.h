@@ -79,9 +79,13 @@ bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_r
 void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u16,
                                     double& out_min_d, double& out_max_d,
                                     size_t min_valid_pixels = 256);
+// Builds a full-resolution binary rim mask (255 = within `radius` Chebyshev pixels of any sky
+// pixel `full_mask == 128`, 0 = outside). Returns an empty image when radius <= 0 or no sky exists.
+Image BuildFullResSkyRimMask(ImageView full_mask, int radius);
 // Builds the supervision-grid LAS-confirmed solid mask (255 = solid surface, 0 = transition/unconfirmed),
-// bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces while rejecting
-// glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
+// filling isolated 1-px interior LAS pinholes, applying a physically-scaled close-range surfel
+// overhang guard, and bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces
+// while rejecting glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
                         const Image& geo_invalid, double focal_px);
 // Resamples static + optional exclusion masks onto the supervision grid and dilates invalid bands
