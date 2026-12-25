@@ -1264,34 +1264,54 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
     const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
     return (u << 16) | v;
   };
+  auto make_est = [](int size, float log_scale,
+                     const std::function<void(int, int, float&, Eigen::Vector3f&, float&, float&)>& fill) {
+    MonocularEstimate est;
+    est.normal = Image::Create(size, size, 3, PixelType::F32, false);
+    est.logd = Image::Create(size, size, 1, PixelType::F32, false);
+    est.sky = Image::Create(size, size, 1, PixelType::F32, false);
+    est.see_through = Image::Create(size, size, 1, PixelType::F32, true);
+    est.valid = Image::Create(size, size, 1, PixelType::F32, false);
+    est.log_scale = log_scale;
+    est.transform = {size, 0, 0, size, size, false};
+    for (int y = 0; y < size; ++y)
+      for (int x = 0; x < size; ++x) {
+        float ld = 0.f, sky = 0.f, val = 1.f;
+        Eigen::Vector3f n(0.f, 0.f, -1.f);
+        fill(x, y, ld, n, sky, val);
+        est.logd.At<float>(y, x) = ld;
+        est.sky.At<float>(y, x) = sky;
+        est.valid.At<float>(y, x) = val;
+        float* np = &est.normal.At<float>(y, x, 0);
+        np[0] = n.x();
+        np[1] = n.y();
+        np[2] = n.z();
+      }
+    return est;
+  };
 
   Camera grid;
   grid.label = "R";
   grid.width = 96;
   grid.height = 96;
   grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
-  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
-  Require(lens.faces.size() == 1, "Narrow test grid should require a single front face");
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
+  Require(lens.input_size == 64 && lens.covered_pixels == 96u * 96u,
+          "Single-pass lens plan must record input_size and covered_pixels");
 
   Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
   std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
 
   // 1) Normal fusion with ns.x == 0: previously collapsed to 0% fused or flipped 180 degrees.
   {
-    FaceEstimate face;
-    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
-    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
-    face.metric_scale = 1.0;
-    face.valid = 64 * 64;
     const Eigen::Vector3f nm = Eigen::Vector3f(0.0f, 0.35f, -std::sqrt(1.0f - 0.35f * 0.35f));
-    for (int y = 0; y < 64; ++y)
-      for (int x = 0; x < 64; ++x) {
-        face.distance.At<float>(y, x) = 2.0f;
-        float* np = &face.normal.At<float>(y, x, 0);
-        np[0] = nm.x();
-        np[1] = nm.y();
-        np[2] = nm.z();
-      }
+    const MonocularEstimate est = make_est(64, std::log(2.0f),
+        [&](int, int, float& ld, Eigen::Vector3f& n, float& sky, float& val) {
+          ld = 0.0f;
+          n = nm;
+          sky = 0.0f;
+          val = 1.0f;
+        });
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
     const uint32_t las_code = encode_oct({0.0f, 0.0f, -1.0f});
     std::vector<uint32_t> las_codes(96 * 96, las_code);
@@ -1299,8 +1319,8 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
       for (int x = 0; x < 96; ++x)
         las_depth.At<float>(y, x) = 2.0f;
 
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
     const auto& nf = res.report.at("las_normal_fusion");
     Require(nf.at("fused_pixels").get<size_t>() > 6000,
             "FuseLasNormals should fuse majority of planar ns.x == 0 pixels");
@@ -1318,36 +1338,29 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
       }
   }
 
-  // 2) Foreground MoGe overshoot recovery + glass see-through protection.
+  // 2) Foreground overshoot recovery + glass see-through protection.
   {
-    FaceEstimate face;
-    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
-    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
-    face.metric_scale = 1.0;
-    face.valid = 64 * 64;
-    for (int y = 0; y < 64; ++y)
-      for (int x = 0; x < 64; ++x) {
-        // MoGe mildly compresses foreground/background ratio (1.0 vs 2.1 for true 1.0 vs 3.0 m).
-        face.distance.At<float>(y, x) = (x < 32) ? 1.0f : 2.1f;
-        float* np = &face.normal.At<float>(y, x, 0);
-        np[0] = 0.0f;
-        np[1] = 0.0f;
-        np[2] = -1.0f;
-      }
+    const MonocularEstimate est = make_est(64, 0.0f,
+        [](int x, int, float& ld, Eigen::Vector3f& n, float& sky, float& val) {
+          // Mildly compressed ratio (1.0 vs 2.1 for true 1.0 vs 3.0 m).
+          ld = (x < 32) ? 0.0f : std::log(2.1f);
+          n = {0.0f, 0.0f, -1.0f};
+          sky = 0.0f;
+          val = 1.0f;
+        });
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
     const uint32_t las_code = encode_oct({0.0f, 0.0f, -1.0f});
     std::vector<uint32_t> las_codes(96 * 96, las_code);
     for (int y = 0; y < 96; ++y)
       for (int x = 0; x < 96; ++x) {
-        // Foreground true 1.0 m (with a 12x12 glass see-through patch at 2.8 m), background 3.0 m.
         if (x >= 14 && x < 26 && y >= 42 && y < 54)
           las_depth.At<float>(y, x) = 2.8f;
         else
           las_depth.At<float>(y, x) = (x < 48) ? 1.0f : 3.0f;
       }
 
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
     const double fg_d = double(res.verified_las_depth.At<float>(20, 20));
     const double bg_d = double(res.verified_las_depth.At<float>(20, 76));
     const double glass_d = double(res.verified_las_depth.At<float>(48, 20));
@@ -1357,26 +1370,19 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
             "Glass see-through LAS patch must be rejected to 0 in sparse verified depth");
     const uint8_t* glass_rgb = &res.normal_rgb.At<uint8_t>(48, 20, 0);
     Require(glass_rgb[0] != 0 || glass_rgb[1] != 0 || glass_rgb[2] != 0,
-            "Glass see-through pixel with zeroed depth must still retain decoupled MoGe normal");
+            "Glass see-through pixel with zeroed depth must still retain decoupled monocular normal");
   }
 
-  // 3) Disallowed mask-halo pixels still receive aligned metric_depth when need_moge_invalid=true
-  //    (needed by ComputeOutOfBoxGrid / FuseMogeSkyMask / BuildLasSolidGrid), while depth_u16 and
-  //    normal_rgb stay masked to zero.
+  // 3) Disallowed mask-halo pixels still receive aligned metric_depth when need_geo_masks=true,
+  //    while depth_u16 and normal_rgb stay masked to zero.
   {
-    FaceEstimate face;
-    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
-    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
-    face.metric_scale = 1.0;
-    face.valid = 64 * 64;
-    for (int y = 0; y < 64; ++y)
-      for (int x = 0; x < 64; ++x) {
-        face.distance.At<float>(y, x) = 1.0f;
-        float* np = &face.normal.At<float>(y, x, 0);
-        np[0] = 0.0f;
-        np[1] = 0.0f;
-        np[2] = -1.0f;
-      }
+    const MonocularEstimate est = make_est(64, 0.0f,
+        [](int, int, float& ld, Eigen::Vector3f& n, float& sky, float& val) {
+          ld = 0.0f;
+          n = {0.0f, 0.0f, -1.0f};
+          sky = 0.0f;
+          val = 1.0f;
+        });
     Image halo_allowed = Image::Create(96, 96, 1, PixelType::U8, false);
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
     for (int y = 0; y < 96; ++y)
@@ -1386,21 +1392,21 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
         las_depth.At<float>(y, x) = in_halo ? 0.0f : 2.5f;
       }
 
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, halo_allowed, nullptr, 1, &las_depth, nullptr, true);
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, halo_allowed, &las_depth, nullptr, true);
     const float halo_md = res.metric_depth.At<float>(48, 48);
     Require(std::abs(halo_md - 2.5f) < 0.1f,
-            "Disallowed halo pixel must retain aligned metric_depth when need_moge_invalid=true");
+            "Disallowed halo pixel must retain aligned metric_depth when need_geo_masks=true");
     Require(res.depth_u16.At<uint16_t>(48, 48) == 0,
             "Disallowed halo pixel must remain zero in depth_u16");
     const uint8_t* halo_rgb = &res.normal_rgb.At<uint8_t>(48, 48, 0);
     Require(halo_rgb[0] == 0 && halo_rgb[1] == 0 && halo_rgb[2] == 0,
             "Disallowed halo pixel must remain zero in normal_rgb");
 
-    const MogeSsiResult res_no_inv =
-        EncodeMogeSsiMaps(lens, {face}, halo_allowed, nullptr, 1, &las_depth, nullptr, false);
+    const MonocularSsiResult res_no_inv =
+        EncodeSupervisionMaps(lens, est, halo_allowed, &las_depth, nullptr, false);
     Require(res_no_inv.metric_depth.At<float>(48, 48) == 0.0f,
-            "Disallowed pixel should be skipped when need_moge_invalid=false");
+            "Disallowed pixel should be skipped when need_geo_masks=false");
   }
 }
 
@@ -4893,86 +4899,36 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
             double(rgb[0]) / 127.5 - 1.0};
   };
 
-  // Case A: Multi-face wide lens cross-face outlier rejection (a = 0.38 < 0.45 * med_a).
-  {
-    Camera wide;
-    wide.label = "L";
-    wide.width = 160;
-    wide.height = 160;
-    wide.params = {52.0, 52.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
-    const MonocularLens lens = PlanMonocularLens(wide, wide, 64, FaceHalfDegrees);
-    Require(lens.faces.size() >= 5, "Wide test fisheye lens should plan >= 5 faces");
-    Image allowed = Image::Create(160, 160, 1, PixelType::U8, false);
-    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
-
-    std::vector<FaceEstimate> faces(lens.faces.size());
-    for (size_t f = 0; f < faces.size(); ++f) {
-      faces[f].distance = Image::Create(64, 64, 1, PixelType::F32, false);
-      faces[f].normal = Image::Create(64, 64, 3, PixelType::F32, false);
-      faces[f].metric_scale = 1.0;
-      faces[f].valid = 64 * 64;
-      const Eigen::Vector3f n_cam = -(lens.faces[f].rotation.transpose().col(2).cast<float>());
-      for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 64; ++x) {
-          faces[f].distance.At<float>(y, x) = 2.0f;
-          float* np = &faces[f].normal.At<float>(y, x, 0);
-          np[0] = n_cam.x();
-          np[1] = n_cam.y();
-          np[2] = n_cam.z();
-        }
-    }
-    Image las_depth = Image::Create(160, 160, 1, PixelType::F32, false);
-    std::vector<uint32_t> las_codes(size_t(160 * 160), 0u);
-    for (int y = 0; y < 160; ++y)
-      for (int x = 0; x < 160; ++x) {
-        const size_t i = size_t(y * 160 + x);
-        // Assign 0.76 m on Face 1's top-2 core (>50% of Face 1's fit samples, <50% of any
-        // neighbor) so Face 1 fits a = 0.38 < 0.45 * med_a(1.0) while overlap ratio stays ~1.0.
-        const bool face1_core =
-            (lens.counts[i] > 0 && lens.samples[i][0].face == 1) ||
-            (lens.counts[i] > 1 && lens.samples[i][1].face == 1);
-        las_depth.At<float>(y, x) = face1_core ? 0.76f : 2.0f;
-        const float* rp = &lens.rays.At<float>(y, x, 0);
-        if (rp[0] != 0.f || rp[1] != 0.f || rp[2] != 0.f)
-          las_codes[i] = encode_oct({-rp[0], -rp[1], -rp[2]});
-      }
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &las_depth, &las_codes);
-    Require(!res.report.at("faces").at(1).at("las_aligned").get<bool>(),
-            "Cross-face outlier Face 1 (a=0.38 < 0.45*med_a) must reject LAS scale alignment");
-    Require(std::abs(res.face_scales[1] - 1.0) < 0.10,
-            "Rejected Face 1 must fall back to overlap ratio ~1.0");
-  }
-
-  // Case B: Single-face sparse verified LAS depth + decoupled normals + FuseLasNormals gating.
+  // Single-pass sparse verified LAS depth + decoupled normals + FuseLasNormals gating.
   Camera grid;
   grid.label = "R";
   grid.width = 96;
   grid.height = 96;
   grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
-  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
   Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
   std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
 
-  FaceEstimate face;
-  face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
-  face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
-  face.metric_scale = 1.0;
-  face.valid = 64 * 64;
-  // Slightly tilted MoGe normal (~18 deg) so FuseLasNormals visibly shifts verified planar pixels
-  // toward true LAS normal (0, 0, -1), while holes & rejected pixels stay at pure MoGe normal.
-  const Eigen::Vector3f nm_moge = Eigen::Vector3f(0.0f, 0.31f, -std::sqrt(1.0f - 0.31f * 0.31f));
+  MonocularEstimate est;
+  est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+  est.logd = Image::Create(64, 64, 1, PixelType::F32, true);
+  est.sky = Image::Create(64, 64, 1, PixelType::F32, true);
+  est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+  est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+  est.log_scale = std::log(4.0f);  // raw 4.0 -> aligned scale a = 0.5 -> rough 2.0 m
+  est.transform = {64, 0, 0, 64, 64, false};
+  const Eigen::Vector3f nm_mono = Eigen::Vector3f(0.0f, 0.31f, -std::sqrt(1.0f - 0.31f * 0.31f));
   for (int y = 0; y < 64; ++y)
     for (int x = 0; x < 64; ++x) {
-      face.distance.At<float>(y, x) = 4.0f;  // raw MoGe 4.0 -> aligned scale a_f = 0.5 -> rough 2.0 m
-      float* np = &face.normal.At<float>(y, x, 0);
-      np[0] = nm_moge.x();
-      np[1] = nm_moge.y();
-      np[2] = nm_moge.z();
+      est.valid.At<float>(y, x) = 1.0f;
+      float* np = &est.normal.At<float>(y, x, 0);
+      np[0] = nm_mono.x();
+      np[1] = nm_mono.y();
+      np[2] = nm_mono.z();
     }
 
   const uint32_t code_front = encode_oct({0.0f, 0.0f, -1.0f});
-  const uint32_t code_ortho = encode_oct({1.0f, 0.0f, 0.0f});  // dot(nm_moge) == 0.0 < 0.50
+  const uint32_t code_ortho = encode_oct({1.0f, 0.0f, 0.0f});  // dot(nm_mono) == 0.0 < 0.50
 
   {
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
@@ -4980,37 +4936,27 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
     for (int y = 0; y < 96; ++y) {
       for (int x = 0; x < 96; ++x) {
         const size_t i = size_t(y * 96 + x);
-        // Clean wall with slight realistic gradient [1.90, 2.10] m so we verify exact raw LAS preservation.
         las_depth.At<float>(y, x) = 2.0f + 0.002f * float(x - 48);
-        // Patch 1 (x in [10..22], y in [10..22]): LAS hole (depth == 0).
         if (x >= 10 && x < 22 && y >= 10 && y < 22) {
           las_depth.At<float>(y, x) = 0.0f;
           las_codes[i] = 0u;
-        }
-        // Patch 2 (x in [30..42], y in [10..22]): normal conflict penetration (n_las ortho to n_moge).
-        else if (x >= 30 && x < 42 && y >= 10 && y < 22) {
+        } else if (x >= 30 && x < 42 && y >= 10 && y < 22) {
           las_depth.At<float>(y, x) = 2.0f;
           las_codes[i] = code_ortho;
-        }
-        // Patch 3 (x in [50..62], y in [10..22]): back-wall penetration (d_las = 4.0 = 2.0 * moge_rough, log = +0.693 > 0.45).
-        else if (x >= 50 && x < 62 && y >= 10 && y < 22) {
+        } else if (x >= 50 && x < 62 && y >= 10 && y < 22) {
           las_depth.At<float>(y, x) = 4.0f;
           las_codes[i] = code_front;
-        }
-        // Patch 4 (x in [70..82], y in [10..22]): foreground ghost (d_las = 0.8 = 0.4 * moge_rough, log = -0.916 < -0.55).
-        else if (x >= 70 && x < 82 && y >= 10 && y < 22) {
+        } else if (x >= 70 && x < 82 && y >= 10 && y < 22) {
           las_depth.At<float>(y, x) = 0.8f;
           las_codes[i] = code_front;
         }
       }
     }
 
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
     Require(res.min_distance > 1.8 && res.max_distance < 2.2,
             "Verified LAS bounds must reflect only surviving clean wall pixels");
-
-    // Clean wall pixel (60, 60): exact raw LAS distance preserved & FuseLasNormals pulled toward (0,0,-1).
     const float expected_clean = 2.0f + 0.002f * float(60 - 48);
     RequireNearScalar(res.verified_las_depth.At<float>(60, 60), expected_clean, 1e-5,
                       "Verified LAS pixel must preserve exact raw LAS distance without bilateral smoothing");
@@ -5021,24 +4967,22 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
             "Verified planar pixel normal must be fused toward LAS normal (y << 0.31), got y=" +
                 std::to_string(n_clean.y()));
 
-    // Patch 1 (LAS hole at 16, 16): depth_u16 == 0, normal_rgb stays pure unit MoGe normal.
     Require(res.verified_las_depth.At<float>(16, 16) == 0.0f &&
                 res.depth_u16.At<uint16_t>(16, 16) == 0,
             "LAS hole pixel must have zero depth_u16");
     const Eigen::Vector3d n_hole = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(16, 16, 0));
     RequireNearScalar(n_hole.norm(), 1.0, 0.02, "LAS hole pixel must keep unit normal");
-    RequireNearScalar(n_hole.y(), double(nm_moge.y()), 0.03,
-                      "LAS hole pixel must stay pure MoGe normal");
+    RequireNearScalar(n_hole.y(), double(nm_mono.y()), 0.03,
+                      "LAS hole pixel must stay pure monocular normal");
 
-    // Patch 2 (normal conflict at 36, 16), Patch 3 (back-wall 4.0 m at 56, 16), Patch 4 (ghost 0.8 m at 76, 16):
     for (const auto& pt : std::array<std::pair<int, int>, 3>{{{36, 16}, {56, 16}, {76, 16}}}) {
       Require(res.verified_las_depth.At<float>(pt.second, pt.first) == 0.0f &&
                   res.depth_u16.At<uint16_t>(pt.second, pt.first) == 0,
               "Rejected penetration/ghost/normal-conflict pixel must have depth_u16 == 0");
       const Eigen::Vector3d n_rej =
           decode_normal_rgb(&res.normal_rgb.At<uint8_t>(pt.second, pt.first, 0));
-      RequireNearScalar(n_rej.norm(), 1.0, 0.02, "Rejected pixel must still keep unit MoGe normal");
-      RequireNearScalar(n_rej.y(), double(nm_moge.y()), 0.03,
+      RequireNearScalar(n_rej.norm(), 1.0, 0.02, "Rejected pixel must still keep unit normal");
+      RequireNearScalar(n_rej.y(), double(nm_mono.y()), 0.03,
                         "FuseLasNormals must NOT fuse rejected LAS pixels into normal_rgb");
     }
   }
@@ -5047,14 +4991,13 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
   {
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, true);
     std::vector<uint32_t> las_codes(size_t(96 * 96), 0u);
-    // 14x14 = 196 valid pixels (>= 32 for face alignment, but < 256 frame threshold).
     for (int y = 40; y < 54; ++y)
       for (int x = 40; x < 54; ++x) {
         las_depth.At<float>(y, x) = 2.0f;
         las_codes[size_t(y * 96 + x)] = code_front;
       }
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
     Require(res.min_distance == 0.0 && res.max_distance == 0.0,
             "Frame with < 256 verified LAS pixels must emit min_distance=0, max_distance=0");
     for (size_t i = 0; i < res.depth_u16.Pixels(); ++i)
@@ -5069,8 +5012,6 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
   {
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, true);
     std::vector<uint32_t> las_codes(size_t(96 * 96), 0u);
-    // 20x20 = 400 good pixels (d=2.0, n_front) + 40x40 = 1600 normal-conflicting pixels (d=2.0, n_ortho)
-    // -> face aligns to good 400 samples (a_f = 0.5), verified = 400, candidate = 2000 -> pass rate 20% < 25%!
     for (int y = 10; y < 30; ++y)
       for (int x = 10; x < 30; ++x) {
         las_depth.At<float>(y, x) = 2.0f;
@@ -5081,8 +5022,8 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
         las_depth.At<float>(y, x) = 2.0f;
         las_codes[size_t(y * 96 + x)] = code_ortho;
       }
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
     Require(res.min_distance == 0.0 && res.max_distance == 0.0,
             "Frame with < 25% LAS verification pass rate must emit min_distance=0, max_distance=0");
     for (size_t i = 0; i < res.depth_u16.Pixels(); ++i)
@@ -5092,312 +5033,40 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
     RequireNearScalar(n_c.norm(), 1.0, 0.02,
                       "Frame failing pass-rate gate must still output dense normals");
   }
-}
 
-void TestMonocularWorldUprightWideFovAndShiftSolve() {
-  Camera wide;
-  wide.label = "R";
-  wide.width = 160;
-  wide.height = 160;
-  wide.params = {52.0, 52.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
-  const MonocularLens lens = PlanMonocularLens(wide, wide, 560, FaceHalfDegrees);
-  Require(lens.faces.size() == 6,
-          "160-deg fisheye at 110-deg FOV must plan a 6-face upright ring without a center-only face");
-  Require(lens.ring_tilts.size() == 1 && lens.ring_tilts[0] > 30.0 && lens.ring_tilts[0] < 42.0,
-          "Single wide-FOV ring tilt should sit near 36 deg");
-  for (size_t f = 0; f < lens.faces.size(); ++f) {
-    const Eigen::Vector3d az = lens.faces[f].rotation.row(2).transpose();
-    Require(az.z() < 0.90, "Wide 6-face ring must not contain a blind center-only face");
-  }
-  const double edge = std::tan((FaceHalfDegrees - 5.0) * Pi / 180.0);
-  const std::array<Eigen::Vector3d, 4> ups = {
-      Eigen::Vector3d(0.0, -1.0, 0.0),
-      Eigen::Vector3d(0.5, -std::sqrt(0.75), 0.0),
-      Eigen::Vector3d(0.31, -0.85, 0.42).normalized(),
-      Eigen::Vector3d(0.0, 0.0, 1.0),
-  };
-  for (const auto& up_cam : ups) {
-    const auto rots = lens.FaceRotationsForUp(up_cam);
-    Require(rots.size() == lens.faces.size(), "FaceRotationsForUp must preserve face count");
-    for (const auto& r : rots) {
-      Require((r * r.transpose() - Eigen::Matrix3d::Identity()).norm() < 1e-9,
-              "Face rotation must be orthonormal");
-      Require(std::abs(r.determinant() - 1.0) < 1e-9, "Face rotation must be right-handed");
-      const Eigen::Vector3d az = r.row(2).transpose();
-      const Eigen::Vector3d u_proj = up_cam - up_cam.dot(az) * az;
-      if (u_proj.norm() > 1e-2) {
-        const Eigen::Vector3d img_up = -r.row(1).transpose();
-        Require(img_up.dot(u_proj.normalized()) > 0.999,
-                "Face image-up (-y) must align with projected world gravity up");
-      }
-    }
-    // Every valid ray of the 160-deg lens must remain covered within safe margin under any pose.
-    for (int y = 0; y < wide.height; y += 2)
-      for (int x = 0; x < wide.width; x += 2) {
-        const float* rv = &lens.rays.At<float>(y, x, 0);
-        if (rv[0] == 0.f && rv[1] == 0.f && rv[2] == 0.f)
-          continue;
-        const Eigen::Vector3d ray(rv[0], rv[1], rv[2]);
-        bool inside = false;
-        for (const auto& r : rots) {
-          const Eigen::Vector3d q = r * ray;
-          if (q.z() > 0.0 && std::max(std::abs(q.x()), std::abs(q.y())) <= edge * q.z()) {
-            inside = true;
-            break;
-          }
-        }
-        Require(inside, "World-upright 6-face ring must cover 100% of 160-deg fisheye rays");
-      }
-  }
-
-  // Verify GPU SolveMogeShifts uses true focal at 55 deg (110 deg FOV) instead of hardcoded 45 deg.
-  const int size = 560;
-  const double focal = double(size) / (2.0 * std::tan(FaceHalfDegrees * Pi / 180.0));
-  const double true_shift = -0.35;
-  std::vector<Vec4f> samples(4096);
-  for (int i = 0; i < 64; ++i)
-    for (int j = 0; j < 64; ++j) {
-      const int row = (i * size) >> 6, col = (j * size) >> 6;
-      const double u = (double(col) + 0.5 - 0.5 * double(size)) / focal;
-      const double v = (double(row) + 0.5 - 0.5 * double(size)) / focal;
-      const double z_true = 1.5 + 0.25 * u - 0.15 * v;
-      samples[size_t(i * 64 + j)] = {float(u * z_true), float(v * z_true),
-                                     float(z_true - true_shift), 1.f};
-    }
-  DeviceBuffer d_samples(4096 * sizeof(Vec4f)), d_shifts(sizeof(double)), d_ok(1);
-  const StreamHandle stream{};
-  CopyH2DAsync(d_samples.data, samples.data(), 4096 * sizeof(Vec4f), stream);
-  supervision_gpu::SolveMogeShifts(static_cast<const Vec4f*>(d_samples.data), 1, size, focal,
-                                   static_cast<double*>(d_shifts.data),
-                                   static_cast<uint8_t*>(d_ok.data), stream);
-  double solved_shift = 0.0;
-  uint8_t solved_ok = 0;
-  CopyD2HAsync(&solved_shift, d_shifts.data, sizeof(double), stream);
-  CopyD2HAsync(&solved_ok, d_ok.data, 1, stream);
-  SynchronizeStream(stream);
-  Require(solved_ok == 1, "SolveMogeShifts must converge for 110-deg pinhole samples");
-  RequireNearScalar(solved_shift, true_shift, 1e-4,
-                    "SolveMogeShifts must recover exact shift using true 110-deg focal");
-
-  // Guard invalid focal in SolveMogeShiftsKernel.
-  supervision_gpu::SolveMogeShifts(static_cast<const Vec4f*>(d_samples.data), 1, size, -100.0,
-                                   static_cast<double*>(d_shifts.data),
-                                   static_cast<uint8_t*>(d_ok.data), stream);
-  CopyD2HAsync(&solved_shift, d_shifts.data, sizeof(double), stream);
-  CopyD2HAsync(&solved_ok, d_ok.data, 1, stream);
-  SynchronizeStream(stream);
-  Require(solved_ok == 0 && solved_shift == 0.0,
-          "SolveMogeShifts must reject non-positive focal cleanly");
-
-  // Boundary guards in PlanMonocularLens:
-  // 1) half_degrees = 35 deg (safe_half = 30 deg < 35 deg) must fall back cleanly without clamp UB.
-  const MonocularLens narrow_face_plan = PlanMonocularLens(wide, wide, 64, 35.0, false);
-  Require(narrow_face_plan.faces.size() >= 7 && narrow_face_plan.samples.empty() &&
-              narrow_face_plan.ToJson().at("covered_pixels").get<size_t>() > 0,
-          "half_degrees=35 must fall back cleanly to multi-ring and report covered_pixels without cache");
-  // 2) Square lens with corners at 58.1 deg (passes axis-aligned 50 deg half-box, fails 45 deg roll)
-  // must NOT use a 1-face plan so 45-deg roll in FaceRotationsForUp keeps all corners covered.
-  Camera roll_corner;
-  roll_corner.label = "L";
-  roll_corner.width = 100;
-  roll_corner.height = 100;
-  roll_corner.params = {69.0, 69.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0};
-  const MonocularLens roll_plan = PlanMonocularLens(roll_corner, roll_corner, 64, FaceHalfDegrees);
-  Require(roll_plan.faces.size() > 1,
-          "Lens with 58.1-deg corners must not pick a 1-face plan that clips under 45-deg roll");
-  const auto roll45_rots = roll_plan.FaceRotationsForUp(Eigen::Vector3d(1.0, -1.0, 0.0).normalized());
-  for (const Eigen::Vector2d corner :
-       {Eigen::Vector2d(0.5, 0.5), Eigen::Vector2d(99.5, 0.5), Eigen::Vector2d(0.5, 99.5),
-        Eigen::Vector2d(99.5, 99.5)}) {
-    const Eigen::Vector3d ray = roll_corner.Ray(corner);
-    bool inside = false;
-    for (const auto& r : roll45_rots) {
-      const Eigen::Vector3d q = r * ray;
-      if (q.z() > 0.0 && std::max(std::abs(q.x()), std::abs(q.y())) <= edge * q.z()) {
-        inside = true;
-        break;
-      }
-    }
-    Require(inside, "All corners of 58.1-deg lens must remain covered under 45-deg camera roll");
-  }
-  // 3) Invalid half_degrees throws explicitly.
-  bool threw_bad_fov = false;
-  try {
-    (void)PlanMonocularLens(wide, wide, 64, 4.0);
-  } catch (const std::runtime_error&) {
-    threw_bad_fov = true;
-  }
-  Require(threw_bad_fov, "PlanMonocularLens must reject half_degrees <= FaceMarginDegrees");
-}
-
-void TestMonocularUnalignedFaceIsolationAndConsistentFusion() {
-  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
-    n.normalize();
-    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
-    float x = n.x() / s, y = n.y() / s;
-    if (n.z() < 0.f) {
-      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
-      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
-      x = fx;
-      y = fy;
-    }
-    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
-    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
-    return (u << 16) | v;
-  };
-  auto decode_normal_rgb = [](const uint8_t* rgb) -> Eigen::Vector3d {
-    return {double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
-            double(rgb[0]) / 127.5 - 1.0};
-  };
-
-  // Subtest A: Unaligned collapsed face (a = 0.20 < 0.35 + 55-deg corrupted normal) must NOT
-  // pollute overlapping aligned faces' FitFaceScaleToLas or exported normal_rgb.
+  // Case D: FuseLasNormals strong correction on 42-deg tilt even at log_r = -0.357 while keeping
+  // glass penetration and orthogonal conflict strictly rejected.
   {
-    Camera wide;
-    wide.label = "R";
-    wide.width = 160;
-    wide.height = 160;
-    wide.params = {52.0, 52.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
-    const MonocularLens lens = PlanMonocularLens(wide, wide, 64, FaceHalfDegrees);
-    Image allowed = Image::Create(160, 160, 1, PixelType::U8, false);
-    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
-
-    const Eigen::Vector3f true_wall(0.f, 0.f, -1.f);
-    const float bad_ang = 55.f * float(Pi) / 180.f;
-    const Eigen::Vector3f bad_wall(0.f, std::sin(bad_ang), -std::cos(bad_ang));
-    std::vector<FaceEstimate> faces(lens.faces.size());
-    for (size_t f = 0; f < faces.size(); ++f) {
-      faces[f].distance = Image::Create(64, 64, 1, PixelType::F32, false);
-      faces[f].normal = Image::Create(64, 64, 3, PixelType::F32, false);
-      faces[f].metric_scale = 1.0;
-      faces[f].valid = 64 * 64;
-      const bool collapsed = (f == 1);
-      const float d_val = collapsed ? 10.0f : 2.0f;  // a_1 = 0.20 < 0.35 -> unaligned
-      const Eigen::Vector3f n_val = collapsed ? bad_wall : true_wall;
-      for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 64; ++x) {
-          faces[f].distance.At<float>(y, x) = d_val;
-          float* np = &faces[f].normal.At<float>(y, x, 0);
-          np[0] = n_val.x();
-          np[1] = n_val.y();
-          np[2] = n_val.z();
-        }
-    }
-    Image las_depth = Image::Create(160, 160, 1, PixelType::F32, false);
-    std::vector<uint32_t> las_codes(size_t(160 * 160), encode_oct(true_wall));
-    for (int y = 0; y < 160; ++y)
-      for (int x = 0; x < 160; ++x)
-        las_depth.At<float>(y, x) = 2.0f;
-
-    // Pick a pixel where collapsed Face 1 is the highest-weight primary face AND at least one
-    // healthy face also overlaps, then carve a LAS hole there so FuseLasNormals cannot mask any
-    // unaligned-face leakage into blended_normals.
-    int hole_x = -1, hole_y = -1;
-    for (int y = 20; y < 140 && hole_x < 0; ++y)
-      for (int x = 20; x < 140 && hole_x < 0; ++x) {
-        const size_t i = size_t(y * 160 + x);
-        if (lens.counts[i] >= 2 && lens.samples[i][0].face == 1) {
-          hole_x = x;
-          hole_y = y;
-        }
-      }
-    Require(hole_x >= 0, "Expected overlap pixel where Face 1 is primary");
-    for (int y = std::max(0, hole_y - 7); y <= std::min(159, hole_y + 7); ++y)
-      for (int x = std::max(0, hole_x - 7); x <= std::min(159, hole_x + 7); ++x) {
-        las_depth.At<float>(y, x) = 0.0f;
-        las_codes[size_t(y * 160 + x)] = 0u;
-      }
-
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, faces, allowed, nullptr, 1, &las_depth, &las_codes);
-    Require(!res.report.at("faces").at(1).at("las_aligned").get<bool>(),
-            "Collapsed Face 1 (a=0.20) must be marked las_aligned=false");
-    Require(res.report.at("las_alignment").at("las_aligned_faces").get<size_t>() ==
-                lens.faces.size() - 1,
-            "All healthy faces must stay aligned despite overlapping collapsed Face 1");
-    Require(res.verified_las_depth.At<float>(hole_y, hole_x) == 0.0f,
-            "LAS hole center must have zero verified LAS depth (no FuseLasNormals masking)");
-    const Eigen::Vector3d n_hole = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(hole_y, hole_x, 0));
-    const double err_deg =
-        std::acos(std::clamp(n_hole.normalized().dot(Eigen::Vector3d(0, 0, -1)), -1.0, 1.0)) *
-        180.0 / Pi;
-    Require(err_deg < 2.0,
-            "Unaligned Face 1 must be excluded even inside a LAS hole where it is primary, got " +
-                std::to_string(err_deg));
-
-    // Verify fallback_* path when zero faces align: still emits valid finite depth/normals.
-    std::vector<FaceEstimate> all_unaligned = faces;
-    for (size_t f = 0; f < all_unaligned.size(); ++f) {
-      all_unaligned[f].distance = Image::Create(64, 64, 1, PixelType::F32, false);
-      for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 64; ++x)
-          all_unaligned[f].distance.At<float>(y, x) = 10.0f;  // a = 0.20 < 0.35
-    }
-    const MogeSsiResult fb =
-        EncodeMogeSsiMaps(lens, all_unaligned, allowed, nullptr, 1, &las_depth, &las_codes);
-    Require(fb.report.at("las_alignment").at("las_aligned_faces").get<size_t>() == 0 &&
-                !fb.report.at("las_alignment").at("frame_depth_valid").get<bool>(),
-            "All-unaligned frame must mark 0 aligned faces and frame_depth_valid=false");
-    Require(std::isfinite(fb.metric_depth.At<float>(80, 80)) &&
-                fb.metric_depth.At<float>(80, 80) > 0.0f,
-            "Fallback path must still populate finite metric_depth when no face aligns");
-    const Eigen::Vector3d n_fb = decode_normal_rgb(&fb.normal_rgb.At<uint8_t>(80, 80, 0));
-    Require(n_fb.norm() > 0.95, "Fallback path must still emit valid unit normal_rgb");
-  }
-
-  // Subtest B: FuseLasNormals consistent depth gate & monotonic correction on 42-deg MoGe tilt
-  // while keeping glass/ghost/conflict rejection intact.
-  {
-    Camera grid;
-    grid.label = "R";
-    grid.width = 96;
-    grid.height = 96;
-    grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
-    const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
-    Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
-    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
-
     const float tilt42 = 42.f * float(Pi) / 180.f;
     const Eigen::Vector3f nm_tilted(0.f, std::sin(tilt42), -std::cos(tilt42));
-    FaceEstimate face;
-    face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
-    face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
-    face.metric_scale = 1.0;
-    face.valid = 64 * 64;
+    MonocularEstimate tilted = est;
+    tilted.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    tilted.log_scale = std::log(2.0f);
     for (int y = 0; y < 64; ++y)
       for (int x = 0; x < 64; ++x) {
-        // Left half 2.0 m (matches LAS 2.0 m so face aligns a=1.0), right half 2.0 m while LAS
-        // is 1.40 m -> log(1.40/2.0) = -0.357 (inside verified_las [-0.55,+0.45], outside old 0.16!).
-        face.distance.At<float>(y, x) = 2.0f;
-        float* np = &face.normal.At<float>(y, x, 0);
+        float* np = &tilted.normal.At<float>(y, x, 0);
         np[0] = nm_tilted.x();
         np[1] = nm_tilted.y();
         np[2] = nm_tilted.z();
       }
-    const uint32_t code_front = encode_oct({0.f, 0.f, -1.f});
-    const uint32_t code_ortho = encode_oct({1.f, 0.f, 0.f});
     Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
     std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
     for (int y = 0; y < 96; ++y)
       for (int x = 0; x < 96; ++x) {
         const size_t i = size_t(y * 96 + x);
-        // 60% of frame at 2.0 m (sets median a_f = 1.0), right region at 1.40 m (verified wall with
-        // mild depth drift), plus glass patch (3.5 m) and ortho patch (1,0,0).
         if (x >= 10 && x < 22 && y >= 10 && y < 22) {
           las_depth.At<float>(y, x) = 3.5f;  // glass penetration: log(+0.56) > 0.45
         } else if (x >= 28 && x < 40 && y >= 10 && y < 22) {
           las_depth.At<float>(y, x) = 2.0f;
-          las_codes[i] = code_ortho;  // orthogonal normal conflict
+          las_codes[i] = code_ortho;
         } else if (x >= 58) {
-          las_depth.At<float>(y, x) = 1.40f;  // verified coplanar wall with -0.357 log depth drift
+          las_depth.At<float>(y, x) = 1.40f;  // log(-0.357) inside [-0.55, +0.45]
         } else {
           las_depth.At<float>(y, x) = 2.0f;
         }
       }
-
-    const MogeSsiResult res =
-        EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes);
-    // Verified coplanar wall with 42-deg MoGe tilt and -0.357 log depth drift must fuse strongly!
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, tilted, allowed, &las_depth, &las_codes);
     RequireNearScalar(double(res.verified_las_depth.At<float>(48, 76)), 1.40, 1e-4,
                       "Coplanar wall at log_r=-0.357 must pass verified_las");
     const Eigen::Vector3d n_drift = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(48, 76, 0));
@@ -5405,77 +5074,172 @@ void TestMonocularUnalignedFaceIsolationAndConsistentFusion() {
         std::acos(std::clamp(n_drift.normalized().dot(Eigen::Vector3d(0, 0, -1)), -1.0, 1.0)) *
         180.0 / Pi;
     Require(ang_drift < 6.0,
-            "FuseLasNormals must strongly correct 42-deg MoGe tilt on verified coplanar wall even at log_r=-0.357, got " +
+            "FuseLasNormals must strongly correct 42-deg tilt on verified coplanar wall at log_r=-0.357, got " +
                 std::to_string(ang_drift));
-    // Glass and ortho conflict patches remain strictly rejected!
     Require(res.verified_las_depth.At<float>(16, 16) == 0.0f &&
                 res.verified_las_depth.At<float>(16, 34) == 0.0f,
             "Glass penetration and orthogonal conflict must remain strictly rejected");
   }
+}
 
-  // Subtest C: Production EncodeMogeSsiMaps path with build_pixel_cache=false, non-zero
-  // world_up_cam, and non-zero rolling shutter omega (direct_face_loop + face_rot_line).
+void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
+  auto decode_normal_rgb = [](const uint8_t* rgb) -> Eigen::Vector3d {
+    return {double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
+            double(rgb[0]) / 127.5 - 1.0};
+  };
+
+  // 1) Review Focus #1: Strict separation of geo_sky (p_sky >= 0.5) vs geo_invalid (min(valid, 1-sky) < 0.5).
   {
-    Camera wide;
-    wide.label = "R";
-    wide.width = 160;
-    wide.height = 160;
-    wide.params = {52.0, 52.0, 80.0, 80.0, 0.0, 0.0, 0.0, 0.0};
-    const MonocularLens lens = PlanMonocularLens(wide, wide, 64, FaceHalfDegrees, false);
-    Require(lens.samples.empty() && lens.counts.empty() && lens.covered_pixels > 0,
-            "build_pixel_cache=false must omit static samples/counts while recording covered_pixels");
-    Image allowed = Image::Create(160, 160, 1, PixelType::U8, false);
+    Camera grid;
+    grid.label = "L";
+    grid.width = 64;
+    grid.height = 64;
+    grid.params = {80.0, 80.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
+    Image allowed = Image::Create(64, 64, 1, PixelType::U8, false);
     std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
 
-    const Eigen::Vector3d world_up_cam = Eigen::Vector3d(0.35, -0.85, 0.39).normalized();
-    const Eigen::Vector3d omega(0.06, -0.08, 0.04);
-    const Eigen::Vector3d n_ref(0.0, 0.0, -1.0);
-    std::vector<FaceEstimate> faces(lens.faces.size());
-    for (size_t f = 0; f < faces.size(); ++f) {
-      faces[f].distance = Image::Create(64, 64, 1, PixelType::F32, false);
-      faces[f].normal = Image::Create(64, 64, 3, PixelType::F32, false);
-      faces[f].metric_scale = 1.0;
-      faces[f].valid = 64 * 64;
-      for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 64; ++x) {
-          faces[f].distance.At<float>(y, x) = 2.0f;
-          float* np = &faces[f].normal.At<float>(y, x, 0);
-          np[0] = float(n_ref.x());
-          np[1] = float(n_ref.y());
-          np[2] = float(n_ref.z());
+    MonocularEstimate est;
+    est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    est.logd = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.sky = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.log_scale = std::log(3.0f);
+    est.transform = {64, 0, 0, 64, 64, false};
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        float* np = &est.normal.At<float>(y, x, 0);
+        np[0] = 0.0f; np[1] = 0.0f; np[2] = -1.0f;
+        if (y < 20) {
+          // Open sky region.
+          est.sky.At<float>(y, x) = 0.90f;
+          est.valid.At<float>(y, x) = 0.90f;
+        } else if (y < 40) {
+          // Dark indoor ceiling: low valid, NOT sky!
+          est.sky.At<float>(y, x) = 0.05f;
+          est.valid.At<float>(y, x) = 0.20f;
+        } else {
+          // Valid wall.
+          est.sky.At<float>(y, x) = 0.05f;
+          est.valid.At<float>(y, x) = 0.95f;
         }
-    }
-    Image las_depth = Image::Create(160, 160, 1, PixelType::F32, false);
-    std::vector<uint32_t> las_codes(size_t(160 * 160), 0u);
-    auto rodrigues = [](const Eigen::Vector3d& v) {
-      const double a = v.norm();
-      return a < 1e-12 ? Eigen::Matrix3d::Identity() : Eigen::AngleAxisd(a, v / a).toRotationMatrix();
-    };
-    for (int y = 0; y < 160; ++y) {
-      const double s = (double(y) + 0.5 - 80.0) / 160.0;
-      const Eigen::Vector3f n_line = (rodrigues(s * omega) * n_ref).cast<float>();
-      const uint32_t code = encode_oct(n_line);
-      for (int x = 0; x < 160; ++x) {
-        las_depth.At<float>(y, x) = 2.0f;
-        las_codes[size_t(y * 160 + x)] = code;
       }
+
+    const MonocularSsiResult res = EncodeSupervisionMaps(lens, est, allowed, nullptr, nullptr, true);
+    Require(res.geo_sky.At<uint8_t>(10, 32) == 255 && res.geo_invalid.At<uint8_t>(10, 32) == 255,
+            "Sky pixel must set both geo_sky=255 and geo_invalid=255");
+    Require(res.geo_sky.At<uint8_t>(30, 32) == 0 && res.geo_invalid.At<uint8_t>(30, 32) == 255,
+            "Low-valid non-sky indoor ceiling must set geo_sky=0 and geo_invalid=255");
+    Require(res.geo_sky.At<uint8_t>(52, 32) == 0 && res.geo_invalid.At<uint8_t>(52, 32) == 0,
+            "Valid wall must set geo_sky=0 and geo_invalid=0");
+    RequireNearScalar(res.metric_depth.At<float>(52, 32), 3.0, 1e-4,
+                      "Valid wall must decode raw exp(log_scale) = 3.0 m");
+    Require(res.metric_depth.At<float>(30, 32) == 0.0f,
+            "geo_invalid ceiling pixel must have zero metric_depth");
+  }
+
+  // 2) Review Focus #2: Letterboxed SquareInputTransform ignores poison padding in median_logd and uncrop.
+  {
+    Camera wide_grid;
+    wide_grid.label = "L";
+    wide_grid.width = 64;
+    wide_grid.height = 32;
+    wide_grid.params = {80.0, 80.0, 32.0, 16.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens = PlanMonocularLens(wide_grid, wide_grid, 64);
+    Image allowed = Image::Create(64, 32, 1, PixelType::U8, false);
+    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+    MonocularEstimate est;
+    est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    est.logd = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.sky = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.log_scale = std::log(4.0f);
+    est.transform = {64, 0, 16, 64, 32, true};
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        const bool in_content = (y >= 16 && y < 48);
+        est.logd.At<float>(y, x) = in_content ? 2.0f : 100.0f;
+        est.sky.At<float>(y, x) = in_content ? 0.0f : 1.0f;
+        est.valid.At<float>(y, x) = 1.0f;
+        float* np = &est.normal.At<float>(y, x, 0);
+        if (in_content) {
+          np[0] = 0.0f; np[1] = 0.0f; np[2] = -1.0f;
+        } else {
+          np[0] = 1.0f; np[1] = 0.0f; np[2] = 0.0f;
+        }
+      }
+    const MonocularSsiResult res = EncodeSupervisionMaps(lens, est, allowed, nullptr, nullptr, true);
+    RequireNearScalar(res.median_logd, 2.0, 1e-5,
+                      "Letterbox padding logd=100 must be excluded from median_logd");
+    for (int y : {0, 15, 31}) {
+      Require(res.geo_sky.At<uint8_t>(y, 32) == 0 && res.geo_invalid.At<uint8_t>(y, 32) == 0,
+              "Letterbox padding sky=1 must not bleed into content edges");
+      RequireNearScalar(res.metric_depth.At<float>(y, 32), 4.0, 1e-4,
+                        "Letterbox uncrop must decode exact 4.0 m depth at top/bottom rows");
+      const Eigen::Vector3d n = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(y, 32, 0));
+      Require(n.z() < -0.95, "Letterbox padding normal=(1,0,0) must not bleed into content");
     }
-    const MogeSsiResult res = EncodeMogeSsiMaps(lens, faces, allowed, &omega, 1, &las_depth,
-                                                &las_codes, true, &world_up_cam);
-    Require(res.report.at("las_alignment").at("las_aligned_faces").get<size_t>() ==
-                lens.faces.size(),
-            "All 6 world-upright faces must align under rolling shutter + build_pixel_cache=false");
-    Require(res.report.at("las_alignment").at("verified_ratio").get<double>() > 0.99,
-            "Verified LAS ratio must exceed 99% on exact rolling-shutter synthetic scene");
-    for (const int y : {30, 80, 130}) {
-      const double s = (double(y) + 0.5 - 80.0) / 160.0;
-      const Eigen::Vector3d expect = (rodrigues(s * omega) * n_ref).normalized();
-      const Eigen::Vector3d got = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(y, 80, 0)).normalized();
-      const double ang = std::acos(std::clamp(got.dot(expect), -1.0, 1.0)) * 180.0 / Pi;
-      Require(ang < 1.5,
-              "Exported normal under rolling shutter + world_up_cam must match readout-line frame, got " +
-                  std::to_string(ang));
-    }
+  }
+
+  // 3) Review Focus #4: Scale bounds [0.20, 4.0] accept dark culvert a=0.25 and reject a=0.15 / a=5.0.
+  {
+    Camera grid;
+    grid.label = "R";
+    grid.width = 64;
+    grid.height = 64;
+    grid.params = {80.0, 80.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
+    Image allowed = Image::Create(64, 64, 1, PixelType::U8, false);
+    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+    MonocularEstimate est;
+    est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    est.logd = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.sky = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.log_scale = std::log(4.0f);  // raw_dist = 4.0 m
+    est.transform = {64, 0, 0, 64, 64, false};
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        est.valid.At<float>(y, x) = 1.0f;
+        float* np = &est.normal.At<float>(y, x, 0);
+        np[0] = 0.0f; np[1] = 0.0f; np[2] = -1.0f;
+      }
+
+    auto run_with_las = [&](float las_m) {
+      Image las = Image::Create(64, 64, 1, PixelType::F32, false);
+      for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x)
+          las.At<float>(y, x) = las_m;
+      return EncodeSupervisionMaps(lens, est, allowed, &las, nullptr, true);
+    };
+
+    const MonocularSsiResult ok_dark = run_with_las(1.0f);   // a = 0.25 in [0.20, 4.0]
+    Require(ok_dark.las_aligned && std::abs(ok_dark.aligned_scale - 0.25) < 1e-4 &&
+                ok_dark.verified_las_depth.At<float>(32, 32) > 0.9f,
+            "Dark culvert scale a=0.25 must align cleanly under [0.20, 4.0]");
+
+    const MonocularSsiResult low_bad = run_with_las(0.6f);   // a = 0.15 < 0.20
+    Require(!low_bad.las_aligned && low_bad.verified_las_depth.At<float>(32, 32) == 0.0f,
+            "Scale a=0.15 < 0.20 must reject LAS alignment with zero verified depth");
+
+    const MonocularSsiResult high_bad = run_with_las(20.0f); // a = 5.0 > 4.0
+    Require(!high_bad.las_aligned && high_bad.verified_las_depth.At<float>(32, 32) == 0.0f,
+            "Scale a=5.0 > 4.0 must reject LAS alignment with zero verified depth");
+
+    // Sparse valid non-sky fallback (< 64 pixels valid non-sky still computes finite median without NaN).
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        est.sky.At<float>(y, x) = (y < 4 && x < 4) ? 0.0f : 0.95f;  // only 16 valid non-sky px
+        est.logd.At<float>(y, x) = 1.5f;
+      }
+    const MonocularSsiResult sparse = EncodeSupervisionMaps(lens, est, allowed, nullptr, nullptr, true);
+    Require(std::isfinite(sparse.median_logd) && std::abs(sparse.median_logd - 1.5) < 1e-4,
+            "Fallback median with < 64 valid non-sky pixels must stay finite");
   }
 }
 
@@ -5529,9 +5293,9 @@ void TestCountsAllowsDecoupledSparseDepthAndDenseNormals() {
   const std::string kDepSrc = "p_depth_v2";
   const std::string kNrmSrc = "p_norm";
 #else
-  const std::string kSupSrc = "moge2_ssi";
+  const std::string kSupSrc = "ssnet_ssi";
   const std::string kDepSrc = "las_verified_sparse";
-  const std::string kNrmSrc = "moge2_normals";
+  const std::string kNrmSrc = "ssnet_normals";
 #endif
   auto make_summary = [&](uint64_t d0_cnt, uint64_t d1_cnt, uint64_t n0_cnt, uint64_t n1_cnt) {
     return Json{
@@ -9127,19 +8891,22 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
   grid.width = 96;
   grid.height = 96;
   grid.params = {120.0, 120.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
-  const MonocularLens lens = PlanMonocularLens(grid, grid, 64, FaceHalfDegrees);
+  const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
   Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
   std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
 
-  FaceEstimate face;
-  face.distance = Image::Create(64, 64, 1, PixelType::F32, false);
-  face.normal = Image::Create(64, 64, 3, PixelType::F32, false);
-  face.metric_scale = 1.0;
-  face.valid = 64 * 64;
+  MonocularEstimate est;
+  est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+  est.logd = Image::Create(64, 64, 1, PixelType::F32, true);
+  est.sky = Image::Create(64, 64, 1, PixelType::F32, true);
+  est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+  est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+  est.log_scale = std::log(3.5f);  // Monocular predicts flat 3.5 m wall facing (0, 0, -1)
+  est.transform = {64, 0, 0, 64, 64, false};
   for (int y = 0; y < 64; ++y)
     for (int x = 0; x < 64; ++x) {
-      face.distance.At<float>(y, x) = 3.5f;  // MoGe predicts flat 3.5 m wall facing (0, 0, -1)
-      float* np = &face.normal.At<float>(y, x, 0);
+      est.valid.At<float>(y, x) = 1.0f;
+      float* np = &est.normal.At<float>(y, x, 0);
       np[0] = 0.0f;
       np[1] = 0.0f;
       np[2] = -1.0f;
@@ -9216,12 +8983,12 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
   Require(blind.At<uint8_t>(70, 20) == 255, "Overexposed clipped-white doorway must be marked blind");
   Require(blind.At<uint8_t>(50, 50) == 0, "Normal sunlit rock must NOT be marked blind");
 
-  const MogeSsiResult res =
-      EncodeMogeSsiMaps(lens, {face}, allowed, nullptr, 1, &las_depth, &las_codes, true, nullptr, blind);
+  const MonocularSsiResult res =
+      EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes, true, blind);
 
-  // Face scale must stay anchored to the bright 3.5 m rock (a_f ~ 1.0), unaffected by 15 m blind hole.
-  RequireNearScalar(res.face_scales[0], 1.0, 0.05,
-                    "Blind pixels must not skew MoGe face LAS scale fit");
+  // Frame scale must stay anchored to the bright 3.5 m rock (a ~ 1.0), unaffected by 15 m blind hole.
+  RequireNearScalar(res.aligned_scale, 1.0, 0.05,
+                    "Blind pixels must not skew monocular LAS scale fit");
   // Patch 1 interior (20, 20): verified raw LAS preserved (> 10 m) AND normal replaced by n_side.
   Require(res.verified_las_depth.At<float>(20, 20) > 10.0f && res.depth_u16.At<uint16_t>(20, 20) >= 1311,
           "Dark-blind dense LiDAR tunnel wall must bypass MoGe veto");
@@ -9281,30 +9048,30 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
   }
 
   // 3. Blind pixel with inverted/grazing LAS normal (-(n_las . r) < 0.08) must be rejected,
-  //    and blind coplanar pixel with missing MoGe normal (face.distance == 0) must still emit unit ns.
+  //    and blind coplanar pixel with missing monocular normal (valid == 0) must still emit unit ns.
   {
-    FaceEstimate face_hole = face;
-    // Carve an invalid MoGe hole over Patch 1 (where rgb_blind == 255) so has_normal[i] == 0.
-    for (int y = 0; y < 32; ++y)
-      for (int x = 0; x < 32; ++x)
-        face_hole.distance.At<float>(y, x) = 0.0f;
+    MonocularEstimate est_hole = est;
+    est_hole.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x)
+        est_hole.valid.At<float>(y, x) = (y < 32 && x < 32) ? 0.0f : 1.0f;
 
     std::vector<uint32_t> codes_inv = las_codes;
     const uint32_t code_back = encode_oct(Eigen::Vector3f(0.0f, 0.0f, 1.0f));  // facing away from camera!
     codes_inv[size_t(70 * 96 + 20)] = code_back;  // single inverted normal inside overexposed Patch 4
 
-    const MogeSsiResult res_hole = EncodeMogeSsiMaps(
-        lens, {face_hole}, allowed, nullptr, 1, &las_depth, &codes_inv, true, nullptr, blind);
+    const MonocularSsiResult res_hole = EncodeSupervisionMaps(
+        lens, est_hole, allowed, &las_depth, &codes_inv, true, blind);
     Require(res_hole.verified_las_depth.At<float>(70, 20) == 0.0f,
             "Blind pixel with back-facing LAS normal (-(n.r) < 0.08) must be rejected");
     const Eigen::Vector3d n_filled = decode_normal_rgb(&res_hole.normal_rgb.At<uint8_t>(20, 20, 0));
     Require(n_filled.norm() > 0.95 && n_filled.dot(n_side.cast<double>()) > 0.98,
-            "Blind coplanar LAS surfel must populate unit normal even when MoGe has_normal == 0");
+            "Blind coplanar LAS surfel must populate unit normal even when monocular has_normal == 0");
   }
 
-  // 4. Critical regression guard: las_aligned_faces == 0 && blind_bypass_pixels >= 256.
+  // 4. Critical regression guard: !las_aligned && blind_bypass_pixels >= 256.
   //    A large blind dark patch (> 40% of pixels) passes frame_depth_valid == true, while EVERY
-  //    non-blind bright glass/background pixel MUST remain strictly 0 (never bypass MoGe veto!).
+  //    non-blind bright glass/background pixel MUST remain strictly 0 (never bypass depth veto!).
   {
     Image rgb_unaligned = Image::Create(96, 96, 3, PixelType::U8, false);
     Image las_unaligned = Image::Create(96, 96, 1, PixelType::F32, false);
@@ -9313,11 +9080,10 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
       for (int x = 0; x < 96; ++x) {
         uint8_t* p = &rgb_unaligned.At<uint8_t>(y, x, 0);
         if (x < 60 && y < 60) {
-          // 60x60 = 3600 dark blind tunnel pixels (> 256 and > 25% of all 9216 pixels).
           p[0] = 2; p[1] = 2; p[2] = 4;
           las_unaligned.At<float>(y, x) = 15.0f;
         } else {
-          // Bright textured non-blind glass/scene with scale mismatch (3.5 m MoGe vs 20 m LAS -> a_f = 5.7 > 3.0 -> las_aligned_faces == 0!).
+          // Bright textured non-blind glass/scene with scale mismatch (3.5 m vs 20 m -> a = 5.71 > 4.0 -> !las_aligned).
           const uint8_t t = uint8_t(((x + y) & 1) ? 160 : 120);
           p[0] = t; p[1] = t; p[2] = t;
           las_unaligned.At<float>(y, x) = 20.0f;
@@ -9325,19 +9091,19 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
       }
     }
     const Image blind_u = BuildPhotometricBlindMask(rgb_unaligned);
-    const MogeSsiResult res_u = EncodeMogeSsiMaps(
-        lens, {face}, allowed, nullptr, 1, &las_unaligned, &codes_unaligned, true, nullptr, blind_u);
-    Require(res_u.report.at("las_alignment").at("las_aligned_faces").get<int>() == 0,
-            "Test setup requires las_aligned_faces == 0");
+    const MonocularSsiResult res_u = EncodeSupervisionMaps(
+        lens, est, allowed, &las_unaligned, &codes_unaligned, true, blind_u);
+    Require(!res_u.report.at("las_alignment").at("las_aligned").get<bool>(),
+            "Test setup requires las_aligned == false");
     Require(res_u.report.at("las_alignment").at("frame_depth_valid").get<bool>(),
             "Unaligned frame with >= 256 blind_bypass pixels and >= 25% verified ratio must remain valid");
     RequireNearScalar(res_u.verified_las_depth.At<float>(30, 30), 15.0, 1e-4,
                       "Blind pixels inside unaligned dark frame must retain verified LAS depth");
     Require(res_u.verified_las_depth.At<float>(80, 80) == 0.0f,
-            "Non-blind pixels MUST NOT leak into verified_las when las_aligned_faces == 0");
+            "Non-blind pixels MUST NOT leak into verified_las when !las_aligned");
     Require(res_u.report.at("las_alignment").at("verified_las_pixels").get<size_t>() ==
                 res_u.report.at("las_alignment").at("blind_bypass_las_pixels").get<size_t>(),
-            "When las_aligned_faces == 0, verified_las_pixels must equal blind_bypass_las_pixels");
+            "When !las_aligned, verified_las_pixels must equal blind_bypass_las_pixels");
   }
 }
 
@@ -11990,10 +11756,8 @@ int main() {
        geosun::TestConnectedCleanLasDepthProtectsBackgroundFromSingleStray},
       {"Monocular_SparseVerifiedLasDepthAndDecoupledNormals",
        geosun::TestSparseVerifiedLasDepthAndDecoupledNormals},
-      {"Monocular_WorldUprightWideFovAndShiftSolve",
-       geosun::TestMonocularWorldUprightWideFovAndShiftSolve},
-      {"Monocular_UnalignedFaceIsolationAndConsistentFusion",
-       geosun::TestMonocularUnalignedFaceIsolationAndConsistentFusion},
+      {"Monocular_SinglePassDecodeSkyInvalidSeparationAndLetterbox",
+       geosun::TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox},
       {"Supervision_CountsAllowsDecoupledSparseDepthAndDenseNormals",
        geosun::TestCountsAllowsDecoupledSparseDepthAndDenseNormals},
       {"SupervisionGpu_SurfelStrayPointsSkipProjection",

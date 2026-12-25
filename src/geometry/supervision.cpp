@@ -33,10 +33,10 @@ constexpr const char* DepthAlignment = "p_align_v3";
 constexpr const char* NormalSource = "p_norm";
 constexpr const char* NormalAlignment = "p_nalign_v4";
 #else
-constexpr const char* SupervisionSource = "moge2_ssi";
+constexpr const char* SupervisionSource = "ssnet_ssi";
 constexpr const char* DepthSource = "las_verified_sparse";
 constexpr const char* DepthAlignment = "las_verified_sparse_v1";
-constexpr const char* NormalSource = "moge2_normals";
+constexpr const char* NormalSource = "ssnet_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v4";
 #endif
 constexpr const char* PhotoInput = "delivered_images";
@@ -45,9 +45,9 @@ constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
-constexpr int MogeSkyFusionVersion = 3;
-constexpr double MogeSkyMinWorldRayZ = -0.02;
-constexpr int MogeSkyIgnoreMarginGridPx = 2;
+constexpr int GeoSkyFusionVersion = 4;
+constexpr double GeoSkyMinWorldRayZ = -0.02;
+constexpr int GeoSkyIgnoreMarginGridPx = 2;
 constexpr double FarHorizonMinWorldRayZ = -0.35;
 constexpr double FarHorizonExitRatio = 0.50;
 constexpr double FarHorizonMinDepthM = 8.0;
@@ -1227,7 +1227,7 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   for (size_t i = 0; i < grid_n; ++i)
     allowed.bytes[i] = (dilated_ignore.bytes[i] == 0 && dilated_sky.bytes[i] == 0) ? 255 : 0;
   Image full_mask;
-  if (options.fuse_moge_sky || options.ignore_out_of_box)
+  if (options.fuse_geo_sky || options.ignore_out_of_box)
     full_mask = options.crop ? Crop(raw, Rect{wx, wy, cw, ch}) : std::move(raw);
   return {std::move(static_mask), std::move(allowed), std::move(full_mask)};
 }
@@ -1266,8 +1266,7 @@ Json GeometryIdentity(const fs::path& root) {
   Json id = {{"models", root.u8string()},
              {"engine", FileMetadata(ModelEnginePath(root, "geometry"))},
              {"sha256", manifest.at("models").at("geometry").at("sha256")},
-             {"face_size", manifest.at("geometry_size")},
-             {"tokens", manifest.at("geometry_tokens")}};
+             {"input_size", manifest.at("geometry_size")}};
 #ifdef GEOSUN_DELIVERY_MODE
   id["manifest"] = FileMetadata(root / "index.dat");
 #else
@@ -1370,17 +1369,17 @@ struct MaskFusionCounts {
   uint64_t transition_keep = 0;
   uint64_t total_pixels = 0;
 };
-Image BuildUpperMogeNoLasGrid(const MonocularLens& lens, const Pose& pose,
-                                const Eigen::Vector3d* omega, int axis,
-                                const Image& moge_invalid, const Image* las_depth,
-                                const Image& full_mask) {
+Image BuildUpperGeoNoLasGrid(const MonocularLens& lens, const Pose& pose,
+                             const Eigen::Vector3d* omega, int axis,
+                             const Image& geo_sky, const Image* las_depth,
+                             const Image& full_mask) {
   const int w = lens.grid.width, h = lens.grid.height;
-  if (moge_invalid.type != PixelType::U8 || moge_invalid.channels != 1 ||
-      moge_invalid.width != w || moge_invalid.height != h)
+  if (geo_sky.type != PixelType::U8 || geo_sky.channels != 1 ||
+      geo_sky.width != w || geo_sky.height != h)
 #ifdef GEOSUN_DELIVERY_MODE
-    throw std::runtime_error("Invalid mask differs from supervision grid");
+    throw std::runtime_error("Sky mask differs from supervision grid");
 #else
-    throw std::runtime_error("MoGe invalid mask differs from supervision grid");
+    throw std::runtime_error("Geometry sky mask differs from supervision grid");
 #endif
   const bool rolling = omega && !omega->isZero();
   std::vector<Eigen::Matrix3d> r_neg;
@@ -1394,15 +1393,15 @@ Image BuildUpperMogeNoLasGrid(const MonocularLens& lens, const Pose& pose,
   }
   const Eigen::Matrix3d r_cw = pose.Rotation().toRotationMatrix();
   const Eigen::Vector3d up_cam = r_cw.col(2);
-  Image moge_sky_grid = Image::Create(w, h, 1, PixelType::U8, true);
+  Image geo_sky_grid = Image::Create(w, h, 1, PixelType::U8, true);
   for (int y = 0; y < h; ++y) {
-    const uint8_t* inv_row = moge_invalid.Row<uint8_t>(y);
+    const uint8_t* sky_row = geo_sky.Row<uint8_t>(y);
     const float* las_row =
         (las_depth && !las_depth->Empty()) ? las_depth->Row<float>(y) : nullptr;
     const float* ray_row = lens.rays.Row<float>(y);
-    uint8_t* dst_row = moge_sky_grid.Row<uint8_t>(y);
+    uint8_t* dst_row = geo_sky_grid.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
-      if (!inv_row[x])
+      if (!sky_row[x])
         continue;
       if (las_row && las_row[x] > 0.f)
         continue;
@@ -1414,29 +1413,29 @@ Image BuildUpperMogeNoLasGrid(const MonocularLens& lens, const Pose& pose,
         const int line = axis ? y : x;
         r_ref = (r_neg[size_t(line)] * r_ref).normalized();
       }
-      if (up_cam.dot(r_ref) > MogeSkyMinWorldRayZ)
+      if (up_cam.dot(r_ref) > GeoSkyMinWorldRayZ)
         dst_row[x] = 255;
     }
   }
   const int full_w = full_mask.width, full_h = full_mask.height;
   const Image ignore_grid = DownsampleEqMaskOrRoi(full_mask, 0, 0, full_w, full_h, 0, w, h);
-  const int k_sky = 2 * MogeSkyIgnoreMarginGridPx + 1;
+  const int k_sky = 2 * GeoSkyIgnoreMarginGridPx + 1;
   const Image ignore_rim =
       Dilate(ignore_grid, k_sky, k_sky, MorphShape::Ellipse, BorderMode::Constant, 0.0);
-  for (size_t i = 0; i < moge_sky_grid.Pixels(); ++i)
+  for (size_t i = 0; i < geo_sky_grid.Pixels(); ++i)
     if (ignore_rim.bytes[i])
-      moge_sky_grid.bytes[i] = 0;
-  return Erode(moge_sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+      geo_sky_grid.bytes[i] = 0;
+  return Erode(geo_sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
 }
 Image BuildIndoorSkyIgnoreGrid(const MonocularLens& lens, const Pose& pose,
                                const Eigen::Vector3d* omega, int axis,
-                               const Image& moge_invalid, const Image* las_depth,
+                               const Image& geo_sky, const Image* las_depth,
                                const Image& full_mask) {
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
     throw std::runtime_error("Delivered static mask differs from camera dimensions");
   const Image eroded =
-      BuildUpperMogeNoLasGrid(lens, pose, omega, axis, moge_invalid, las_depth, full_mask);
+      BuildUpperGeoNoLasGrid(lens, pose, omega, axis, geo_sky, las_depth, full_mask);
   if (int(CountNonZero(eroded)) < OutOfBoxMinCompArea)
     return Image::Create(eroded.width, eroded.height, 1, PixelType::U8, true);
   const ConnectedComponents cc = ConnectedComponentsWithStats(eroded, 8);
@@ -1449,14 +1448,14 @@ Image BuildIndoorSkyIgnoreGrid(const MonocularLens& lens, const Pose& pose,
   return filtered;
 }
 bool IsDistantNoLasBelowHorizonLocal(const Eigen::Vector3d& c_loc,
-                                       const Eigen::Vector3d& box_h, double cy, double sy,
-                                       bool has_box, const Eigen::Vector3d& dw,
-                                       float raw_las_depth, bool moge_invalid, float metric_depth) {
+                                     const Eigen::Vector3d& box_h, double cy, double sy,
+                                     bool has_box, const Eigen::Vector3d& dw,
+                                     float raw_las_depth, bool geo_invalid, float metric_depth) {
   if (raw_las_depth > 0.f)
     return false;
   if (!(dw.z() < -0.05 && dw.z() > FarHorizonMinWorldRayZ))
     return false;
-  if (moge_invalid || !(metric_depth > 0.f))
+  if (geo_invalid || !(metric_depth > 0.f))
     return true;
   if (!has_box)
     return false;
@@ -1466,17 +1465,20 @@ bool IsDistantNoLasBelowHorizonLocal(const Eigen::Vector3d& c_loc,
          double(metric_depth) > FarHorizonMinDepthM;
 }
 
-MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
-                                 const Eigen::Vector3d* omega, int axis,
-                                 const Image& moge_invalid, const Image* las_depth,
-                                 const Image* metric_depth, const RoiCropBox* roi_box,
-                                 const Image* oob_grid, Image full_mask,
-                                 const fs::path& dst_mask_path) {
+MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
+                                const Eigen::Vector3d* omega, int axis,
+                                const Image& geo_sky, const Image& geo_invalid,
+                                const Image* las_depth, const Image* metric_depth,
+                                const RoiCropBox* roi_box, const Image* oob_grid,
+                                Image full_mask, const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
     throw std::runtime_error("Delivered static mask differs from camera dimensions: " +
                              dst_mask_path.u8string());
+  if (geo_invalid.type != PixelType::U8 || geo_invalid.channels != 1 ||
+      geo_invalid.width != w || geo_invalid.height != h)
+    throw std::runtime_error("Geometry invalid mask differs from supervision grid");
 
   const bool rolling = omega && !omega->isZero();
   std::vector<Eigen::Matrix3d> r_neg;
@@ -1493,20 +1495,20 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   const Eigen::Vector3d up_cam = r_cw.col(2);
   const int full_w = full_mask.width, full_h = full_mask.height;
   const size_t full_n = full_mask.Pixels();
-  const Image moge_sky_eroded =
-      BuildUpperMogeNoLasGrid(lens, pose, omega, axis, moge_invalid, las_depth, full_mask);
-  const bool apply_moge = CountNonZero(moge_sky_eroded) > 0;
+  const Image geo_sky_eroded =
+      BuildUpperGeoNoLasGrid(lens, pose, omega, axis, geo_sky, las_depth, full_mask);
+  const bool apply_sky = CountNonZero(geo_sky_eroded) > 0;
   const bool apply_oob = oob_grid && !oob_grid->Empty() && CountNonZero(*oob_grid) > 0;
   uint64_t promoted = 0;
   uint64_t oob_ignored = 0;
-  if (apply_moge || apply_oob) {
-    std::vector<uint8_t> moge_row_nz(size_t(h), 0), oob_row_nz(size_t(h), 0);
-    if (apply_moge) {
+  if (apply_sky || apply_oob) {
+    std::vector<uint8_t> sky_row_nz(size_t(h), 0), oob_row_nz(size_t(h), 0);
+    if (apply_sky) {
       for (int gy = 0; gy < h; ++gy) {
-        const uint8_t* r = moge_sky_eroded.Row<uint8_t>(gy);
+        const uint8_t* r = geo_sky_eroded.Row<uint8_t>(gy);
         for (int gx = 0; gx < w; ++gx)
           if (r[gx]) {
-            moge_row_nz[size_t(gy)] = 1;
+            sky_row_nz[size_t(gy)] = 1;
             break;
           }
       }
@@ -1532,18 +1534,18 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     };
     for (int y = 0; y < full_h; ++y) {
       const auto& ys = y_lin[size_t(y)];
-      const bool row_moge =
-          apply_moge && (moge_row_nz[size_t(ys.i0)] != 0 || moge_row_nz[size_t(ys.i1)] != 0);
+      const bool row_sky =
+          apply_sky && (sky_row_nz[size_t(ys.i0)] != 0 || sky_row_nz[size_t(ys.i1)] != 0);
       const bool row_oob =
           apply_oob && (oob_row_nz[size_t(ys.i0)] != 0 || oob_row_nz[size_t(ys.i1)] != 0);
-      if (!row_moge && !row_oob)
+      if (!row_sky && !row_oob)
         continue;
       uint8_t* row = full_mask.Row<uint8_t>(y);
       for (int x = 0; x < full_w; ++x) {
         if (row[x] != 255)
           continue;
         const auto& xs = x_lin[size_t(x)];
-        if (row_moge && eval_lin_u8(moge_sky_eroded, ys, xs) >= 128) {
+        if (row_sky && eval_lin_u8(geo_sky_eroded, ys, xs) >= 128) {
           row[x] = 128;
           ++promoted;
         } else if (row_oob && eval_lin_u8(*oob_grid, ys, xs) >= 128) {
@@ -1555,7 +1557,7 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
   }
 
   const Image las_solid = BuildLasSolidGrid(
-      las_depth, metric_depth, moge_invalid,
+      las_depth, metric_depth, geo_invalid,
       0.5 * (lens.grid.params[0] + lens.grid.params[1]));
 
   const bool has_box = roi_box && roi_box->valid;
@@ -1579,7 +1581,7 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     const uint8_t* las_row = las_solid.Row<uint8_t>(y);
     const float* raw_las_row = has_raw_las_map ? las_depth->Row<float>(y) : nullptr;
     const float* md_row = has_md_map ? metric_depth->Row<float>(y) : nullptr;
-    const uint8_t* inv_row = moge_invalid.Row<uint8_t>(y);
+    const uint8_t* inv_row = geo_invalid.Row<uint8_t>(y);
     const float* ray_row = lens.rays.Row<float>(y);
     uint8_t* dst_row = solid_grid.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
@@ -1612,7 +1614,7 @@ MaskFusionCounts FuseMogeSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  // Compute sky_grid AFTER MoGe sky promotion so newly promoted sky pixels expand the solid-band rim.
+  // Compute sky_grid AFTER geometry sky promotion so newly promoted sky pixels expand the solid-band rim.
   const Image sky_grid = DownsampleEqMaskOrRoi(full_mask, 0, 0, full_w, full_h, 128, w, h);
   const Image sky_dilated = Dilate(sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
   const bool has_oob = oob_grid && !oob_grid->Empty();
@@ -1793,13 +1795,13 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
   return oob_ignored;
 }
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
-                                  float raw_las_depth, bool moge_invalid, float metric_depth,
-                                  const RoiCropBox* roi_box) {
+                                float raw_las_depth, bool geo_invalid, float metric_depth,
+                                const RoiCropBox* roi_box) {
   const bool has_box = roi_box && roi_box->valid;
   if (!has_box) {
     return IsDistantNoLasBelowHorizonLocal(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), 1.0,
-                                             0.0, false, world_ray, raw_las_depth, moge_invalid,
-                                             metric_depth);
+                                           0.0, false, world_ray, raw_las_depth, geo_invalid,
+                                           metric_depth);
   }
   const Eigen::Vector3d box_h = 0.5 * (roi_box->max - roi_box->min);
   const double box_cy = std::cos(roi_box->yaw_rad), box_sy = std::sin(roi_box->yaw_rad);
@@ -1807,7 +1809,7 @@ bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_r
   const Eigen::Vector3d c_loc(dp.x() * box_cy + dp.y() * box_sy,
                               -dp.x() * box_sy + dp.y() * box_cy, dp.z());
   return IsDistantNoLasBelowHorizonLocal(c_loc, box_h, box_cy, box_sy, true, world_ray,
-                                           raw_las_depth, moge_invalid, metric_depth);
+                                         raw_las_depth, geo_invalid, metric_depth);
 }
 void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u16,
                                     double& out_min_d, double& out_max_d,
@@ -1851,25 +1853,25 @@ void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u1
   }
 }
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
-                        const Image& moge_invalid, double focal_px) {
+                        const Image& geo_invalid, double focal_px) {
   const bool has_las = las_depth && !las_depth->Empty();
   const bool has_md = metric_depth && !metric_depth->Empty();
-  const bool has_inv = !moge_invalid.Empty();
+  const bool has_inv = !geo_invalid.Empty();
   if (has_las && (las_depth->type != PixelType::F32 || las_depth->channels != 1))
     throw std::runtime_error("BuildLasSolidGrid: las_depth must be 1-channel F32");
   if (has_md && (metric_depth->type != PixelType::F32 || metric_depth->channels != 1))
     throw std::runtime_error("BuildLasSolidGrid: metric_depth must be 1-channel F32");
-  if (has_inv && (moge_invalid.type != PixelType::U8 || moge_invalid.channels != 1))
-    throw std::runtime_error("BuildLasSolidGrid: moge_invalid must be 1-channel U8");
+  if (has_inv && (geo_invalid.type != PixelType::U8 || geo_invalid.channels != 1))
+    throw std::runtime_error("BuildLasSolidGrid: geo_invalid must be 1-channel U8");
 
-  const int w = has_las ? las_depth->width : (has_md ? metric_depth->width : moge_invalid.width);
-  const int h = has_las ? las_depth->height : (has_md ? metric_depth->height : moge_invalid.height);
+  const int w = has_las ? las_depth->width : (has_md ? metric_depth->width : geo_invalid.width);
+  const int h = has_las ? las_depth->height : (has_md ? metric_depth->height : geo_invalid.height);
   if (w <= 0 || h <= 0)
     return Image();
   if (has_md && (metric_depth->width != w || metric_depth->height != h))
     throw std::runtime_error("BuildLasSolidGrid: metric_depth dimensions mismatch");
-  if (has_inv && (moge_invalid.width != w || moge_invalid.height != h))
-    throw std::runtime_error("BuildLasSolidGrid: moge_invalid dimensions mismatch");
+  if (has_inv && (geo_invalid.width != w || geo_invalid.height != h))
+    throw std::runtime_error("BuildLasSolidGrid: geo_invalid dimensions mismatch");
 
   Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
   if (has_las) {
@@ -1913,9 +1915,9 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
     const float* md_prev = metric_depth->Row<float>(y - 1);
     const float* md_curr = metric_depth->Row<float>(y);
     const float* md_next = metric_depth->Row<float>(y + 1);
-    const uint8_t* inv_prev = has_inv ? moge_invalid.Row<uint8_t>(y - 1) : nullptr;
-    const uint8_t* inv_curr = has_inv ? moge_invalid.Row<uint8_t>(y) : nullptr;
-    const uint8_t* inv_next = has_inv ? moge_invalid.Row<uint8_t>(y + 1) : nullptr;
+    const uint8_t* inv_prev = has_inv ? geo_invalid.Row<uint8_t>(y - 1) : nullptr;
+    const uint8_t* inv_curr = has_inv ? geo_invalid.Row<uint8_t>(y) : nullptr;
+    const uint8_t* inv_next = has_inv ? geo_invalid.Row<uint8_t>(y + 1) : nullptr;
     uint8_t* dst_row = md_smooth.Row<uint8_t>(y);
     for (int x = 1; x + 1 < w; ++x) {
       if (inv_curr && inv_curr[x])
@@ -1956,7 +1958,7 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
   for (int y = 0; y < h; ++y) {
     const float* las_row = las_depth->Row<float>(y);
     const float* md_row = metric_depth->Row<float>(y);
-    const uint8_t* inv_row = has_inv ? moge_invalid.Row<uint8_t>(y) : nullptr;
+    const uint8_t* inv_row = has_inv ? geo_invalid.Row<uint8_t>(y) : nullptr;
     const int32_t* prev_sat = sat.data() + size_t(y) * sat_w;
     int32_t* curr_sat = sat.data() + size_t(y + 1) * sat_w;
     int32_t row_sum = 0;
@@ -2309,11 +2311,11 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};
-  if (options.fuse_moge_sky) {
-    request["moge_sky_fusion"] = {{"enabled", true},
-                                  {"version", MogeSkyFusionVersion},
-                                  {"min_world_ray_z", MogeSkyMinWorldRayZ},
-                                  {"ignore_margin_grid_px", MogeSkyIgnoreMarginGridPx}};
+  if (options.fuse_geo_sky) {
+    request["geo_sky_fusion"] = {{"enabled", true},
+                                 {"version", GeoSkyFusionVersion},
+                                 {"min_world_ray_z", GeoSkyMinWorldRayZ},
+                                 {"ignore_margin_grid_px", GeoSkyIgnoreMarginGridPx}};
   }
   if (options.ignore_out_of_box) {
     request["out_of_box_ignore"] = {{"enabled", true},
@@ -2784,13 +2786,15 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     Image allowed;
     Image full_mask;
     int static_pixels = 0;
-    Image prefiltered;
+    Image prepared_rgb;
+    SquareInputTransform transform;
     Image rgb_blind;
     Image las_depth;
     std::vector<uint32_t> las_normal_codes;
   };
   // Lens plans outlive their camera's loop: the CPU blend/write tasks run concurrently.
   std::array<std::optional<MonocularLens>, 2> lens_plans;
+  const int geo_input_size = estimator->InputSize();
   const int load_workers =
       std::clamp(int(std::thread::hardware_concurrency()) / 4, 4, 6);
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
@@ -2803,9 +2807,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     const auto camera = MapCamera(model.cameras[cid], options.max_size);
     const int w = camera.width, h = camera.height;
     auto& lens = lens_plans.at(cid);
-    // ExportSupervision always passes per-frame world_up_cam, so omit the static 96 B/px sample cache.
-    lens = PlanMonocularLens(model.cameras[cid], camera, estimator->FaceSize(), FaceHalfDegrees,
-                             false);
+    lens = PlanMonocularLens(model.cameras[cid], camera, geo_input_size);
     lenses.push_back({{"camera", cid}, {"plan", lens->ToJson()}});
 
     struct InputSlot {
@@ -2931,7 +2933,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             UnpackLasProjectionRecord(packed_buf.data(), size_t(rec.bytes), n,
                                       las_depth.Data<float>(), las_normal_codes.data());
           }
-          Image prefiltered = lens->Prefilter(photo);
+          SquareInputTransform transform;
+          Image prepared_rgb = PrepareSquareModelInput(photo, geo_input_size, transform);
           Image rgb_blind;
           if (photo.width == w && photo.height == h) {
             rgb_blind = BuildPhotometricBlindMask(photo);
@@ -2940,8 +2943,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             rgb_blind = BuildPhotometricBlindMask(grid_rgb);
           }
           return LoadedInput{std::move(masks.allowed), std::move(masks.full_mask), static_count,
-                             std::move(prefiltered),   std::move(rgb_blind),
-                             std::move(las_depth),     std::move(las_normal_codes)};
+                             std::move(prepared_rgb),  transform,
+                             std::move(rgb_blind),     std::move(las_depth),
+                             std::move(las_normal_codes)};
         },
         las_proj_path);
 
@@ -2952,20 +2956,18 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       load_wait_seconds += Seconds(loading);
 
       const Pose pose = model.images[id].pose;
-      const Eigen::Vector3d world_up_cam = pose.Rotation() * Eigen::Vector3d(0.0, 0.0, 1.0);
-      const bool rolling_moge = motion != nullptr;
+      const bool rolling_shutter = motion != nullptr;
       const Eigen::Vector3d omega = motion ? motion->rotation[id] : Eigen::Vector3d::Zero();
       const int axis = motion ? motion->axis : 1;
       const auto estimating = Clock::now();
-      auto estimates =
-          estimator->Estimate(*lens, loaded.prefiltered, omega, axis, rolling_moge, &world_up_cam);
+      auto estimate = estimator->Estimate(loaded.prepared_rgb, loaded.transform);
       estimate_seconds += Seconds(estimating);
 
       const MonocularLens* plan = &*lens;
       const auto& name = scene.images[id].name;
       const auto dp = output / kBundleDepthDir / fs::u8path(name + ".png"),
                  np = output / kBundleNormalDir / fs::u8path(name + ".png");
-      const bool fuse_sky = options.fuse_moge_sky;
+      const bool fuse_sky = options.fuse_geo_sky;
       const bool write_mask = fuse_sky || options.ignore_out_of_box;
       const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
       fs::create_directories(dp.parent_path());
@@ -2975,16 +2977,16 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto waiting = Clock::now();
       write_pool.Enqueue(
           [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),
-           rgb_blind = std::move(loaded.rgb_blind), estimates = std::move(estimates),
+           rgb_blind = std::move(loaded.rgb_blind), estimate = std::move(estimate),
            las_depth = std::move(loaded.las_depth),
            las_normal_codes = std::move(loaded.las_normal_codes),
            static_pixels = loaded.static_pixels]() mutable {
-            const Eigen::Vector3d* omega_ptr = rolling_moge ? &omega : nullptr;
+            const Eigen::Vector3d* omega_ptr = rolling_shutter ? &omega : nullptr;
             const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
-            auto ssi = EncodeMogeSsiMaps(*plan, estimates, allowed, omega_ptr, axis, las_ptr,
-                                         las_norm_ptr, write_mask, &world_up_cam, rgb_blind);
+            auto ssi = EncodeSupervisionMaps(*plan, estimate, allowed, las_ptr, las_norm_ptr,
+                                             write_mask, rgb_blind);
             Image oob_grid;
             const RoiCropBox* roi_ptr = nullptr;
             bool row_apply_oob = false;
@@ -3000,7 +3002,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             Image indoor_sky_grid;
             if (!fuse_sky && write_mask) {
               indoor_sky_grid = BuildIndoorSkyIgnoreGrid(
-                  *plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr, full_mask);
+                  *plan, pose, omega_ptr, axis, ssi.geo_sky, las_ptr, full_mask);
             }
             bool zeroed_any_depth = false;
             const auto zero_supervision_where = [&](const Image& mask_grid) {
@@ -3051,15 +3053,15 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                      sky_total = 0;
             if (fuse_sky) {
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
-              const auto counts =
-                  FuseMogeSkyMask(*plan, pose, omega_ptr, axis, ssi.moge_invalid, las_ptr,
-                                  &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
+              const auto counts = FuseGeoSkyMask(
+                  *plan, pose, omega_ptr, axis, ssi.geo_sky, ssi.geo_invalid, las_ptr,
+                  &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
               solid_keep = counts.solid_keep;
               transition_keep = counts.transition_keep;
               sky_total = counts.total_pixels;
-              row["moge_sky_promoted_pixels"] = sky_promoted;
+              row["geo_sky_promoted_pixels"] = sky_promoted;
               row["solid_keep_pixels"] = solid_keep;
               row["transition_keep_pixels"] = transition_keep;
               if (row_apply_oob)
@@ -3100,7 +3102,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
 #ifdef GEOSUN_DELIVERY_MODE
     throw std::runtime_error("Geometry supervision produced no valid pixels");
 #else
-    throw std::runtime_error("MoGe-2 SSI supervision has no valid depth or normal pixels");
+    throw std::runtime_error("Supervision has no valid depth or normal pixels");
 #endif
   Json images = Json::array();
   for (const auto& row : rows)
@@ -3125,9 +3127,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"normal_encoding", "round(127.5 * (n + 1))"},
                   {"invalid_normal_rgb", {0, 0, 0}},
 #ifdef GEOSUN_DELIVERY_MODE
-                  {"normal_estimator", motion ? "faces_readout_line" : "faces"},
+                  {"normal_estimator", motion ? "single_readout_line" : "single"},
 #else
-                  {"normal_estimator", motion ? "moge2_faces_readout_line" : "moge2_faces"},
+                  {"normal_estimator", motion ? "ssnet_fisheye_readout_line" : "ssnet_fisheye"},
 #endif
                   {"semantic_margin_pixels", options.boundary},
                   {"sky_boundary_pixels", std::min(options.boundary, 1)},
@@ -3139,16 +3141,16 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"inference", geometry_profile},
                   {"timing",
                    {{"las_project_seconds", las_project_seconds},
-                    {"moge_estimate_seconds", estimate_seconds},
+                    {"geometry_estimate_seconds", estimate_seconds},
                     {"photo_and_mask_wait_seconds", load_wait_seconds},
                     {"result_write_wait_seconds", write_wait_seconds}}},
                   {"seconds", Seconds(started)}};
-  if (options.fuse_moge_sky) {
-    summary["moge_sky_fusion"] = {
+  if (options.fuse_geo_sky) {
+    summary["geo_sky_fusion"] = {
         {"enabled", true},
-        {"version", MogeSkyFusionVersion},
-        {"min_world_ray_z", MogeSkyMinWorldRayZ},
-        {"ignore_margin_grid_px", MogeSkyIgnoreMarginGridPx},
+        {"version", GeoSkyFusionVersion},
+        {"min_world_ray_z", GeoSkyMinWorldRayZ},
+        {"ignore_margin_grid_px", GeoSkyIgnoreMarginGridPx},
         {"images_promoted", sky_promoted_images},
         {"promoted_pixels", sky_promoted_pixels},
         {"solid_keep_pixels", solid_keep_pixels},
@@ -3159,7 +3161,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   }
   if (options.ignore_out_of_box) {
     summary["out_of_box_ignore"] = {
-        {"enabled", apply_oob || !options.fuse_moge_sky},
+        {"enabled", apply_oob || !options.fuse_geo_sky},
         {"version", OutOfBoxIgnoreVersion},
         {"las_margin_m", OutOfBoxLasMarginM},
         {"depth_margin_m", OutOfBoxDepthMarginM},
@@ -3182,11 +3184,7 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       summary.value("normal_format", std::string()) != "rgb8_png" ||
       summary.value("normal_frame", std::string()) != NormalFrame ||
       summary.at("images").size() != photos.size())
-#ifdef GEOSUN_DELIVERY_MODE
     throw std::runtime_error("Unexpected supervision output contract");
-#else
-    throw std::runtime_error("Unexpected MoGe-2 SSI supervision contract");
-#endif
   const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   std::vector<std::pair<uint64_t, uint64_t>> per_image(photos.size(), {0, 0});
   ParallelFor(photos.size(), check_workers, 2, [&](size_t i) {

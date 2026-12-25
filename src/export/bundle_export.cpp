@@ -209,9 +209,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     static_summary.erase("component_rows");
     static_summary.erase("exposure_ev");
     static_summary.erase("blur_weights");
-    options.fuse_moge_sky = options.enabled && options.static_masks &&
-                            static_summary.contains("sky") &&
-                            static_summary.at("sky").value("kept", false);
+    options.fuse_geo_sky = options.enabled && options.static_masks &&
+                           static_summary.contains("sky") &&
+                           static_summary.at("sky").value("kept", false);
     options.ignore_out_of_box = options.enabled && options.static_masks && include_ply;
     timed("static masks");
   }
@@ -300,7 +300,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
   const bool supervision_writes_masks =
-      options.enabled && (options.fuse_moge_sky || options.ignore_out_of_box);
+      options.enabled && (options.fuse_geo_sky || options.ignore_out_of_box);
   const size_t registered_count = registered.size();
   const auto cap_resolver = [registered_count, ply_max_points](uint64_t geom_points) -> uint64_t {
     const uint64_t cap_geom =
@@ -548,7 +548,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                     SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSsiDepth |
                     SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
                     SceneBundle::kFlagHasMetricDepthRanges;
-    if (options.fuse_moge_sky)
+    if (options.fuse_geo_sky)
       bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
     for (const auto& row : supervision.at("images")) {
       const uint32_t idx = row.at("image_index").get<uint32_t>();

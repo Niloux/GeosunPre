@@ -52,19 +52,4 @@ void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images
                                int width, int height, StreamHandle stream);
 void ResolveNearestWithNormals(const uint64_t* packed, uint16_t* depth_mm, uint32_t* normals,
                                size_t count, StreamHandle stream);
-void SampleMogeFaces(const uint8_t* prefiltered, int pre_w, int pre_h, const double* source_params,
-                     int src_w, int src_h, double source_radius, double sx, double sy,
-                     const double* to_camera, Vec3d omega, int rolling, int axis, int faces,
-                     int face_size, double focal, float* out_chw, uint8_t* out_face_valid,
-                     StreamHandle stream);
-void SampleMogeShiftGrid(const float* points, const float* mask, const uint8_t* face_valid,
-                         int faces, int size, Vec4f* samples, StreamHandle stream);
-void SolveMogeShifts(const Vec4f* samples, int faces, int size, double focal, double* shifts,
-                     uint8_t* shift_ok, StreamHandle stream);
-void BuildMogeFaceEstimates(const float* points, const float* normals, const float* mask,
-                            const uint8_t* face_valid, const double* shifts,
-                            const uint8_t* shift_ok, const float* metric_scales,
-                            const double* to_camera, int faces, int size, double focal,
-                            float* out_distance, float* out_normal, uint32_t* valid_counts,
-                            StreamHandle stream);
 }  // namespace geosun::supervision_gpu

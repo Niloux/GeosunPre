@@ -14,10 +14,10 @@ struct SupervisionOptions {
   bool enabled = true;
   // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
   bool static_masks = true;
-  // Fuse raw MoGe-2 invalid sky into delivered outdoor masks when sky.kept is true.
-  bool fuse_moge_sky = false;
-  // Ignore static pixels whose aligned MoGe-2 depth exits the ROI cropbox (and on indoor scenes
-  // also no-LAS upper-hemisphere MoGe-2 invalid sky regions through doorways/windows).
+  // Fuse monocular sky into delivered outdoor masks when sky.kept is true.
+  bool fuse_geo_sky = false;
+  // Ignore static pixels whose aligned monocular depth exits the ROI cropbox (and on indoor scenes
+  // also no-LAS upper-hemisphere monocular sky regions through doorways/windows).
   bool ignore_out_of_box = false;
   int max_size = 1024, boundary = 4;
   int cache_mb = 4096;
@@ -49,7 +49,7 @@ class LasSurfelCache {
   std::unique_ptr<Implementation> impl_;
 };
 SupervisionOptions ParseSupervisionOptions(const Arguments& args);
-// Settles the MoGe model package once the command knows its models (given, recorded by the work
+// Settles the geometry model package once the command knows its models (given, recorded by the work
 // directory, or the default) and checks that it holds the geometry engine.
 void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& package);
 // Supervision-map camera: the longest side reduced to max_size, never enlarged.
@@ -71,7 +71,7 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
 // Returns true when an outdoor no-LAS shallow below-horizon pixel should stay in 192 (Transition Keep)
 // instead of being promoted into 255 (Solid Keep).
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
-                                  float raw_las_depth, bool moge_invalid, float metric_depth,
+                                  float raw_las_depth, bool geo_invalid, float metric_depth,
                                   const RoiCropBox* roi_box);
 // Recomputes [p0.1, p99.9] verified LAS depth bounds and requantizes retained non-zero depth_u16
 // pixels into [1311, 65535] after masking; zeros entire depth_u16 and bounds when fewer than
@@ -83,7 +83,7 @@ void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u1
 // bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces while rejecting
 // glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
-                        const Image& moge_invalid, double focal_px);
+                        const Image& geo_invalid, double focal_px);
 // Resamples static + optional exclusion masks onto the supervision grid and dilates invalid bands
 // identically to ExportSupervision, returning the U8 allowed mask (255 = allowed, 0 = excluded).
 Image BuildSupervisionAllowedMask(const Scene& scene, const fs::path& masks, uint32_t image,
