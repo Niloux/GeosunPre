@@ -11815,6 +11815,94 @@ void TestGlobalSfmEndToEndSyncAndAsyncRig() {
   }
 }
 
+void TestCorePrepareSquareModelInput() {
+  // 1) Near-square dual-fisheye crop (aspect 1.0099 <= 1.05): direct Area resize, zero padding.
+  {
+    Image near_sq = Image::Create(1024, 1014, 3, PixelType::U8, false);
+    for (int y = 0; y < near_sq.height; ++y) {
+      uint8_t* row = near_sq.Row<uint8_t>(y);
+      for (int x = 0; x < near_sq.width; ++x) {
+        row[3 * x] = 40;
+        row[3 * x + 1] = 120;
+        row[3 * x + 2] = 200;
+      }
+    }
+    SquareInputTransform t;
+    const Image out = PrepareSquareModelInput(near_sq, 1008, t);
+    Require(out.width == 1008 && out.height == 1008 && out.channels == 3 && out.type == PixelType::U8,
+            "Direct square input must be 1008x1008 U8 RGB");
+    Require(!t.letterboxed && t.size == 1008 && t.pad_x == 0 && t.pad_y == 0 &&
+                t.content_w == 1008 && t.content_h == 1008,
+            "Near-square input <= 1.05 aspect must not letterbox");
+    const uint8_t* p = &out.At<uint8_t>(500, 500, 0);
+    Require(p[0] == 40 && p[1] == 120 && p[2] == 200, "Direct resize pixel value mismatch");
+  }
+  // 2) Wide aspect 2:1 (> 1.05): neutral-gray (128,128,128) vertical letterbox.
+  {
+    Image wide = Image::Create(160, 80, 3, PixelType::U8, false);
+    for (int y = 0; y < wide.height; ++y) {
+      uint8_t* row = wide.Row<uint8_t>(y);
+      for (int x = 0; x < wide.width; ++x) {
+        row[3 * x] = 200;
+        row[3 * x + 1] = 50;
+        row[3 * x + 2] = 10;
+      }
+    }
+    SquareInputTransform t;
+    const Image out = PrepareSquareModelInput(wide, 64, t);
+    Require(out.width == 64 && out.height == 64 && out.channels == 3 && out.type == PixelType::U8,
+            "Letterboxed wide output must be 64x64 U8 RGB");
+    Require(t.letterboxed && t.size == 64 && t.content_w == 64 && t.content_h == 32 &&
+                t.pad_x == 0 && t.pad_y == 16,
+            "Wide 2:1 letterbox transform must center 64x32 inside 64x64");
+    for (int y : {0, 15, 48, 63}) {
+      const uint8_t* p = &out.At<uint8_t>(y, 32, 0);
+      Require(p[0] == 128 && p[1] == 128 && p[2] == 128,
+              "Wide letterbox padding must be neutral gray (128,128,128)");
+    }
+    for (int y : {16, 32, 47}) {
+      const uint8_t* p = &out.At<uint8_t>(y, 32, 0);
+      Require(p[0] == 200 && p[1] == 50 && p[2] == 10,
+              "Wide letterbox content region must preserve resized RGB");
+    }
+  }
+  // 3) Tall aspect 1:2 (> 1.05): neutral-gray horizontal pillarbox.
+  {
+    Image tall = Image::Create(80, 160, 3, PixelType::U8, false);
+    std::memset(tall.bytes.data(), 20, tall.bytes.size());
+    SquareInputTransform t;
+    const Image out = PrepareSquareModelInput(tall, 64, t);
+    Require(t.letterboxed && t.content_w == 32 && t.content_h == 64 &&
+                t.pad_x == 16 && t.pad_y == 0,
+            "Tall 1:2 letterbox transform must center 32x64 inside 64x64");
+    for (int x : {0, 15, 48, 63}) {
+      const uint8_t* p = &out.At<uint8_t>(32, x, 0);
+      Require(p[0] == 128 && p[1] == 128 && p[2] == 128,
+              "Tall pillarbox padding must be neutral gray (128,128,128)");
+    }
+    const uint8_t* c = &out.At<uint8_t>(32, 32, 0);
+    Require(c[0] == 20 && c[1] == 20 && c[2] == 20, "Tall content region mismatch");
+  }
+  // 4) Invalid argument guards.
+  {
+    SquareInputTransform t;
+    Image gray = Image::Create(32, 32, 1, PixelType::U8, true);
+    Image rgb = Image::Create(32, 32, 3, PixelType::U8, true);
+    bool threw = false;
+    try { (void)PrepareSquareModelInput(ImageView{}, 64, t); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "Empty image must throw");
+    threw = false;
+    try { (void)PrepareSquareModelInput(gray, 64, t); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "1-channel image must throw");
+    threw = false;
+    try { (void)PrepareSquareModelInput(rgb, 0, t); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "Non-positive target_size must throw");
+    threw = false;
+    try { (void)PrepareSquareModelInput(rgb, 64, t, 0.9); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "max_direct_aspect < 1.0 must throw");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -11980,6 +12068,7 @@ int main() {
        geosun::TestGlobalPositioningAllSevenRegimes},
       {"GlobalSfm_EndToEndSyncAsyncAndDisconnected",
        geosun::TestGlobalSfmEndToEndSyncAndAsyncRig},
+      {"Core_PrepareSquareModelInput", geosun::TestCorePrepareSquareModelInput},
   };
   for (const auto& c : cases) {
     try {

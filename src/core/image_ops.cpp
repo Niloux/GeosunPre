@@ -727,6 +727,37 @@ Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
   return out;
 }
 
+Image PrepareSquareModelInput(ImageView rgb, int target_size,
+                              SquareInputTransform& out_transform,
+                              double max_direct_aspect) {
+  if (rgb.Empty() || rgb.type != PixelType::U8 || rgb.channels != 3 || target_size <= 0 ||
+      !std::isfinite(max_direct_aspect) || max_direct_aspect < 1.0)
+    throw std::runtime_error("Invalid PrepareSquareModelInput arguments");
+
+  const int long_side = std::max(rgb.width, rgb.height);
+  const int short_side = std::min(rgb.width, rgb.height);
+  const double aspect = double(long_side) / double(std::max(1, short_side));
+  if (aspect <= max_direct_aspect) {
+    out_transform = {target_size, 0, 0, target_size, target_size, false};
+    return Resize(rgb, target_size, target_size, ResizeMode::Area);
+  }
+
+  const double scale = double(target_size) / double(long_side);
+  const int cw = std::clamp(int(std::lround(double(rgb.width) * scale)), 1, target_size);
+  const int ch = std::clamp(int(std::lround(double(rgb.height) * scale)), 1, target_size);
+  const int px = (target_size - cw) / 2;
+  const int py = (target_size - ch) / 2;
+  out_transform = {target_size, px, py, cw, ch, true};
+
+  const Image resized = Resize(rgb, cw, ch, ResizeMode::Area);
+  Image canvas = Image::Create(target_size, target_size, 3, PixelType::U8, false);
+  std::memset(canvas.bytes.data(), 128, canvas.bytes.size());
+  const size_t row_bytes = size_t(cw) * 3;
+  for (int y = 0; y < ch; ++y)
+    std::memcpy(canvas.Row<uint8_t>(py + y) + size_t(px) * 3, resized.Row<uint8_t>(y), row_bytes);
+  return canvas;
+}
+
 Image Erode(ImageView src, int kw, int kh, MorphShape shape, BorderMode border, double border_val) {
   if (src.Empty() || src.channels != 1 || kw <= 0 || kh <= 0)
     throw std::runtime_error("Invalid Erode arguments");

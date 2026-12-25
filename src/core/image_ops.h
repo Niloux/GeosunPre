@@ -41,6 +41,22 @@ Image BgrToGray(ImageView src);
 
 Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode);
 
+struct SquareInputTransform {
+  int size = 0;
+  int pad_x = 0;
+  int pad_y = 0;
+  int content_w = 0;
+  int content_h = 0;
+  bool letterboxed = false;
+};
+
+// Resizes 3-channel U8 RGB onto a target_size x target_size square canvas.
+// Near-square inputs (aspect <= max_direct_aspect) resize directly via Area; wider/taller
+// inputs preserve aspect ratio centered on neutral gray (128, 128, 128).
+Image PrepareSquareModelInput(ImageView rgb, int target_size,
+                              SquareInputTransform& out_transform,
+                              double max_direct_aspect = 1.05);
+
 Image Erode(ImageView src, int kw, int kh, MorphShape shape,
             BorderMode border = BorderMode::Constant, double border_val = 255.0);
 Image Dilate(ImageView src, int kw, int kh, MorphShape shape,
