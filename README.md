@@ -7,7 +7,7 @@
 项目仅支持 Windows x64。安装 Visual Studio 2022 C++ 桌面工具链及 CMake 工具、Windows SDK、CUDA Toolkit 12.8、CMake 3.24 以上。首次使用时在项目根目录准备本机模型（已有 `models/` 可跳过）：
 
 ```powershell
-.\run.ps1 prepare-models sam3.pt
+.\run.ps1 prepare-models
 ```
 
 | 用途 | 命令 |
@@ -41,7 +41,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 **调试模式**（`--debug`）：工作目录（默认 `work/<输出目录名>`）及 `cache/` 全部保留，可 `run --work WORK` 续跑或 `--stage` 单独执行阶段，也可用于独立 `export`。模式在首次运行时记入 `state.json`；生产工作目录续跑时加 `--debug` 可改为保留，调试工作目录不会被删除。
 
-交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（魔数 `GSB1`、v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置调优默认值为基线、经 `scene_policy` 结合显存实时推导），以及稀疏实测 LAS 射线深度与解耦稠密法向监督图（`las_verified_sparse_v1` / `las_surfel_robust_v4`）：默认最长边 1024 px，输出经 MoGe-2 粗深度与法向一致性验收的 16 位稀疏实测 LAS 射线深度（空洞与被拒像素严格置 `0`）与独立编码的 OpenCV 相机系 8 位全前景稠密法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `GeosunSplat` 默认统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合经 `5×5` 腐蚀的 MoGe-2 地平线上方无效天空区，再将原 `255` 细分为实心前景 `255`（`Solid Keep`）与过渡前景 `192`（`Transition Keep`）；`masks/` 的 `0` 仅来自人物/影子、固定自遮挡、有效域外与盒外超远景忽略区，`--no-static-masks` 保留 SAM3 掩码。完整结构见[输出约定](docs/output.md)。
+交付包含照片（启用静态掩码且光度校准通过时在线性空间完成去暗角、白平衡、安全匀光并以 Q=97 4:4:4 写出；采用卷帘校正时另附读出运动参数）、掩码、鱼眼 COLMAP 模型、50 m 视锥内分档体素漫反射重着色 LAS 初始化 PLY（基准体素默认 5 cm，上限按注册视角/几何规模估算并在 250 万点以内封顶）、包含自动 ROI 裁剪框与训练统计的二进制场景包 `scene.dat`（魔数 `GSB1`、v2，训练参数与自适应 `max_cap` 由下游 `GeosunSplat` 以内置调优默认值为基线、经 `scene_policy` 结合显存实时推导），以及稀疏实测 LAS 射线深度与解耦稠密法向监督图（`las_verified_sparse_v1` / `las_surfel_robust_v4`）：默认最长边 1024 px，输出经单次全鱼眼单目几何（`geometry-base`）粗深度与法向一致性验收的 16 位稀疏实测 LAS 射线深度（空洞与被拒像素严格置 `0`）与独立编码的 OpenCV 相机系 8 位全前景稠密法向。`--no-ply` 省略 PLY，`--ply-voxel` 调整基准体素边长；`--no-las-supervision` 省略深度、法向图和 `supervision.json`。开着监督时，持续出现的人物（画框、海报里的人，一直坐着不动的人），以及有 LAS 表面支撑的天空误检块和封闭室内场景残余天空误检均在掩码里改回静态 `255`（配合 `GeosunSplat` 默认统一的 `segment_and_ignore`）；保留开放天空的室外场景保留 `128` 并融合经 `5×5` 腐蚀的单目几何地平线上方无 LAS 天空区（`geo_sky`），再将原 `255` 细分为实心前景 `255`（`Solid Keep`）与过渡前景 `192`（`Transition Keep`）；`masks/` 的 `0` 仅来自人物、固定自遮挡、有效域外与盒外超远景忽略区，`--no-static-masks` 保留 `masks-small` 原始掩码。完整结构见[输出约定](docs/output.md)。
 
 监督尺寸、额外几何掩码、显存预算及 `GeosunSplat` 训练示例见[深度与法向监督](docs/supervision.md)。已有调试工作目录可直接导出到新目录，无需重跑重建。
 
@@ -66,7 +66,7 @@ models/
   runtime/nvinfer_10.dll
 ```
 
-匹配器默认 FP16，Softmax、Reduce 和 Normalization 层保留 FP32；所有浮点输入输出保持 float32，matcher 与 geometry 均支持动态批推理（默认最大批大小 `8`）。原图按最长边 1536 缩放后送入动态检测器，横图、竖图及不同分辨率共用同一模型包。geometry 为 MoGe-2 ViT-L normal（FP16，560×560 透视子图），供默认的 MoGe 监督使用；grounding 为 SAM3（FP16，1008×1008 主点居中方形鱼眼 ROI），供掩码阶段区分天空、人物、影子与人形展品。模型准备后自动用真实照片验证动态宽高、五模型输出、动态描述子数量和匹配补零行为。输入范围、设备和精度参数见[模型文档](docs/models.md)。
+匹配器默认 FP16，Softmax、Reduce 和 Normalization 层保留 FP32；所有浮点输入输出保持 float32，matcher 支持动态批推理（默认最大批大小 `8`）。原图按最长边 1536 缩放后送入动态检测器，横图、竖图及不同分辨率共用同一模型包。geometry 为 Spirula `geometry-base`（Apache-2.0，FP16 固定 `B=1`、`1008×1008` 单次全鱼眼直推），供默认稀疏 LAS 深度验收与解耦法向监督使用；grounding 为 Spirula `masks-small`（Apache-2.0，FP16 固定 `B=1`、`1008×1008` 9 类语义分割），供掩码阶段区分人物与天空（其余类别仅作诊断输出）。两者均全自动下载权重并校验 SHA256，无需手动注册或额外检查点文件。模型准备后自动用真实照片验证动态宽高、五模型输出、动态描述子数量和匹配补零行为。输入范围、设备和精度参数见[模型文档](docs/models.md)。
 
 模型目录中完整且兼容的包会校验后复用。更换 GPU 或匹配精度时使用新模型目录，并用 `--models` 指定；更换图像分辨率不需要重建。新生成的目录同时保留 ONNX 和准备元数据，模型资源不进入 Git。
 
