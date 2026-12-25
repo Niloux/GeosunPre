@@ -979,6 +979,171 @@ void TestExportNormalizedJpegStripsExif() {
           "ExportNormalizedJpeg must strip EXIF exposure tags");
 }
 
+void TestExportNormalizedJpegHighlightSafeWb() {
+  TempDirGuard tmp("norm_jpeg_highlight_wb");
+  const fs::path src_jpg = tmp.path / "src.jpg";
+  const fs::path dst_lut = tmp.path / "dst_lut.jpg";
+  const fs::path dst_map = tmp.path / "dst_map.jpg";
+
+  // 128x64 test chart:
+  //   - Left-top quadrant [0..31, 0..31]: clipped pure white (255, 255, 255)
+  //   - Mid-top quadrant  [0..31, 32..63]: midtone gray (140, 140, 140)
+  //   - Right-top band    [0..31, 64..127]: bright blue sky (140, 190, 255)
+  //   - Bottom half       [32..63, 0..127]: 64-step neutral highlight ramp (192..255, 2 px per step)
+  Image src = Image::Create(128, 64, 3, PixelType::U8, false);
+  for (int y = 0; y < 32; ++y) {
+    for (int x = 0; x < 32; ++x) {
+      src.At<uint8_t>(y, x, 0) = 255;
+      src.At<uint8_t>(y, x, 1) = 255;
+      src.At<uint8_t>(y, x, 2) = 255;
+    }
+    for (int x = 32; x < 64; ++x) {
+      src.At<uint8_t>(y, x, 0) = 140;
+      src.At<uint8_t>(y, x, 1) = 140;
+      src.At<uint8_t>(y, x, 2) = 140;
+    }
+    for (int x = 64; x < 128; ++x) {
+      // WriteImage expects BGR order: blue sky R=140, G=190, B=255 -> (B=255, G=190, R=140).
+      src.At<uint8_t>(y, x, 0) = 255;
+      src.At<uint8_t>(y, x, 1) = 190;
+      src.At<uint8_t>(y, x, 2) = 140;
+    }
+  }
+  for (int y = 32; y < 64; ++y) {
+    for (int x = 0; x < 128; ++x) {
+      const uint8_t v = uint8_t(192 + (x / 2));
+      src.At<uint8_t>(y, x, 0) = v;
+      src.At<uint8_t>(y, x, 1) = v;
+      src.At<uint8_t>(y, x, 2) = v;
+    }
+  }
+  WriteImage(src_jpg, src);
+
+  PhotometricCorrection corr;
+  corr.source_camera.width = 128;
+  corr.source_camera.height = 64;
+  corr.source_camera.params = {80.0, 80.0, 64.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+  corr.wb_gains = {1.224, 0.949, 0.849};
+  corr.pixel_ev_shift = 0.0;
+
+  const CropWindow win{0, 0, 128, 64};
+  const VignettingLut lut = BuildVignettingLut(corr.source_camera, corr.vig_coeffs_rgb);
+  const VignettingMap map =
+      BuildVignettingMap(corr.source_camera, corr.vig_coeffs_rgb, win, &lut);
+  ExportNormalizedJpeg(src_jpg, dst_lut, win, corr, 99, &lut, nullptr);
+  ExportNormalizedJpeg(src_jpg, dst_map, win, corr, 99, &lut, &map);
+
+  auto read_all = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    Require(bool(in), "Cannot read highlight WB output JPEG");
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  };
+  Require(read_all(dst_lut) == read_all(dst_map),
+          "Highlight-safe WB LUT and precomputed VignettingMap paths must be bit-identical");
+
+  const Image out = ReadImage(dst_lut, ImageReadMode::ColorRgb);
+  Require(out.width == 128 && out.height == 64 && out.channels == 3,
+          "Highlight WB output shape mismatch");
+
+  // 1. Clipped pure white center (16, 16) must remain neutral bright white (no B=237 yellow cast).
+  const int wr = out.At<uint8_t>(16, 16, 0);
+  const int wg = out.At<uint8_t>(16, 16, 1);
+  const int wb = out.At<uint8_t>(16, 16, 2);
+  Require(wr >= 250 && wg >= 250 && wb >= 250,
+          "Clipped pure white must stay >= 250 across RGB, got (" + std::to_string(wr) + "," +
+              std::to_string(wg) + "," + std::to_string(wb) + ")");
+  Require(std::abs(wr - wb) <= 2 && std::abs(wr - wg) <= 2,
+          "Clipped pure white must remain neutral without WB color cast, got (" +
+              std::to_string(wr) + "," + std::to_string(wg) + "," + std::to_string(wb) + ")");
+
+  // 2. Midtone gray center (16, 48) must still receive full WB correction (R > G > B).
+  const int gr = out.At<uint8_t>(16, 48, 0);
+  const int gg = out.At<uint8_t>(16, 48, 1);
+  const int gb = out.At<uint8_t>(16, 48, 2);
+  Require(gr >= gg + 12 && gg >= gb + 4,
+          "Midtone gray must retain full WB shift, got (" + std::to_string(gr) + "," +
+              std::to_string(gg) + "," + std::to_string(gb) + ")");
+
+  // 3. Bright blue sky (16, 96) is single-channel saturated only (min_lin << 0.88), so WB stays intact.
+  const int sr = out.At<uint8_t>(16, 96, 0);
+  const int sb = out.At<uint8_t>(16, 96, 2);
+  Require(sr >= 148 && sb <= 242,
+          "Colored single-channel highlight (blue sky) must preserve WB gains, got R=" +
+              std::to_string(sr) + " B=" + std::to_string(sb));
+
+  // 4. Neutral ramp (y=48, x=0..126) must remain monotonic without highlight inversion (<=2 LSB JPEG tol).
+  for (int c = 0; c < 3; ++c) {
+    int running_max = 0;
+    for (int step = 0; step < 64; ++step) {
+      const int v = out.At<uint8_t>(48, step * 2 + 1, c);
+      Require(v + 2 >= running_max,
+              "Neutral highlight ramp inverted on channel " + std::to_string(c) + " at step " +
+                  std::to_string(step) + " (val=" + std::to_string(v) +
+                  ", prev_max=" + std::to_string(running_max) + ")");
+      running_max = std::max(running_max, v);
+    }
+  }
+
+  // 5. Darkened exposure shift (pixel_ev_shift=+0.5) + non-zero 3-channel vignetting:
+  //    a) LUT vs precomputed VignettingMap remain bit-identical across non-trivial vignetting;
+  //    b) Clipped white stays neutral;
+  //    c) Neutral highlight ramp stays strictly monotonic on R (catches wb_sat=1.0 regression,
+  //       which would cause a ~10-LSB R inversion when wb_r=1.224 > 1.0 under darkening).
+  {
+    PhotometricCorrection dark_corr = corr;
+    dark_corr.pixel_ev_shift = 0.5;
+    dark_corr.vig_coeffs_rgb = {{{-0.24, 0.06, -0.01}, {-0.20, 0.05, -0.01}, {-0.28, 0.08, -0.02}}};
+    const VignettingLut dark_lut =
+        BuildVignettingLut(dark_corr.source_camera, dark_corr.vig_coeffs_rgb);
+    const VignettingMap dark_map =
+        BuildVignettingMap(dark_corr.source_camera, dark_corr.vig_coeffs_rgb, win, &dark_lut);
+    const fs::path dark_lut_jpg = tmp.path / "dark_lut.jpg";
+    const fs::path dark_map_jpg = tmp.path / "dark_map.jpg";
+    ExportNormalizedJpeg(src_jpg, dark_lut_jpg, win, dark_corr, 99, &dark_lut, nullptr);
+    ExportNormalizedJpeg(src_jpg, dark_map_jpg, win, dark_corr, 99, &dark_lut, &dark_map);
+    Require(read_all(dark_lut_jpg) == read_all(dark_map_jpg),
+            "Highlight-safe WB LUT and VignettingMap must be bit-identical under non-zero vignetting");
+
+    // Check monotonicity & clipped-white neutrality with zero vignetting under darkening.
+    PhotometricCorrection dark_novig = corr;
+    dark_novig.pixel_ev_shift = 0.5;
+    const fs::path dark_novig_jpg = tmp.path / "dark_novig.jpg";
+    ExportNormalizedJpeg(src_jpg, dark_novig_jpg, win, dark_novig, 99, nullptr, nullptr);
+    const Image dout = ReadImage(dark_novig_jpg, ImageReadMode::ColorRgb);
+    const int dwr = dout.At<uint8_t>(16, 16, 0);
+    const int dwg = dout.At<uint8_t>(16, 16, 1);
+    const int dwb = dout.At<uint8_t>(16, 16, 2);
+    Require(std::abs(dwr - dwb) <= 2 && std::abs(dwr - dwg) <= 2,
+            "Darkened clipped white must remain neutral, got (" + std::to_string(dwr) + "," +
+                std::to_string(dwg) + "," + std::to_string(dwb) + ")");
+    for (int c = 0; c < 3; ++c) {
+      int running_max = 0;
+      for (int step = 0; step < 64; ++step) {
+        const int v = dout.At<uint8_t>(48, step * 2 + 1, c);
+        Require(v + 2 >= running_max,
+                "Darkened neutral highlight ramp inverted on channel " + std::to_string(c) +
+                    " at step " + std::to_string(step) + " (val=" + std::to_string(v) +
+                    ", prev_max=" + std::to_string(running_max) + ")");
+        running_max = std::max(running_max, v);
+      }
+    }
+  }
+
+  // 6. Non-finite or negative WB/exposure gains must fail loudly instead of producing NaN LUT reads.
+  {
+    PhotometricCorrection bad_corr = corr;
+    bad_corr.wb_gains = {std::numeric_limits<double>::infinity(), 1.0, 1.0};
+    bool threw = false;
+    try {
+      ExportNormalizedJpeg(src_jpg, tmp.path / "bad.jpg", win, bad_corr, 97, nullptr, nullptr);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    Require(threw, "ExportNormalizedJpeg must reject non-finite wb_gains");
+  }
+}
+
 struct PhotometricFixture {
   Scene scene;
   Reconstruction model;
@@ -13687,6 +13852,7 @@ int main() {
       {"Alignment_AcceptanceDecoupledSupport", geosun::TestAlignmentAcceptanceDecoupledSupport},
       {"Photometric_UntiedAndPerLensExif", geosun::TestPhotometricCalibrationUntiedAndPerLensExif},
       {"ExportNormalizedJpeg_StripsExif", geosun::TestExportNormalizedJpegStripsExif},
+      {"ExportNormalizedJpeg_HighlightSafeWb", geosun::TestExportNormalizedJpegHighlightSafeWb},
       {"Monocular_LasNormalFusionAndDepthAlignment",
        geosun::TestMonocularLasNormalFusionAndDepthAlignment},
       {"RecolorPlyDiffuse_RejectsSkyCorner", geosun::TestRecolorPlyDiffuseRejectsSkyCorner},

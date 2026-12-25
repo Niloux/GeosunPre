@@ -53,9 +53,10 @@ VignettingMap BuildVignettingMap(const Camera& camera,
                                   const std::optional<CropWindow>& window,
                                   const VignettingLut* precomputed_lut = nullptr);
 // Decodes source JPEG, optionally crops on pixel coordinates, applies 3-channel linear
-// de-vignetting, 3-channel white-balance gains, bounded exposure shift, and per-channel soft
-// highlight roll-off, re-encodes at jpeg_quality, and strips EXIF APP1 markers while preserving
-// non-EXIF markers (e.g. ICC/XMP).
+// de-vignetting, highlight-safe 3-channel white-balance gains (blending clipped neutral highlights
+// above linear 0.88 toward max(1, wb) to avoid downward WB color casts), bounded exposure shift,
+// and per-channel soft highlight roll-off, re-encodes at jpeg_quality, and strips EXIF APP1
+// markers while preserving non-EXIF markers (e.g. ICC/XMP).
 void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const std::optional<CropWindow>& window,
                           const PhotometricCorrection& correction, int jpeg_quality = 97,

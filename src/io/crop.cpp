@@ -737,17 +737,64 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   }
 
   out_rgb.resize(size_t(out_w) * size_t(out_h) * 3);
-  const double exp_gain = std::exp2(-correction.pixel_ev_shift);
-  const float g_r = float(exp_gain * correction.wb_gains[0]);
-  const float g_g = float(exp_gain * correction.wb_gains[1]);
-  const float g_b = float(exp_gain * correction.wb_gains[2]);
+  if (!std::isfinite(correction.pixel_ev_shift) ||
+      !std::isfinite(correction.wb_gains[0]) || !std::isfinite(correction.wb_gains[1]) ||
+      !std::isfinite(correction.wb_gains[2]) || correction.wb_gains[0] < 0.0 ||
+      correction.wb_gains[1] < 0.0 || correction.wb_gains[2] < 0.0) {
+    jpeg_destroy_compress(&out);
+    jpeg_destroy_decompress(&in);
+    throw std::runtime_error("Invalid photometric correction gains for " + source.u8string());
+  }
+  const float exp_gain = float(std::exp2(-correction.pixel_ev_shift));
+  if (!std::isfinite(exp_gain) || exp_gain < 0.0f) {
+    jpeg_destroy_compress(&out);
+    jpeg_destroy_decompress(&in);
+    throw std::runtime_error("Invalid exposure gain for " + source.u8string());
+  }
+  const float wb_r = float(correction.wb_gains[0]);
+  const float wb_g = float(correction.wb_gains[1]);
+  const float wb_b = float(correction.wb_gains[2]);
+  const bool highlight_wb_enabled = (wb_r > 0.0f && wb_g > 0.0f && wb_b > 0.0f);
+  const float wb_sat = std::max({1.0f, wb_r, wb_g, wb_b});
   auto soft_knee = [](float v) -> float {
     constexpr float kKnee = 0.92f;
     constexpr float kHeadroom = 1.0f - kKnee;
+    if (!(v > 0.0f))
+      return 0.0f;
     if (v <= kKnee)
       return v;
+    if (!std::isfinite(v))
+      return 1.0f;
     const float over = v - kKnee;
-    return std::min(1.0f, kKnee + kHeadroom * (over / (over + kHeadroom)));
+    return std::clamp(kKnee + kHeadroom * (over / (over + kHeadroom)), 0.0f, 1.0f);
+  };
+  // Smoothly blend per-channel WB gains toward wb_sat = max(1, wb_r, wb_g, wb_b) only when all 3
+  // channels are near sensor full-well (min_lin > 0.88, ~sRGB 241..253). Because wb_sat >= wb_c
+  // for every channel, per-channel output stays strictly monotonic (no highlight inversion) while
+  // clipped white pixels stay neutral instead of acquiring a downward-scaled WB color cast.
+  auto write_normalized_pixel = [&](uint8_t r_u8, uint8_t g_u8, uint8_t b_u8,
+                                    float iv_r, float iv_g, float iv_b, uint8_t* dst) {
+    constexpr float kSatLoLin = 0.88f;
+    constexpr float kSatHiLin = 0.985f;
+    constexpr float kInvSatSpan = 1.0f / (kSatHiLin - kSatLoLin);
+    const float sr = kSrgbToLin[r_u8];
+    const float sg = kSrgbToLin[g_u8];
+    const float sb = kSrgbToLin[b_u8];
+    const float min_lin = std::min({sr, sg, sb});
+    float er = wb_r, eg = wb_g, eb = wb_b;
+    if (highlight_wb_enabled && min_lin > kSatLoLin) {
+      const float u = std::min(1.0f, (min_lin - kSatLoLin) * kInvSatSpan);
+      const float t = u * u * (3.0f - 2.0f * u);
+      er += t * (wb_sat - wb_r);
+      eg += t * (wb_sat - wb_g);
+      eb += t * (wb_sat - wb_b);
+    }
+    const float lr = soft_knee(sr * exp_gain * er * iv_r);
+    const float lg = soft_knee(sg * exp_gain * eg * iv_g);
+    const float lb = soft_knee(sb * exp_gain * eb * iv_b);
+    dst[0] = kLinToSrgb[size_t(lr * float(kLinLutSize) + 0.5f)];
+    dst[1] = kLinToSrgb[size_t(lg * float(kLinLutSize) + 0.5f)];
+    dst[2] = kLinToSrgb[size_t(lb * float(kLinLutSize) + 0.5f)];
   };
 
   const bool use_map = precomputed_map && precomputed_map->width == out_w &&
@@ -760,15 +807,9 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
       uint8_t* dst_row = out_rgb.data() + size_t(y) * size_t(out_w) * 3;
       for (int x = 0; x < out_w; ++x) {
         const size_t px_off = size_t(x) * 3;
-        const float lr =
-            soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 0]] * g_r * iv_row[px_off + 0]));
-        const float lg =
-            soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 1]] * g_g * iv_row[px_off + 1]));
-        const float lb =
-            soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 2]] * g_b * iv_row[px_off + 2]));
-        dst_row[px_off + 0] = kLinToSrgb[size_t(lr * float(kLinLutSize) + 0.5f)];
-        dst_row[px_off + 1] = kLinToSrgb[size_t(lg * float(kLinLutSize) + 0.5f)];
-        dst_row[px_off + 2] = kLinToSrgb[size_t(lb * float(kLinLutSize) + 0.5f)];
+        write_normalized_pixel(src_row[px_off + 0], src_row[px_off + 1], src_row[px_off + 2],
+                               iv_row[px_off + 0], iv_row[px_off + 1], iv_row[px_off + 2],
+                               dst_row + px_off);
       }
     }
   } else {
@@ -799,12 +840,8 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                            lut->inv_vig[2][size_t(idx0 + 1)] * frac;
 
         const size_t px_off = size_t(x) * 3;
-        const float lr = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 0]] * g_r * iv_r));
-        const float lg = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 1]] * g_g * iv_g));
-        const float lb = soft_knee(std::max(0.0f, kSrgbToLin[src_row[px_off + 2]] * g_b * iv_b));
-        dst_row[px_off + 0] = kLinToSrgb[size_t(lr * float(kLinLutSize) + 0.5f)];
-        dst_row[px_off + 1] = kLinToSrgb[size_t(lg * float(kLinLutSize) + 0.5f)];
-        dst_row[px_off + 2] = kLinToSrgb[size_t(lb * float(kLinLutSize) + 0.5f)];
+        write_normalized_pixel(src_row[px_off + 0], src_row[px_off + 1], src_row[px_off + 2],
+                               iv_r, iv_g, iv_b, dst_row + px_off);
       }
     }
   }

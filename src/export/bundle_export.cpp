@@ -253,6 +253,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                             {"vignetting_corrected", true},
                                             {"vignetting_rgb", true},
                                             {"soft_highlight_knee", 0.92},
+                                            {"highlight_safe_wb", true},
                                             {"white_balance_corrected", wb_calibrated},
                                             {"reference_ev", exposure_ref_ev},
                                             {"photometric_weights",
