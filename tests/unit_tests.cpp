@@ -12045,6 +12045,212 @@ void TestGpuBaPackingAndPriorSubproblemParity() {
   }
 }
 
+void TestGpuBaNormalEquationsMatchCeres6DAnd12D() {
+  Camera cam0;
+  cam0.width = 3000;
+  cam0.height = 4000;
+  cam0.params = {970.0, 970.0, 1500.0, 2000.0, -0.03, 0.002, -0.001, 0.0002};
+  Camera cam1 = cam0;
+  cam1.params[0] = 965.0;
+  cam1.params[1] = 965.0;
+  cam1.params[2] = 1492.0;
+  cam1.params[3] = 2010.0;
+
+  // Build reference Ceres normal equations (cost, g_z, g_red, diag_FtF, S) using explicit
+  // Ceres Problem::Evaluate + dense Eigen Schur elimination on the exact same problem.
+  auto check_parity = [](const Reconstruction& m, const std::array<Camera, 2>& initial,
+                         const std::string& stage, const OptimizationOptions& opt, double radius,
+                         const std::string& label, const std::vector<Eigen::Vector3d>* pt_shift) {
+    const GpuBaDebugSnapshot gpu =
+        InspectGpuBaNormalEquationsForTest(m, initial, stage, opt, radius, pt_shift);
+    const GpuBaDebugSnapshot ref =
+        InspectCeresNormalEquationsForTest(m, initial, stage, opt, radius, pt_shift);
+    Require(gpu.eval_ok, label + ": GPU evaluation must succeed");
+    Require(ref.eval_ok, label + ": Ceres evaluation must succeed");
+    Require(gpu.f_dim == ref.f_dim && gpu.f_dim > 0, label + ": f_dim mismatch");
+    const double cost_rel =
+        std::abs(gpu.cost - ref.cost) / std::max(1.0, std::abs(ref.cost));
+    Require(cost_rel < 1e-11, label + ": cost mismatch rel=" + std::to_string(cost_rel));
+    const double gz_rel =
+        (gpu.g_z - ref.g_z).norm() / std::max(1.0, ref.g_z.norm());
+    Require(gz_rel < 1e-10, label + ": g_z mismatch rel=" + std::to_string(gz_rel));
+    const double gred_rel =
+        (gpu.g_red - ref.g_red).norm() / std::max(1.0, ref.g_red.norm());
+    Require(gred_rel < 1e-10, label + ": g_red mismatch rel=" + std::to_string(gred_rel));
+    const double diag_rel =
+        (gpu.diag_FtF - ref.diag_FtF).norm() / std::max(1.0, ref.diag_FtF.norm());
+    Require(diag_rel < 1e-10, label + ": diag_FtF mismatch rel=" + std::to_string(diag_rel));
+    const double s_rel = (gpu.S - ref.S).norm() / std::max(1.0, ref.S.norm());
+    Require(s_rel < 1e-10, label + ": S Frobenius mismatch rel=" + std::to_string(s_rel));
+    const double s_max = (gpu.S - ref.S).cwiseAbs().maxCoeff() /
+                         std::max(1.0, ref.S.cwiseAbs().maxCoeff());
+    Require(s_max < 1e-10, label + ": S max entry mismatch rel=" + std::to_string(s_max));
+  };
+
+  // Case 1: 6D global-shutter non-metric (gauge_image=0 constant -> f_blk=-1), fixed_points,
+  // multi-plane point (2 planes on pt 1), optical-axis observations (r==0 and r==1e-12),
+  // active Depth<7> (via pt_shift pushing pt 2 close to camera), prior-only coupled pair (3,5).
+  {
+    Reconstruction m;
+    m.cameras = {cam0, cam1};
+    m.gauge_image = 0;
+    m.scale_image = 1;
+    m.gauge_baseline = 0.5;
+    m.images.resize(8);
+    for (uint32_t i = 0; i < 8; ++i) {
+      m.images[i].camera = i % 2;
+      m.images[i].registered = true;
+      const Eigen::Vector3d center(0.45 * double(i / 2), 0.12 * double(i % 2), 0.05 * double(i));
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.06 * double(i / 2) - 0.02 * double(i % 2),
+                            Eigen::Vector3d(0.2, 1.0, -0.1).normalized()));
+      m.images[i].pose.Set(q, -(q * center));
+    }
+    auto add_pt = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& imgs,
+                      const Eigen::Vector2d& noise = {0.0, 0.0}) {
+      ModelPoint pt;
+      pt.xyz = xyz;
+      const uint64_t pid = m.points.size();
+      for (size_t k = 0; k < imgs.size(); ++k) {
+        const uint32_t id = imgs[k];
+        const Eigen::Vector3d v = m.images[id].pose.Apply(xyz);
+        const Eigen::Vector2d px =
+            m.cameras[m.images[id].camera].Project(v) + noise * double((k % 2) ? 1.0 : -1.0);
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(pid);
+        pt.track.push_back({id, fid});
+      }
+      m.points.push_back(std::move(pt));
+    };
+    // pt 0: fixed point, Huber outlier noise > 2 px
+    add_pt({0.25, -0.15, 4.2}, {0, 1, 2, 3}, {3.5, -2.0});
+    // pt 1: variable point with 2 PlaneConstraints (Review Focus #2)
+    add_pt({-0.2, 0.3, 5.1}, {0, 1, 2, 3}, {0.8, 0.5});
+    // pt 2: will be shifted to trigger active Depth<7> barrier (depth_min ~ 0.30)
+    add_pt({0.1, 0.05, 6.0}, {1, 2, 3}, {1.2, -0.7});
+    // pt 3 & 4: exact optical-axis r == 0 and r == 1e-12 in image 0 (Review Focus #2)
+    const Eigen::Vector3d axis0 = m.images[0].pose.Rotation().conjugate() *
+                                  (Eigen::Vector3d(0.0, 0.0, 4.0) - m.images[0].pose.Translation());
+    const Eigen::Vector3d axis1 =
+        m.images[0].pose.Rotation().conjugate() *
+        (Eigen::Vector3d(1e-12, 0.0, 4.5) - m.images[0].pose.Translation());
+    add_pt(axis0, {0, 2, 3}, {0.3, -0.4});
+    add_pt(axis1, {0, 1, 3}, {0.4, 0.2});
+    // pt 5: images {4,5,6,7} disjoint from {0..3} -> pair (3,5) coupled ONLY by RelativePosition!
+    add_pt({1.5, -0.2, 4.8}, {4, 5, 6, 7}, {2.8, 1.1});
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.fixed_points.insert(0);
+    opt.frames = {{0, 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()},
+                  {2, 3, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()},
+                  {4, 5, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()},
+                  {6, 7, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()}};
+    opt.relative_positions = {{3, 5, Eigen::Vector3d(0.55, 0.02, 0.1), 0.02}};
+    opt.body_relative_positions = {{1, 3, Eigen::Vector3d(0.42, 0.03, -0.02), 0.02}};
+    opt.relative_rotations = {{0, 2, Eigen::Quaterniond::Identity(), 0.01}};
+    opt.planes = {{1, Eigen::Vector3d(-0.2, 0.3, 5.14), Eigen::Vector3d(0, 0, 1), 0.01},
+                  {1, Eigen::Vector3d(-0.23, 0.3, 5.1), Eigen::Vector3d(1, 0, 0), 0.02}};
+
+    // Shift pt 2 so z_cam in images 1,2,3 drops below depth_min (~0.29) while staying > 0.1 > 1e-6.
+    std::vector<Eigen::Vector3d> shifted_pts(m.points.size());
+    for (size_t i = 0; i < m.points.size(); ++i)
+      shifted_pts[i] = m.points[i].xyz;
+    const Eigen::Vector3d p_near =
+        m.images[3].pose.Rotation().conjugate() *
+        (Eigen::Vector3d(0.01, -0.01, 0.12) - m.images[3].pose.Translation());
+    shifted_pts[2] = p_near;
+
+    for (const std::string& st : {"fixed", "focal", "radial", "principal"}) {
+      check_parity(m, {cam0, cam1}, st, opt, 1e4, "6D_" + st + "_r1e4", &shifted_pts);
+      check_parity(m, {cam0, cam1}, st, opt, 10.0, "6D_" + st + "_r10", &shifted_pts);
+    }
+  }
+
+  // Case 2: 12D rolling-shutter with 48 images spanning Bucket 0 (k=3), Bucket 1 (k=16),
+  // Bucket 2 (k=45), mixed v_var (12D vs 9D), fixed_rig_and_readout false & true, active Depth<13>,
+  // PlaneCost, RigLink, RigShutterRotation, ImuShutterRotation, EqualReadoutDuration,
+  // ShutterVelocityPriorCost, KinematicTrapezoidCost, KinematicJerkCost.
+  {
+    constexpr uint32_t kN = 48;
+    Reconstruction m;
+    m.cameras = {cam0, cam1};
+    m.images.resize(kN);
+    ShutterMotion motion;
+    motion.axis = 0;
+    motion.readout = {0.024, -0.022};
+    motion.rotation.resize(kN);
+    motion.velocity.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN);
+    std::vector<Eigen::Vector3d> imu_omega(kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      m.images[i].camera = i % 2;
+      m.images[i].registered = true;
+      nav[i] = Eigen::Vector3d(0.06 * double(i / 2), 0.11 * double(i % 2), 0.01 * std::sin(double(i)));
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.015 * std::cos(0.2 * double(i)),
+                            Eigen::Vector3d(0.3, 1.0, 0.2).normalized()));
+      m.images[i].pose.Set(q, -(q * nav[i]));
+      motion.rotation[i] = Eigen::Vector3d(0.008 * std::sin(double(i)), -0.006, 0.004);
+      motion.velocity[i] = Eigen::Vector3d(0.55, -0.05 * double(i % 3), 0.12);
+      imu_omega[i] = Eigen::Vector3d(0.25, -0.18, 0.10);
+    }
+    auto add_shutter_pt = [&](const Eigen::Vector3d& xyz, uint32_t start_img, uint32_t count,
+                              const Eigen::Vector2d& noise) {
+      ModelPoint pt;
+      pt.xyz = xyz;
+      const uint64_t pid = m.points.size();
+      for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t id = start_img + k;
+        const auto& c = m.cameras[m.images[id].camera];
+        const Eigen::Vector3d v_ref = m.images[id].pose.Apply(xyz);
+        Eigen::Vector2d px = c.Project(v_ref);
+        const double s = motion.Fraction(c, px);
+        const Eigen::Vector3d v_exp = motion.Apply(id, m.images[id].camera, s, v_ref);
+        px = c.Project(v_exp) + noise * double((k % 2) ? 1.0 : -1.0);
+        const uint32_t fid = uint32_t(m.images[id].pixels.size());
+        m.images[id].pixels.push_back(px);
+        m.images[id].points.push_back(pid);
+        pt.track.push_back({id, fid});
+      }
+      m.points.push_back(std::move(pt));
+    };
+    add_shutter_pt({0.3, 0.1, 4.5}, 0, 3, {0.6, -0.9});      // Bucket 0 (k=3)
+    add_shutter_pt({0.6, -0.25, 5.2}, 2, 16, {3.1, 1.4});    // Bucket 1 (k=16, Huber active)
+    add_shutter_pt({0.9, 0.15, 7.5}, 0, 45, {1.2, -2.5});    // Bucket 2 (k=45, Huber active)
+    add_shutter_pt({1.2, -0.1, 6.8}, 40, 8, {0.5, 0.4});     // Bucket 0 covering tail imgs 45..47
+
+    OptimizationOptions opt;
+    opt.workers = 2;
+    opt.navigation = nav;
+    opt.shutter = &motion;
+    opt.imu_omega = imu_omega;
+    opt.planes = {{0, Eigen::Vector3d(0.3, 0.1, 4.53), Eigen::Vector3d(0, 0, 1), 0.012},
+                  {2, Eigen::Vector3d(0.9, 0.18, 7.5), Eigen::Vector3d(0, 1, 0), 0.015}};
+    for (uint32_t i = 0; i + 1 < kN; i += 2)
+      opt.frames.push_back(
+          {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    // Constrain velocities on 0..45 -> images 46, 47 stay 9D tangent!
+    for (uint32_t i = 0; i < kN - 2; ++i)
+      opt.shutter_velocities.push_back({i, Eigen::Vector3d(0.5, 0.0, 0.1), 0.035});
+    for (uint32_t i = 0; i + 2 < kN - 2; i += 2)
+      opt.kinematic_pairs.push_back({i, i + 2, 0.5});
+
+    // Shift pt 0 closer to trigger active Depth<13> (pt 0 has a plane -> need_depth_guard == true)
+    std::vector<Eigen::Vector3d> shifted_pts(m.points.size());
+    for (size_t i = 0; i < m.points.size(); ++i)
+      shifted_pts[i] = m.points[i].xyz;
+    shifted_pts[0] = m.images[0].pose.Rotation().conjugate() *
+                     (Eigen::Vector3d(0.02, 0.01, 0.12) - m.images[0].pose.Translation());
+
+    check_parity(m, {cam0, cam1}, "principal", opt, 1e4, "12D_principal_r1e4", &shifted_pts);
+    check_parity(m, {cam0, cam1}, "fixed", opt, 25.0, "12D_fixed_r25", &shifted_pts);
+    opt.fixed_rig_and_readout = true;
+    check_parity(m, {cam0, cam1}, "principal", opt, 1e4, "12D_fixedRigReadout", &shifted_pts);
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -12213,6 +12419,8 @@ int main() {
        geosun::TestFrontendMasksSmallProbPostProcessAndClassIsolation},
       {"GpuBa_PackingAndPriorSubproblemParity",
        geosun::TestGpuBaPackingAndPriorSubproblemParity},
+      {"GpuBa_NormalEquationsMatchCeres6DAnd12D",
+       geosun::TestGpuBaNormalEquationsMatchCeres6DAnd12D},
   };
   for (const auto& c : cases) {
     try {

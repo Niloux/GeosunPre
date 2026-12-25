@@ -107,4 +107,25 @@ GpuBaPackedProblem PackGpuBaProblem(const Reconstruction& m, const std::array<Ca
 // Upfront VRAM capacity check against free device memory (with 512 MiB safety margin).
 bool CanUseGpuBa(const GpuBaPackedProblem& packed);
 
+struct GpuBaDebugSnapshot {
+  bool eval_ok = false;
+  int f_dim = 0;
+  double cost = 0.0;
+  Eigen::VectorXd g_z;
+  Eigen::VectorXd g_red;
+  Eigen::VectorXd diag_FtF;
+  Eigen::MatrixXd S;
+};
+
+// Differential-test helpers comparing GPU fused Schur assembly directly against Ceres CPU.
+GpuBaDebugSnapshot InspectGpuBaNormalEquationsForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius,
+    const std::vector<Eigen::Vector3d>* shifted_points = nullptr);
+
+GpuBaDebugSnapshot InspectCeresNormalEquationsForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius,
+    const std::vector<Eigen::Vector3d>* shifted_points = nullptr);
+
 }  // namespace geosun

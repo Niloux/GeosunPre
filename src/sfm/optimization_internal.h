@@ -1,6 +1,9 @@
 #pragma once
 #include "io/scene.h"
 #include "sfm/optimization.h"
+#ifdef ERROR
+#undef ERROR
+#endif
 #include <ceres/ceres.h>
 #include <ceres/product_manifold.h>
 #include <ceres/rotation.h>
@@ -19,6 +22,232 @@ void Center(const T* pose, T* out) {
   const T q[] = {pose[3], -pose[0], -pose[1], -pose[2]}, t[] = {-pose[4], -pose[5], -pose[6]};
   ceres::QuaternionRotatePoint(q, t, out);
 }
+
+inline Eigen::Matrix<double, 3, 4> RotationJacobian(const Eigen::Quaterniond& unit,
+                                                    const Eigen::Vector3d& point,
+                                                    const Eigen::Vector3d& rotated, double norm) {
+  const Eigen::Vector3d u = unit.vec();
+  Eigen::Matrix3d cross;
+  cross << 0, -point.z(), point.y(), point.z(), 0, -point.x(), -point.y(), point.x(), 0;
+  Eigen::Matrix<double, 3, 4> j;
+  j.leftCols<3>() = 2 * (u.dot(point) * Eigen::Matrix3d::Identity() + u * point.transpose() -
+                         point * u.transpose() - unit.w() * cross);
+  j.col(3) = 2 * (unit.w() * point + u.cross(point));
+  j -= 2 * rotated * unit.coeffs().transpose();
+  return j / norm;
+}
+
+inline void ProjectAndJacobians(const double* cam, const Eigen::Vector3d& v,
+                                Eigen::Map<Eigen::Vector2d>& proj, Eigen::Matrix<double, 2, 3>* dv,
+                                Eigen::Matrix<double, 2, 8>* dcam) {
+  const double r = std::hypot(v.x(), v.y());
+  if (r < 1e-15) {
+    proj[0] = cam[2];
+    proj[1] = cam[3];
+    if (dv) {
+      dv->setZero();
+      (*dv)(0, 0) = cam[0] / v.z();
+      (*dv)(1, 1) = cam[1] / v.z();
+    }
+    if (dcam) {
+      dcam->setZero();
+      const double inv_z = 1.0 / v.z();
+      (*dcam)(0, 0) = v.x() * inv_z;
+      (*dcam)(1, 1) = v.y() * inv_z;
+      (*dcam)(0, 2) = 1.0;
+      (*dcam)(1, 3) = 1.0;
+    }
+    return;
+  }
+  const double theta = std::atan2(r, v.z()), t2 = theta * theta;
+  const double radial =
+      theta * (1.0 + t2 * (cam[4] + t2 * (cam[5] + t2 * (cam[6] + t2 * cam[7]))));
+  const double scale = radial / r;
+  proj[0] = cam[0] * v.x() * scale + cam[2];
+  proj[1] = cam[1] * v.y() * scale + cam[3];
+  if (dv) {
+    if (r < 1e-10) {
+      dv->setZero();
+      (*dv)(0, 0) = cam[0] / v.z();
+      (*dv)(1, 1) = cam[1] / v.z();
+    } else {
+      const double slope =
+          1.0 +
+          t2 * (3.0 * cam[4] + t2 * (5.0 * cam[5] + t2 * (7.0 * cam[6] + t2 * 9.0 * cam[7])));
+      const Eigen::Vector3d dr(v.x() / r, v.y() / r, 0.0);
+      const Eigen::Vector3d dt = (v.z() * dr - Eigen::Vector3d(0.0, 0.0, r)) / v.squaredNorm();
+      const Eigen::Vector3d ds = (slope * dt - scale * dr) / r;
+      dv->row(0) = cam[0] * (v.x() * ds + Eigen::Vector3d(scale, 0.0, 0.0)).transpose();
+      dv->row(1) = cam[1] * (v.y() * ds + Eigen::Vector3d(0.0, scale, 0.0)).transpose();
+    }
+  }
+  if (dcam) {
+    dcam->setZero();
+    (*dcam)(0, 0) = v.x() * scale;
+    (*dcam)(1, 1) = v.y() * scale;
+    (*dcam)(0, 2) = 1.0;
+    (*dcam)(1, 3) = 1.0;
+    double power = theta * t2;
+    for (int k = 4; k < 8; ++k) {
+      const double radial_k = power / r;
+      (*dcam)(0, k) = cam[0] * v.x() * radial_k;
+      (*dcam)(1, k) = cam[1] * v.y() * radial_k;
+      power *= t2;
+    }
+  }
+}
+
+struct Reprojection : ceres::SizedCostFunction<2, 7, 3, 8> {
+  Eigen::Vector2d pixel;
+  explicit Reprojection(const Eigen::Vector2d& measurement) : pixel(measurement) {}
+  bool Evaluate(double const* const* parameters, double* residual,
+                double** jacobians) const override {
+    const auto* pose = parameters[0];
+    const Eigen::Map<const Eigen::Vector3d> point(parameters[1]);
+    Eigen::Quaterniond rotation(pose[3], pose[0], pose[1], pose[2]);
+    const double norm = rotation.norm();
+    rotation.coeffs() /= norm;
+    const Eigen::Matrix3d R = rotation.toRotationMatrix();
+    const Eigen::Vector3d rotated = R * point;
+    const Eigen::Vector3d v = rotated + Eigen::Map<const Eigen::Vector3d>(pose + 4);
+    if (v.z() <= 1e-6)
+      return false;
+    Eigen::Map<Eigen::Vector2d> output(residual);
+    if (!jacobians) {
+      ProjectAndJacobians(parameters[2], v, output, nullptr, nullptr);
+      output -= pixel;
+      return true;
+    }
+    Eigen::Matrix<double, 2, 3> j;
+    Eigen::Matrix<double, 2, 8> cam_local;
+    ProjectAndJacobians(parameters[2], v, output, (jacobians[0] || jacobians[1]) ? &j : nullptr,
+                        jacobians[2] ? &cam_local : nullptr);
+    output -= pixel;
+    if (jacobians[0]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 7, Eigen::RowMajor>> pose_j(jacobians[0]);
+      pose_j.leftCols<4>() = j * RotationJacobian(rotation, point, rotated, norm);
+      pose_j.rightCols<3>() = j;
+    }
+    if (jacobians[1]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor>> point_j(jacobians[1]);
+      point_j = j * R;
+    }
+    if (jacobians[2]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 8, Eigen::RowMajor>> cam_j(jacobians[2]);
+      cam_j = cam_local;
+    }
+    return true;
+  }
+};
+
+struct ShutterReprojection : ceres::SizedCostFunction<2, 13, 3, 9> {
+  Eigen::Vector2d pixel;
+  double s;
+  ShutterReprojection(const Eigen::Vector2d& measurement, double fraction)
+      : pixel(measurement), s(fraction) {}
+  bool Evaluate(double const* const* parameters, double* residual,
+                double** jacobians) const override {
+    const auto* pose = parameters[0];
+    const Eigen::Map<const Eigen::Vector3d> point(parameters[1]), w(pose + 7), v_cam(pose + 10);
+    const double readout = parameters[2][8];
+    Eigen::Quaterniond rotation(pose[3], pose[0], pose[1], pose[2]);
+    const double norm = rotation.norm();
+    rotation.coeffs() /= norm;
+    const Eigen::Matrix3d R = rotation.toRotationMatrix();
+    const Eigen::Vector3d rotated = R * point;
+    if (rotated.z() + pose[6] <= 1e-6)
+      return false;
+    const Eigen::Vector3d b =
+        rotated + Eigen::Map<const Eigen::Vector3d>(pose + 4) - s * readout * v_cam;
+    const Eigen::Vector3d phi = s * w;
+    const Eigen::Matrix3d r_rs = RodriguesMatrix(phi);
+    const Eigen::Vector3d v = r_rs * b;
+    if (v.z() <= 1e-6)
+      return false;
+    Eigen::Map<Eigen::Vector2d> output(residual);
+    if (!jacobians) {
+      ProjectAndJacobians(parameters[2], v, output, nullptr, nullptr);
+      output -= pixel;
+      return true;
+    }
+    Eigen::Matrix<double, 2, 3> j;
+    Eigen::Matrix<double, 2, 8> cam_local;
+    ProjectAndJacobians(parameters[2], v, output, &j, jacobians[2] ? &cam_local : nullptr);
+    output -= pixel;
+    const Eigen::Matrix<double, 2, 3> ja = j * r_rs;
+    if (jacobians[0]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 13, Eigen::RowMajor>> pose_j(jacobians[0]);
+      pose_j.leftCols<4>() = ja * RotationJacobian(rotation, point, rotated, norm);
+      pose_j.middleCols<3>(4) = ja;
+      pose_j.middleCols<3>(7) = -s * j * SkewSymmetric(v) * LeftJacobianSO3(phi);
+      pose_j.rightCols<3>() = (-s * readout) * ja;
+    }
+    if (jacobians[1]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor>> point_j(jacobians[1]);
+      point_j = ja * R;
+    }
+    if (jacobians[2]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 9, Eigen::RowMajor>> cam_j(jacobians[2]);
+      cam_j.leftCols<8>() = cam_local;
+      cam_j.col(8) = -s * ja * v_cam;
+    }
+    return true;
+  }
+};
+
+template <int PoseDim>
+struct Depth : ceres::SizedCostFunction<2, PoseDim, 3> {
+  double minimum, gain;
+  Depth(double minimum_depth, double weight) : minimum(minimum_depth), gain(weight) {}
+  bool Evaluate(double const* const* parameters, double* residual,
+                double** jacobians) const override {
+    const auto* pose = parameters[0];
+    const Eigen::Map<const Eigen::Vector3d> point(parameters[1]);
+    Eigen::Quaterniond rotation(pose[3], pose[0], pose[1], pose[2]);
+    const double norm = rotation.norm();
+    rotation.coeffs() /= norm;
+    const Eigen::Vector3d rotated = rotation * point;
+    const bool active = rotated.z() + pose[6] < minimum;
+    residual[0] = active ? gain * (minimum - rotated.z() - pose[6]) : 0;
+    residual[1] = 0;
+    if (jacobians) {
+      if (jacobians[0]) {
+        Eigen::Map<Eigen::Matrix<double, 2, PoseDim, Eigen::RowMajor>> pose_j(jacobians[0]);
+        pose_j.setZero();
+        if (active) {
+          pose_j.template block<1, 4>(0, 0) =
+              -gain * RotationJacobian(rotation, point, rotated, norm).row(2);
+          pose_j(0, 6) = -gain;
+        }
+      }
+      if (jacobians[1]) {
+        Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor>> point_j(jacobians[1]);
+        point_j.setZero();
+        if (active)
+          point_j.row(0) = -gain * rotation.toRotationMatrix().row(2);
+      }
+    }
+    return true;
+  }
+};
+
+struct PlaneCost : ceres::SizedCostFunction<2, 3> {
+  Eigen::Vector3d unit, center;
+  PlaneCost(const Eigen::Vector3d& c, const Eigen::Vector3d& normal, double sigma)
+      : unit(normal / sigma), center(c) {}
+  bool Evaluate(double const* const* parameters, double* residual,
+                double** jacobians) const override {
+    const Eigen::Map<const Eigen::Vector3d> point(parameters[0]);
+    residual[0] = unit.dot(point - center);
+    residual[1] = 0;
+    if (jacobians && jacobians[0]) {
+      Eigen::Map<Eigen::Matrix<double, 2, 3, Eigen::RowMajor>> point_j(jacobians[0]);
+      point_j.row(0) = unit.transpose();
+      point_j.row(1).setZero();
+    }
+    return true;
+  }
+};
 
 struct Baseline {
   double length;

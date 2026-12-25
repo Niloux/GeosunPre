@@ -734,4 +734,422 @@ size_t GpuBaPriorSubproblem::RelativeRotationCount() const {
 size_t GpuBaPriorSubproblem::RigFrames() const { return impl_->stats.rig_frames; }
 bool GpuBaPriorSubproblem::HasResiduals() const { return impl_->problem.NumResidualBlocks() > 0; }
 
+namespace {
+
+struct GpuBaCudaDeleter {
+  void operator()(GpuBaCudaState* p) const noexcept { GpuBaDestroyState(p); }
+};
+using UniqueGpuBaCudaState = std::unique_ptr<GpuBaCudaState, GpuBaCudaDeleter>;
+
+int64_t LookupUpperOffsetHost(const std::vector<int>& row_ptr, const std::vector<int>& col_blk,
+                              const std::vector<int64_t>& val_offset, int rb, int cb) {
+  if (rb > cb)
+    std::swap(rb, cb);
+  const int beg = row_ptr[size_t(rb)];
+  const int end = row_ptr[size_t(rb + 1)];
+  const auto it = std::lower_bound(col_blk.begin() + beg, col_blk.begin() + end, cb);
+  if (it == col_blk.begin() + end || *it != cb)
+    throw std::runtime_error("GPU BA missing S_upper block (" + std::to_string(rb) + "," +
+                             std::to_string(cb) + ")");
+  return val_offset[size_t(it - col_blk.begin())];
+}
+
+struct PriorScatterPlan {
+  std::vector<int64_t> s_offsets;
+  std::vector<int> r_sizes;
+  std::vector<int> c_sizes;
+  std::vector<int> val_offsets;
+};
+
+PriorScatterPlan BuildPriorScatterPlan(const GpuBaPriorHessianBlocks& h_blocks,
+                                       const std::vector<int>& row_ptr,
+                                       const std::vector<int>& col_blk,
+                                       const std::vector<int64_t>& val_offset) {
+  PriorScatterPlan plan;
+  plan.s_offsets.reserve(h_blocks.blocks.size());
+  plan.r_sizes.reserve(h_blocks.blocks.size());
+  plan.c_sizes.reserve(h_blocks.blocks.size());
+  plan.val_offsets.reserve(h_blocks.blocks.size());
+  for (const auto& b : h_blocks.blocks) {
+    plan.s_offsets.push_back(LookupUpperOffsetHost(row_ptr, col_blk, val_offset, b.rb, b.cb));
+    plan.r_sizes.push_back(b.r_size);
+    plan.c_sizes.push_back(b.c_size);
+    plan.val_offsets.push_back(b.data_offset);
+  }
+  return plan;
+}
+
+}  // namespace
+
+GpuBaDebugSnapshot InspectGpuBaNormalEquationsForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius,
+    const std::vector<Eigen::Vector3d>* shifted_points) {
+  GpuBaDebugSnapshot out;
+  const GpuBaPackedProblem packed = PackGpuBaProblem(m, initial, stage, opt);
+  GpuBaPriorSubproblem prior(packed, m, initial, stage, opt);
+
+  std::vector<int> f_pos(packed.f_blocks.size()), f_size(packed.f_blocks.size());
+  for (size_t i = 0; i < packed.f_blocks.size(); ++i) {
+    f_pos[i] = packed.f_blocks[i].pos;
+    f_size[i] = packed.f_blocks[i].size;
+  }
+  std::vector<int> pr_rb, pr_cb;
+  pr_rb.reserve(prior.BlockPairs().size());
+  pr_cb.reserve(prior.BlockPairs().size());
+  for (const auto& [rb, cb] : prior.BlockPairs()) {
+    pr_rb.push_back(rb);
+    pr_cb.push_back(cb);
+  }
+
+  GpuBaCudaInitDesc desc{};
+  desc.shutter = packed.shutter;
+  desc.num_tracks = int(packed.tracks.size());
+  for (int i = 0; i < 3; ++i) {
+    desc.bucket_offsets[i] = packed.bucket_offsets[i];
+    desc.bucket_counts[i] = packed.bucket_counts[i];
+  }
+  desc.bucket2_obs_total = packed.bucket2_obs_total;
+  desc.bucket2_scratch_offsets =
+      packed.bucket2_scratch_offsets.empty() ? nullptr : packed.bucket2_scratch_offsets.data();
+  desc.tracks = packed.tracks.data();
+  desc.obs = packed.obs.data();
+  desc.num_obs = int(packed.obs.size());
+  desc.planes = packed.planes.empty() ? nullptr : packed.planes.data();
+  desc.num_planes = int(packed.planes.size());
+  desc.images = packed.images.data();
+  desc.num_images = int(packed.images.size());
+  desc.cameras[0] = packed.cameras[0];
+  desc.cameras[1] = packed.cameras[1];
+  desc.f_blk_pos = f_pos.data();
+  desc.f_blk_size = f_size.data();
+  desc.num_f_blocks = int(packed.f_blocks.size());
+  desc.total_f_tangent_dim = packed.total_f_tangent_dim;
+  desc.init_points = packed.init_points.data();
+  desc.init_img_params = packed.init_img_params.data();
+  desc.init_cam_params = packed.init_cam_params.data();
+  desc.prior_pairs_rb = pr_rb.empty() ? nullptr : pr_rb.data();
+  desc.prior_pairs_cb = pr_cb.empty() ? nullptr : pr_cb.data();
+  desc.num_prior_pairs = int(pr_rb.size());
+  desc.plane_gate_over_sigma = PlaneGate / PlaneBaseSigma;
+
+  UniqueGpuBaCudaState st(GpuBaCreateState());
+  int num_upper = 0;
+  int64_t s_nnz = 0;
+  if (!GpuBaInitStaticAndBuildUpperCsr(st.get(), desc, &num_upper, &s_nnz))
+    return out;
+
+  std::vector<int> row_ptr(packed.f_blocks.size() + 1, 0);
+  std::vector<int> col_blk(static_cast<size_t>(num_upper), 0);
+  std::vector<int64_t> val_offset(static_cast<size_t>(num_upper), 0);
+  GpuBaCopyUpperCsrMetaToHost(st.get(), row_ptr.data(), col_blk.data(), val_offset.data());
+
+  if (shifted_points) {
+    std::vector<double> pts(packed.tracks.size() * 3);
+    for (size_t ti = 0; ti < packed.tracks.size(); ++ti) {
+      const Eigen::Vector3d& p3 = (*shifted_points)[packed.tracks[ti].orig_point_id];
+      pts[ti * 3 + 0] = p3.x();
+      pts[ti * 3 + 1] = p3.y();
+      pts[ti * 3 + 2] = p3.z();
+    }
+    GpuBaUploadState(st.get(), pts.data(), nullptr, nullptr);
+  }
+
+  // Step 1: Iter-0 unscaled diag -> Jacobi column scaling s_pt & s_f
+  std::vector<double> ones(size_t(packed.total_f_tangent_dim), 1.0);
+  double prior_cost0 = 0.0;
+  std::vector<double> prior_grad0, prior_diag0;
+  GpuBaPriorHessianBlocks prior_blocks0;
+  if (!prior.EvaluateLinearized(ones, &prior_cost0, &prior_grad0, &prior_diag0, &prior_blocks0))
+    return out;
+
+  double obs_cost0 = 0.0;
+  std::vector<double> s_f(size_t(packed.total_f_tangent_dim), 1.0);
+  if (!GpuBaEvalCostGradDiag(st.get(), prior_diag0.data(), true, &obs_cost0, nullptr, nullptr,
+                             s_f.data()))
+    return out;
+
+  // Step 2: Scaled prior linearization + fused GPU elimination
+  double prior_cost = 0.0;
+  std::vector<double> prior_grad, prior_diag;
+  GpuBaPriorHessianBlocks prior_blocks;
+  if (!prior.EvaluateLinearized(s_f, &prior_cost, &prior_grad, &prior_diag, &prior_blocks))
+    return out;
+  const PriorScatterPlan plan = BuildPriorScatterPlan(prior_blocks, row_ptr, col_blk, val_offset);
+
+  double obs_cost = 0.0;
+  if (!GpuBaLinearizeAndEliminate(
+          st.get(), radius, false, plan.s_offsets.empty() ? nullptr : plan.s_offsets.data(),
+          plan.r_sizes.empty() ? nullptr : plan.r_sizes.data(),
+          plan.c_sizes.empty() ? nullptr : plan.c_sizes.data(),
+          plan.val_offsets.empty() ? nullptr : plan.val_offsets.data(),
+          int(prior_blocks.blocks.size()),
+          prior_blocks.values.empty() ? nullptr : prior_blocks.values.data(),
+          int(prior_blocks.values.size()), prior_grad.data(), prior_diag.data(), &obs_cost))
+    return out;
+
+  const int N = packed.total_f_tangent_dim;
+  std::vector<double> h_s_vals(size_t(s_nnz), 0.0);
+  out.f_dim = N;
+  out.cost = obs_cost + prior_cost;
+  out.g_z = Eigen::VectorXd::Zero(N);
+  out.g_red = Eigen::VectorXd::Zero(N);
+  out.diag_FtF = Eigen::VectorXd::Zero(N);
+  GpuBaDownloadDebugState(st.get(), h_s_vals.data(), out.g_z.data(), out.g_red.data(),
+                          out.diag_FtF.data());
+
+  // Expand upper-triangular Block-CSR to full symmetric dense matrix for direct Frobenius check.
+  out.S = Eigen::MatrixXd::Zero(N, N);
+  for (int rb = 0; rb < int(packed.f_blocks.size()); ++rb) {
+    const int r0 = f_pos[size_t(rb)];
+    const int rsz = f_size[size_t(rb)];
+    for (int k = row_ptr[size_t(rb)]; k < row_ptr[size_t(rb + 1)]; ++k) {
+      const int cb = col_blk[size_t(k)];
+      const int c0 = f_pos[size_t(cb)];
+      const int csz = f_size[size_t(cb)];
+      const double* blk = h_s_vals.data() + val_offset[size_t(k)];
+      for (int r = 0; r < rsz; ++r) {
+        for (int c = 0; c < csz; ++c) {
+          const double v = blk[r * csz + c];
+          out.S(r0 + r, c0 + c) = v;
+          if (rb != cb)
+            out.S(c0 + c, r0 + r) = v;
+        }
+      }
+    }
+  }
+  out.eval_ok = true;
+  return out;
+}
+
+GpuBaDebugSnapshot InspectCeresNormalEquationsForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius,
+    const std::vector<Eigen::Vector3d>* shifted_points) {
+  using namespace optimization_detail;
+  GpuBaDebugSnapshot out;
+  const GpuBaPackedProblem packed = PackGpuBaProblem(m, initial, stage, opt);
+
+  ceres::CauchyLoss plane_loss(PlaneGate / PlaneBaseSigma);
+  CameraPriorLossPool loss_pool;
+  ceres::Problem problem;
+  auto* huber_loss = new ceres::HuberLoss(2.0);
+
+  // Private parameter copies matching packed initial state.
+  std::vector<Eigen::Vector3d> pts(m.points.size());
+  for (size_t i = 0; i < m.points.size(); ++i)
+    pts[i] = m.points[i].xyz;
+  std::vector<std::array<double, 13>> sh_imgs(m.images.size());
+  std::array<std::array<double, 9>, 2> sh_cams{};
+  std::vector<std::array<double, 7>> std_imgs(m.images.size());
+  std::array<std::array<double, 8>, 2> std_cams{};
+  for (size_t di = 0; di < packed.images.size(); ++di) {
+    const uint32_t oid = packed.images[di].orig_image_id;
+    if (packed.shutter)
+      std::copy_n(packed.init_img_params.data() + di * 13, 13, sh_imgs[oid].data());
+    else
+      std::copy_n(packed.init_img_params.data() + di * 7, 7, std_imgs[oid].data());
+  }
+  for (size_t cid = 0; cid < 2; ++cid) {
+    if (packed.shutter)
+      std::copy_n(packed.init_cam_params.data() + cid * 9, 9, sh_cams[cid].data());
+    else
+      std::copy_n(packed.init_cam_params.data() + cid * 8, 8, std_cams[cid].data());
+  }
+  auto img_ptr = [&](uint32_t oid) -> double* {
+    return packed.shutter ? sh_imgs[oid].data() : std_imgs[oid].data();
+  };
+  auto cam_ptr = [&](uint32_t cid) -> double* {
+    return packed.shutter ? sh_cams[cid].data() : std_cams[cid].data();
+  };
+
+  std::vector<double*> var_pt_ptrs;
+  for (const auto& tr : packed.tracks) {
+    double* p_ptr = pts[tr.orig_point_id].data();
+    for (int k = 0; k < tr.obs_count; ++k) {
+      const auto& o = packed.obs[size_t(tr.obs_begin + k)];
+      const uint32_t oid = packed.images[size_t(o.img_idx)].orig_image_id;
+      const uint32_t cid = packed.images[size_t(o.img_idx)].cam_id;
+      const Eigen::Vector2d px(o.px, o.py);
+      if (packed.shutter) {
+        problem.AddResidualBlock(new ShutterReprojection(px, o.s), huber_loss, img_ptr(oid), p_ptr,
+                                 cam_ptr(cid));
+        if (o.depth_gain > 0.0)
+          problem.AddResidualBlock(new Depth<13>(o.depth_min, o.depth_gain), nullptr, img_ptr(oid),
+                                   p_ptr);
+      } else {
+        problem.AddResidualBlock(new Reprojection(px), huber_loss, img_ptr(oid), p_ptr,
+                                 cam_ptr(cid));
+        if (o.depth_gain > 0.0)
+          problem.AddResidualBlock(new Depth<7>(o.depth_min, o.depth_gain), nullptr, img_ptr(oid),
+                                   p_ptr);
+      }
+    }
+    if (tr.is_fixed)
+      problem.SetParameterBlockConstant(p_ptr);
+    else
+      var_pt_ptrs.push_back(p_ptr);
+  }
+  for (const auto& pl : opt.planes) {
+    if (pl.point < pts.size() && problem.HasParameterBlock(pts[pl.point].data()) &&
+        pl.sigma > 0.0) {
+      const double sc = PlaneBaseSigma / pl.sigma;
+      problem.AddResidualBlock(
+          new PlaneCost(pl.center, pl.normal, PlaneBaseSigma),
+          new ceres::ScaledLoss(&plane_loss, sc * sc, ceres::DO_NOT_TAKE_OWNERSHIP),
+          pts[pl.point].data());
+    }
+  }
+  // Configure image & camera manifolds/constants identically.
+  for (const auto& img : packed.images) {
+    double* block = img_ptr(img.orig_image_id);
+    if (!problem.HasParameterBlock(block))
+      problem.AddParameterBlock(block, packed.shutter ? 13 : 7);
+    if (packed.shutter) {
+      if (img.tangent_dim == 0)
+        problem.SetParameterBlockConstant(block);
+      else if (!img.pose_var) {
+        if (img.v_var)
+          problem.SetManifold(block, new ceres::SubsetManifold(13, {0, 1, 2, 3, 4, 5, 6}));
+        else
+          problem.SetManifold(block,
+                              new ceres::SubsetManifold(13, {0, 1, 2, 3, 4, 5, 6, 10, 11, 12}));
+      } else if (img.v_var) {
+        problem.SetManifold(
+            block, new ceres::ProductManifold<ceres::EigenQuaternionManifold,
+                                              ceres::EuclideanManifold<9>>());
+      } else {
+        problem.SetManifold(
+            block,
+            new ceres::ProductManifold<ceres::EigenQuaternionManifold, ceres::SubsetManifold>(
+                ceres::EigenQuaternionManifold(), ceres::SubsetManifold(9, {6, 7, 8})));
+      }
+    } else {
+      problem.SetManifold(
+          block,
+          new ceres::ProductManifold<ceres::EigenQuaternionManifold,
+                                     ceres::EuclideanManifold<3>>());
+      if (img.tangent_dim == 0)
+        problem.SetParameterBlockConstant(block);
+    }
+  }
+  for (const uint32_t cid : packed.used_cameras) {
+    double* block = cam_ptr(cid);
+    const int dim = packed.shutter ? 9 : 8;
+    if (!problem.HasParameterBlock(block))
+      problem.AddParameterBlock(block, dim);
+    if (packed.fixed_rig_and_readout)
+      problem.SetParameterBlockConstant(block);
+    else if (stage == "fixed") {
+      if (packed.shutter)
+        problem.SetManifold(block, new ceres::SubsetManifold(9, {0, 1, 2, 3, 4, 5, 6, 7}));
+      else
+        problem.SetParameterBlockConstant(block);
+    } else {
+      std::vector<int> fixed;
+      if (stage == "focal")
+        fixed = {2, 3, 6, 7};
+      else if (stage == "radial")
+        fixed = {2, 3};
+      if (!fixed.empty())
+        problem.SetManifold(block, new ceres::SubsetManifold(dim, fixed));
+    }
+  }
+  Pose rig = packed.initial_rig;
+  AddCameraPriorsToCeresProblem(problem, nullptr, loss_pool, m, opt, packed.used_images,
+                                packed.used_cameras, packed.image_obs_counts, packed.metric,
+                                packed.prob_velocity_requested, img_ptr, cam_ptr, rig);
+
+  if (shifted_points)
+    pts = *shifted_points;
+
+  // Parameter order: [variable points (3 each), active F blocks in exact packed.f_blocks order].
+  ceres::Problem::EvaluateOptions eopts;
+  eopts.apply_loss_function = true;
+  eopts.num_threads = 1;
+  eopts.parameter_blocks = var_pt_ptrs;
+  for (const auto& fb : packed.f_blocks) {
+    if (fb.kind == GpuBaFBlockInfo::Image)
+      eopts.parameter_blocks.push_back(img_ptr(packed.images[size_t(fb.local_idx)].orig_image_id));
+    else if (fb.kind == GpuBaFBlockInfo::Camera)
+      eopts.parameter_blocks.push_back(cam_ptr(uint32_t(fb.local_idx)));
+    else
+      eopts.parameter_blocks.push_back(rig.params.data());
+  }
+
+  double cost = 0.0;
+  std::vector<double> grad;
+  ceres::CRSMatrix jac_crs;
+  if (!problem.Evaluate(eopts, &cost, nullptr, &grad, &jac_crs))
+    return out;
+
+  const int n_y = int(var_pt_ptrs.size()) * 3;
+  const int n_f = packed.total_f_tangent_dim;
+  const int n_tot = n_y + n_f;
+  if (jac_crs.num_cols != n_tot)
+    throw std::runtime_error("Ceres reference column count mismatch");
+
+  // Compute unscaled col_sq_norm -> Jacobi scaling s = 1/(1+sqrt(diag0)).
+  Eigen::VectorXd diag0 = Eigen::VectorXd::Zero(n_tot);
+  for (int r = 0; r < jac_crs.num_rows; ++r) {
+    for (int k = jac_crs.rows[size_t(r)]; k < jac_crs.rows[size_t(r + 1)]; ++k) {
+      const double v = jac_crs.values[size_t(k)];
+      diag0[jac_crs.cols[size_t(k)]] += v * v;
+    }
+  }
+  Eigen::VectorXd s(n_tot);
+  for (int i = 0; i < n_tot; ++i)
+    s[i] = 1.0 / (1.0 + std::sqrt(std::max(0.0, diag0[i])));
+
+  // Assemble scaled normal equations H = J_s^T J_s and g = diag(s) * grad.
+  Eigen::VectorXd g_s(n_tot);
+  for (int i = 0; i < n_tot; ++i)
+    g_s[i] = grad[size_t(i)] * s[i];
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(n_tot, n_tot);
+  for (int r = 0; r < jac_crs.num_rows; ++r) {
+    const int beg = jac_crs.rows[size_t(r)];
+    const int end = jac_crs.rows[size_t(r + 1)];
+    for (int i = beg; i < end; ++i) {
+      const int ci = jac_crs.cols[size_t(i)];
+      const double vi = jac_crs.values[size_t(i)] * s[ci];
+      for (int j = beg; j < end; ++j) {
+        const int cj = jac_crs.cols[size_t(j)];
+        const double vj = jac_crs.values[size_t(j)] * s[cj];
+        H(ci, cj) += vi * vj;
+      }
+    }
+  }
+
+  Eigen::MatrixXd H_yy = H.topLeftCorner(n_y, n_y);
+  Eigen::MatrixXd H_yz = H.topRightCorner(n_y, n_f);
+  Eigen::MatrixXd H_zz = H.bottomRightCorner(n_f, n_f);
+  Eigen::VectorXd g_y = g_s.head(n_y);
+  Eigen::VectorXd g_z = g_s.tail(n_f);
+  Eigen::VectorXd diag_FtF = H_zz.diagonal();
+
+  // Exact block-diagonal 3x3 point elimination with Ceres LM damping.
+  Eigen::MatrixXd S = H_zz;
+  for (int i = 0; i < n_f; ++i)
+    S(i, i) += std::clamp(diag_FtF[i], 1e-6, 1e32) / radius;
+  Eigen::VectorXd g_red = g_z;
+  for (int p = 0; p < int(var_pt_ptrs.size()); ++p) {
+    Eigen::Matrix3d E = H_yy.block<3, 3>(p * 3, p * 3);
+    for (int a = 0; a < 3; ++a)
+      E(a, a) += std::clamp(E(a, a), 1e-6, 1e32) / radius;
+    const Eigen::Matrix3d invE = E.llt().solve(Eigen::Matrix3d::Identity());
+    const Eigen::MatrixXd EF = H_yz.middleRows<3>(p * 3);
+    S.noalias() -= EF.transpose() * invE * EF;
+    g_red.noalias() -= EF.transpose() * (invE * g_y.segment<3>(p * 3));
+  }
+
+  out.eval_ok = true;
+  out.f_dim = n_f;
+  out.cost = cost;
+  out.g_z = std::move(g_z);
+  out.g_red = std::move(g_red);
+  out.diag_FtF = std::move(diag_FtF);
+  out.S = std::move(S);
+  return out;
+}
+
 }  // namespace geosun
