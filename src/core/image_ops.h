@@ -50,6 +50,10 @@ struct SquareInputTransform {
   bool letterboxed = false;
 };
 
+// Computes the exact square/letterbox geometry used by PrepareSquareModelInput.
+SquareInputTransform PlanSquareInputTransform(int width, int height, int target_size,
+                                              double max_direct_aspect = 1.05);
+
 // Resizes 3-channel U8 RGB onto a target_size x target_size square canvas.
 // Near-square inputs (aspect <= max_direct_aspect) resize directly via Area; wider/taller
 // inputs preserve aspect ratio centered on neutral gray (128, 128, 128).

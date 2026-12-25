@@ -727,6 +727,24 @@ Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
   return out;
 }
 
+SquareInputTransform PlanSquareInputTransform(int width, int height, int target_size,
+                                              double max_direct_aspect) {
+  if (width <= 0 || height <= 0 || target_size <= 0 ||
+      !std::isfinite(max_direct_aspect) || max_direct_aspect < 1.0)
+    throw std::runtime_error("Invalid PlanSquareInputTransform arguments");
+
+  const int long_side = std::max(width, height);
+  const int short_side = std::min(width, height);
+  const double aspect = double(long_side) / double(std::max(1, short_side));
+  if (aspect <= max_direct_aspect)
+    return {target_size, 0, 0, target_size, target_size, false};
+
+  const double scale = double(target_size) / double(long_side);
+  const int cw = std::clamp(int(std::lround(double(width) * scale)), 1, target_size);
+  const int ch = std::clamp(int(std::lround(double(height) * scale)), 1, target_size);
+  return {target_size, (target_size - cw) / 2, (target_size - ch) / 2, cw, ch, true};
+}
+
 Image PrepareSquareModelInput(ImageView rgb, int target_size,
                               SquareInputTransform& out_transform,
                               double max_direct_aspect) {
@@ -734,20 +752,14 @@ Image PrepareSquareModelInput(ImageView rgb, int target_size,
       !std::isfinite(max_direct_aspect) || max_direct_aspect < 1.0)
     throw std::runtime_error("Invalid PrepareSquareModelInput arguments");
 
-  const int long_side = std::max(rgb.width, rgb.height);
-  const int short_side = std::min(rgb.width, rgb.height);
-  const double aspect = double(long_side) / double(std::max(1, short_side));
-  if (aspect <= max_direct_aspect) {
-    out_transform = {target_size, 0, 0, target_size, target_size, false};
+  out_transform = PlanSquareInputTransform(rgb.width, rgb.height, target_size, max_direct_aspect);
+  if (!out_transform.letterboxed)
     return Resize(rgb, target_size, target_size, ResizeMode::Area);
-  }
 
-  const double scale = double(target_size) / double(long_side);
-  const int cw = std::clamp(int(std::lround(double(rgb.width) * scale)), 1, target_size);
-  const int ch = std::clamp(int(std::lround(double(rgb.height) * scale)), 1, target_size);
-  const int px = (target_size - cw) / 2;
-  const int py = (target_size - ch) / 2;
-  out_transform = {target_size, px, py, cw, ch, true};
+  const int cw = out_transform.content_w;
+  const int ch = out_transform.content_h;
+  const int px = out_transform.pad_x;
+  const int py = out_transform.pad_y;
 
   const Image resized = Resize(rgb, cw, ch, ResizeMode::Area);
   Image canvas = Image::Create(target_size, target_size, 3, PixelType::U8, false);

@@ -5272,8 +5272,10 @@ void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
           est.sky.At<float>(y, x) = 0.05f;
           est.valid.At<float>(y, x) = 0.20f;
         } else {
-          // Valid wall.
-          est.sky.At<float>(y, x) = 0.05f;
+          // Valid wall (with a single NaN p_sky test pixel at (52, 40)).
+          est.sky.At<float>(y, x) = (y == 52 && x == 40)
+                                        ? std::numeric_limits<float>::quiet_NaN()
+                                        : 0.05f;
           est.valid.At<float>(y, x) = 0.95f;
         }
       }
@@ -5285,10 +5287,44 @@ void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
             "Low-valid non-sky indoor ceiling must set geo_sky=0 and geo_invalid=255");
     Require(res.geo_sky.At<uint8_t>(52, 32) == 0 && res.geo_invalid.At<uint8_t>(52, 32) == 0,
             "Valid wall must set geo_sky=0 and geo_invalid=0");
+    Require(res.geo_sky.At<uint8_t>(52, 40) == 0 && res.geo_invalid.At<uint8_t>(52, 40) == 255 &&
+                res.metric_depth.At<float>(52, 40) == 0.0f,
+            "NaN p_sky with finite p_valid must be marked geo_invalid=255 with zero metric_depth");
     RequireNearScalar(res.metric_depth.At<float>(52, 32), 3.0, 1e-4,
                       "Valid wall must decode raw exp(log_scale) = 3.0 m");
     Require(res.metric_depth.At<float>(30, 32) == 0.0f,
             "geo_invalid ceiling pixel must have zero metric_depth");
+
+    // Early contract check in ResolveSupervisionModels: reject legacy 4-output MoGe manifest.
+    TempDirGuard tmp("resolve_supervision_contract");
+    const fs::path legacy_dir = tmp.path / "legacy";
+    const fs::path valid_dir = tmp.path / "valid";
+    fs::create_directories(legacy_dir);
+    fs::create_directories(valid_dir);
+    WriteJson(legacy_dir / "manifest.json",
+              {{"geometry_size", 560},
+               {"models",
+                {{"geometry",
+                  {{"outputs", {"points", "normal", "mask", "metric_scale"}}}}}}});
+    WriteJson(valid_dir / "manifest.json",
+              {{"geometry_size", 1008},
+               {"models",
+                {{"geometry",
+                  {{"outputs", {"normal", "logd", "sky", "see_through", "valid", "log_scale"}}}}}}});
+    SupervisionOptions opts_legacy;
+    opts_legacy.enabled = true;
+    bool rejected = false;
+    try {
+      ResolveSupervisionModels(opts_legacy, legacy_dir);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    Require(rejected, "ResolveSupervisionModels must fail fast on legacy 4-output geometry manifest");
+    SupervisionOptions opts_valid;
+    opts_valid.enabled = true;
+    ResolveSupervisionModels(opts_valid, valid_dir);
+    Require(opts_valid.geometry_models == valid_dir,
+            "ResolveSupervisionModels must accept valid 6-output geometry manifest");
   }
 
   // 2) Review Focus #2: Letterboxed SquareInputTransform ignores poison padding in median_logd and uncrop.
@@ -11801,8 +11837,14 @@ void TestCorePrepareSquareModelInput() {
     const uint8_t* c = &out.At<uint8_t>(32, 32, 0);
     Require(c[0] == 20 && c[1] == 20 && c[2] == 20, "Tall content region mismatch");
   }
-  // 4) Invalid argument guards.
+  // 4) PlanSquareInputTransform boundary parity & invalid argument guards.
   {
+    const SquareInputTransform at_limit = PlanSquareInputTransform(2121, 2020, 1008);
+    Require(!at_limit.letterboxed && at_limit.content_w == 1008 && at_limit.content_h == 1008,
+            "Exact 1.05 aspect must map directly without letterbox");
+    const SquareInputTransform over_limit = PlanSquareInputTransform(1061, 1010, 1008);
+    Require(over_limit.letterboxed && over_limit.content_w == 1008 && over_limit.content_h < 1008,
+            "Aspect > 1.05 must letterbox");
     SquareInputTransform t;
     Image gray = Image::Create(32, 32, 1, PixelType::U8, true);
     Image rgb = Image::Create(32, 32, 3, PixelType::U8, true);

@@ -81,9 +81,11 @@ class ImageReader {
     image.id = record.id;
     auto started = Clock::now();
     const Rect& roi = grounding_rois[record.camera];
+    // Keep a margin below the 1.05 direct-resize threshold so half-res rounding cannot flip
+    // scaled_roi into letterboxing while MakeMasks expects a direct square grid.
     const bool square_roi =
         roi.Empty() ||
-        double(std::max(roi.width, roi.height)) <= 1.05 * double(std::min(roi.width, roi.height));
+        double(std::max(roi.width, roi.height)) <= 1.04 * double(std::min(roi.width, roi.height));
     const bool use_half =
         grounding > 0 && square_roi && roi.width >= 2 * grounding && roi.height >= 2 * grounding;
     image.rgb =
@@ -572,19 +574,6 @@ int GroundingSize(const Json& manifest) {
   if (size < 64)
     throw std::runtime_error("Invalid grounding model input size");
   return size;
-}
-
-SquareInputTransform PlanSquareTransform(int src_w, int src_h, int target_size,
-                                         double max_direct_aspect = 1.05) {
-  const int long_side = std::max(src_w, src_h);
-  const int short_side = std::min(src_w, src_h);
-  const double aspect = double(long_side) / double(std::max(1, short_side));
-  if (aspect <= max_direct_aspect)
-    return {target_size, 0, 0, target_size, target_size, false};
-  const double scale = double(target_size) / double(long_side);
-  const int cw = std::clamp(int(std::lround(double(src_w) * scale)), 1, target_size);
-  const int ch = std::clamp(int(std::lround(double(src_h) * scale)), 1, target_size);
-  return {target_size, (target_size - cw) / 2, (target_size - ch) / 2, cw, ch, true};
 }
 // Square ROI centered on the principal point enclosing box within [0, width) x [0, height).
 Rect CenterSquareRoi(const Camera& camera, const Rect& box, int target_side) {
@@ -1335,7 +1324,7 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   for (int c = 0; c < 2; ++c) {
     const Image cropped = Crop(domains[c], rois[c]);
     const SquareInputTransform ct =
-        PlanSquareTransform(rois[c].width, rois[c].height, grounding_size);
+        PlanSquareInputTransform(rois[c].width, rois[c].height, grounding_size);
     const int cw = ct.content_w, ch = ct.content_h;
     const Image full_res = Resize(cropped, cw, ch, ResizeMode::Area);
     Image dom_full = Image::Create(cw, ch, 1, PixelType::U8, false);

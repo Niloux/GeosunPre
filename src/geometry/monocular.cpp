@@ -373,9 +373,10 @@ MonocularEstimator::MonocularEstimator(Models& models)
     : models_(models),
       workspace_(std::make_unique<Workspace>(models.Stream())) {
   const auto& manifest = models.Manifest();
-  if (!manifest.at("models").contains("geometry") ||
+  if (!manifest.contains("models") || !manifest.at("models").contains("geometry") ||
       manifest.at("models").at("geometry").at("outputs") !=
-          Json{"normal", "logd", "sky", "see_through", "valid", "log_scale"}) {
+          Json{"normal", "logd", "sky", "see_through", "valid", "log_scale"} ||
+      !manifest.contains("geometry_size")) {
 #ifdef GEOSUN_DELIVERY_MODE
     throw std::runtime_error("Model package missing required component");
 #else
@@ -384,7 +385,9 @@ MonocularEstimator::MonocularEstimator(Models& models)
         "rebuild models with run.ps1 prepare-models");
 #endif
   }
-  size_ = manifest.at("geometry_size");
+  size_ = manifest.at("geometry_size").get<int>();
+  if (size_ < 64)
+    throw std::runtime_error("Invalid geometry model input size");
   // Load and warm the engine now so device memory budgets measured afterwards see it.
   const std::vector<float> blank(size_t(3) * size_t(size_) * size_t(size_), 0.f);
   models_.Predict("geometry",
@@ -669,8 +672,9 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
         geo_sky_ptr[i] = 255;
 
       const float n_norm = n.norm();
-      const float conf = std::min(p_val, 1.f - p_sky);
-      const bool valid_px = std::isfinite(conf) && conf >= 0.5f && std::isfinite(ld_val) &&
+      const bool finite_probs = std::isfinite(p_sky) && std::isfinite(p_val);
+      const float conf = finite_probs ? std::min(p_val, 1.f - p_sky) : 0.f;
+      const bool valid_px = finite_probs && conf >= 0.5f && std::isfinite(ld_val) &&
                             std::isfinite(n_norm) && n_norm > 1e-6f;
       if (!valid_px) {
         if (need_geo_masks)

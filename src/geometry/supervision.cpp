@@ -2266,12 +2266,20 @@ void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& packa
   // Without --supervision-models, the model package of the reconstruction.
   if (options.geometry_models.empty())
     options.geometry_models = package;
-  if (!ReadModelManifest(options.geometry_models).at("models").contains("geometry"))
+  const auto manifest = ReadModelManifest(options.geometry_models);
+  const bool valid_geo =
+      manifest.contains("models") && manifest.at("models").contains("geometry") &&
+      manifest.at("models").at("geometry").contains("outputs") &&
+      manifest.at("models").at("geometry").at("outputs") ==
+          Json{"normal", "logd", "sky", "see_through", "valid", "log_scale"} &&
+      manifest.contains("geometry_size") && manifest.at("geometry_size").is_number_integer() &&
+      manifest.at("geometry_size").get<int>() >= 64;
+  if (!valid_geo)
 #ifdef GEOSUN_DELIVERY_MODE
     throw std::runtime_error("Invalid model package");
 #else
     throw std::runtime_error(
-        "Supervision needs the geometry engine: " + options.geometry_models.u8string() +
+        "Supervision needs the 6-output geometry engine: " + options.geometry_models.u8string() +
         "; prepare it with run.ps1 prepare-models or pass --supervision-models");
 #endif
 }
@@ -2762,6 +2770,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   const int write_workers = std::clamp(std::min(hw_write_workers, mem_worker_cap), 1, 16);
   const size_t max_pending_writes =
       std::clamp(size_t(write_workers) * 2, size_t(2), size_t(32));
+  // Lens plans must outlive write_pool even during exception unwinding.
+  std::array<std::optional<MonocularLens>, 2> lens_plans;
   SupervisionWritePool write_pool(write_workers, max_pending_writes);
   double estimate_seconds = 0, write_wait_seconds = 0, load_wait_seconds = 0;
   auto consume_written = [&](WrittenSupervision&& written) {
@@ -2792,8 +2802,6 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     Image las_depth;
     std::vector<uint32_t> las_normal_codes;
   };
-  // Lens plans outlive their camera's loop: the CPU blend/write tasks run concurrently.
-  std::array<std::optional<MonocularLens>, 2> lens_plans;
   const int geo_input_size = estimator->InputSize();
   const int load_workers =
       std::clamp(int(std::thread::hardware_concurrency()) / 4, 4, 6);
