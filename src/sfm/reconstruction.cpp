@@ -1024,6 +1024,8 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
 
   // --- Stage 1: Global Rotation Averaging & Clean Pair Filtering ---
   auto rot = SolveGlobalRotations(scene, pairs, imu, rig_frames);
+  const Json metric_alias_filter =
+      FilterMetricAliasPairs(scene, m, pairs, positions, imu, rig_frames, rot, geometry_workers);
   std::vector<Pair> clean_pairs;
   clean_pairs.reserve(pairs.size());
   for (size_t i = 0; i < pairs.size(); ++i)
@@ -1469,6 +1471,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
               {"filter_seconds", filter_seconds},
               {"color_seconds", color_seconds}}},
             {"global_rotation", rot.report},
+            {"metric_alias_filter", metric_alias_filter},
             {"global_position", pos.report},
             {"global_triangulation", tri_report},
             {"soft_rig",

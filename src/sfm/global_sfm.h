@@ -24,6 +24,18 @@ GlobalRotationResult SolveGlobalRotations(const Scene& scene, const std::vector<
                                           const ImuPriorContext& imu,
                                           const std::vector<RigFrame>& rig_frames);
 
+// Stage 1b: Metric odometry consistency filter (active when ENH navigation + verified IMU anchor
+// Stage-1 rotations). Rejects periodic spatial-aliasing pairs whose visual translation direction
+// or locally-anchored metric baseline scale contradicts the loop-free odometry skeleton beyond the
+// bent-SLAM drift envelope. Updates rot.clean_pair_mask in-place and clears rejected pairs'
+// inliers so downstream tracks, positioning, PnP rescue, and seam audit stay alias-free.
+Json FilterMetricAliasPairs(const Scene& scene, const Reconstruction& model,
+                            std::vector<Pair>& pairs,
+                            const std::vector<Eigen::Vector3d>& navigation,
+                            const ImuPriorContext& imu,
+                            const std::vector<RigFrame>& rig_frames,
+                            GlobalRotationResult& rot, int workers);
+
 struct GlobalPositionResult {
   std::vector<Eigen::Vector3d> centers;
   std::vector<uint8_t> valid;

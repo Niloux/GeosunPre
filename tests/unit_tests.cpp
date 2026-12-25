@@ -11770,6 +11770,765 @@ void TestGlobalSfmEndToEndSyncAndAsyncRig() {
   }
 }
 
+void TestGlobalSfmPeriodicSpatialAliasing() {
+  Camera cam0;
+  cam0.width = 1600;
+  cam0.height = 1600;
+  cam0.params = {520.0, 520.0, 800.0, 800.0, 0.0, 0.0, 0.0, 0.0};
+  Camera cam1 = cam0;
+
+  // Subtest 1: Periodic industrial corridor (substation bay pitch 13.0 m, step 3.35 m -> step=4
+  // moves 13.40 m, matching bay k to bay k+1 with +0.40 m SAME-DIRECTION visual baseline & 0 deg
+  // rotation error!) + 2 reversed step=1 pairs + true 300 m distant towers + 5 cm stereo L-R pairs.
+  {
+    constexpr int kF = 20;
+    constexpr int kN = 2 * kF;
+    constexpr double kStepM = 3.35;
+    constexpr double kBayPitchM = 13.0;  // 4 * 3.35 - 13.0 = +0.40 m same-direction alias!
+    // Camera L looks toward +Y (z_cam = +Y, x_cam = +X, y_cam = -Z); Camera R looks toward -Y.
+    Eigen::Matrix3d R_L, R_R;
+    R_L << 1, 0, 0, 0, 0, -1, 0, 1, 0;
+    R_R << -1, 0, 0, 0, 0, -1, 0, -1, 0;
+    const Eigen::Vector3d lev_l(0.0, 0.025, 0.0), lev_r(0.0, -0.025, 0.0);
+
+    Scene scene;
+    scene.images.resize(kN);
+    scene.cameras = {cam0, cam1};
+    Reconstruction model;
+    model.cameras = {cam0, cam1};
+    model.images.resize(kN);
+
+    std::vector<Eigen::Matrix3d> gt_R(kN);
+    std::vector<Eigen::Vector3d> gt_C(kN);
+    std::vector<Eigen::Quaterniond> gt_body(kN, Eigen::Quaterniond::Identity());
+    std::vector<RigFrame> rig_frames;
+    for (int f = 0; f < kF; ++f) {
+      const Eigen::Vector3d pb(double(f) * kStepM, 0.0, 0.0);
+      const uint32_t il = uint32_t(2 * f), ir = uint32_t(2 * f + 1);
+      gt_R[il] = R_L;
+      gt_R[ir] = R_R;
+      gt_C[il] = pb + lev_l;
+      gt_C[ir] = pb + lev_r;
+      for (uint32_t id : {il, ir}) {
+        const uint32_t c = (id == il) ? 0u : 1u;
+        scene.images[id].id = id;
+        scene.images[id].camera = c;
+        scene.images[id].frame = f;
+        scene.images[id].seconds = double(f) * 2.0;
+        scene.images[id].pose_seconds = scene.images[id].seconds;
+        model.images[id].camera = c;
+      }
+      rig_frames.push_back(
+          {il, ir, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    }
+
+    // Build repeating bay landmarks every 13.0 m on both +Y and -Y sides (depth 4..14 m) +
+    // distinct 300 m distant mountain/tower landmarks.
+    std::mt19937 rng(20261225);
+    std::uniform_real_distribution<double> ux_bay(-5.5, 5.5), uy_near(4.0, 14.0), uz_near(-2.0, 6.0);
+    std::vector<Eigen::Vector3d> bay_template;
+    for (int k = 0; k < 48; ++k)
+      bay_template.emplace_back(ux_bay(rng), uy_near(rng), uz_near(rng));
+
+    // Store landmarks indexed as (bay, side, template_idx) so bay k matches bay k+1 cleanly!
+    constexpr int kNumBays = 8;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<std::tuple<int, int, int>> pt_meta;  // (bay, side:0=+Y/1=-Y, tpl)
+    for (int b = -1; b < kNumBays; ++b) {
+      for (int side = 0; side < 2; ++side) {
+        for (int t = 0; t < int(bay_template.size()); ++t) {
+          Eigen::Vector3d p = bay_template[size_t(t)];
+          p.x() += double(b) * kBayPitchM;
+          if (side == 1)
+            p.y() = -p.y();
+          pts.push_back(p);
+          pt_meta.emplace_back(b, side, t);
+        }
+      }
+    }
+    const size_t far_begin = pts.size();
+    std::uniform_real_distribution<double> ux_far(-60.0, 120.0), uz_far(5.0, 80.0);
+    for (int k = 0; k < 60; ++k) {
+      pts.emplace_back(ux_far(rng), 300.0, uz_far(rng));
+      pt_meta.emplace_back(-99, 0, k);
+    }
+
+    std::vector<std::unordered_map<size_t, uint32_t>> img_pt_feat(kN);
+    std::map<std::tuple<int, int, int>, size_t> meta_to_pt;
+    for (size_t pid = 0; pid < pts.size(); ++pid)
+      meta_to_pt[pt_meta[pid]] = pid;
+
+    for (int i = 0; i < kN; ++i) {
+      const Camera& cam = model.cameras[model.images[size_t(i)].camera];
+      for (size_t pid = 0; pid < pts.size(); ++pid) {
+        const Eigen::Vector3d v = gt_R[size_t(i)] * (pts[pid] - gt_C[size_t(i)]);
+        if (v.z() <= 0.5)
+          continue;
+        // Keep near points within 22 m so cameras only see their own nearby bays cleanly.
+        if (pid < far_begin && v.norm() > 22.0)
+          continue;
+        const Eigen::Vector2d px = cam.Project(v);
+        if ((px - Eigen::Vector2d(800.0, 800.0)).norm() > 700.0)
+          continue;
+        const uint32_t fid = uint32_t(model.images[size_t(i)].pixels.size());
+        model.images[size_t(i)].pixels.push_back(px);
+        model.images[size_t(i)].points.push_back(NoPoint);
+        img_pt_feat[size_t(i)][pid] = fid;
+      }
+    }
+
+    auto make_true_pair = [&](uint32_t a, uint32_t b, bool far_only = false) -> Pair {
+      Pair p;
+      p.a = a;
+      p.b = b;
+      const Eigen::Matrix3d R_ba = gt_R[b] * gt_R[a].transpose();
+      const Eigen::Vector3d t_raw = gt_R[b] * (gt_C[a] - gt_C[b]);
+      p.relative.Set(Eigen::Quaterniond(R_ba).normalized(),
+                     t_raw.norm() > 1e-9 ? t_raw.normalized() : Eigen::Vector3d(1, 0, 0));
+      std::vector<double> angs;
+      for (const auto& [pid, fa] : img_pt_feat[a]) {
+        if (far_only && pid < far_begin)
+          continue;
+        const auto it = img_pt_feat[b].find(pid);
+        if (it == img_pt_feat[b].end())
+          continue;
+        p.inliers.push_back({fa, it->second, 0.95f});
+        const Eigen::Vector3d ua = (pts[pid] - gt_C[a]).normalized();
+        const Eigen::Vector3d ub = (pts[pid] - gt_C[b]).normalized();
+        angs.push_back(std::acos(std::clamp(ua.dot(ub), -1.0, 1.0)) * 180.0 / Pi);
+      }
+      p.angle = angs.empty() ? 0.0 : Quantile(angs, 0.5);
+      return p;
+    };
+
+    // Build a periodic-alias pair: bay k in image a matched to bay k+1 in image b!
+    auto make_alias_pair = [&](uint32_t a, uint32_t b, double visual_dx_m) -> Pair {
+      Pair p;
+      p.a = a;
+      p.b = b;
+      const Eigen::Matrix3d R_ba = gt_R[b] * gt_R[a].transpose();
+      // Visual translation vector in cam b frame: t_ba = -R_b * (visual_dx, 0, 0)
+      const Eigen::Vector3d t_vis = gt_R[b] * Eigen::Vector3d(-visual_dx_m, 0.0, 0.0);
+      p.relative.Set(Eigen::Quaterniond(R_ba).normalized(), t_vis.normalized());
+      std::vector<double> angs;
+      for (const auto& [pid_a, fa] : img_pt_feat[a]) {
+        if (pid_a >= far_begin)
+          continue;
+        const auto [bay, side, tpl] = pt_meta[pid_a];
+        const auto m_it = meta_to_pt.find({bay + 1, side, tpl});
+        if (m_it == meta_to_pt.end())
+          continue;
+        const size_t pid_b = m_it->second;
+        const auto fb_it = img_pt_feat[b].find(pid_b);
+        if (fb_it == img_pt_feat[b].end())
+          continue;
+        p.inliers.push_back({fa, fb_it->second, 0.95f});
+        const Eigen::Vector3d ua = (pts[pid_a] - gt_C[a]).normalized();
+        const Eigen::Vector3d ub = (pts[pid_b] - gt_C[b]).normalized();
+        angs.push_back(std::acos(std::clamp(ua.dot(ub), -1.0, 1.0)) * 180.0 / Pi);
+      }
+      p.angle = angs.empty() ? 0.0 : Quantile(angs, 0.5);
+      return p;
+    };
+
+    std::vector<Pair> pairs;
+    std::vector<bool> is_alias;
+    std::vector<bool> is_protected_control;
+    // 1) True step=1 & step=2 on both lenses (except 2 right-lens step=1 pairs made reversed aliases!)
+    for (int f = 0; f < kF; ++f) {
+      for (int c = 0; c < 2; ++c) {
+        if (f + 1 < kF) {
+          const uint32_t a = uint32_t(2 * f + c), b = uint32_t(2 * (f + 1) + c);
+          if (c == 1 && (f == 8 || f == 12)) {
+            // Reversed step=1 alias: true baseline +3.35 m, visual matches reversed (-0.5 m)!
+            Pair rev = make_true_pair(a, b);
+            rev.relative.Set(rev.relative.Rotation(), -rev.relative.Translation());
+            Require(rev.inliers.size() >= 24, "Reversed step=1 test pair must have >= 24 inliers");
+            pairs.push_back(std::move(rev));
+            is_alias.push_back(true);
+            is_protected_control.push_back(false);
+          } else {
+            Pair tp = make_true_pair(a, b);
+            Require(tp.inliers.size() >= 24, "True step=1 test pair must have >= 24 inliers");
+            pairs.push_back(std::move(tp));
+            is_alias.push_back(false);
+            is_protected_control.push_back(false);
+          }
+        }
+        if (f + 2 < kF) {
+          Pair tp = make_true_pair(uint32_t(2 * f + c), uint32_t(2 * (f + 2) + c));
+          if (tp.inliers.size() >= 24) {
+            pairs.push_back(std::move(tp));
+            is_alias.push_back(false);
+            is_protected_control.push_back(false);
+          }
+        }
+      }
+    }
+    // 2) Same-direction periodic step=4 aliases (13.40 m real vs +0.40 m visual baseline!)
+    size_t num_scale_aliases = 0;
+    for (int f = 0; f + 4 < kF; ++f) {
+      for (int c = 0; c < 2; ++c) {
+        Pair ap = make_alias_pair(uint32_t(2 * f + c), uint32_t(2 * (f + 4) + c),
+                                  4.0 * kStepM - kBayPitchM);
+        Require(ap.inliers.size() >= 24, "Periodic step=4 alias pair must have >= 24 inliers");
+        pairs.push_back(std::move(ap));
+        is_alias.push_back(true);
+        is_protected_control.push_back(false);
+        ++num_scale_aliases;
+      }
+    }
+    Require(num_scale_aliases >= 20, "Must inject >= 20 same-direction periodic step=4 aliases");
+
+    // 2b) Zero-phase periodic alias (real baseline 13.40 m, matched bays at identical phase ->
+    // visual ray parallax ~0.0 deg < 2.0 deg, mimicking substation pair (113, 121)!).
+    {
+      const uint32_t a = 4, b = 12;  // frame 2 -> frame 6, cam 0, real dx = 13.40 m
+      Pair zp;
+      zp.a = a;
+      zp.b = b;
+      const Eigen::Matrix3d R_ba = gt_R[b] * gt_R[a].transpose();
+      const Eigen::Vector3d t_vis = gt_R[b] * Eigen::Vector3d(-0.05, 0.0, 0.0);
+      zp.relative.Set(Eigen::Quaterniond(R_ba).normalized(), t_vis.normalized());
+      zp.angle = 0.4;
+      size_t added = 0;
+      for (const auto& [pid_a, fa] : img_pt_feat[a]) {
+        if (pid_a >= far_begin || added >= 35)
+          continue;
+        // Project bay k+1 shifted by EXACT real step (13.40 m) into image b so ub == ua (0 deg
+        // observed parallax!) while feature fa has true near depth 4..14 m from step=1 anchors!
+        const Eigen::Vector3d p_zero_phase = pts[pid_a] + (gt_C[b] - gt_C[a]) +
+                                             Eigen::Vector3d(-0.05, 0.0, 0.0);
+        const Eigen::Vector3d vb = gt_R[b] * (p_zero_phase - gt_C[b]);
+        if (vb.z() <= 0.5)
+          continue;
+        const Eigen::Vector2d pxb = cam0.Project(vb);
+        if ((pxb - Eigen::Vector2d(800.0, 800.0)).norm() > 700.0)
+          continue;
+        const uint32_t fb = uint32_t(model.images[b].pixels.size());
+        model.images[b].pixels.push_back(pxb);
+        model.images[b].points.push_back(NoPoint);
+        zp.inliers.push_back({fa, fb, 0.95f});
+        ++added;
+      }
+      Require(zp.inliers.size() >= 24, "Zero-phase periodic alias must have >= 24 inliers");
+      pairs.push_back(std::move(zp));
+      is_alias.push_back(true);
+      is_protected_control.push_back(false);
+    }
+
+    // 3) Negative control: true 300 m distant tower pair across step=4 (13.4 m) polluted with 8
+    // double-anchored near-field outlier matches (e.g. moving vehicles) -> MUST KEEP!
+    // (Verifies both distant-feature protection and 1-vote-per-match floor: 8 matches < 12 even
+    // though both endpoints carry Pass 2 depth anchors.)
+    {
+      Pair far_p = make_true_pair(0, 8, true);
+      Require(far_p.inliers.size() >= 24, "True 300 m distant pair must have >= 24 inliers");
+      const Pair tmp_alias = make_alias_pair(0, 8, 4.0 * kStepM - kBayPitchM);
+      Require(tmp_alias.inliers.size() >= 8, "Need >= 8 near-field matches for 8-match control");
+      for (size_t k = 0; k < 8; ++k)
+        far_p.inliers.push_back(tmp_alias.inliers[k]);
+      pairs.push_back(std::move(far_p));
+      is_alias.push_back(false);
+      is_protected_control.push_back(true);
+    }
+
+    // 4) Negative control: tiny 5 cm L-R stereo pair with synthetic rim distortion -> MUST KEEP!
+    {
+      const uint32_t a = 2, b = 3;
+      Pair lr;
+      lr.a = a;
+      lr.b = b;
+      const Eigen::Matrix3d R_ba = gt_R[b] * gt_R[a].transpose();
+      const Eigen::Vector3d t_raw = gt_R[b] * (gt_C[a] - gt_C[b]);
+      lr.relative.Set(Eigen::Quaterniond(R_ba).normalized(), t_raw.normalized());
+      lr.angle = 2.5;
+      // Add 30 synthetic shared rim features perturbed by ~1.5 deg on camera b so naive scale
+      // ratio on a 5 cm baseline would blow up to ~3 m unless tiny baselines are guarded!
+      size_t added = 0;
+      for (const auto& [pid, fa] : img_pt_feat[a]) {
+        if (pid >= far_begin || added >= 30)
+          continue;
+        const Eigen::Vector3d p_rot =
+            Eigen::AngleAxisd(1.5 * Pi / 180.0, Eigen::Vector3d::UnitZ()) * (pts[pid] - gt_C[b]);
+        const Eigen::Vector3d vb = gt_R[b] * p_rot;
+        // Pick arbitrary valid pixel on b by projecting mirrored point onto b's front hemisphere
+        const Eigen::Vector3d vb_front(vb.x(), vb.y(), std::abs(vb.z()) + 1.0);
+        const Eigen::Vector2d pxb = cam1.Project(vb_front);
+        const uint32_t fb = uint32_t(model.images[b].pixels.size());
+        model.images[b].pixels.push_back(pxb);
+        model.images[b].points.push_back(NoPoint);
+        lr.inliers.push_back({fa, fb, 0.9f});
+        ++added;
+      }
+      pairs.push_back(std::move(lr));
+      is_alias.push_back(false);
+      is_protected_control.push_back(true);
+    }
+
+    const std::vector<Pair> orig_pairs = pairs;
+
+    ImuPriorContext imu;
+    imu.available = true;
+    imu.body_rotation = gt_body;
+    imu.boresight = {R_L, R_R};
+    imu.verified = {true, true};
+
+    GlobalRotationResult rot;
+    rot.rotations = gt_R;
+    rot.in_component.assign(kN, 1);
+    rot.root_image = 0;
+    rot.in_enh_rot_frame = true;
+    rot.rig_rotation = R_R * R_L.transpose();
+    rot.clean_pair_mask.assign(pairs.size(), 1);
+
+    const Json filt = FilterMetricAliasPairs(scene, model, pairs, gt_C, imu, rig_frames, rot, 4);
+    Require(filt.value("used", false), "FilterMetricAliasPairs must activate in ENH+IMU regime");
+    Require(filt.value("rejected_direction", size_t(0)) == 2,
+            "Expected exactly 2 direction-rejected reversed step=1 aliases, got " + filt.dump());
+    Require(filt.value("rejected_scale", size_t(0)) == num_scale_aliases + 1,
+            "Expected all step=4 scale + zero-phase aliases rejected by Pass 3, got " +
+                filt.dump());
+
+    size_t caught_aliases = 0, total_aliases = 0, false_pos = 0, ctrl_lost = 0;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      const bool kept = (rot.clean_pair_mask[i] != 0) && !pairs[i].inliers.empty();
+      if (is_alias[i]) {
+        ++total_aliases;
+        if (!kept)
+          ++caught_aliases;
+      } else {
+        if (!kept) {
+          ++false_pos;
+          if (is_protected_control[i])
+            ++ctrl_lost;
+        }
+      }
+    }
+    Require(caught_aliases == total_aliases,
+            "Must reject 100% of periodic/reversed alias pairs, caught " +
+                std::to_string(caught_aliases) + "/" + std::to_string(total_aliases));
+    Require(false_pos == 0 && ctrl_lost == 0,
+            "Must not reject any true pairs or controls (false_pos=" + std::to_string(false_pos) +
+                ", ctrl_lost=" + std::to_string(ctrl_lost) + ")");
+
+    std::vector<Pair> clean_pairs;
+    for (size_t i = 0; i < pairs.size(); ++i)
+      if (rot.clean_pair_mask[i])
+        clean_pairs.push_back(pairs[i]);
+    Tracks graph(model, clean_pairs);
+    const auto pos =
+        SolveGlobalPositions(scene, model, clean_pairs, graph, gt_C, imu, rig_frames, rot, 4);
+    double max_err = 0.0;
+    for (int i = 0; i < kN; ++i)
+      max_err = std::max(max_err, (pos.centers[size_t(i)] - gt_C[size_t(i)]).norm());
+    Require(max_err < 0.05,
+            "Filtered periodic corridor must recover true 64 m geometry (< 5 cm), got " +
+                std::to_string(max_err) + " m");
+
+    // Subtest 1b: Single-lens IMU {true, false} + synchronous rig must still catch 100% of aliases.
+    {
+      auto pairs_1imu = orig_pairs;
+      ImuPriorContext imu1 = imu;
+      imu1.verified = {true, false};
+      GlobalRotationResult rot1 = rot;
+      rot1.clean_pair_mask.assign(pairs_1imu.size(), 1);
+      const Json f1 =
+          FilterMetricAliasPairs(scene, model, pairs_1imu, gt_C, imu1, rig_frames, rot1, 4);
+      Require(f1.value("used", false), "Single-lens IMU {true,false} must activate Stage 1b");
+      Require(f1.value("rejected_direction", size_t(0)) == 2 &&
+                  f1.value("rejected_scale", size_t(0)) == num_scale_aliases + 1,
+              "Single-lens IMU must catch all aliases with 0 false positives, got " + f1.dump());
+    }
+
+    // Subtest 1c: No-op preconditions and malformed container size guards must return used=false
+    // without mutating pairs or crashing.
+    {
+      auto check_noop = [&](const std::vector<Eigen::Vector3d>& nav_in,
+                            const ImuPriorContext& imu_in, GlobalRotationResult rot_in,
+                            const char* label) {
+        auto p_copy = orig_pairs;
+        const size_t before_inliers = p_copy[0].inliers.size();
+        const Json f = FilterMetricAliasPairs(scene, model, p_copy, nav_in, imu_in, rig_frames,
+                                              rot_in, 2);
+        Require(!f.value("used", true), std::string("Expected Stage 1b no-op for ") + label);
+        Require(p_copy[0].inliers.size() == before_inliers,
+                std::string("No-op must not mutate pairs for ") + label);
+      };
+      GlobalRotationResult rot_ok = rot;
+      rot_ok.clean_pair_mask.assign(orig_pairs.size(), 1);
+      check_noop({}, imu, rot_ok, "empty navigation");
+      GlobalRotationResult rot_no_enh = rot_ok;
+      rot_no_enh.in_enh_rot_frame = false;
+      check_noop(gt_C, imu, rot_no_enh, "non-ENH rotation frame");
+      ImuPriorContext imu_none = imu;
+      imu_none.verified = {false, false};
+      check_noop(gt_C, imu_none, rot_ok, "unverified IMU");
+      GlobalRotationResult rot_bad_sz = rot_ok;
+      rot_bad_sz.rotations.pop_back();
+      check_noop(gt_C, imu, rot_bad_sz, "mismatched rotations size");
+    }
+
+    // Subtest 1d: Single-frame 150 m POS glitch on reference lens 0 (frame 10, id=20) must NOT
+    // pollute cum_path to saturate delta_drift to 5 m — a reversed step=2 alias (d_odom=6.7 m)
+    // spanning frame 10 on lens 1 must still be rejected by Pass 1.
+    {
+      auto pairs_spk = orig_pairs;
+      Pair rev_span = make_true_pair(19, 23);  // lens 1 frame 9 -> 11, d_odom = 6.70 m
+      rev_span.relative.Set(rev_span.relative.Rotation(), -rev_span.relative.Translation());
+      Require(rev_span.inliers.size() >= 24, "Reversed spanning step=2 pair needs >= 24 inliers");
+      const size_t rev_idx = pairs_spk.size();
+      pairs_spk.push_back(std::move(rev_span));
+
+      std::vector<Eigen::Vector3d> spike_nav = gt_C;
+      spike_nav[20] += Eigen::Vector3d(150.0, 0.0, 0.0);
+      GlobalRotationResult rot_spk = rot;
+      rot_spk.clean_pair_mask.assign(pairs_spk.size(), 1);
+      const Json f_spk =
+          FilterMetricAliasPairs(scene, model, pairs_spk, spike_nav, imu, rig_frames, rot_spk, 4);
+      Require(f_spk.value("used", false), "POS spike test must activate Stage 1b");
+      Require(rot_spk.clean_pair_mask[rev_idx] == 0 && pairs_spk[rev_idx].inliers.empty(),
+              "150 m POS glitch must not saturate cum_path and blind Pass 1 on d_odom=6.7 m");
+    }
+
+    // Subtest 1e: Dropped frames on lens 0 (frames 3..5 omitted from rot.in_component) make
+    // (frame 2, frame 6) step_rank == 1 with d_odom = 13.4 m > 8.0 m; Pass 2 must NOT accept it as
+    // a short-step anchor edge, and Pass 3 must still reject the compressed alias (4, 12).
+    {
+      auto pairs_gap = orig_pairs;
+      // Find the compressed step=4 alias pair (4, 12) (the first pair with a=4, b=12 and
+      // angle >= 2 deg; zero-phase pair also has a=4, b=12 and must be rejected too).
+      std::vector<size_t> gap_alias_indices;
+      for (size_t i = 0; i < pairs_gap.size(); ++i)
+        if (is_alias[i] && pairs_gap[i].a == 4 && pairs_gap[i].b == 12)
+          gap_alias_indices.push_back(i);
+      Require(gap_alias_indices.size() >= 2, "Expected compressed + zero-phase aliases on (4, 12)");
+      GlobalRotationResult rot_gap = rot;
+      rot_gap.clean_pair_mask.assign(pairs_gap.size(), 1);
+      for (int f = 3; f <= 5; ++f)
+        rot_gap.in_component[size_t(2 * f)] = 0;  // lens 0 frames 3,4,5 missing; lens 1 bridges!
+      const Json f_gap =
+          FilterMetricAliasPairs(scene, model, pairs_gap, gt_C, imu, rig_frames, rot_gap, 4);
+      Require(f_gap.value("used", false), "Dropped-frame gap test must activate Stage 1b");
+      for (size_t idx : gap_alias_indices) {
+        Require(rot_gap.clean_pair_mask[idx] == 0 && pairs_gap[idx].inliers.empty(),
+                "Cross-gap step_rank==1 alias (4, 12) with d_odom=13.4 m must be rejected");
+      }
+    }
+
+    // Subtest 1f: Direct regression test for SolveGlobalPositions Step 2b good_obs filtering —
+    // bypass Stage 1b and link clean multi-view tracks observed by frames 0..3 to mismatched
+    // parallel-ray features on far frame 18 (id=36, 60.3 m away). Widest-parallax triangulation
+    // still recovers the true 3D point near frame 0..3, while the DSU-merged observation on
+    // frame 36 disagrees by > 90 deg (> 20 deg gate). Without `st.obs = std::move(good_obs)`,
+    // those ~30 leaked outlier rays overwhelm Pass 1 HuberLoss and yank frame 36 by meters.
+    {
+      std::vector<Pair> dsu_dirty_pairs;
+      for (size_t i = 0; i < orig_pairs.size(); ++i) {
+        if (!is_alias[i] && !is_protected_control[i])
+          dsu_dirty_pairs.push_back(orig_pairs[i]);
+      }
+      Pair dsu_poison;
+      dsu_poison.a = 0;   // frame 0, lens 0 (x = 0 m)
+      dsu_poison.b = 36;  // frame 18, lens 0 (x = 60.3 m)
+      dsu_poison.relative.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-1.0, 0.0, 0.0));
+      dsu_poison.angle = 1.0;  // < 1.5 deg so Step 2a P_orth does not touch C_init
+      // Collect near-field features on frame 0 that are also seen by frame 2 (wide true parallax)
+      // and pair each with a forward-looking feature on frame 36 whose ray is nearly parallel to
+      // frame 0's ray (so (0, 36) is NOT chosen as widest-parallax seed, while ray(36) misses the
+      // true 3D point near x=0..6 m by > 90 deg!).
+      std::vector<std::pair<uint32_t, Eigen::Vector3d>> f36_feats;
+      for (const auto& [pid36, fb] : img_pt_feat[36]) {
+        if (pid36 < far_begin)
+          f36_feats.emplace_back(fb, (pts[pid36] - gt_C[36]).normalized());
+      }
+      std::vector<uint8_t> used_fb(model.images[36].pixels.size(), 0);
+      for (const auto& [pid0, fa] : img_pt_feat[0]) {
+        if (pid0 >= far_begin || img_pt_feat[2].find(pid0) == img_pt_feat[2].end())
+          continue;
+        const Eigen::Vector3d ua = (pts[pid0] - gt_C[0]).normalized();
+        uint32_t best_fb = UINT32_MAX;
+        double best_dot = 0.90;  // nearly parallel ray (< 25 deg) so (0, 36) never beats true seed
+        for (const auto& [fb, ub] : f36_feats) {
+          if (used_fb[fb])
+            continue;
+          const double d = ua.dot(ub);
+          if (d > best_dot) {
+            best_dot = d;
+            best_fb = fb;
+          }
+        }
+        if (best_fb != UINT32_MAX) {
+          used_fb[best_fb] = 1;
+          dsu_poison.inliers.push_back({fa, best_fb, 0.9f});
+          if (dsu_poison.inliers.size() >= 30)
+            break;
+        }
+      }
+      Require(dsu_poison.inliers.size() >= 20,
+              "Must build >= 20 DSU-merged >90 deg outlier observations for Step 2b test, got " +
+                  std::to_string(dsu_poison.inliers.size()));
+      dsu_dirty_pairs.push_back(std::move(dsu_poison));
+
+      GlobalRotationResult rot_dirty;
+      rot_dirty.rotations = gt_R;
+      rot_dirty.in_component.assign(kN, 0);
+      for (int f = 0; f < kF; ++f)
+        rot_dirty.in_component[size_t(2 * f)] = 1;  // single-lens corridor (no zero-turn rig nullspace)
+      rot_dirty.root_image = 0;
+      rot_dirty.in_enh_rot_frame = true;
+      rot_dirty.rig_rotation = R_R * R_L.transpose();
+      rot_dirty.clean_pair_mask.assign(dsu_dirty_pairs.size(), 1);
+      Tracks dirty_graph(model, dsu_dirty_pairs);
+      const std::vector<RigFrame> no_rigs;
+      const auto pos_dirty = SolveGlobalPositions(scene, model, dsu_dirty_pairs, dirty_graph, gt_C,
+                                                  imu, no_rigs, rot_dirty, 4);
+      double max_dirty_err = 0.0;
+      for (int f = 0; f < kF; ++f) {
+        const size_t id = size_t(2 * f);
+        max_dirty_err = std::max(max_dirty_err, (pos_dirty.centers[id] - gt_C[id]).norm());
+      }
+      Require(max_dirty_err < 0.05,
+              "Step 2b good_obs gate must isolate DSU-merged outlier rays (< 5 cm), got " +
+                  std::to_string(max_dirty_err) + " m");
+    }
+  }
+
+  // Subtest 2: Negative controls — 3.3 m bent SLAM closed loop & 25 cm isolated POS glitch MUST
+  // have ZERO false rejections in FilterMetricAliasPairs.
+  {
+    constexpr int kF = 40;
+    constexpr int kN = 2 * kF;
+    const double radius = 8.0;
+    const std::array<Eigen::Matrix3d, 2> gt_bore = {
+        (Eigen::AngleAxisd(0.25, Eigen::Vector3d::UnitX()) *
+         Eigen::AngleAxisd(-0.4, Eigen::Vector3d::UnitZ()))
+            .toRotationMatrix(),
+        (Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitX()) *
+         Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitZ()))
+            .toRotationMatrix()};
+    const Eigen::Vector3d lev_l(0.0, 0.06, 0.0), lev_r(0.0, -0.06, 0.0);
+
+    std::vector<Eigen::Matrix3d> gt_R(kN);
+    std::vector<Eigen::Vector3d> gt_C(kN);
+    std::vector<Eigen::Quaterniond> gt_body(kN);
+    Scene scene;
+    scene.images.resize(kN);
+    scene.cameras = {cam0, cam1};
+    Reconstruction model;
+    model.cameras = {cam0, cam1};
+    model.images.resize(kN);
+    std::vector<RigFrame> rig_frames;
+    for (int f = 0; f < kF; ++f) {
+      const double yaw = 2.0 * Pi * (double(f) / double(kF));
+      const Eigen::Vector3d pb(radius * std::cos(yaw), radius * std::sin(yaw),
+                               0.15 * std::sin(2.0 * yaw));
+      const Eigen::Quaterniond qb =
+          (Eigen::AngleAxisd(yaw + 0.5 * Pi, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(0.5 * Pi, Eigen::Vector3d::UnitX()) *
+           Eigen::AngleAxisd(0.05 * std::sin(3.0 * yaw), Eigen::Vector3d::UnitY()))
+              .normalized();
+      for (int c = 0; c < 2; ++c) {
+        const uint32_t id = uint32_t(2 * f + c);
+        gt_body[id] = qb;
+        gt_R[id] = gt_bore[size_t(c)] * qb.toRotationMatrix().transpose();
+        gt_C[id] = pb + qb * (c == 0 ? lev_l : lev_r);
+        scene.images[id].id = id;
+        scene.images[id].camera = uint32_t(c);
+        scene.images[id].frame = f;
+        scene.images[id].seconds = double(f) * 0.5;
+        scene.images[id].pose_seconds = double(f) * 0.5;
+        model.images[id].camera = uint32_t(c);
+      }
+      rig_frames.push_back({uint32_t(2 * f), uint32_t(2 * f + 1), 0.0, true,
+                            Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    }
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<double> uang(0.0, 2.0 * Pi), ur_in(1.5, 5.5), ur_out(10.5, 16.0),
+        uz(-3.5, 4.5);
+    std::vector<Eigen::Vector3d> pts;
+    for (int k = 0; k < 900; ++k) {
+      const double a = uang(rng);
+      const double rad = (k % 2 == 0) ? ur_in(rng) : ur_out(rng);
+      pts.emplace_back(rad * std::cos(a), rad * std::sin(a), uz(rng));
+    }
+    std::vector<std::unordered_map<size_t, uint32_t>> img_pt_feat(kN);
+    for (int i = 0; i < kN; ++i) {
+      const Camera& c = model.cameras[model.images[size_t(i)].camera];
+      for (size_t k = 0; k < pts.size(); ++k) {
+        const Eigen::Vector3d v = gt_R[size_t(i)] * (pts[k] - gt_C[size_t(i)]);
+        if (v.z() <= 0.35 || v.norm() > 40.0)
+          continue;
+        const Eigen::Vector2d px = c.Project(v);
+        if ((px - Eigen::Vector2d(800.0, 800.0)).norm() > 720.0)
+          continue;
+        const uint32_t fi = uint32_t(model.images[size_t(i)].pixels.size());
+        model.images[size_t(i)].pixels.push_back(px);
+        model.images[size_t(i)].points.push_back(NoPoint);
+        img_pt_feat[size_t(i)][k] = fi;
+      }
+    }
+    std::vector<Pair> base_pairs;
+    for (int f = 0; f < kF; ++f) {
+      auto add_edge = [&](uint32_t a, uint32_t b) {
+        Pair p;
+        p.a = a;
+        p.b = b;
+        const Eigen::Matrix3d R_ba = gt_R[b] * gt_R[a].transpose();
+        const Eigen::Vector3d t_raw = gt_R[b] * (gt_C[a] - gt_C[b]);
+        p.relative.Set(Eigen::Quaterniond(R_ba).normalized(), t_raw.normalized());
+        std::vector<double> angs;
+        for (const auto& [k, fa] : img_pt_feat[a]) {
+          const auto it = img_pt_feat[b].find(k);
+          if (it == img_pt_feat[b].end())
+            continue;
+          p.inliers.push_back({fa, it->second, 0.95f});
+          const Eigen::Vector3d ua = (pts[k] - gt_C[a]).normalized();
+          const Eigen::Vector3d ub = (pts[k] - gt_C[b]).normalized();
+          angs.push_back(std::acos(std::clamp(ua.dot(ub), -1.0, 1.0)) * 180.0 / Pi);
+        }
+        if (p.inliers.size() >= 20) {
+          p.angle = Quantile(angs, 0.5);
+          base_pairs.push_back(std::move(p));
+        }
+      };
+      for (int s : {1, 2}) {
+        const int fn = (f + s) % kF;
+        add_edge(uint32_t(2 * f), uint32_t(2 * fn));
+        add_edge(uint32_t(2 * f + 1), uint32_t(2 * fn + 1));
+      }
+      add_edge(uint32_t(2 * f), uint32_t(2 * f + 1));
+    }
+
+    // 2a: 3.3 m bent SLAM loop
+    std::vector<Eigen::Vector3d> bent_nav(kN);
+    std::vector<Eigen::Quaterniond> bent_body(kN);
+    for (int f = 0; f < kF; ++f) {
+      const double bend_rad = (25.0 * Pi / 180.0) * (double(f) / double(kF - 1));
+      const Eigen::Quaterniond q_bend(Eigen::AngleAxisd(bend_rad, Eigen::Vector3d::UnitZ()));
+      for (int c = 0; c < 2; ++c) {
+        const size_t id = size_t(2 * f + c);
+        bent_body[id] = (q_bend * gt_body[id]).normalized();
+        bent_nav[id] = (f == 0) ? gt_C[id]
+                                : (bent_nav[size_t(2 * (f - 1) + c)] +
+                                   q_bend * (gt_C[id] - gt_C[size_t(2 * (f - 1) + c)]));
+      }
+    }
+    {
+      auto pairs = base_pairs;
+      ImuPriorContext imu;
+      imu.available = true;
+      imu.body_rotation = bent_body;
+      imu.boresight = gt_bore;
+      imu.verified = {true, true};
+      GlobalRotationResult rot;
+      rot.rotations = gt_R;
+      rot.in_component.assign(kN, 1);
+      rot.root_image = 0;
+      rot.in_enh_rot_frame = true;
+      rot.rig_rotation = gt_bore[1] * gt_bore[0].transpose();
+      rot.clean_pair_mask.assign(pairs.size(), 1);
+      const Json filt =
+          FilterMetricAliasPairs(scene, model, pairs, bent_nav, imu, rig_frames, rot, 4);
+      Require(filt.value("used", false), "Bent SLAM control must run FilterMetricAliasPairs");
+      Require(filt.value("rejected_direction", size_t(1)) == 0 &&
+                  filt.value("rejected_scale", size_t(1)) == 0,
+              "Bent 3.3 m SLAM loop must have 0 false rejections, got " + filt.dump());
+    }
+
+    // 2b: 25 cm isolated POS glitch at frame 20
+    std::vector<Eigen::Vector3d> glitch_nav = gt_C;
+    for (int f = 20; f < kF; ++f) {
+      glitch_nav[size_t(2 * f)] += Eigen::Vector3d(0.25, 0.0, 0.0);
+      glitch_nav[size_t(2 * f + 1)] += Eigen::Vector3d(0.25, 0.0, 0.0);
+    }
+    {
+      auto pairs = base_pairs;
+      ImuPriorContext imu;
+      imu.available = true;
+      imu.body_rotation = gt_body;
+      imu.boresight = gt_bore;
+      imu.verified = {true, true};
+      GlobalRotationResult rot;
+      rot.rotations = gt_R;
+      rot.in_component.assign(kN, 1);
+      rot.root_image = 0;
+      rot.in_enh_rot_frame = true;
+      rot.rig_rotation = gt_bore[1] * gt_bore[0].transpose();
+      rot.clean_pair_mask.assign(pairs.size(), 1);
+      const Json filt =
+          FilterMetricAliasPairs(scene, model, pairs, glitch_nav, imu, rig_frames, rot, 4);
+      Require(filt.value("used", false), "POS glitch control must run FilterMetricAliasPairs");
+      Require(filt.value("rejected_direction", size_t(1)) == 0 &&
+                  filt.value("rejected_scale", size_t(1)) == 0,
+              "25 cm POS glitch must have 0 false rejections, got " + filt.dump());
+    }
+
+    // 2c: Non-yaw progressive translation drift (1.56 m residual in C_odom across 50 m loop)
+    // actively triggers Pass 3 (d_odom ~2.81 m > delta_drift ~2.01 m) and verifies that
+    // path-length scaling 0.03 * L_ab protects genuine loop closures from false rejection.
+    std::vector<Eigen::Vector3d> trans_drift_nav = gt_C;
+    for (int f = 0; f < kF; ++f) {
+      const Eigen::Vector3d d(0.0, -0.04 * double(f), 0.0);
+      trans_drift_nav[size_t(2 * f)] += d;
+      trans_drift_nav[size_t(2 * f + 1)] += d;
+    }
+    {
+      auto pairs = base_pairs;
+      ImuPriorContext imu;
+      imu.available = true;
+      imu.body_rotation = gt_body;
+      imu.boresight = gt_bore;
+      imu.verified = {true, true};
+      GlobalRotationResult rot;
+      rot.rotations = gt_R;
+      rot.in_component.assign(kN, 1);
+      rot.root_image = 0;
+      rot.in_enh_rot_frame = true;
+      rot.rig_rotation = gt_bore[1] * gt_bore[0].transpose();
+      rot.clean_pair_mask.assign(pairs.size(), 1);
+      const Json filt = FilterMetricAliasPairs(scene, model, pairs, trans_drift_nav, imu,
+                                               rig_frames, rot, 4);
+      Require(filt.value("used", false), "Non-yaw drift control must run FilterMetricAliasPairs");
+      Require(filt.value("rejected_direction", size_t(1)) == 0 &&
+                  filt.value("rejected_scale", size_t(1)) == 0,
+              "1.56 m non-yaw loop drift must be protected by delta_drift(L_ab), got " +
+                  filt.dump());
+    }
+
+    // 2d: Non-reference lens extending beyond ref_seq.front() and ref_seq.back() under non-yaw
+    // drift: lens 0 omits frames 0..3 (36 frames, still ref_cid) while lens 1 omits frames 10..17
+    // (32 frames, starts earlier than ref_seq.front()) so cum_path must extrapolate via lens 1
+    // rather than clamping to a constant.
+    {
+      auto pairs = base_pairs;
+      ImuPriorContext imu;
+      imu.available = true;
+      imu.body_rotation = gt_body;
+      imu.boresight = gt_bore;
+      imu.verified = {true, true};
+      GlobalRotationResult rot;
+      rot.rotations = gt_R;
+      rot.in_component.assign(kN, 1);
+      for (int f = 0; f < 4; ++f)
+        rot.in_component[size_t(2 * f)] = 0;  // lens 0 starts at f=4 (36 frames -> ref_cid=0)
+      for (int f = 10; f < 18; ++f)
+        rot.in_component[size_t(2 * f + 1)] = 0;  // lens 1 has 32 frames, extends earlier (f=0..3)
+      rot.root_image = 8;
+      rot.in_enh_rot_frame = true;
+      rot.rig_rotation = gt_bore[1] * gt_bore[0].transpose();
+      rot.clean_pair_mask.assign(pairs.size(), 1);
+      const Json filt = FilterMetricAliasPairs(scene, model, pairs, trans_drift_nav, imu,
+                                               rig_frames, rot, 4);
+      Require(filt.value("used", false), "Extrapolated non-ref lens control must activate Stage 1b");
+      Require(filt.value("rejected_direction", size_t(1)) == 0 &&
+                  filt.value("rejected_scale", size_t(1)) == 0,
+              "Extrapolated non-ref lens tail under loop drift must have 0 false rejections, got " +
+                  filt.dump());
+    }
+  }
+}
+
 void TestCorePrepareSquareModelInput() {
   // 1) Near-square dual-fisheye crop (aspect 1.0099 <= 1.05): direct Area resize, zero padding.
   {
@@ -13066,6 +13825,8 @@ int main() {
        geosun::TestGlobalPositioningAllSevenRegimes},
       {"GlobalSfm_EndToEndSyncAsyncAndDisconnected",
        geosun::TestGlobalSfmEndToEndSyncAndAsyncRig},
+      {"GlobalSfm_PeriodicSpatialAliasingAndNegativeControls",
+       geosun::TestGlobalSfmPeriodicSpatialAliasing},
       {"Core_PrepareSquareModelInput", geosun::TestCorePrepareSquareModelInput},
       {"Frontend_MasksSmallProbPostProcessAndClassIsolation",
        geosun::TestFrontendMasksSmallProbPostProcessAndClassIsolation},

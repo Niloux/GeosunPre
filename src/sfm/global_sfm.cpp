@@ -1,4 +1,5 @@
 #include "sfm/global_sfm.h"
+#include "alignment/alignment.h"
 #include "gpu/device.h"
 #include <ceres/ceres.h>
 #include <Eigen/Eigenvalues>
@@ -946,7 +947,621 @@ bool FitRobustAlignment(const std::vector<Eigen::Vector3d>& src,
   return R_out.allFinite() && std::isfinite(s_out) && t_out.allFinite();
 }
 
+struct ActiveRig {
+  uint32_t l = 0, r = 0;
+  Eigen::Vector3d dt_true = Eigen::Vector3d::Zero();  // in Stage-1 frame
+};
+struct BodyDispEdge {
+  uint32_t a = 0, b = 0;
+  Eigen::Vector3d delta_true = Eigen::Vector3d::Zero();  // C_b - C_a in Stage-1 ENH frame
+};
+struct StepEdge {
+  uint32_t a = 0, b = 0;
+  double step_m = 0.0;
+};
+struct MetricOdometryData {
+  bool has_nav = false;
+  std::array<bool, 2> lens_imu{false, false};
+  std::vector<uint32_t> comp_nodes;
+  std::vector<ActiveRig> active_rigs;
+  std::vector<BodyDispEdge> body_disp_edges;
+  std::vector<StepEdge> scalar_step_edges;
+  std::vector<std::pair<uint32_t, uint32_t>> stationary_edges;
+  std::vector<std::pair<uint32_t, uint32_t>> unverified_consec;
+  std::vector<int> lens_rank;
+  std::vector<double> cum_path;
+};
+
+MetricOdometryData BuildMetricOdometryData(const Scene& scene,
+                                           const std::vector<Eigen::Vector3d>& navigation,
+                                           const ImuPriorContext& imu,
+                                           const std::vector<RigFrame>& rig_frames,
+                                           const GlobalRotationResult& rot) {
+  MetricOdometryData out;
+  const size_t n_images = scene.images.size();
+  if (rot.in_component.size() != n_images || rot.rotations.size() != n_images)
+    return out;
+  out.comp_nodes.reserve(n_images);
+  for (uint32_t i = 0; i < n_images; ++i)
+    if (rot.in_component[i])
+      out.comp_nodes.push_back(i);
+  if (out.comp_nodes.size() < 2)
+    return out;
+
+  size_t nav_valid_count = 0;
+  if (navigation.size() == n_images) {
+    for (uint32_t id : out.comp_nodes)
+      if (navigation[id].allFinite())
+        ++nav_valid_count;
+  }
+  out.has_nav = (nav_valid_count >= 2);
+  out.lens_imu = {imu.available && imu.verified[0] && imu.body_rotation.size() == n_images,
+                  imu.available && imu.verified[1] && imu.body_rotation.size() == n_images};
+
+  for (const auto& rf : rig_frames) {
+    if (rf.left >= n_images || rf.right >= n_images || !rot.in_component[rf.left] ||
+        !rot.in_component[rf.right])
+      continue;
+    Eigen::Vector3d dt_true = Eigen::Vector3d::Zero();
+    if (!rf.synchronous) {
+      if (!rot.in_enh_rot_frame || !out.lens_imu[0] ||
+          !imu.body_rotation[rf.left].coeffs().allFinite())
+        continue;
+      const Eigen::Vector3d dt_cam_l =
+          imu.boresight[0] * (imu.body_rotation[rf.left].conjugate() * rf.delta_translation);
+      dt_true = rot.rotations[rf.left].transpose() * dt_cam_l;
+    }
+    if (dt_true.allFinite())
+      out.active_rigs.push_back({rf.left, rf.right, dt_true});
+  }
+
+  out.lens_rank.assign(n_images, -1);
+  out.cum_path.assign(n_images, 0.0);
+  if (out.has_nav) {
+    std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
+    for (uint32_t id : out.comp_nodes) {
+      const uint32_t cid = scene.images[id].camera;
+      if (cid < 2 && navigation[id].allFinite())
+        by_lens[cid].emplace_back(ExposureTime(scene.images[id]), id);
+    }
+    std::array<std::vector<double>, 2> lens_cum;
+    for (uint32_t cid = 0; cid < 2; ++cid) {
+      auto& seq = by_lens[cid];
+      std::sort(seq.begin(), seq.end());
+      lens_cum[cid].assign(seq.size(), 0.0);
+      double acc = 0.0;
+      for (size_t i = 0; i < seq.size(); ++i) {
+        out.lens_rank[seq[i].second] = int(i);
+        if (i == 0)
+          continue;
+        const double dt = seq[i].first - seq[i - 1].first;
+        const uint32_t a = seq[i - 1].second, b = seq[i].second;
+        const Eigen::Vector3d d_nav = navigation[b] - navigation[a];
+        const double step = d_nav.norm();
+        // Exclude single-step POS spikes from cumulative path length so an isolated GNSS glitch
+        // cannot saturate delta_drift to MaxBentSlamDriftM across all spanning pairs.
+        const bool is_pos_spike = (dt <= 5.0) ? (step > 8.0) : (step > 20.0 * dt);
+        if (d_nav.allFinite() && !is_pos_spike)
+          acc += step;
+        lens_cum[cid][i] = acc;
+        if (!(dt > 0.0) || dt > 5.0 || !d_nav.allFinite() || step > 8.0)
+          continue;
+        if (rot.in_enh_rot_frame && out.lens_imu[cid] &&
+            imu.body_rotation[a].coeffs().allFinite()) {
+          const Eigen::Vector3d d_cam =
+              imu.boresight[cid] * (imu.body_rotation[a].conjugate() * d_nav);
+          const Eigen::Vector3d d_true = rot.rotations[a].transpose() * d_cam;
+          if (d_true.allFinite())
+            out.body_disp_edges.push_back({a, b, d_true});
+        } else {
+          out.unverified_consec.emplace_back(a, b);
+          if (step >= 0.05)
+            out.scalar_step_edges.push_back({a, b, step});
+          else if (step < 0.02)
+            out.stationary_edges.emplace_back(a, b);
+        }
+      }
+    }
+    // Synchronize cumulative path lengths across both lenses using the longer lens sequence as
+    // timestamp reference so cross-lens pairs never inherit a start-time offset; extrapolate
+    // non-reference frames outside [ref_front, ref_back] using their own lens cumulative path.
+    auto interp_seq_cum = [](const std::vector<std::pair<double, uint32_t>>& seq,
+                             const std::vector<double>& cum, double t_query) -> double {
+      auto it = std::lower_bound(
+          seq.begin(), seq.end(), t_query,
+          [](const std::pair<double, uint32_t>& elem, double val) { return elem.first < val; });
+      if (it == seq.begin())
+        return cum.front();
+      if (it == seq.end())
+        return cum.back();
+      const size_t hi = size_t(it - seq.begin());
+      const size_t lo = hi - 1;
+      const double denom = seq[hi].first - seq[lo].first;
+      const double alpha =
+          denom > 1e-9 ? std::clamp((t_query - seq[lo].first) / denom, 0.0, 1.0) : 0.0;
+      return cum[lo] + alpha * (cum[hi] - cum[lo]);
+    };
+    const uint32_t ref_cid = (by_lens[0].size() >= by_lens[1].size()) ? 0u : 1u;
+    const uint32_t other_cid = 1u - ref_cid;
+    const auto& ref_seq = by_lens[ref_cid];
+    const auto& ref_cum = lens_cum[ref_cid];
+    const auto& other_seq = by_lens[other_cid];
+    const auto& other_cum = lens_cum[other_cid];
+    const double other_at_ref_front =
+        (!ref_seq.empty() && !other_seq.empty())
+            ? interp_seq_cum(other_seq, other_cum, ref_seq.front().first)
+            : 0.0;
+    const double other_at_ref_back =
+        (!ref_seq.empty() && !other_seq.empty())
+            ? interp_seq_cum(other_seq, other_cum, ref_seq.back().first)
+            : 0.0;
+    for (uint32_t id : out.comp_nodes) {
+      if (ref_seq.empty())
+        break;
+      const double t = ExposureTime(scene.images[id]);
+      const uint32_t cid = scene.images[id].camera;
+      if (t < ref_seq.front().first) {
+        if (cid == other_cid && out.lens_rank[id] >= 0 && !other_cum.empty())
+          out.cum_path[id] = ref_cum.front() - (other_at_ref_front - other_cum[size_t(out.lens_rank[id])]);
+        else
+          out.cum_path[id] = ref_cum.front();
+      } else if (t > ref_seq.back().first) {
+        if (cid == other_cid && out.lens_rank[id] >= 0 && !other_cum.empty())
+          out.cum_path[id] = ref_cum.back() + (other_cum[size_t(out.lens_rank[id])] - other_at_ref_back);
+        else
+          out.cum_path[id] = ref_cum.back();
+      } else {
+        out.cum_path[id] = interp_seq_cum(ref_seq, ref_cum, t);
+      }
+    }
+  }
+  return out;
+}
+
+bool PairWorldDirection(const Pair& p, const std::vector<Eigen::Matrix3d>& rotations,
+                        Eigen::Vector3d& d_ab) {
+  const Eigen::Vector3d t_ba = p.relative.Translation();
+  const double n = t_ba.norm();
+  if (!(n > 1e-9) || !t_ba.allFinite())
+    return false;
+  d_ab = -(rotations[p.b].transpose() * (t_ba / n));
+  const double dn = d_ab.norm();
+  if (!(dn > 1e-9) || !d_ab.allFinite())
+    return false;
+  d_ab /= dn;
+  return true;
+}
+
 }  // namespace
+
+Json FilterMetricAliasPairs(const Scene& scene, const Reconstruction& model,
+                            std::vector<Pair>& pairs,
+                            const std::vector<Eigen::Vector3d>& navigation,
+                            const ImuPriorContext& imu,
+                            const std::vector<RigFrame>& rig_frames,
+                            GlobalRotationResult& rot, int workers) {
+  const auto started = Clock::now();
+  const size_t n_images = scene.images.size();
+  if (model.images.size() != n_images || rot.rotations.size() != n_images ||
+      rot.in_component.size() != n_images) {
+    return {{"used", false}, {"seconds", Seconds(started)}};
+  }
+  const auto odom = BuildMetricOdometryData(scene, navigation, imu, rig_frames, rot);
+  if (!odom.has_nav || !rot.in_enh_rot_frame || (!odom.lens_imu[0] && !odom.lens_imu[1]) ||
+      odom.comp_nodes.size() < 2 || pairs.empty()) {
+    return {{"used", false}, {"seconds", Seconds(started)}};
+  }
+
+  // 1. Build loop-free metric odometry skeleton C_odom in Stage-1 ENH rotation frame.
+  struct OdomLink {
+    uint32_t a, b;
+    Eigen::Vector3d delta;  // C_b - C_a
+    double sigma;
+  };
+  std::vector<OdomLink> links;
+  links.reserve(odom.body_disp_edges.size() + odom.stationary_edges.size() +
+                odom.active_rigs.size());
+  for (const auto& e : odom.body_disp_edges)
+    links.push_back({e.a, e.b, e.delta_true, 0.03});
+  for (const auto& [a, b] : odom.stationary_edges)
+    links.push_back({a, b, Eigen::Vector3d::Zero(), 0.02});
+  for (const auto& ar : odom.active_rigs) {
+    if (!navigation[ar.l].allFinite() || !navigation[ar.r].allFinite())
+      continue;
+    const Eigen::Vector3d d_nav_rl = navigation[ar.r] - navigation[ar.l];
+    if (!d_nav_rl.allFinite() || d_nav_rl.norm() > 8.0)
+      continue;
+    Eigen::Vector3d d_true = Eigen::Vector3d::Zero();
+    bool ok = false;
+    if (odom.lens_imu[0] && imu.body_rotation[ar.l].coeffs().allFinite()) {
+      const Eigen::Vector3d d_cam =
+          imu.boresight[0] * (imu.body_rotation[ar.l].conjugate() * d_nav_rl);
+      d_true = rot.rotations[ar.l].transpose() * d_cam;
+      ok = d_true.allFinite();
+    } else if (odom.lens_imu[1] && imu.body_rotation[ar.r].coeffs().allFinite()) {
+      const Eigen::Vector3d d_cam =
+          imu.boresight[1] * (imu.body_rotation[ar.r].conjugate() * d_nav_rl);
+      d_true = rot.rotations[ar.r].transpose() * d_cam;
+      ok = d_true.allFinite();
+    }
+    if (ok)
+      links.push_back({ar.l, ar.r, d_true, 0.04});
+  }
+  if (links.empty())
+    return {{"used", false}, {"seconds", Seconds(started)}};
+
+  Dsu dsu(n_images);
+  for (const auto& l : links)
+    dsu.Unite(int(l.a), int(l.b));
+
+  std::map<int, std::vector<uint32_t>> comp_members;
+  for (uint32_t id : odom.comp_nodes)
+    comp_members[dsu.Find(int(id))].push_back(id);
+
+  std::map<int, std::vector<size_t>> comp_links;
+  for (size_t li = 0; li < links.size(); ++li)
+    comp_links[dsu.Find(int(links[li].a))].push_back(li);
+
+  std::vector<int> odom_comp(n_images, -1);
+  std::vector<int> var(n_images, -1);
+  std::vector<Eigen::Vector3d> C_odom(n_images, Eigen::Vector3d::Zero());
+  const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+  for (const auto& [comp_id, members] : comp_members) {
+    if (members.size() < 2)
+      continue;
+    for (uint32_t id : members)
+      odom_comp[id] = comp_id;
+    const auto it_links = comp_links.find(comp_id);
+    if (it_links == comp_links.end() || it_links->second.empty())
+      continue;
+    const uint32_t anchor = members.front();
+    int n_vars = 0;
+    for (uint32_t id : members)
+      if (id != anchor)
+        var[id] = n_vars++;
+    std::vector<LinFactor3> factors;
+    factors.reserve(it_links->second.size());
+    for (size_t li : it_links->second) {
+      const auto& l = links[li];
+      if (odom_comp[l.a] != comp_id || odom_comp[l.b] != comp_id)
+        continue;
+      LinFactor3 f;
+      f.vars[0] = var[l.a];
+      f.A[0] = -I3;
+      f.vars[1] = var[l.b];
+      f.A[1] = I3;
+      f.rhs = l.delta;
+      f.base_w = 1.0 / (l.sigma * l.sigma);
+      f.huber_delta = 0.15;
+      f.n_vars = 2;
+      factors.push_back(f);
+    }
+    if (factors.empty())
+      continue;
+    Eigen::VectorXd x = Eigen::VectorXd::Zero(3 * n_vars);
+    SolveLinearIrls3D(n_vars, factors, x, 3);
+    for (uint32_t id : members)
+      if (var[id] >= 0)
+        C_odom[id] = x.segment<3>(3 * var[id]);
+  }
+
+  // 2. Precompute unit world bearing rays once per image involved in active clean pairs.
+  std::vector<uint8_t> need_img(n_images, 0);
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    if (i >= rot.clean_pair_mask.size() || !rot.clean_pair_mask[i] || pairs[i].inliers.empty())
+      continue;
+    const uint32_t a = pairs[i].a, b = pairs[i].b;
+    if (a < n_images && b < n_images && odom_comp[a] >= 0 && odom_comp[a] == odom_comp[b]) {
+      need_img[a] = 1;
+      need_img[b] = 1;
+    }
+  }
+  std::vector<uint32_t> ray_imgs;
+  ray_imgs.reserve(n_images);
+  for (uint32_t id = 0; id < n_images; ++id)
+    if (need_img[id])
+      ray_imgs.push_back(id);
+
+  std::vector<std::vector<Eigen::Vector3d>> world_rays(n_images);
+  const int n_threads = std::clamp(workers, 1, std::max(1, int(std::thread::hardware_concurrency())));
+  ParallelFor(ray_imgs.size(), n_threads, 4, [&](size_t k) {
+    const uint32_t id = ray_imgs[k];
+    const auto& im = model.images[id];
+    if (im.camera >= model.cameras.size())
+      return;
+    const auto& cam = model.cameras[im.camera];
+    const Eigen::Matrix3d Rt = rot.rotations[id].transpose();
+    auto& out_rays = world_rays[id];
+    out_rays.resize(im.pixels.size(), Eigen::Vector3d::Zero());
+    for (size_t f = 0; f < im.pixels.size(); ++f) {
+      const Eigen::Vector3d r = cam.Ray(im.pixels[f]);
+      const Eigen::Vector3d u = Rt * r;
+      const double un = u.norm();
+      if (un > 1e-9 && u.allFinite())
+        out_rays[f] = u / un;
+    }
+  });
+
+  auto drift_envelope = [&](uint32_t a, uint32_t b, double d_odom) -> double {
+    const double L_ab = std::max(d_odom, std::abs(odom.cum_path[b] - odom.cum_path[a]));
+    return std::min(MaxBentSlamDriftM, 0.50 + 0.03 * L_ab);
+  };
+
+  // 3. Pass 1: Direction consistency check against loop-free odometry skeleton.
+  std::vector<uint8_t> rejected_dir(pairs.size(), 0);
+  std::vector<Eigen::Vector3d> pair_d_vis(pairs.size(), Eigen::Vector3d::Zero());
+  std::vector<uint8_t> pair_active(pairs.size(), 0);
+  size_t checked_pairs = 0;
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    if (i >= rot.clean_pair_mask.size() || !rot.clean_pair_mask[i] || pairs[i].inliers.empty())
+      continue;
+    const auto& p = pairs[i];
+    if (p.a >= n_images || p.b >= n_images || odom_comp[p.a] < 0 ||
+        odom_comp[p.a] != odom_comp[p.b])
+      continue;
+    Eigen::Vector3d d_vis;
+    if (!PairWorldDirection(p, rot.rotations, d_vis))
+      continue;
+    pair_d_vis[i] = d_vis;
+    pair_active[i] = 1;
+    ++checked_pairs;
+
+    const Eigen::Vector3d B_odom = C_odom[p.b] - C_odom[p.a];
+    const double d_odom = B_odom.norm();
+    const double delta_drift = drift_envelope(p.a, p.b, d_odom);
+    if (d_odom > 2.0 * delta_drift && p.angle >= 2.0) {
+      const double cone = std::asin(std::min(1.0, 1.5 * delta_drift / d_odom));
+      const double theta_max = std::min(75.0 * Pi / 180.0, cone + 20.0 * Pi / 180.0);
+      if (d_vis.dot(B_odom / d_odom) < std::cos(theta_max))
+        rejected_dir[i] = 1;
+    }
+  }
+
+  // 4. Pass 2: Build local metric depth anchors per (image, feature) from clean short-step pairs.
+  // Flat indexed linked-list pool avoids millions of per-feature std::vector heap allocations on
+  // large (4k+ image) scenes while staying O(1) insert and thread-safe read-only in Pass 3.
+  constexpr uint32_t kNoAnchor = std::numeric_limits<uint32_t>::max();
+  struct AnchorNode {
+    float depth = 0.0f;
+    uint32_t source_pair = 0;
+    uint32_t next = kNoAnchor;
+  };
+  const double cos_min_parallax = std::cos(2.0 * Pi / 180.0);
+  const double sin_max_epi = std::sin(1.2 * Pi / 180.0);
+  std::vector<std::vector<uint32_t>> anchor_head(n_images);
+  size_t total_ray_feats = 0;
+  for (uint32_t id : ray_imgs) {
+    anchor_head[id].assign(world_rays[id].size(), kNoAnchor);
+    total_ray_feats += world_rays[id].size();
+  }
+  std::vector<AnchorNode> anchor_pool;
+  anchor_pool.reserve(std::min<size_t>(total_ray_feats, 1u << 22));
+  auto add_anchor = [&](uint32_t img, uint32_t feat, double depth, uint32_t pair_idx) {
+    if (anchor_pool.size() >= size_t(kNoAnchor))
+      return;
+    const uint32_t node_idx = static_cast<uint32_t>(anchor_pool.size());
+    anchor_pool.push_back({static_cast<float>(depth), pair_idx, anchor_head[img][feat]});
+    anchor_head[img][feat] = node_idx;
+  };
+
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    if (!pair_active[i] || rejected_dir[i])
+      continue;
+    const auto& p = pairs[i];
+    if (scene.images[p.a].camera != scene.images[p.b].camera)
+      continue;
+    if (odom.lens_rank[p.a] < 0 || odom.lens_rank[p.b] < 0)
+      continue;
+    const int step_rank = std::abs(odom.lens_rank[p.b] - odom.lens_rank[p.a]);
+    const double dt_ab = std::abs(ExposureTime(scene.images[p.b]) - ExposureTime(scene.images[p.a]));
+    const Eigen::Vector3d B_odom = C_odom[p.b] - C_odom[p.a];
+    const double d_odom = B_odom.norm();
+    if (!((step_rank == 1 && dt_ab <= 5.0 && d_odom >= 0.20 && d_odom <= 8.0) ||
+          (step_rank == 2 && dt_ab <= 10.0 && d_odom >= 0.20 && d_odom <= 2.5)))
+      continue;
+
+    const Eigen::Vector3d b_hat = B_odom / d_odom;
+    const auto& rays_a = world_rays[p.a];
+    const auto& rays_b = world_rays[p.b];
+    struct Cand {
+      uint32_t fa, fb;
+      double da, db;
+    };
+    std::vector<Cand> pos_cands;
+    pos_cands.reserve(p.inliers.size());
+    size_t neg_count = 0;
+    for (const auto& m : p.inliers) {
+      if (m.a >= rays_a.size() || m.b >= rays_b.size())
+        continue;
+      const Eigen::Vector3d& ua = rays_a[m.a];
+      const Eigen::Vector3d& ub = rays_b[m.b];
+      if (ua.squaredNorm() < 0.5 || ub.squaredNorm() < 0.5)
+        continue;
+      const double uab = ua.dot(ub);
+      if (uab > cos_min_parallax)
+        continue;
+      const Eigen::Vector3d n_epi = b_hat.cross(ua);
+      const double nn = n_epi.norm();
+      if (nn < 1e-4)
+        continue;
+      if (std::abs(ub.dot(n_epi)) / nn >= sin_max_epi)
+        continue;
+      const double denom = 1.0 - uab * uab;
+      if (denom <= 1e-6)
+        continue;
+      const double b_ua = B_odom.dot(ua);
+      const double b_ub = B_odom.dot(ub);
+      const double da = (b_ua - uab * b_ub) / denom;
+      const double db = (uab * b_ua - b_ub) / denom;
+      if (da > 0.3 && db > 0.3 && da < 50.0 && db < 50.0) {
+        pos_cands.push_back({m.a, m.b, da, db});
+      } else if (da < -0.3 || db < -0.3) {
+        ++neg_count;
+      }
+    }
+    if (pos_cands.size() < 20 || neg_count * 2 > pos_cands.size())
+      continue;
+    const uint32_t pair_idx = static_cast<uint32_t>(i);
+    for (const auto& c : pos_cands) {
+      add_anchor(p.a, c.fa, c.da, pair_idx);
+      add_anchor(p.b, c.fb, c.db, pair_idx);
+    }
+  }
+
+  // 5. Pass 3: Locally-anchored metric baseline scale-ratio & zero-phase 3D perpendicular ray
+  // distance checks (parallel & deterministic; strictly 1 vote per independent match).
+  std::vector<uint8_t> rejected_scale(pairs.size(), 0);
+  ParallelFor(pairs.size(), n_threads, 32, [&](size_t i) {
+    if (!pair_active[i] || rejected_dir[i])
+      return;
+    const auto& p = pairs[i];
+    const Eigen::Vector3d B_odom = C_odom[p.b] - C_odom[p.a];
+    const double d_odom = B_odom.norm();
+    const double delta_drift = drift_envelope(p.a, p.b, d_odom);
+    // Only test pairs whose odometry displacement exceeds the drift/rig-baseline floor; tiny
+    // baselines (e.g. 5 cm L-R stereo or stationary revisits) have ill-conditioned scale ratios.
+    if (!(d_odom > delta_drift))
+      return;
+
+    const Eigen::Vector3d& d_vis = pair_d_vis[i];
+    const auto& rays_a = world_rays[p.a];
+    const auto& rays_b = world_rays[p.b];
+    const auto& head_a = anchor_head[p.a];
+    const auto& head_b = anchor_head[p.b];
+    const uint32_t pair_idx = static_cast<uint32_t>(i);
+
+    std::vector<double> ratios;
+    ratios.reserve(p.inliers.size());
+    std::vector<double> perp_norm_errs;
+    perp_norm_errs.reserve(p.inliers.size());
+    size_t perp_disagree = 0;
+    std::vector<double> tmp_depths;
+    for (const auto& m : p.inliers) {
+      if (m.a >= rays_a.size() || m.b >= rays_b.size())
+        continue;
+      const Eigen::Vector3d& ua = rays_a[m.a];
+      const Eigen::Vector3d& ub = rays_b[m.b];
+      if (ua.squaredNorm() < 0.5 || ub.squaredNorm() < 0.5)
+        continue;
+      const double uab = ua.dot(ub);
+      const double denom = 1.0 - uab * uab;
+      const double sin_obs = std::sqrt(std::max(0.0, denom));
+
+      double dm_a = 0.0, dm_b = 0.0;
+      if (m.a < head_a.size() && head_a[m.a] != kNoAnchor) {
+        tmp_depths.clear();
+        for (uint32_t idx = head_a[m.a]; idx != kNoAnchor; idx = anchor_pool[idx].next)
+          if (anchor_pool[idx].source_pair != pair_idx)
+            tmp_depths.push_back(double(anchor_pool[idx].depth));
+        if (!tmp_depths.empty())
+          dm_a = Quantile(tmp_depths, 0.5);
+      }
+      if (m.b < head_b.size() && head_b[m.b] != kNoAnchor) {
+        tmp_depths.clear();
+        for (uint32_t idx = head_b[m.b]; idx != kNoAnchor; idx = anchor_pool[idx].next)
+          if (anchor_pool[idx].source_pair != pair_idx)
+            tmp_depths.push_back(double(anchor_pool[idx].depth));
+        if (!tmp_depths.empty())
+          dm_b = Quantile(tmp_depths, 0.5);
+      }
+
+      // Perpendicular 3D point-to-ray check (works even at zero-phase periodic aliasing where
+      // observed parallax < 2 deg while anchored near/mid depth contradicts B_odom). At most 1
+      // vote per independent match (taking the smaller normalized error when both endpoints have
+      // anchors so single-side anchor noise cannot double-count or lower the >= 12 match floor).
+      auto eval_perp = [&](double dm, const Eigen::Vector3d& u_src, const Eigen::Vector3d& u_tgt,
+                           const Eigen::Vector3d& B_src_to_tgt, double& norm_err_out) -> bool {
+        const Eigen::Vector3d v = dm * u_src - B_src_to_tgt;
+        const double vn = v.norm();
+        const double d_perp = (v.dot(u_tgt) > 0.0) ? v.cross(u_tgt).norm() : vn;
+        const double tau_perp = delta_drift + 0.25 * dm * sin_obs + 0.04 * vn;
+        if (!(tau_perp > 1e-6))
+          return false;
+        norm_err_out = d_perp / tau_perp;
+        return true;
+      };
+      double err_a = 0.0, err_b = 0.0;
+      const bool has_ea = (dm_a > 0.0) && eval_perp(dm_a, ua, ub, B_odom, err_a);
+      const bool has_eb = (dm_b > 0.0) && eval_perp(dm_b, ub, ua, -B_odom, err_b);
+      if (has_ea || has_eb) {
+        const double match_err = (has_ea && has_eb) ? std::min(err_a, err_b)
+                                                    : (has_ea ? err_a : err_b);
+        perp_norm_errs.push_back(match_err);
+        if (match_err > 1.0)
+          ++perp_disagree;
+      }
+
+      if (uab > cos_min_parallax || denom <= 1e-6)
+        continue;
+      const double b_ua = d_vis.dot(ua);
+      const double b_ub = d_vis.dot(ub);
+      const double da_u = (b_ua - uab * b_ub) / denom;
+      const double db_u = (uab * b_ua - b_ub) / denom;
+      if (!(da_u > 1e-3 && db_u > 1e-3))
+        continue;
+      if (dm_a > 0.0 && dm_b > 0.0) {
+        const double ra = dm_a / da_u;
+        const double rb = dm_b / db_u;
+        const double va = (ra * d_vis - B_odom).norm();
+        const double vb = (rb * d_vis - B_odom).norm();
+        ratios.push_back(va <= vb ? ra : rb);
+      } else if (dm_a > 0.0) {
+        ratios.push_back(dm_a / da_u);
+      } else if (dm_b > 0.0) {
+        ratios.push_back(dm_b / db_u);
+      }
+    }
+    if (ratios.size() >= 12) {
+      const double lam = Quantile(ratios, 0.5);
+      const double tau_vec = delta_drift + 0.25 * d_odom;
+      const double err_med = (lam * d_vis - B_odom).norm();
+      if (err_med > tau_vec) {
+        size_t disagree = 0;
+        for (double r : ratios)
+          if ((r * d_vis - B_odom).norm() > tau_vec)
+            ++disagree;
+        if (disagree * 4 >= ratios.size() * 3) {
+          rejected_scale[i] = 1;
+          return;
+        }
+      }
+    }
+    if (perp_norm_errs.size() >= 12 && perp_disagree * 4 >= perp_norm_errs.size() * 3 &&
+        Quantile(perp_norm_errs, 0.5) > 1.25) {
+      rejected_scale[i] = 1;
+    }
+  });
+
+  size_t n_dir = 0, n_scale = 0, n_kept = 0;
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    if (!pair_active[i])
+      continue;
+    if (rejected_dir[i] || rejected_scale[i]) {
+      if (rejected_dir[i])
+        ++n_dir;
+      else
+        ++n_scale;
+      if (i < rot.clean_pair_mask.size())
+        rot.clean_pair_mask[i] = 0;
+      pairs[i].inliers.clear();
+    } else {
+      ++n_kept;
+    }
+  }
+  const double sec = Seconds(started);
+  if (n_dir + n_scale > 0) {
+    Log("Metric alias pair filter: checked " + std::to_string(checked_pairs) +
+        ", rejected " + std::to_string(n_dir + n_scale) + " (dir=" + std::to_string(n_dir) +
+        ", scale=" + std::to_string(n_scale) + "), kept " + std::to_string(n_kept) + " in " +
+        std::to_string(sec) + " s");
+  }
+  return {{"used", true},
+          {"checked_pairs", checked_pairs},
+          {"rejected_direction", n_dir},
+          {"rejected_scale", n_scale},
+          {"kept_pairs", n_kept},
+          {"seconds", sec}};
+}
 
 GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstruction& model,
                                           const std::vector<Pair>& clean_pairs, const Tracks& graph,
@@ -960,11 +1575,8 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
   result.centers.assign(n_images, Eigen::Vector3d::Zero());
   result.valid.assign(n_images, 0);
 
-  std::vector<uint32_t> comp_nodes;
-  comp_nodes.reserve(n_images);
-  for (uint32_t i = 0; i < n_images; ++i)
-    if (i < rot.in_component.size() && rot.in_component[i])
-      comp_nodes.push_back(i);
+  const auto odom = BuildMetricOdometryData(scene, navigation, imu, rig_frames, rot);
+  const auto& comp_nodes = odom.comp_nodes;
   if (comp_nodes.size() < 2) {
     for (uint32_t id : comp_nodes)
       result.valid[id] = 1;
@@ -972,16 +1584,8 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
     return result;
   }
 
-  size_t nav_valid_count = 0;
-  if (navigation.size() == n_images) {
-    for (uint32_t id : comp_nodes)
-      if (navigation[id].allFinite())
-        ++nav_valid_count;
-  }
-  const bool has_nav = (nav_valid_count >= 2);
-  const std::array<bool, 2> lens_imu = {
-      imu.available && imu.verified[0] && imu.body_rotation.size() == n_images,
-      imu.available && imu.verified[1] && imu.body_rotation.size() == n_images};
+  const bool has_nav = odom.has_nav;
+  const auto& lens_imu = odom.lens_imu;
 
   // Variable indexing: root_image is fixed at 0; other component nodes occupy 0..num_cam_vars-1;
   // optional t_ext occupies var_idx = num_cam_vars when >= 4 RigFrames lie inside component.
@@ -992,92 +1596,19 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
     if (id != root)
       cam_var[id] = num_cam_vars++;
 
-  struct ActiveRig {
-    uint32_t l, r;
-    Eigen::Vector3d dt_true;  // in Stage-1 frame
-  };
-  std::vector<ActiveRig> active_rigs;
-  for (const auto& rf : rig_frames) {
-    if (rf.left >= n_images || rf.right >= n_images || !rot.in_component[rf.left] ||
-        !rot.in_component[rf.right])
-      continue;
-    Eigen::Vector3d dt_true = Eigen::Vector3d::Zero();
-    if (!rf.synchronous) {
-      if (!rot.in_enh_rot_frame || !lens_imu[0] || !imu.body_rotation[rf.left].coeffs().allFinite())
-        continue;
-      const Eigen::Vector3d dt_cam_l =
-          imu.boresight[0] * (imu.body_rotation[rf.left].conjugate() * rf.delta_translation);
-      dt_true = rot.rotations[rf.left].transpose() * dt_cam_l;
-    }
-    if (dt_true.allFinite())
-      active_rigs.push_back({rf.left, rf.right, dt_true});
-  }
+  const auto& active_rigs = odom.active_rigs;
   const bool use_rig = (active_rigs.size() >= 4);
   const int rig_var = use_rig ? num_cam_vars : -1;
   const int total_lin_vars = num_cam_vars + (use_rig ? 1 : 0);
 
-  // Build per-lens consecutive metric edges (drift-free body vector for verified IMU lenses;
-  // rotation-invariant scalar step / stationary zero-disp for unverified lenses).
-  struct BodyDispEdge {
-    uint32_t a, b;
-    Eigen::Vector3d delta_true;  // C_b - C_a in Stage-1 ENH frame
-  };
-  struct StepEdge {
-    uint32_t a, b;
-    double step_m;
-  };
-  std::vector<BodyDispEdge> body_disp_edges;
-  std::vector<StepEdge> scalar_step_edges;
-  std::vector<std::pair<uint32_t, uint32_t>> stationary_edges;
-  std::vector<std::pair<uint32_t, uint32_t>> unverified_consec;
-
-  if (has_nav) {
-    std::array<std::vector<std::pair<double, uint32_t>>, 2> by_lens;
-    for (uint32_t id : comp_nodes) {
-      const uint32_t cid = scene.images[id].camera;
-      if (cid < 2 && navigation[id].allFinite())
-        by_lens[cid].emplace_back(ExposureTime(scene.images[id]), id);
-    }
-    for (uint32_t cid = 0; cid < 2; ++cid) {
-      auto& seq = by_lens[cid];
-      std::sort(seq.begin(), seq.end());
-      for (size_t i = 1; i < seq.size(); ++i) {
-        const double dt = seq[i].first - seq[i - 1].first;
-        if (!(dt > 0.0) || dt > 5.0)
-          continue;
-        const uint32_t a = seq[i - 1].second, b = seq[i].second;
-        const Eigen::Vector3d d_nav = navigation[b] - navigation[a];
-        const double step = d_nav.norm();
-        if (!d_nav.allFinite() || step > 8.0)
-          continue;
-        if (rot.in_enh_rot_frame && lens_imu[cid] && imu.body_rotation[a].coeffs().allFinite()) {
-          const Eigen::Vector3d d_cam = imu.boresight[cid] * (imu.body_rotation[a].conjugate() * d_nav);
-          const Eigen::Vector3d d_true = rot.rotations[a].transpose() * d_cam;
-          if (d_true.allFinite())
-            body_disp_edges.push_back({a, b, d_true});
-        } else {
-          unverified_consec.emplace_back(a, b);
-          if (step >= 0.05)
-            scalar_step_edges.push_back({a, b, step});
-          else if (step < 0.02)
-            stationary_edges.emplace_back(a, b);
-        }
-      }
-    }
-  }
+  const auto& body_disp_edges = odom.body_disp_edges;
+  const auto& scalar_step_edges = odom.scalar_step_edges;
+  const auto& stationary_edges = odom.stationary_edges;
+  const auto& unverified_consec = odom.unverified_consec;
 
   // Helper: unit baseline direction d_ab = (-R_b^T * t_ba).normalized() in Stage-1 frame.
   auto pair_dir_ab = [&](const Pair& p, Eigen::Vector3d& d_ab) -> bool {
-    const Eigen::Vector3d t_ba = p.relative.Translation();
-    const double n = t_ba.norm();
-    if (!(n > 1e-9) || !t_ba.allFinite())
-      return false;
-    d_ab = -(rot.rotations[p.b].transpose() * (t_ba / n));
-    const double dn = d_ab.norm();
-    if (!(dn > 1e-9) || !d_ab.allFinite())
-      return false;
-    d_ab /= dn;
-    return true;
+    return PairWorldDirection(p, rot.rotations, d_ab);
   };
 
   // --- Step 2a: Coordinate-frame-consistent 3-path linear/IRLS pre-initialization ---
@@ -1506,14 +2037,16 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
                      st.obs[bi].cam_ray, st.obs[bj].cam_ray, X))
       return;
     const double max_dist = std::max(500.0, 200.0 * max_bl);
-    int good_obs = 0;
+    std::vector<SampledObs> good_obs;
+    good_obs.reserve(st.obs.size());
     for (const auto& o : st.obs) {
       const Eigen::Vector3d d = X - C_init[o.image];
       const double dist = d.norm();
       if (dist > 1e-3 && dist < max_dist && (d / dist).dot(o.world_ray) >= cos_init_gate)
-        ++good_obs;
+        good_obs.push_back(o);
     }
-    if (good_obs >= 2) {
+    if (good_obs.size() >= 2) {
+      st.obs = std::move(good_obs);
       st.xyz = X;
       st.valid = true;
     }
