@@ -3865,7 +3865,6 @@ void TestFrontendRimSemanticAndTemporalFill() {
     }
   }
 
-  Image robot_union = Image::Create(S, S, 1, PixelType::U8, true);
   Image people = Image::Create(S, S, 1, PixelType::U8, true);
   // 1) Interior pedestrian at center (30..34, 30..34): must NOT enter rim_person or grow.
   for (int y = 30; y < 34; ++y)
@@ -3876,26 +3875,26 @@ void TestFrontendRimSemanticAndTemporalFill() {
     for (int x = 6; x < 10; ++x)
       people.At<uint8_t>(y, x) = 255;
 
-  std::vector<float> sem(S * S, -8.0f);
-  // Connected shirt extension in outer_band (x=10..13, y=30..36) with weak positive logit +0.5.
+  std::vector<float> prob(S * S, 0.01f);
+  // Connected shirt extension in outer_band (x=10..13, y=30..36) with weak prob 0.28 >= 0.25.
   for (int y = 30; y < 36; ++y)
     for (int x = 10; x < 14; ++x)
-      sem[size_t(y) * S + size_t(x)] = 0.5f;
+      prob[size_t(y) * S + size_t(x)] = 0.28f;
   // Disconnected patch in outer_band (y=8..11, x=30..33) must NOT be seeded if not in rim_zone.
   for (int y = 8; y < 11; ++y)
     for (int x = 30; x < 33; ++x)
-      sem[size_t(y) * S + size_t(x)] = 0.5f;
-  // Center background around interior pedestrian with weak logit must NOT grow (outside outer_band).
+      prob[size_t(y) * S + size_t(x)] = 0.30f;
+  // Center background around interior pedestrian with weak prob must NOT grow (outside outer_band).
   for (int y = 28; y < 36; ++y)
     for (int x = 28; x < 36; ++x)
-      sem[size_t(y) * S + size_t(x)] = 1.0f;
+      prob[size_t(y) * S + size_t(x)] = 0.40f;
 
   Image rim_curr, sem_weak;
-  const size_t grown = GrowRimPeopleFromSemantic(
-      people, rim_curr, sem_weak, sem.data(), dom.View(), rim.View(), outer.View(),
-      robot_union.View(), 2.0f, -1.0f, 0.20);
+  const size_t grown = GrowRimPeopleFromProb(
+      people, rim_curr, sem_weak, prob.data(), dom.View(), rim.View(), outer.View(),
+      0.35f, 0.25f, 0.20);
   Require(grown == 24, "Expected exactly 4x6=24 connected shirt pixels to grow");
-  Require(people.At<uint8_t>(32, 12) == 255, "Connected rim semantic shirt pixel must be masked");
+  Require(people.At<uint8_t>(32, 12) == 255, "Connected rim prob shirt pixel must be masked");
   Require(people.At<uint8_t>(9, 31) == 0, "Disconnected outer_band patch must not be masked");
   Require(people.At<uint8_t>(29, 29) == 0, "Interior background outside outer_band must stay static");
   Require(rim_curr.At<uint8_t>(32, 32) == 0, "Interior pedestrian must not enter rim_person");
@@ -3925,6 +3924,159 @@ void TestFrontendRimSemanticAndTemporalFill() {
       transient_empty, empty_rim, weak_all, &rim_prev, 1.0, nullptr, -1.0, outer.View(), 1);
   Require(!filled_unilateral && CountNonZero(transient_empty) == 0,
           "Unilateral neighbor must not fill empty rim_curr");
+}
+
+void TestFrontendMasksSmallProbPostProcessAndClassIsolation() {
+  // Part A: 64x64 direct square (aux 16x16), testing Review Focus #3, Option C isolation,
+  // zero-dilation sky wire sharpness, and transient-over-sky priority.
+  constexpr int S = 64;
+  constexpr int A = 16;
+  const size_t plane = size_t(S) * size_t(S);
+  std::vector<float> probs(9 * plane, 0.0f);
+  auto set_prob = [&](int cls, int x0, int y0, int x1, int y1, float v) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = x0; x < x1; ++x)
+        probs[size_t(cls) * plane + size_t(y) * S + size_t(x)] = v;
+  };
+  // Class 8 (valid) = 1.0 everywhere.
+  set_prob(8, 0, 0, S, S, 1.0f);
+
+  Image dom_full = Image::Create(S, S, 1, PixelType::U8, false);
+  for (int y = 0; y < S; ++y)
+    for (int x = 0; x < S; ++x)
+      dom_full.At<uint8_t>(y, x) = (std::hypot(x - 31.5, y - 31.5) <= 30.0) ? 255 : 0;
+
+  Image dom_aux = Image::Create(A, A, 1, PixelType::U8, false);
+  Image rim_aux = Image::Create(A, A, 1, PixelType::U8, true);
+  Image outer_aux = Image::Create(A, A, 1, PixelType::U8, true);
+  for (int y = 0; y < A; ++y) {
+    for (int x = 0; x < A; ++x) {
+      const double r = std::hypot(x - 7.5, y - 7.5);
+      const bool inside = r <= 7.2;
+      dom_aux.At<uint8_t>(y, x) = inside ? 255 : 0;
+      if (!inside || r >= 5.6)
+        rim_aux.At<uint8_t>(y, x) = 255;
+      if (inside && r >= 4.0)
+        outer_aux.At<uint8_t>(y, x) = 255;
+    }
+  }
+
+  // 1) Interior static robot blob (p_person = 0.356, not in rim_zone, no >= 0.50 core):
+  //    centered around full (20..28, 20..28) -> aux (5..6, 5..6).
+  set_prob(0, 20, 20, 28, 28, 0.356f);
+
+  // 2) Interior person core (p_person = 0.85) at full (36..44, 36..44) -> aux (9..10, 9..10),
+  //    connected to faint limb (p_person = 0.30) at full (44..48, 36..40) -> aux (11, 9).
+  set_prob(0, 36, 36, 44, 44, 0.85f);
+  set_prob(0, 44, 36, 48, 40, 0.30f);
+
+  // 3) Disconnected interior noise (p_person = 0.30) at full (20..24, 36..40) -> aux (5, 9).
+  set_prob(0, 20, 36, 24, 40, 0.30f);
+
+  // 4) Rim operator seed (p_person = 0.40) in rim_zone at left edge full (4..8, 28..36) -> aux (1, 7..8),
+  //    connected to weak torso (p_person = 0.28) in outer_band at full (8..12, 28..36) -> aux (2, 7..8).
+  set_prob(0, 4, 28, 8, 36, 0.40f);
+  set_prob(0, 8, 28, 12, 36, 0.28f);
+
+  // 5) Option C class isolation: high vehicle (cls 1) & glass (cls 5) at interior (24..32, 40..48).
+  set_prob(1, 24, 40, 28, 48, 0.99f);
+  set_prob(5, 28, 40, 32, 48, 0.99f);
+
+  // 6) Sky (cls 3) at top (24..40, 8..16) with a 1-px vertical wire gap at x=31 (p_sky = 0.0),
+  //    plus sky overlapping interior person at (36..40, 36..40) (p_sky = 0.90, p_person = 0.85).
+  set_prob(3, 24, 8, 40, 16, 0.90f);
+  set_prob(3, 31, 8, 32, 16, 0.0f);
+  set_prob(3, 36, 36, 40, 40, 0.90f);
+
+  SquareInputTransform direct_t{};
+  direct_t.size = S;
+  direct_t.content_w = S;
+  direct_t.content_h = S;
+  direct_t.letterboxed = false;
+
+  GroundingMaskStats stats{};
+  const auto res = BuildGroundingMaskFromProbs(
+      probs.data(), S, direct_t, dom_full.View(), dom_aux.View(),
+      rim_aux.View(), outer_aux.View(), stats);
+  const Image transient_full =
+      FinalizeTransientFull(res.person_core_full.View(), res.people_aux.View(), 0);
+
+  // Static robot blob must have ZERO masked pixels.
+  for (int y = 20; y < 28; ++y)
+    for (int x = 20; x < 28; ++x)
+      Require(transient_full.At<uint8_t>(y, x) == 0,
+              "Interior static robot blob (p=0.356) must not be masked");
+
+  // Connected faint limb must be included; disconnected interior noise must stay 0.
+  Require(res.people_aux.At<uint8_t>(9, 11) == 255,
+          "Faint limb connected to interior person core must grow");
+  Require(transient_full.At<uint8_t>(38, 46) == 255,
+          "Faint limb must appear in finalized transient_full");
+  Require(res.people_aux.At<uint8_t>(9, 5) == 0 && transient_full.At<uint8_t>(38, 22) == 0,
+          "Disconnected interior weak noise must stay static");
+
+  // Rim operator seed + connected outer_band torso must be recovered.
+  Require(res.people_aux.At<uint8_t>(7, 1) == 255 && res.people_aux.At<uint8_t>(7, 2) == 255,
+          "Rim operator seed (0.40) and connected outer_band (0.28) must be recovered");
+  Require(stats.rim_grown_pixels >= 4 && stats.interior_grown_pixels >= 1,
+          "Stats should count both rim and interior grown pixels");
+
+  // Option C isolation: vehicle (0.99) and glass (0.99) must produce ZERO transient and ZERO sky.
+  for (int y = 40; y < 48; ++y) {
+    for (int x = 24; x < 32; ++x) {
+      Require(transient_full.At<uint8_t>(y, x) == 0,
+              "Vehicle and glass classes must not enter transient mask (Option C)");
+      Require(res.sky_full.At<uint8_t>(y, x) == 0,
+              "Vehicle and glass classes must not enter sky mask (Option C)");
+    }
+  }
+
+  // Sky zero-dilation: 1-px wire at x=31 stays 0 while flanking x=30 and x=32 are 255.
+  Require(res.sky_full.At<uint8_t>(12, 30) == 255 && res.sky_full.At<uint8_t>(12, 32) == 255 &&
+              res.sky_full.At<uint8_t>(12, 31) == 0,
+          "Sky mask must preserve 1-px wire gap with zero dilation");
+
+  // Transient-over-sky overlap: person core is 255 so transient_full overrides sky.
+  Require(res.sky_full.At<uint8_t>(38, 38) == 255 && transient_full.At<uint8_t>(38, 38) == 255,
+          "Overlapping person+sky must mark transient_full so transient overrides sky");
+
+  // Part B (Review Focus #2): Letterboxed input (64x32 content at pad_y=16) with poison 1.0 in padding.
+  std::vector<float> lb_probs(9 * plane, 0.0f);
+  for (int y = 0; y < S; ++y) {
+    const bool in_pad = (y < 16 || y >= 48);
+    for (int x = 0; x < S; ++x) {
+      const size_t idx = size_t(y) * S + size_t(x);
+      lb_probs[0 * plane + idx] = in_pad ? 1.0f : 0.0f;  // person poison in padding
+      lb_probs[3 * plane + idx] = in_pad ? 1.0f : 0.0f;  // sky poison in padding
+      lb_probs[8 * plane + idx] = 1.0f;
+    }
+  }
+  SquareInputTransform lb_t{};
+  lb_t.size = S;
+  lb_t.pad_x = 0;
+  lb_t.pad_y = 16;
+  lb_t.content_w = S;
+  lb_t.content_h = 32;
+  lb_t.letterboxed = true;
+
+  Image lb_dom_full = Image::Create(64, 32, 1, PixelType::U8, false);
+  std::fill(lb_dom_full.bytes.begin(), lb_dom_full.bytes.end(), uint8_t(255));
+  Image lb_dom_aux = Image::Create(16, 8, 1, PixelType::U8, false);
+  std::fill(lb_dom_aux.bytes.begin(), lb_dom_aux.bytes.end(), uint8_t(255));
+  Image lb_rim_aux = Image::Create(16, 8, 1, PixelType::U8, true);
+  Image lb_outer_aux = Image::Create(16, 8, 1, PixelType::U8, true);
+  GroundingMaskStats lb_stats{};
+  const auto lb_res = BuildGroundingMaskFromProbs(
+      lb_probs.data(), S, lb_t, lb_dom_full.View(), lb_dom_aux.View(),
+      lb_rim_aux.View(), lb_outer_aux.View(), lb_stats);
+  const Image lb_transient =
+      FinalizeTransientFull(lb_res.person_core_full.View(), lb_res.people_aux.View(), 2);
+  Require(lb_res.person_core_full.width == 64 && lb_res.person_core_full.height == 32 &&
+              lb_res.sky_full.width == 64 && lb_res.sky_full.height == 32,
+          "Letterboxed grounding output must match content rect dimensions");
+  Require(CountNonZero(lb_res.person_core_full) == 0 && CountNonZero(lb_res.sky_full) == 0 &&
+              CountNonZero(lb_transient) == 0,
+          "Poison letterbox padding must not leak into uncropped grounding masks");
 }
 
 void TestKeypointDetectorBorderAndRuntimeParsing() {
@@ -11833,6 +11985,8 @@ int main() {
       {"GlobalSfm_EndToEndSyncAsyncAndDisconnected",
        geosun::TestGlobalSfmEndToEndSyncAndAsyncRig},
       {"Core_PrepareSquareModelInput", geosun::TestCorePrepareSquareModelInput},
+      {"Frontend_MasksSmallProbPostProcessAndClassIsolation",
+       geosun::TestFrontendMasksSmallProbPostProcessAndClassIsolation},
   };
   for (const auto& c : cases) {
     try {

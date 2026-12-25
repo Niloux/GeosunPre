@@ -1,13 +1,35 @@
 #pragma once
+#include "core/image_ops.h"
 #include "io/scene.h"
 #include <set>
 
 namespace geosun {
-size_t GrowRimPeopleFromSemantic(Image& people, Image& out_rim_person, Image& out_sem_weak,
-                                 const float* sem_person, ImageView roi_domain_coarse,
-                                 ImageView rim_zone, ImageView outer_band,
-                                 ImageView robot_union, float hi_logit, float lo_logit,
-                                 double max_grow_share);
+struct GroundingMaskStats {
+  size_t person_frames = 0;
+  size_t rim_grown_pixels = 0;
+  size_t interior_grown_pixels = 0;
+  size_t rim_temporal_filled_frames = 0;
+  size_t accessory_bridges = 0;
+  size_t filled_pockets = 0;
+  size_t sky_images = 0;
+};
+
+struct GroundingMaskResult {
+  Image person_core_full, sky_full;        // content_w x content_h U8 {0, 255}
+  Image people_aux, rim_person, sem_weak;  // aux (aux_w x aux_h) U8 {0, 255}
+};
+
+size_t GrowRimPeopleFromProb(Image& people, Image& out_rim_person, Image& out_sem_weak,
+                             const float* person_prob, ImageView roi_domain,
+                             ImageView rim_zone, ImageView outer_band,
+                             float seed_prob, float weak_prob, double max_grow_share);
+GroundingMaskResult BuildGroundingMaskFromProbs(
+    const float* probs_chw, int size, const SquareInputTransform& transform,
+    ImageView roi_domain_full, ImageView roi_domain_aux,
+    ImageView rim_zone_aux, ImageView outer_band_aux,
+    GroundingMaskStats& stats);
+Image FinalizeTransientFull(ImageView person_core_full, ImageView people_aux,
+                            int margin_radius = 4);
 bool ApplyRimTemporalFill(Image& transient, const Image& rim_curr, const Image& sem_weak,
                           const Image* rim_prev, double dt_prev_s,
                           const Image* rim_next, double dt_next_s,
