@@ -232,6 +232,50 @@ int RunSdkTests() {
   Require(client.StartPipeline(bad_in, existing_pipe) == GEOSUN_ERR_OUTPUT_EXISTS,
           "StartPipeline should reject output_dir containing existing dataset");
 
+  // Mesh entry rejects a missing model, a non-splat PLY and a bad option struct without launching.
+  Require(geosun_sdk_start_mesh(nullptr, nullptr, nullptr, nullptr, nullptr) ==
+              GEOSUN_ERR_INVALID_ARGUMENT,
+          "geosun_sdk_start_mesh should reject null pointers");
+  Require(client.StartMesh(tmp / "missing_model.ply", valid_ds, tmp / "mesh_out") ==
+              GEOSUN_ERR_NOT_FOUND,
+          "StartMesh should reject a missing model file");
+  {
+    const fs::path plain_ply = tmp / "plain.ply";
+    WriteStubFile(plain_ply,
+                  "ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\n"
+                  "property float y\nproperty float z\nend_header\n");
+    Require(client.StartMesh(plain_ply, valid_ds, tmp / "mesh_out") ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartMesh should reject a point-cloud or mesh PLY as the trained model");
+    const fs::path splat_ply = tmp / "splat.ply";
+    WriteStubFile(splat_ply,
+                  "ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\n"
+                  "property float y\nproperty float z\nproperty float opacity\n"
+                  "property float scale_0\nproperty float rot_0\nend_header\n");
+    geosun::sdk::MeshOptions bad_opts;
+    bad_opts.texture_size = 64;
+    Require(client.StartMesh(splat_ply, valid_ds, tmp / "mesh_out", bad_opts) ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartMesh should reject an out-of-range texture_size");
+  }
+
+  // Pipeline with mesh shares the pipeline validation and rejects a bad mesh option struct.
+  {
+    geosun::sdk::MeshOptions bad_mesh;
+    bad_mesh.lod_levels = 9;
+    Require(client.StartPipelineWithMesh(bad_in, tmp / "pipe_mesh_out", std::nullopt, bad_mesh) ==
+                GEOSUN_ERR_INVALID_ARGUMENT,
+            "StartPipelineWithMesh should reject an out-of-range lod_levels");
+    Require(client.StartPipelineWithMesh(bad_in, existing_pipe, std::nullopt, std::nullopt) ==
+                GEOSUN_ERR_OUTPUT_EXISTS,
+            "StartPipelineWithMesh should reject output_dir containing existing dataset");
+    const fs::path existing_osgb = tmp / "existing_osgb";
+    WriteStubFile(existing_osgb / "osgb/Model.osgb", "stub");
+    Require(client.StartPipelineWithMesh(bad_in, existing_osgb, std::nullopt, std::nullopt) ==
+                GEOSUN_ERR_OUTPUT_EXISTS,
+            "StartPipelineWithMesh should reject an output_dir that already holds an OSGB model");
+  }
+
   client.Reset();
   std::error_code ec;
   fs::remove_all(tmp, ec);

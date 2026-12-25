@@ -168,13 +168,15 @@ int WaitAndPrintResult(geosun::sdk::Client& client, uint32_t cancel_after_iter,
       client.Cancel();
       cancel_sent = true;
     }
-    if (!cancel_sent && !cancel_after_stage.empty() && st.stage == GEOSUN_STAGE_PREPROCESS) {
+    if (!cancel_sent && !cancel_after_stage.empty() &&
+        (st.stage == GEOSUN_STAGE_PREPROCESS || st.stage == GEOSUN_STAGE_MESH)) {
       const bool stage_matched =
           (st.stage_name == cancel_after_stage) ||
           (cancel_after_stage == "__default__" &&
-           (st.stage_name == "masks" || st.stage_name == "step_2"));
+           (st.stage_name == "masks" || st.stage_name == "step_2" ||
+            st.stage_name == "Coloring"));
       if (stage_matched) {
-        std::cout << "[action] Cancelling preprocess at stage " << st.stage_name << "\n";
+        std::cout << "[action] Cancelling task at stage " << st.stage_name << "\n";
         client.Cancel();
         cancel_sent = true;
       }
@@ -259,6 +261,15 @@ int RunMain(const std::vector<std::string>& args) {
                  "[--iter N] [--cap-max N] [--format ply|sog|both]\n"
               << "  geosun_sdk_example cancel-train --dataset DIR --output DIR [--runtime-root DIR] "
                  "[--iter N] [--cap-max N] [--cancel-after-iter N]\n"
+              << "  geosun_sdk_example mesh --model FILE --dataset DIR --output DIR "
+                 "[--runtime-root DIR] [--texel-size V] [--texture-size N] [--lod-levels N] "
+                 "[--texture-sharpen V]\n"
+              << "  geosun_sdk_example cancel-mesh --model FILE --dataset DIR --output DIR "
+                 "[--runtime-root DIR] [--cancel-after-stage NAME]\n"
+              << "  geosun_sdk_example pipeline-mesh --pro FILE.pro --images DIR --camera-pos FILE "
+                 "--pos FILE --pos-enh FILE --las FILE --output DIR [--runtime-root DIR] "
+                 "[--iter N] [--cap-max N] [--format ply|sog|both] [--texel-size V] "
+                 "[--texture-size N] [--lod-levels N]\n"
               << "  geosun_sdk_example cancel-preprocess --pro FILE.pro --images DIR --camera-pos FILE "
                  "--pos FILE --pos-enh FILE --las FILE --output DIR [--runtime-root DIR] "
                  "[--cancel-after-stage NAME]\n";
@@ -267,9 +278,11 @@ int RunMain(const std::vector<std::string>& args) {
 
   try {
     const std::string mode = args[1];
-    fs::path runtime_root, pro, camera_pos, pos, pos_enh, las, dataset, output;
+    fs::path runtime_root, pro, camera_pos, pos, pos_enh, las, dataset, output, model;
     std::vector<fs::path> image_dirs;
     uint32_t iterations = 0, cap_max = 0, cancel_after_iter = 50;
+    uint32_t texture_size = 0, lod_levels = 0;
+    float texel_size = 0.0f, texture_sharpen = 0.5f;
     std::string cancel_after_stage = "__default__";
     GeosunExportFormat format = GEOSUN_EXPORT_PLY;
 
@@ -296,6 +309,16 @@ int RunMain(const std::vector<std::string>& args) {
         las = fs::u8path(next_val());
       else if (arg == "--dataset")
         dataset = fs::u8path(next_val());
+      else if (arg == "--model")
+        model = fs::u8path(next_val());
+      else if (arg == "--texel-size")
+        texel_size = std::stof(next_val());
+      else if (arg == "--texture-size")
+        texture_size = static_cast<uint32_t>(std::stoul(next_val()));
+      else if (arg == "--lod-levels")
+        lod_levels = static_cast<uint32_t>(std::stoul(next_val()));
+      else if (arg == "--texture-sharpen")
+        texture_sharpen = std::stof(next_val());
       else if (arg == "--output")
         output = fs::u8path(next_val());
       else if (arg == "--iter")
@@ -331,6 +354,31 @@ int RunMain(const std::vector<std::string>& args) {
       return WaitAndPrintResult(client, mode == "cancel-train" ? cancel_after_iter : 0, "");
     }
 
+    if (mode == "mesh" || mode == "cancel-mesh") {
+      geosun::sdk::MeshOptions opts;
+      opts.texel_size = texel_size;
+      opts.texture_size = texture_size;
+      opts.lod_levels = lod_levels;
+      opts.texture_sharpen = texture_sharpen;
+      const auto rc = client.StartMesh(model, dataset, output, opts);
+      if (rc != GEOSUN_OK) {
+        std::cerr << "StartMesh failed synchronously: " << rc << "\n";
+        return 1;
+      }
+      const int code =
+          WaitAndPrintResult(client, 0, mode == "cancel-mesh" ? cancel_after_stage : "");
+      if (code == 0) {
+        geosun::sdk::OsgbResult osgb;
+        if (client.GetOsgbResult(osgb) == GEOSUN_OK) {
+          std::cout << "  osgb_dir=" << geosun::sdk::PathToUtf8(osgb.osgb_dir) << " (" << osgb.tiles
+                    << " tiles, " << osgb.level_files << " level files)\n";
+          std::cout << "  mesh=" << osgb.mesh_vertices << " vertices, " << osgb.mesh_faces
+                    << " faces from " << osgb.views << " views\n";
+        }
+      }
+      return code;
+    }
+
     geosun::sdk::PreprocessInput input;
     LoadCalibFromPro(pro, input);
     input.image_dirs = std::move(image_dirs);
@@ -356,6 +404,31 @@ int RunMain(const std::vector<std::string>& args) {
         return 1;
       }
       return WaitAndPrintResult(client, 0, "");
+    }
+
+    if (mode == "pipeline-mesh") {
+      geosun::sdk::TrainOptions opts{iterations, cap_max, format};
+      geosun::sdk::MeshOptions mesh_opts;
+      mesh_opts.texel_size = texel_size;
+      mesh_opts.texture_size = texture_size;
+      mesh_opts.lod_levels = lod_levels;
+      mesh_opts.texture_sharpen = texture_sharpen;
+      const auto rc = client.StartPipelineWithMesh(input, output, opts, mesh_opts);
+      if (rc != GEOSUN_OK) {
+        std::cerr << "StartPipelineWithMesh failed synchronously: " << rc << "\n";
+        return 1;
+      }
+      const int code = WaitAndPrintResult(client, 0, "");
+      if (code == 0) {
+        geosun::sdk::OsgbResult osgb;
+        if (client.GetOsgbResult(osgb) == GEOSUN_OK) {
+          std::cout << "  osgb_dir=" << geosun::sdk::PathToUtf8(osgb.osgb_dir) << " (" << osgb.tiles
+                    << " tiles, " << osgb.level_files << " level files)\n";
+          std::cout << "  mesh=" << osgb.mesh_vertices << " vertices, " << osgb.mesh_faces
+                    << " faces from " << osgb.views << " views\n";
+        }
+      }
+      return code;
     }
 
     throw std::runtime_error("Unknown mode: " + mode);

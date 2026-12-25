@@ -658,9 +658,58 @@
   1. 当前剩余主要 CPU/GPU 耗时已分布至 TRT 引擎（`~1,240 s`，受 `models/` 只读约束）与 `StaticMasks` `pass3` 半分辨率天空导向滤波 / `pass1`（4,004 图单卡多核合计 `pass3_cpu(sky=3149.5s, read=721.7s, write=85.5s)` 墙钟 `273.3 s`）；单盘 SSD 在并发写 `Export photos and masks` + `ExportLasPly` 时仍占主要 I/O 上限。
   2. `sfm` 阶段（受新 `ba_workers=16` 与 `SchurEliminator` 加速）及从 `prepare` 到 `export` 的连续全量 9 阶段尚未在 Round 2B 终版上重跑超大场景 `公园`，也尚未对 Delivery 二进制 `gs_pre.exe` 运行全流程实测或将 `公园-opt4-out` 交付 `GeosunSplat` 做下游 3DGS 训练对比。
 
+## 21. SDK 独立 mesh 阶段（第一期）：`StartMesh` / OSGB 交付与失败映射（2026-12-15）
+
+- **目标与取舍**：OSGB 是高斯训练之后独立可选的一步，不并入 `export_format`（`ply` / `sog` 同级），也不改 `GeosunTaskResult` / `GeosunTrainOptions` / `GeosunPreprocessInput` 布局（`struct_size` 严格相等校验，追加字段会让旧宿主换新 DLL 直接 `INVALID_ARGUMENT`）。因此只新增枚举值、结构体与函数，`GEOSUN_SDK_ABI_VERSION` 由 `1` 升到 `2`（向后兼容）。第二期的 `start_pipeline_with_mesh` 本轮不做。
+- **接口**（[sdk/include/geosun_sdk.h](../sdk/include/geosun_sdk.h)）：新增 `GEOSUN_STAGE_MESH = 6`、`GEOSUN_ERR_INSUFFICIENT_MEMORY = 13`、`GeosunMeshOptions{texel_size, texture_size, lod_levels, texture_sharpen}`、`GeosunOsgbResult{osgb_dir, mesh_vertices, mesh_faces, tiles, level_files, views}`、`geosun_sdk_start_mesh(inst, model, dataset, output, options)`、`geosun_sdk_get_osgb_result(inst, out)`；C++ 封装对应 `StartMesh` / `GetOsgbResult`，`examples/cpp_host` 增加 `mesh` 子命令。
+- **实现要点**（[sdk/src/geosun_sdk.cpp](../sdk/src/geosun_sdk.cpp)）：`TaskKind::Mesh` 复用 `RunManagedProcess` 起 `gs_train.exe mesh <model> -d <dataset> -o <.mesh.pending/mesh.ply> --osgb <.mesh.pending/osgb> --progress-file`，解析 `stage_start` / `stage_done` / `failed` / `completed` 映射到 `GEOSUN_STAGE_MESH` 的 `stage_index` 与 `stage_name`；`completed` 后校验 PLY 头与 OSGB 目录非空，再 `MoveFileRetry` 把 OSGB 搬到 `<output>/osgb`。**网格 PLY 只作为训练器中间产物留在 `.mesh.pending` 并在发布后删除**，`output/` 只交付 `osgb/` 与 `logs/`。启动前同步校验：模型存在、dataset 合法（`scene.dat` + `images` + `sparse/0/cameras.bin`）、`dataset_dir` 与 `output_dir` 不重叠、`osgb` 路径长度预算、磁盘余量（`max(4 GiB, 4 × 模型大小)`）、mesh 参数范围、`output/osgb` 未被占用。训练器无 `--cancel-event`，取消走强杀进程。
+- **模型格式硬约束**：训练器只在 `.ply` 满足 `opacity` / `scale_0` / `rot_0` 属性时按高斯 splat 还原模型（与 `is_gaussian_splat_ply` 同判据），否则会把该文件当成初始化点云**重新训练一个模型**。SDK 因此同步拒绝非高斯 PLY（普通点云/网格）并提示可接受的 `splats.ply` / `.sog`，避免静默产出错误内容。`.resume` 检查点由训练器支持、SDK 原样透传，但不列入交付契约（客户流程不用续训检查点）。
+- **内存失败映射验证**：
+  1. `texture_ram_preflight`（`GeosunSplat/src/training/splat_mesh.cpp`）与 `extract_splat_mesh` 的 `std::bad_alloc` 兜底都在 `try` 内，会写 `{"type":"failed","stage":X,"error":e.what()}`，`e.what()` 首行为 `lfs::Error[ResourceExhausted/Core] severity=...`，SDK 按 `ResourceExhausted` / `Not enough RAM` / `bad_alloc` 精确映射 `GEOSUN_ERR_INSUFFICIENT_MEMORY`。
+  2. **实测缺口**：模型不存在等早期失败只输出 stderr（`[error] The model file does not exist: ...`）+ 退出码 1，**完全不生成 jsonl**，因此失败分类在 jsonl 无 `failed` 事件时回退读取 `logs/mesh.log` 尾部 64 KiB 再判定。
+- **实跑验证**（`work/篮球场-sdk124-verify/pre` 数据集 + 同一训练产物，保留本地）：
+
+| 模型输入 | 耗时 | 网格 | OSGB 产物 | 说明 |
+| --- | :---: | --- | --- | --- |
+| `splat_30000.ply`（高斯 PLY） | `1,140 s`（16:11:21→16:30:21） | 4,972,000 顶点 / 9,990,260 面 / 536 视角 | `work/篮球场-sdk124-sdkmesh/osgb`：898 文件、1.79 GB、128 瓦片 / 768 层级文件 | 该轮为“仍发布 mesh.ply”的旧行为，用于对照训练器直跑 |
+| `splat_30000.sog` | `1,124 s`（16:31:03→16:49:47） | 4,968,143 顶点 / 9,985,019 面 / 536 视角 | `work/篮球场-sdk124-sdkmesh-sog/osgb`：898 文件、1.79 GB、128 瓦片 / 768 层级文件 | 新一轮产物目录**只有 `osgb/` 与 `logs/`**，无 `mesh.ply` |
+
+  - 两次阶段事件序列一致：`Tetrahedralizing → Sampling views → Coloring → Reducing faces → Coloring → Unwrapping → Reading the photos → Baking texture → completed`，`GetResult().state = SUCCEEDED`、`error_code = 0`；`.sog` 与 `.ply` 输入网格面数差 `0.05%`（SOG 量化误差），瓦片/层级结构完全相同。
+  - 非高斯输入（上一轮产出的网格 `mesh.ply`）调 `StartMesh` 同步返回 `GEOSUN_ERR_INVALID_ARGUMENT`，不再静默重建模型。
+- **构建与单测**：`build.ps1 -Delivery` 零新增 `/W4` 警告；`geosun_sdk_unit_tests` **PASS**（新增空指针、缺模型、非高斯 PLY、越界 `texture_size` 四条同步断言）。`geosunpre_unit_tests` 的 `SupervisionGpu_TiledMultiCameraParity`（`ProjectNearestWithNormals` 位一致）在本轮之前即失败，与本改动无关（未触碰 supervision 代码）。
+- **取消路径实测**（`work/篮球场-sdk124-mesh-cancel`，`cancel-mesh --cancel-after-stage Coloring`）：`gs_train mesh` 跑到 `Coloring` 时 `Cancel()` → `state = CANCELLED`、`error_code = 10`（`GEOSUN_ERR_CANCELLED`）、`failed_stage = MESH`、`failed_stage_name = Coloring`，`osgb_dir` 为空、`tiles = level_files = 0`。目录侧核对：`.mesh.pending` 已删除、`osgb/` 不存在、`logs/geosun_sdk.lock` 已释放，`logs/sdk.log` 记录 `Terminating worker job on cancellation`，无 `gs_train.exe` 残留。结论：强杀子进程后输出目录确实无半成品，原先“取消清理未验证”一项已闭环。
+- **第二期实现**（`geosun_sdk_start_pipeline_with_mesh`）：`TaskKind::PipelineWithMesh` 复用同一条 `ExecuteTask`，预处理、训练、PUBLISH 与第一期完全一致，发布完前景 splat 后接着跑 mesh 阶段，模型取刚发布的 `splats.ply`（缺失时回退 `splats.sog`），数据集取 `<output>/dataset`。内部以 `RunsPreprocess` / `PublishesDatasetSubdir` / `RunsMesh` 三个谓词取代原先散落的 `kind == Pipeline` 判断；`ValidateOutputPathBudget` 对同时要 dataset 与 osgb 的任务做并集校验；`HasAnyExistingFile` 仅在带模型的任务里额外把 `osgb` 计为占用标记（保持 `StartPipeline` 的既有判定不变）；磁盘余量额外加 4 GiB。ABI 保持 `2`（只新增函数，无结构体变化）。
+- **第二期端到端实跑**（`work/篮球场-sdk124-pipeline-mesh`，`--iter 3000`，保留本地）：16:59:15 启动 → 17:22:31 完成（预处理 + 3000 迭代训练 + mesh，共 23 分钟），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 3000`。阶段事件按 `step_1..step_9 → loading → training → exporting → publish → prepare → Tetrahedralizing → … → Baking texture → completed` 顺序推进，即训练发布后自动进入 mesh。产物：`dataset/`、`splats.ply`（5,951,203 高斯）、`splats_with_background.ply`（5,958,131）、`osgb/`（898 文件 / 1.305 GB / 128 瓦片 / 768 层级文件）、`logs/{sdk,preprocess,train,mesh}.log`；网格 3,813,261 顶点 / 7,657,995 面 / 536 视角。目录中无 `.mesh.pending` 残留、无 `mesh.ply`，与 `docs/output.md` 的 OSGB 章节描述一致。
+- **交付包重打与包内验证**（`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64`，ABI 2）：
+  - 修掉 `tools/windows/package-sdk.ps1` 里 `abi_version` 硬编码为 `1` 的问题，改为从 `geosun_sdk.h` 的 `GEOSUN_SDK_ABI_VERSION` 解析；重打后 `sdk.json` 为 `version=1.2.4`、`abi_version=2`，`zip` 与 `zip.sha256` 同步刷新。
+  - `run-pipeline.ps1` 是宿主侧一键脚本，不随包交付：脚本源固定为 `sdk/run-pipeline.ps1`，`package-sdk.ps1` 不再复制它（此前是手工塞进包内，重打即丢失）。
+  - 包内验证不复用本地 build 目录：用包内 `examples/cpp_host` + 包内 `geosun_sdk.lib` 重新编译消费端程序（POST_BUILD 自动带出包内 DLL），再由包内 `runtime` 执行 `pipeline-mesh --iter 3000`，输出到 `work/篮球场-sdk124-pkgcheck`。17:37:38 启动 → 18:16:36 完成（39 分钟），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 3000`；产物 `dataset/`、`splats.ply`（5,950,618 高斯）、`splats_with_background.ply`（5,957,546）、`osgb/`（898 文件 / 1.305 GB / 128 瓦片 / 768 层级文件），网格 3,820,094 顶点 / 7,672,450 面 / 536 视角，无 `.mesh.pending` 与 `mesh.ply` 残留。
+- **`metadata.xml` 下线后的重打包与默认参数实跑**（2026-12-16）：
+  - 训练器侧 `write_splat_mesh_osgb` 不再写 `metadata.xml`（只留 `Model.osgb` + `Data/`），SRS 侧车改由调用方生成。SDK 代码无需改动：它不引用该文件，发布只做整目录搬运，`tiles` / `level_files` 来自 `completed` 事件。
+  - 重打训练器包 `GeosunSplat-1.2.4-delivery-Windows-x64-r2`（`gs_train.exe` 哈希 `2052CE54…`，原 `91B72EF8…`），再用它重打 SDK 包；`sdk.json` 仍为 `abi_version=2`，`zip` 3305.8 MB、sha256 `8da97710b203284d35ae91a683c58c0b63582a9e7e503e7969e82bfc9dba7a14`。
+  - 新包在 `D:\库闵凡3dgs实验数据\友好医院\友好医院` 上按**默认参数**跑 `pipeline-mesh`（不传 `--iter`、不传任何 mesh 参数），输出 `work/友好医院-default`：14:04:15 → 14:25:56（21 分钟 41 秒），`state = SUCCEEDED`、`error_code = 0`、`completed_iterations = 30000`、`has_background = false`；546 张注册图像，`splats.ply` 1,990,990 高斯；网格 199,843 顶点 / 396,610 面 / 546 视角；`osgb/` 4 瓦片 × 6 层级 = 24 层级文件、共 29 个文件、0.119 GB，确认**无 `metadata.xml`**、无 `mesh.ply`、无 `.mesh.pending`。
+  - 默认迭代数确认由 `scene_policy` 依预处理结果推导：`30000 × (546/550)^0.6 ≈ 29,868` → 取整 1000 得 `30000`，与 `logs/train.log` 的 `Training started (30000 iterations)` 一致；SDK 仅在调用方显式给非 0 值时才透传 `--iter` / `--max-cap`。
+- **合并上游后的默认参数跨场景验证**（2026-12-16，`gs_pre` `E6463233…` / `gs_train` `FFE9B918…` / SDK zip sha256 `eb0c9c39…`）：包内 `examples/cpp_host` 现场编译，包内 `runtime` 跑 `pipeline-mesh`，两场景都不传 `--iter` 与任何 mesh 参数，全部 `state = SUCCEEDED`、`error_code = 0`、`osgb/` 无 `metadata.xml`、无 `mesh.ply` 与 `.mesh.pending` 残留。
+  - `work/友好医院-default-merged`（546 图 / LAS 1.6 GB）：15:44:17 → 16:29:13（44 分 56 秒），自适应 `30000` 迭代、`has_background = false`，`splats.ply` 1,990,556 高斯；网格 195,748 顶点 / 388,060 面 / 549 视角；`osgb/` 4 瓦片 × 6 层级、29 文件 / 0.117 GB。同一场景上一版（`gs_pre` 未含漫反射重着色修复）为 21 分 41 秒、199,843 顶点 / 396,610 面 / 546 视角、0.119 GB，差异来自上游修复增加的计算量与重建结果的自然波动，非回归。
+  - `work/古建筑-default`（`Image` 平铺目录 / LAS 1.6 GB / L-R 异步错拍约 56 ms）：17:27:23 → 18:34:49（67 分 26 秒），自适应 `53000` 迭代、`has_background = true`，前景 `splats.ply` 7,788,290 高斯、`splats_with_background.ply` 7,795,212 高斯；网格 2,260,673 顶点 / 4,515,269 面 / 1,438 视角；`osgb/` 64 瓦片 × 6 层级、449 文件 / 1.055 GB。
+- **训练器网格清理策略升级后的跨场景对比**（2026-12-17，训练器 `961bc54dc`，`gs_train.exe` sha256 `126b5a02…`）：
+  - 改动（`GeosunSplat`）：`SplatMeshSettings` 新增 `unobserved_patch_area = 0`（按 6 体素² 推导）、`unobserved_patch_edges = 50`、`unobserved_patch_points = 3`，`isolated_component_neighbor_radius` 由 `8` 改为 `5`；`mesh_face_view_score` 增加 `min_points` 入参与 `visible` 输出（可见性判定与打分分离）；小连通分量剔除由「小且远离主表面」改为「不构成场景构件时按所处位置分级」，未观测面片由「无一视图采到」改为「面积与边数双门限」，两者在细化网格上共用一次共享边扫描，并在其后补一次填充后再清理。`mesh --help` 的 `--isolated-neighbor-radius` 默认值同步改为 `5`（原先仍印 `8`）。
+  - 验证口径：只跑 mesh 阶段（同一 `splats.ply` + 同一 `dataset`，不传任何 mesh 参数），避开重跑预处理与训练，直接对照网格与 OSGB 产物。
+
+| 场景（输出目录） | 版本 | 顶点 / 面 | 视角 | 瓦片 / 层级文件 | OSGB 文件数 / 体积 | 网格耗时 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `友好医院`（`work/友好医院-meshverify` vs `work/友好医院-default-merged`） | 旧 `FFE9B918…` → 新 `126b5a02…` | `195,748 / 388,060` → `178,470 / 350,741`（`-8.8% / -9.6%`） | `549 → 549` | `4 / 24 → 4 / 24` | `29 / 0.117 GB` → `29 / 0.101 GB`（`-13.7%`） | `102.8 s → 93.6 s` |
+| `古建筑`（`work/古建筑-meshverify` vs `work/古建筑-default`） | 旧 `FFE9B918…` → 新 `126b5a02…` | `2,260,673 / 4,515,269` → `2,179,732 / 4,295,306`（`-3.6% / -4.9%`） | `1,438 → 1,438` | `64 / 384 → 64 / 384` | `449 / 1.055 GB` → `449 / 0.868 GB`（`-17.7%`） | `— → 364.1 s` |
+
+  - 两次都是「面数小幅下降、OSGB 体积明显下降、瓦片与层级结构不变」，`osgb/` 仍无 `metadata.xml`，`completed` 事件字段（`vertices` / `faces` / `views` / `seconds` / `osgb` / `tiles` / `level_files`）与 SDK 解析契约一致，`headless_runner.cpp` 未改动；新增参数均有默认值，SDK 不传参即走默认，ABI 仍为 `2`。
+  - 口径说明：古建筑这次喂的是 `splats_with_background.ply`，而 SDK `pipeline-mesh` 实际取前景 `splats.ply`（`geosun_sdk.cpp` 中优先 `format == "ply" && !with_background`，缺失才回退 `.sog`），两者相差 6,922 个背景高斯；友好医院两侧都是 `splats.ply`，完全对齐。
+  - 交付包：训练器包覆盖重打（`GeosunSplat-1.2.4-delivery-Windows-x64`，zip sha256 `4573aac7…`），SDK 包同步重打为 `abi_version = 2`、`zip` 3,466,753,261 B、sha256 `dcadb91c…`，`gs_pre.exe` 仍为 `E6463233…`。
+- **未验证项**：
+  1. `.resume` 输入不作为契约：客户流程不使用续训检查点，SDK 只做原样透传，未实跑验证（后续若确需支持再补样本）。
+  2. 内存不足失败只做了静态映射验证（`ResourceExhausted` 正则与 stderr 兜底），未构造真实 OOM 场景复现。
 ---
 
-## 21. 非刚性 LAS 下游自身 bug 修复与方案收敛（`厦门室内`，2026-12-15）
+## 22. 非刚性 LAS 下游自身 bug 修复与方案收敛（`厦门室内`，2026-12-15）
 
 - **问题定性与架构取舍**：
   - `D:\Data\厦门室内\ResultOut\1.las` 存在前厅与背厅约 `~21 cm` 的 SLAM 内部非刚性块体错位。经实验验证与 Code Review 后，正式**否决并完全撤回“通过 SfM 在 `GeosunPre` 内反向时序变形 LAS（`LasTimeWarp`）”**——不为上游 LAS 误差在下游做失真兜底（避免撕厚锐利交叉通次 LAS 墙体并破坏下游结构清理）；代码库**仅保留并加固以下三项自身设计缺陷修复**：
@@ -677,7 +726,7 @@
 
 ---
 
-## 22. `GeosunSplat` 深度/法向监督正则精简重构与强反光室内验证（`室内`，2026-12-16）
+## 23. `GeosunSplat` 深度/法向监督正则精简重构与强反光室内验证（`室内`，2026-12-16）
 
 - **问题根因（高权重斜向条纹彩斑 vs 低权重地下/墙后漂浮）**：
   - 对 [work/室内](../work/室内) 下历史基线（`w=0.05` 16k `.resume` 与 `w=0.01` 20k `.resume`）及 Meridian 3D 亚克力字主墙（拟合平面中心 `[5.938, -5.924, 0.885]`、外法向 `[-0.4104, -0.9119, 0.0]`）与大厅反光瓷砖地板剖析发现：
@@ -717,7 +766,7 @@
 
 ---
 
-## 23. Novel View 墙顶暗条纹弹窗根因定位与双向治理（方案 C-1 + 方案 A，`室内`，2026-12-16）
+## 24. Novel View 墙顶暗条纹弹窗根因定位与双向治理（方案 C-1 + 方案 A，`室内`，2026-12-16）
 
 - **问题现象与排除**：
   - 在 `GeosunSplat` GUI（`Pinhole, FOV 90°`）加载 `v2-20k` `splat_20000.ply` 后，平视海报墙上沿锐利干净，但抬高视角并向下俯仰旋转后，白墙上沿渗出约 `15–25 cm` 的斜向深棕灰模糊条纹（帧耗时同步从 `1.6 ms` 升至 `5.5 ms`）。
@@ -739,7 +788,7 @@
 
 ---
 
-## 24. SDK 1.2.4 Delivery 打包堆损坏 (`0xC0000374`) 定位修复与 `室内` 全流程验证（2026-12-16）
+## 25. SDK 1.2.4 Delivery 打包堆损坏 (`0xC0000374`) 定位修复与 `室内` 全流程验证（2026-12-16）
 
 - **问题现象**：使用 `-Delivery` 模式重新打包 `Geosun-3DGS-SDK-1.2.4-Windows-x64` 并运行 `D:\Data\室内` 端到端测试时，预处理 9 步全部成功，但在 `gs_train.exe` `Loading scene` 阶段触发堆损坏退出（exit code `3221226356` / `0xC0000374`）。
 - **对照排查与根因定位**：
@@ -756,3 +805,165 @@
 
 
 
+
+---
+
+## 26. `normal_consistency_weight` 推导、门控与实效验证（`友好医院`，2026-12-21）
+
+- **改动**：`scene_policy` 依 `scene.dat` 的 `kFlagHasNormals` / `kFlagHasSupervision` 推导 `normal_consistency_weight = 0.03`（无监督数据保持 `0.0`）；`parameters.hpp` 裸默认值仍为 `0.0`，GUI 与单测行为不变；`ScenePolicyOptions` 新增 `explicit_normal_consistency_weight`，显式给出时以指定值为准。
+- **推导验证**：`友好医院` `pre` 的 `scene.dat` 头部 `flags = 0x1FFD`（bit11 `kFlagHasNormals`、bit12 `kFlagHasSupervision` 均为 1），推导值确为 `0.03`。
+- **总闸确认**：入口 `default_training_parameters()` 调用 `OptimizationParameters::mrnf_defaults()`，其中 `use_depth_loss` / `use_normal_loss` 均为 `true`（`parameters.hpp` 里的 `false` 只是裸默认，被入口基线覆盖），因此 `normal_supervision_active()` 在第 8% 迭代后返回 `true`。
+- **实效验证**（同一 `pre`、1500–2000 步、仅切换推导常量）：
+
+| 组 | 高斯数 | `opacity.p50` | `scale.s_max_p50` |
+| --- | --- | --- | --- |
+| `0.03` 组（两次重跑） | 1,998,451 / 1,998,353 | 0.2612 / 0.2622 | 0.019724 / 0.019676 |
+| `0.0` 组（两次重跑） | 1,998,415 / 1,998,450 | 0.2689 / 0.2678 | 0.019335 / 0.019368 |
+| 放大到 `5.0` | 1,997,925 | 0.2343 | 0.018155 |
+
+- **结论**：运行间噪声约 `op_p50 ±0.0005`、`s_max_p50 ±2.5e-5`；`0.03` 相对 `0.0` 的差异为 `0.0071`（约 7 倍噪声）与 `3.7e-4`（约 15 倍噪声），放大到 `5.0` 后扩大到 `0.027` / `1.6e-3`（27 / 65 倍噪声）。该项**确实参与训练**，作用方向是压低不透明度中位数与最大尺度中位数。
+- **耗时**：`0.03` 25.7 / 25.5 ms/iter，`0.0` 25.4 / 27.6 ms/iter，差异在噪声内——法向/深度渲染本就为 `normal_loss` 完成，一致性项只复用已有张量并增加一个逐像素核。
+- **误判订正**：曾据 `parameters.hpp` 的裸默认 `use_normal_loss = false` 判断该项不生效，实际入口被 `mrnf_defaults()` 覆盖；另在 `trainer_step_loss.cpp` 插入的探针位于本配置未执行的分支，无输出不能作为“未生效”的依据。
+- **附带澄清**：`work/友好医院-ncw003`（169,123 顶点 / 334,337 面 / 0.099 GB）与 `work/友好医院-meshverify4`（179,995 / 354,090 / 0.1018 GB）的面数与体积差异混杂了预处理版本差异与网格跨视图颜色/页面找平改动，不能单独归因于该权重。
+
+---
+
+## 27. 分块训练接入 SDK 主流程（`篮球场原始数据`，2026-12-22）
+
+- **目标**：相机数超阈值时由 `gs_train` 自动转入 `partition-train`，且不破坏 SDK 既有的进度/取消/产物契约。
+- **契约归属**：分块派生的子进程完全静默（不接 `--progress-file` / `--cancel-event` / `--skip-export-on-cancel`），由父进程独占宿主契约——发 `loading`→`training`→`merge`→`export` 阶段事件、tail 各块 `progress.jsonl` 折算全局进度、持有取消事件并在中断时终止当前块后发 `failed{cancelled}` 并返回 130、最后只发一条 `completed`。
+- **背景变体**：每块加 `--export-background-variants` 写出 `splats_with_background.ply`，父进程按区域归属二次合并成唯一天空壳（不是按块叠加），再转 `.sog`；`completed` 中带 `with_background=true` 的 ply/sog 条目。缺该产物会让 SDK 发布校验直接失败，故必须合并而非丢弃。
+- **mesh 去重**：分块自带 `mesh_after_merge`，与 SDK 训练后的 `gs_train mesh` 重复；检测到宿主契约（`--progress-file` / `--cancel-event`）且传了 `--partition-mesh*` 时直接报错退出（返回 2），不静默忽略。
+- **踩坑**：交付态数据集把 mask/深度/法向存进 `.gs/c0|c1|c2`，分块准备阶段原先只镜像明文 `masks/`、`depths/`、`normals/`，导致每块缺监督、训练初始化即失败；`prepare.cpp` 现镜像 `.gs`（硬链接，不额外占盘），区域掩码也写进 `.gs/c0`。
+- **全流程实测**（`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222b` + `pipeline-mesh` + 原始 `.pro`/`Image`/`pos`/`pos_ENH`/`las`，输出 `work/sdk-e2e-lanqiu-20261222b`，退出码 `0`）：
+
+| 阶段 | 耗时 | 产出 |
+| --- | --- | --- |
+| 预处理 | 6m09s | `dataset/`，536 相机（`.gs` 三组各 536 文件） |
+| 分块训练（2 块，全局预算 42705） | 21m00s | `splats.ply` 584.5 MB（9,011,849 高斯）、`splats_with_background.ply` 584.9 MB（9,018,888 高斯，天空壳 +7,039） |
+| mesh | 17m59s | `osgb/` 128 瓦片 / 768 层级文件 / 1.38 GB，4,625,905 顶点 / 9,044,526 面 |
+| 合计 | 46m19s | `completed_iterations = 30000`，`has_background = true` |
+
+- **迭代预算口径**：每块 `iterations = max(50 × 本块帧数, round(30000 × 本块帧数 / 536))`；本块帧数含 `ring_fraction=0.1` 借来的邻块帧，两块为 400 / 363，故合计 `42705`（≈ `30000 × 763/536`）大于整场景基准。`completed_iterations` 仍报整场景基准 30000，与单次训练语义一致。
+- **清理**：成功/失败/取消均删除 `_partition_tmp_*`（数据集根下，`running.lock` 判活）；宿主被强杀时由 SDK 失败路径删除整个 `.dataset.pending` 一并收掉；两者同时被强杀或断电时靠下次同目录运行的启动扫描兜底，不接受为此增加常驻看守进程。
+- **阈值**：测试期 `kAutoPartitionCameraThreshold = 500`，全流程通过后按计划改回 `1500`，重打 `GeosunSplat-1.2.4-delivery-20261222c` 与 `Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222c`（536 相机因此走单次训练，强制分块需显式 `partition-train`）。
+- **未做**：块级 checkpoint 复用（中断即所有块重训）、SDK 侧显式「允许分块」开关、单次训练与 2 块的同场景 A/B（时间/显存/接缝）。
+
+---
+
+## 28. 公园场景：阈值 1500 下的分块训练、mesh 挂起排查与单次路径回归（`公园场景`，2026-12-23）
+
+- **分块训练**（`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64-20261222c` + `pipeline-mesh`，输入 `公园场景` 的 `.pro`/`Image`/`pos`/`pos_ENH`/`las`）：
+  - 预处理注册 **1841** 相机，命中 `1841 cameras > auto-partition threshold 1500`，切 **5 块**（`max_images=500`），迭代 34250 / 29900 / 27750 / 28950 / 24050，合计 **144900**（≈ 整场景基准 × 含环帧数占比）。
+  - 训练 18:33:02→19:43:37（**70 分 35 秒**，exit 0），产物 `splats.ply` 1656.2 MB / **25,539,664** 高斯、`splats_with_background.ply` 1656.7 MB / **25,547,453** 高斯（天空壳 +7,789），scratch 自动清理。
+- **mesh 挂起（未复现）**：该次 mesh 阶段在 `Unwrapping` 起点停死 13 小时——CPU 增量 0、33 线程全等待（27 `Wait,UserRequest` + 5 `Wait,Unknown`）、GPU 13%、显存 12.7 GB。用同一份 `splats.ply`、同一份数据集、同一组 SDK 参数复跑，网格在 **1 小时 40 分 45 秒**内正常完成（四面体化 10 s、采样 12m34s、上色 1m08s、减面 4m46s、读照片 13m47s、解包 42m54s、烘焙 25m25s），退出码 0。**结论：不是数据必然触发，也不是确定性死锁，属不可复现的瞬时阻塞**；交付上按「允许失败、不允许无限挂起」处理（无进展超时方案待定，本次未实现）。
+- **排查中发现的交付缺陷（未修，仅记录）**：交付构建把 `LOG_INFO` 编译为空（`logger.hpp` 中 `GSPLAT_DELIVERY_MODE` 只保留 `LOG_ERROR`/`LOG_CRITICAL`/`LOG_DELIVERY`），网格链路的每块/每级解包耗时、`log_phase_mem` 内存快照、xatlas 危险输入告警（非数值顶点、重复顶点面）在交付包中**全部不可见**，导致现场只能看到阶段标签。
+- **单次路径回归**：同一包里对 536 相机的篮球场跑 `train --format both`，**不触发分块**，直接 `Training started (30000 iterations)`，产出四件套（`splats.ply` 410.6 MB、`splats.sog` 74.3 MB、`splats_with_background.ply` 411.1 MB、`splats_with_background.sog` 73.4 MB），`completed_iterations=30000`、`has_background=true`、无 pending/scratch 残留。结论：阈值 1500 下 ≤1500 相机与改动前行为一致。
+- **资源峰值（下一步治理的起点）**：`Sampling views` 阶段显存峰值 **22.4 / 24.5 GB**、进程 RSS 24 GB、系统提交 43 GB；`Baking texture` 显存 17.2 GB、RSS 12.6 GB；`Unwrapping` RSS 5–13 GB。目标交付基线为 **12 GB 显存 / 24 GB 内存**，当前采样阶段直接超出，需要在采样与烘焙两处降低峰值。
+
+---
+
+## 29. 公园场景 mesh 内存治理第一轮：四项改动实测（`公园场景`，2026-12-23）
+
+- **输入**：`work/sdk-e2e-park-20261222c/splats.ply`（25,539,664 高斯）+ 同目录 `dataset`（1841 相机）；对照为同输入旧跑 `work/meshmem-park`，本轮为 `work/meshmem-abc`。
+- **四项改动**（`GeosunSplat` `splat_mesh.cpp` / `adaptive_sample.*` / `headless_runner.cpp`）：
+  1. **点云去 double 中间数组**：法向参与运算后只保留单精度副本，`cam_pts` 仍为 double。
+  2. **`evaluate_occ` 分段 D2H**：下载按 `kDownloadChunk = 1<<23` 元素分块，不再申请整幅 `sample × view` 大小的宿主缓冲。
+  3. **采样属性降精度**：`carve / solid / closest` 改 `__half`、`view_count` 改 `unsigned short`（写入时夹到 ±60000）。
+  4. **mesh 阶段释放 Trainer**：`run_headless_mesh` 取到 model/cameras 后即 `release_trainer()`，仅 checkpoint 恢复路径保留。
+- **阶段峰值对照**（MB，RSS / PrivateUsage / GPU used）：
+
+| 阶段 | 旧 `meshmem-park` | 新 `meshmem-abc` | Δ（RSS / priv / GPU） |
+| --- | --- | --- | --- |
+| setup_trainer | 878 / 6840 / 6824 | 876 / 6833 / 6824 | −2 / −7 / 0 |
+| mesh_start | 876 / 6832 / 6824 | 877 / 6833 / 6802 | +1 / +1 / −22（tracked 2360 → **84**） |
+| sample_begin | 3673 / 12075 / 9480 | 3482 / 9489 / 7090 | −191 / −2586 / **−2390** |
+| sample_view0 | 4911 / 19555 / 15702 | 4719 / 15877 / 12224 | −192 / −3678 / **−3478** |
+| sample_cloud | 4469 / 19988 / 16576 | 4277 / 16278 / 13066 | −192 / **−3710** / **−3510** |
+| before_simplify | 12768 / 22764 / 8206 | 12192 / 19889 / 5908 | −576 / −2875 / −2298 |
+| after_simplify | 4982 / 12241 / — | 4405 / 9359 / 5908 | −577 / −2882 |
+| mesh_done | 4699 / 12565 / — | 4798 / 10397 / 6652 | +99 / −2168 |
+| after_unwrap | 7174 / 14687 / 8534 | 6592 / 11806 / 6236 | −582 / −2881 / −2298 |
+| tex_start | 7205 / 13800 / 7384 | 6623 / 10923 / 5086 | −582 / −2877 / −2298 |
+| tex_views | 11214 / 20358 / 10134 | 9266 / 15960 / 7740 | −1948 / −4398 / −2394 |
+| tex_plan | 8763 / 16332 / 8566 | 6819 / 12001 / 6236 | −1944 / −4331 / −2330 |
+| tex_leveling | 11475 / 19194 / 8566 | 9538 / 14871 / 6236 | −1937 / −4323 / −2330 |
+| tex_batch_0 | 12584 / 24835 / 12822 | 11985 / 21621 / 10428 | −599 / −3214 / −2394 |
+| tex_batch_4 | 13638 / 25969 / 12886 | 13052 / 23027 / 10492 | −586 / −2942 / −2394 |
+| tex_batch_7 | 14884 / 27350 / 12982 | 14310 / 24189 / 10460 | −574 / −3161 / −2522 |
+| tex_batch_8 | 15365 / 26602 / 11766 | 14769 / 23164 / 9116 | −596 / −3438 / −2650 |
+| tex_done | 14877 / 25884 / 11766 | 14281 / 22674 / 9116 | −596 / −3210 / −2650 |
+| after_texture | 10496 / 21351 / 11766 | 9911 / 18153 / 9116 | −585 / −3198 / −2650 |
+| **全程峰值** | **15365 / 27350 / 16576** | **14769 / 24189 / 13066** | **−596 / −3161 / −3510** |
+
+- **逐项归因**：`sample_begin` 这条探针正好在样本属性数组已分配、尚未投票时，只有改动 3 生效，GPU 9480 → 7090（−2390 MB，理论 154.7M × 9 属性 × 2 B + `view_count` 2 B ≈ 3.1 GB）；改动 4 的硬读数是 tracked 2360 → 84 MB，但机械表只降 22 MB（释放块被 caching allocator 缓存），其收益体现为 Adam 一阶矩不再与采样/烘焙叠加；改动 1+2 共同构成宿主私有内存下降（`sample_view0/sample_cloud` priv −3.7 GB，其中分段 D2H 占主要部分，两者未做单点隔离）。
+- **产物一致性**：**690,509,926 texel / 47,267 页 / 89.8% 被看到 / 94.9% 取本面自身像素**（旧 `690.5M / 47,250 / 89.7%`）；`mesh.ply` 14,328,751 顶点 / 28,465,920 面；`osgb` 512 瓦片 / 3072 层级文件。页面与 texel 规模在页边界重排范围内一致，几何与纹理质量指标无退化。
+- **烘焙段峰值构成**（LEDGER 实测）：几何缓冲 3.03 GB 常量（vertices 744 + normals 744 + uvs 496 + uv_source 248 + faces 459 + colors 186 + face_error 153）；**页 JPEG 累积 264 → 2642 MB（逐批单调增长，是烘焙段 priv 爬升的唯一单调项）**；mask 缓存 1434 MB（批间常量）；每批 GPU 缓冲 `splat_mesh` 4163 MB（52 B/texel × 80M texel 批）。`kPageBytesPerTexel = 0.6` 的预检估算相对实测 **4.01 B/页 texel（4.47 B/被看到 texel）** 偏低约 6.7 倍，需按实测修正。
+- **未做**：烘焙段降峰（页 JPEG 落盘、批内再分块、mask 缓存缩容）尚未实施；交付构建未重打。
+
+---
+
+## 30. mesh 内存治理第二轮：烘焙页落盘（篮球场对照，2026-12-23）
+
+- **改动**：烘焙页不再留在 RAM，改为编码后即写入输出目录旁的 scratch 文件（`PageStore`，`splat_mesh.cpp`），导出时按页回读（ply 与 osgb 两处）；`kPageBytesPerTexel` 由 `0.6` 改为 `1.0`，语义改为「scratch 预估占盘上限」，从 RAM 预检里移除；预检日志增打 scratch 路径与卷剩余空间。
+- **对照场景**：篮球场（`work/lanqiu-single-c/splats.ply` + `work/lanqiu-ds-c`，536 相机、6,332,244 高斯），输出 `work/lanqiu-spill`。选它是因为旧公园数据集（`work/sdk-e2e-park-20261222c`）已删、公园原始数据又换了源（见下方「输入变更」），同输入 A/B 只能在篮球场上做。
+- **阶段峰值**（MB，RAM / priv / GPU；页 ledger 为本轮 scratch 累计字节）：
+
+| 阶段 | RAM / priv / GPU | 页 ledger |
+| --- | --- | --- |
+| mesh_start | 881 / 2555 / 2560 | — |
+| sample_cloud | 1915 / 6331 / 5294 | — |
+| before_simplify | 3680 / 6880 / 3320 | — |
+| after_simplify | 1461 / 3711 / 3320 | — |
+| after_unwrap | 2257 / 4759 / 3578 | 0 |
+| tex_start | 2213 / 4363 / 3020 | 0 |
+| tex_plan | 2304 / 5081 / 3642 | 0 |
+| tex_batch_0 | 4361 / 11346 / 7770 | 255 MB |
+| tex_batch_2 | 4433 / 11149 / 7706 | 675 MB |
+| tex_batch_3 | 4436 / **11413** / 7706 | 905 MB |
+| tex_batch_4 | 4050 / 7141 / 3898 | 923 MB |
+| tex_done | 3948 / 7039 / 3898 | 923 MB |
+| **全程峰值** | **4441 / 11413 / 7770** | **923 MB（磁盘）** |
+
+- **结论**：页从 255 → 923 MB 的全程增长不再进入 priv（`tex_batch_0..3` 稳定在 11.1–11.4 GB），priv 峰值与页总量脱钩，§29 里「页是烘焙段唯一单调项」的问题已消除；预检按新口径报「约 5.1 GB RAM + 1.7 GB scratch」，实测 scratch 923 MB（`1.0 B/页 texel` 相对实测 `0.51 B/页 texel` 保守约 2 倍）。
+- **产物一致性**：`mesh.ply` 4,656,472 顶点 / 9,057,289 面、536 视图；`osgb` 128 瓦片 / 768 层级文件；12,133 页 / 322,141,129 texel，89.5% 被看到、94.6% 取本面自身像素。相对 §27 同场景（4,625,905 / 9,044,526、128/768）顶点 +0.66%、面 +0.14%，瓦片与层级一致，差异在自动 texel 与采样 half 夹取（±60000）范围内。
+- **发现并修复的交付缺陷**：首次跑完导出后 `work/lanqiu-spill` 残留 `geosunsplat-mesh-pages-*.bin` 923.2 MB——`teardown_and_exit()` 走 `flush_and_exit`，栈上的 `SplatMesh` 不被销毁，`PageStore` 析构永不执行。改为导出读完后显式 `release_mesh_pages()`（删除失败打 `LOG_WARN`，不再静默）。该修复后的复跑在解包段（tile 106/128）以 `0xC0000005` 崩溃，当时并行跑着交付构建与打包（内存压力）；尚未在无并发负载下复验，改用交付包 E2E 一并验证。
+- **输入变更（影响后续可比性）**：公园原始数据 `D:\库闵凡3dgs实验数据\公园场景`（1841 对）已废弃并删除，改用 `D:\库闵凡3dgs实验数据\Project_job3-11181144\Project_job3-11181144`（`公园.pro` + `Image\L,R` 各 2197 张、按 `0000~0004` 分子目录、`公园_CameraPos_C2E.txt`/`_pos.txt`/`_pos_ENH.txt`、`ResultOut\公园.las`；另有 `Image\M` 24840 张不参与重建）。相机计数单位是**单张影像**（L、R 各算一台），实际注册 4308 台、11 块（见 §31），不是按 2197 对估算的 5 块；产物规模大于旧基线，**不能与 §28/§29 的 1841 相机数字直接横比**。
+
+---
+
+## 31. 交付包端到端回归：篮球场 + 公园新数据（页落盘内存治理验收，2026-12-23～12-24）
+
+- **验收对象**：`packages/Geosun-3DGS-SDK-1.2.4-Windows-x64-20261223`（含 `c248f6f1a` 页落盘与 `67fbd934f` scratch 释放），宿主 `geosun_sdk_example.exe`，`--runtime-root` 指向该包 `runtime`；两场均走 `pipeline-mesh`（预处理 → 训练 → mesh）。
+- **篮球场单次路径**（`work/sdk-e2e-lanqiu-20261223`，536 相机，不触发分块）：train `30000` 迭代 exit 0，四件套 410.5 / 74.3 / 411.0 / 73.4 MB，`6,330,083` / `6,337,011` 高斯（天空壳 +6,928）；mesh exit 0，`4,639,654` 顶点 / `9,028,327` 面 / 536 视图，128 瓦片 / 768 层级文件，`osgb` 897 文件；`geosunsplat-mesh-pages-*` 与 `*.pending` 残留均为 **0**（§30 的 scratch 泄漏缺陷在交付构建上确认已修）。
+- **公园新数据全流程**（`work/sdk-e2e-park-20261223`，`公园.pro` + `Image\L,R` 各 2197 张）：
+
+| 阶段 | 实测 |
+| --- | --- |
+| 预处理 | `4734.8 s`（步 1–9：`3.8 / 604.2 / 331.3 / 419.1 / 817.9 / 193.8 / 424.2 / 71.1 / 1859.6 s`），注册 **4308 / 4394** 张影像（98.0%） |
+| 分块训练 | `4308 cameras > auto-partition threshold 1500` → **11 块**，迭代 `31350 / 34350 / 26400 / 27250 / 25300 / 29050 / 22300 / 20250 / 16650 / 14450 / 15550`，合计 **262,900**；`5678.8 s`（1 小时 34 分 39 秒），11 块全部 exit 0 |
+| mesh | `11,353 s`（3 小时 09 分）：四面体化 10 s、采样 22m27s、上色 2m37s、减面 5m49s、读照片 31m22s、二次上色+减面 3m18s、解包 43m01s、烘焙 **2h17m54s**、osgb 导出 2m35s |
+| 合计 | `25,390 s`（7 小时 03 分）|
+
+- **产物**：`splats.ply` 2185.1 MB / **33,695,029** 高斯、`splats_with_background.ply` 2185.6 MB / **33,702,831**（天空壳 +7,802）、`splats.sog` 384.6 MB、`splats_with_background.sog` 376.9 MB；`mesh.ply` **18,081,091** 顶点 / **36,144,279** 面 / **4308** 视图；`osgb` 512 瓦片 / 3072 层级文件（3585 个 `.osgb`、7049.4 MB）。`dataset` 31.5 GB（`images` 4308 张 21.7 GB、`.gs` 12924 文件 9.4 GB、`sparse` 450.8 MB）。
+- **残留与清理**：`geosunsplat-mesh-pages-*` **0**、`*.pending` **0**、`.dataset.pending` 分块 scratch 已由 `[partition] removed scratch` 删除；输出根目录只剩 `dataset` / `logs` / `osgb` 与四件套。
+- **内存侧的局限（本轮未取得公园峰值）**：交付构建把 `LOG_INFO` 编译为空（§28 已记录），`MEM [`/`LEDGER [` 探针在交付包内不可见，因此公园这次**没有直接峰值读数**，direct 峰值仍以 §30 篮球场诊断构建为准（全程 4441 / 11413 / 7770 MB，页 ledger 923 MB 全落盘）。间接论据：公园面数 36.14M 是篮球场 9.06M 的 **4.0 倍**，按 §30 实测 `0.51 B/页 texel` 与同比例 texel 量估算，烘焙页 scratch 应在 **3.5 GB 量级**——若仍留 RAM，烘焙段 priv 会从篮球场的 11.4 GB 抬到 ~15 GB；本次在 24 GB 卡上完整跑完、无 OOM、无 scratch 残留，说明页落盘在 4 倍规模下仍把内存与页总量解耦。
+- **质量侧可比性**：公园输入已换代（§30「输入变更」），**没有同输入的旧基线可做 A/B**；本轮公园只能确认功能性不退化（98.0% 注册、四件套齐备、几何/瓦片规模与 28–36M 面量级自洽、无残留）。真正的数值对照仍是篮球场：§30 同场景相对 §27 顶点 +0.66% / 面 +0.14%，瓦片与层级完全一致。
+- **观察项（未修）**：每个训练 worker 结束后固定打印 3 行 `cuDevicePrimaryCtxRelease failed: 4`（篮球场单次路径同样出现，退出码均为 0），属既有的 CUDA 主上下文释放提示，不影响产物；交付构建的阶段耗时与页/texel 统计仍不可见（需诊断构建才能取数）。
+
+---
+
+## 32. 分块触发条件评估：相机数 vs 高斯预算（讨论结论，代码未改，2026-12-24）
+
+- **现状**：自动分块只看相机数（`main.cpp` 读 `images.bin` 计数，阈值 `kAutoPartitionCameraThreshold = 1500`）；高斯预算由 `scene_policy` 独立推导，与分块判定无耦合：`max_cap = clamp(min(3×geom_point_count, 12000×训练图数, cap_vram), 1.5M, cap_vram)`，`cap_vram = clamp((VRAM−2.5)×1.8M, 4M, 24M)`。
+- **代入本轮两次 E2E 的 `scene.dat` 头部实测值**：
+
+| 场景 | registered | geom_point_count | 3×geom / 12000×训练图 / cap_vram | max_cap |
+| --- | --- | --- | --- | --- |
+| 公园（§31） | 4308 | 59,916,187 | 179.7M / 45.2M（训练图 ~3769，`test_every=8` 扣评估帧）/ 24M | **24M** |
+| 篮球场（§31） | 536 | —（未留存） | — / 6.43M / 24M | **6.43M**（`cap_views` 撞顶） |
+
+- **结论一（否决拟议的双条件）**：拟改为「>1500 图 **且** 预算 >15M」。图数 >1500 时 `cap_views ≥ 18M > 15M`，且本线 `geom_point_count` 来自 LAS、恒为亿级（公园 59.9M），`3×geom` 从不参与 min，因此该条件与现状**等价**；唯一新增分支是 `geom < 500 万点` 或显存 <10.8 GB 的主机，而后者恰是更该分块的机器，AND 会把它放成单次训练，方向相反。**不改**。
+- **结论二（15M 缺乏依据）**：按 §1 LFS 实测斜率（7.7M 高斯 → 16.5 GB / 13.6 GB 总占用，约 2 GB/百万高斯，含渲染与评估缓冲），15M ≈ 30 GB，24 GB 卡放不下；要定「单次安全线」必须先 `GSPLAT_NO_AUTO_PARTITION=1` 强制单次实测，不能拍数。
+- **结论三（减少块数的正解不在触发条件）**：真正控制切碎程度的是 `max_images`（现 500，公园 4308 图 → 11 块）。提到 800–1000 预计降到 5–6 块，代价是每块预算 `max_cap × share × budget_scale(2.0)` 变大、显存更紧；另注：公园合并后 33.7M 高斯 > 单次预算 24M，正是分块侧 `budget_scale = 2.0` 放大的结果，横比预算时须扣掉这一项。
+- **未做**：触发条件与 `cap_vram` 保持现状。`max_images` 默认值随后由应用层 `500` 改为 `600`（与 `tools/partition` 库默认对齐，GeosunSplat `f63c652f8`），据此重打了 `GeosunSplat-1.2.4-delivery-20261224` 与 `Geosun-3DGS-SDK-1.2.4-Windows-x64-20261224`；**块数的实际变化与每块显存尚未实测**（按 4308 图估算约 8 块，原 11 块）。
