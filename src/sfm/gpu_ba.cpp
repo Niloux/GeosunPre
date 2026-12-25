@@ -1703,4 +1703,786 @@ CeresBackSubReference ComputeCeresBackSubReferenceForTest(
   return out;
 }
 
+namespace {
+
+inline void EigenQuatPlusHost(const double q_in[4], const double dq[3], double q_out[4]) {
+  const double th = std::sqrt(dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]);
+  double sinc, c;
+  if (th < 1e-8) {
+    const double t2 = th * th;
+    sinc = 1.0 - t2 / 6.0;
+    c = 1.0 - 0.5 * t2;
+  } else {
+    sinc = std::sin(th) / th;
+    c = std::cos(th);
+  }
+  // q_delta = [sinc*dq, c] in Eigen [x, y, z, w] order, left-multiplied: q_out = q_delta * q_in
+  const Eigen::Quaterniond q_delta(c, sinc * dq[0], sinc * dq[1], sinc * dq[2]);
+  const Eigen::Quaterniond q_cur(q_in[3], q_in[0], q_in[1], q_in[2]);
+  const Eigen::Quaterniond q_new = (q_delta * q_cur).normalized();
+  q_out[0] = q_new.x();
+  q_out[1] = q_new.y();
+  q_out[2] = q_new.z();
+  q_out[3] = q_new.w();
+}
+
+void ProjectInitialBoundsHost(const GpuBaPackedProblem& packed, std::vector<double>& img_params,
+                              std::array<double, 18>& cam_params) {
+  if (!packed.is_constrained)
+    return;
+  for (size_t i = 0; i < img_params.size(); ++i)
+    img_params[i] = std::clamp(img_params[i], packed.img_lb[i], packed.img_ub[i]);
+  const int cam_len = packed.shutter ? 18 : 16;
+  for (int i = 0; i < cam_len; ++i)
+    cam_params[size_t(i)] = std::clamp(cam_params[size_t(i)], packed.cam_lb[size_t(i)],
+                                       packed.cam_ub[size_t(i)]);
+}
+
+void PlusAndProjectHost(const GpuBaPackedProblem& packed, const std::vector<double>& cur_img,
+                        const std::array<double, 18>& cur_cam, const Pose& cur_rig,
+                        const std::vector<double>& delta_z, double alpha,
+                        std::vector<double>* cand_img, std::array<double, 18>* cand_cam,
+                        Pose* cand_rig) {
+  *cand_img = cur_img;
+  *cand_cam = cur_cam;
+  *cand_rig = cur_rig;
+
+  const int img_stride = packed.shutter ? 13 : 7;
+  for (size_t di = 0; di < packed.images.size(); ++di) {
+    const auto& img = packed.images[di];
+    if (img.f_blk < 0 || img.tangent_dim <= 0)
+      continue;
+    const double* src = cur_img.data() + di * size_t(img_stride);
+    double* dst = cand_img->data() + di * size_t(img_stride);
+    const double* lb = packed.img_lb.data() + di * size_t(img_stride);
+    const double* ub = packed.img_ub.data() + di * size_t(img_stride);
+    const double* d = delta_z.data() + img.tangent_pos;
+    int k = 0;
+    if (img.pose_var) {
+      const double dq[3] = {alpha * d[0], alpha * d[1], alpha * d[2]};
+      EigenQuatPlusHost(src, dq, dst);
+      dst[4] = src[4] + alpha * d[3];
+      dst[5] = src[5] + alpha * d[4];
+      dst[6] = src[6] + alpha * d[5];
+      k += 6;
+    }
+    if (packed.shutter && img.w_var) {
+      for (int a = 0; a < 3; ++a)
+        dst[7 + a] = std::clamp(src[7 + a] + alpha * d[k + a], lb[7 + a], ub[7 + a]);
+      k += 3;
+    }
+    if (packed.shutter && img.v_var) {
+      for (int a = 0; a < 3; ++a)
+        dst[10 + a] = std::clamp(src[10 + a] + alpha * d[k + a], lb[10 + a], ub[10 + a]);
+      k += 3;
+    }
+  }
+
+  const int cam_stride = packed.shutter ? 9 : 8;
+  for (int cid = 0; cid < 2; ++cid) {
+    const auto& cd = packed.cameras[size_t(cid)];
+    if (cd.f_blk < 0 || cd.tangent_dim <= 0)
+      continue;
+    const double* src = cur_cam.data() + size_t(cid * cam_stride);
+    double* dst = cand_cam->data() + size_t(cid * cam_stride);
+    const double* lb = packed.cam_lb.data() + size_t(cid * cam_stride);
+    const double* ub = packed.cam_ub.data() + size_t(cid * cam_stride);
+    const double* d = delta_z.data() + cd.tangent_pos;
+    for (int a = 0; a < cam_stride; ++a) {
+      const int8_t toff = cd.ambient_to_tangent[a];
+      if (toff >= 0)
+        dst[a] = std::clamp(src[a] + alpha * d[toff], lb[a], ub[a]);
+    }
+  }
+
+  if (packed.rig_f_blk >= 0 && packed.rig_tangent_pos >= 0) {
+    const double* d = delta_z.data() + packed.rig_tangent_pos;
+    const double dq[3] = {alpha * d[0], alpha * d[1], alpha * d[2]};
+    EigenQuatPlusHost(cur_rig.params.data(), dq, cand_rig->params.data());
+    cand_rig->params[4] = cur_rig.params[4] + alpha * d[3];
+    cand_rig->params[5] = cur_rig.params[5] + alpha * d[4];
+    cand_rig->params[6] = cur_rig.params[6] + alpha * d[5];
+  }
+}
+
+double ProjectedGradMaxNormHost(const GpuBaPackedProblem& packed,
+                                const std::vector<double>& cur_img,
+                                const std::array<double, 18>& cur_cam, const Pose& cur_rig,
+                                const std::vector<double>& g_z_unscaled, double pt_grad_inf) {
+  double max_n = pt_grad_inf;
+  const int img_stride = packed.shutter ? 13 : 7;
+  for (size_t di = 0; di < packed.images.size(); ++di) {
+    const auto& img = packed.images[di];
+    if (img.f_blk < 0 || img.tangent_dim <= 0)
+      continue;
+    const double* x = cur_img.data() + di * size_t(img_stride);
+    const double* lb = packed.img_lb.data() + di * size_t(img_stride);
+    const double* ub = packed.img_ub.data() + di * size_t(img_stride);
+    const double* g = g_z_unscaled.data() + img.tangent_pos;
+    int k = 0;
+    if (img.pose_var) {
+      const double neg_dq[3] = {-g[0], -g[1], -g[2]};
+      double q_step[4];
+      EigenQuatPlusHost(x, neg_dq, q_step);
+      for (int a = 0; a < 4; ++a)
+        max_n = std::max(max_n, std::abs(x[a] - q_step[a]));
+      for (int a = 3; a < 6; ++a)
+        max_n = std::max(max_n, std::abs(g[a]));
+      k += 6;
+    }
+    if (packed.shutter && img.w_var) {
+      for (int a = 0; a < 3; ++a) {
+        const double p = std::clamp(x[7 + a] - g[k + a], lb[7 + a], ub[7 + a]);
+        max_n = std::max(max_n, std::abs(x[7 + a] - p));
+      }
+      k += 3;
+    }
+    if (packed.shutter && img.v_var) {
+      for (int a = 0; a < 3; ++a) {
+        const double p = std::clamp(x[10 + a] - g[k + a], lb[10 + a], ub[10 + a]);
+        max_n = std::max(max_n, std::abs(x[10 + a] - p));
+      }
+      k += 3;
+    }
+  }
+
+  const int cam_stride = packed.shutter ? 9 : 8;
+  for (int cid = 0; cid < 2; ++cid) {
+    const auto& cd = packed.cameras[size_t(cid)];
+    if (cd.f_blk < 0 || cd.tangent_dim <= 0)
+      continue;
+    const double* x = cur_cam.data() + size_t(cid * cam_stride);
+    const double* lb = packed.cam_lb.data() + size_t(cid * cam_stride);
+    const double* ub = packed.cam_ub.data() + size_t(cid * cam_stride);
+    const double* g = g_z_unscaled.data() + cd.tangent_pos;
+    for (int a = 0; a < cam_stride; ++a) {
+      const int8_t toff = cd.ambient_to_tangent[a];
+      if (toff >= 0) {
+        const double p = std::clamp(x[a] - g[toff], lb[a], ub[a]);
+        max_n = std::max(max_n, std::abs(x[a] - p));
+      }
+    }
+  }
+
+  if (packed.rig_f_blk >= 0 && packed.rig_tangent_pos >= 0) {
+    const double* g = g_z_unscaled.data() + packed.rig_tangent_pos;
+    const double neg_dq[3] = {-g[0], -g[1], -g[2]};
+    double q_step[4];
+    EigenQuatPlusHost(cur_rig.params.data(), neg_dq, q_step);
+    for (int a = 0; a < 4; ++a)
+      max_n = std::max(max_n, std::abs(cur_rig.params[size_t(a)] - q_step[a]));
+    for (int a = 3; a < 6; ++a)
+      max_n = std::max(max_n, std::abs(g[a]));
+  }
+  return max_n;
+}
+
+}  // namespace
+
+std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Camera, 2>& initial,
+                                        const std::string& stage, const OptimizationOptions& opt,
+                                        const GpuBaTestHooks* hooks) {
+  const auto started = Clock::now();
+  const GpuBaPackedProblem packed = PackGpuBaProblem(m, initial, stage, opt);
+  if (!hooks && (!packed.has_variable_points || !opt.variable_images.empty() ||
+                 packed.used_images.size() < 64))
+    return std::nullopt;
+  if (!CanUseGpuBa(packed)) {
+    Log("BA GPU fused Schur skipped (upfront VRAM/device guard); falling back to Ceres "
+        "ITERATIVE_SCHUR");
+    return std::nullopt;
+  }
+
+  GpuBaPriorSubproblem prior(packed, m, initial, stage, opt);
+  std::vector<int> f_pos(packed.f_blocks.size()), f_size(packed.f_blocks.size());
+  for (size_t i = 0; i < packed.f_blocks.size(); ++i) {
+    f_pos[i] = packed.f_blocks[i].pos;
+    f_size[i] = packed.f_blocks[i].size;
+  }
+  std::vector<int> pr_rb, pr_cb;
+  pr_rb.reserve(prior.BlockPairs().size());
+  pr_cb.reserve(prior.BlockPairs().size());
+  for (const auto& [rb, cb] : prior.BlockPairs()) {
+    pr_rb.push_back(rb);
+    pr_cb.push_back(cb);
+  }
+
+  GpuBaCudaInitDesc desc{};
+  desc.shutter = packed.shutter;
+  desc.num_tracks = int(packed.tracks.size());
+  for (int i = 0; i < 3; ++i) {
+    desc.bucket_offsets[i] = packed.bucket_offsets[i];
+    desc.bucket_counts[i] = packed.bucket_counts[i];
+  }
+  desc.bucket2_obs_total = packed.bucket2_obs_total;
+  desc.bucket2_scratch_offsets =
+      packed.bucket2_scratch_offsets.empty() ? nullptr : packed.bucket2_scratch_offsets.data();
+  desc.tracks = packed.tracks.data();
+  desc.obs = packed.obs.data();
+  desc.num_obs = int(packed.obs.size());
+  desc.planes = packed.planes.empty() ? nullptr : packed.planes.data();
+  desc.num_planes = int(packed.planes.size());
+  desc.images = packed.images.data();
+  desc.num_images = int(packed.images.size());
+  desc.cameras[0] = packed.cameras[0];
+  desc.cameras[1] = packed.cameras[1];
+  desc.f_blk_pos = f_pos.data();
+  desc.f_blk_size = f_size.data();
+  desc.num_f_blocks = int(packed.f_blocks.size());
+  desc.total_f_tangent_dim = packed.total_f_tangent_dim;
+  desc.init_points = packed.init_points.data();
+  desc.init_img_params = packed.init_img_params.data();
+  desc.init_cam_params = packed.init_cam_params.data();
+  desc.prior_pairs_rb = pr_rb.empty() ? nullptr : pr_rb.data();
+  desc.prior_pairs_cb = pr_cb.empty() ? nullptr : pr_cb.data();
+  desc.num_prior_pairs = int(pr_rb.size());
+  desc.plane_gate_over_sigma = PlaneGate / PlaneBaseSigma;
+
+  UniqueGpuBaCudaState st(GpuBaCreateState());
+  int num_upper = 0;
+  int64_t s_nnz = 0;
+  if (!GpuBaInitStaticAndBuildUpperCsr(st.get(), desc, &num_upper, &s_nnz)) {
+    Log("BA GPU fused Schur skipped (S_upper VRAM guard); falling back to Ceres ITERATIVE_SCHUR");
+    return std::nullopt;
+  }
+
+  std::vector<int> row_ptr(packed.f_blocks.size() + 1, 0);
+  std::vector<int> col_blk(static_cast<size_t>(num_upper), 0);
+  std::vector<int64_t> val_offset(static_cast<size_t>(num_upper), 0);
+  GpuBaCopyUpperCsrMetaToHost(st.get(), row_ptr.data(), col_blk.data(), val_offset.data());
+  const double build_seconds = Seconds(started);
+  const double s_upper_mb =
+      (double(s_nnz) * double(sizeof(double)) +
+       double(num_upper) * double(2 * sizeof(int) + sizeof(int64_t))) /
+      (1024.0 * 1024.0);
+
+  const int N = packed.total_f_tangent_dim;
+  constexpr int kGpuDenseSchurMaxCols = 6000;
+  const int dense_max_cols =
+      (hooks && hooks->force_dense_max_cols >= 0) ? hooks->force_dense_max_cols
+                                                  : kGpuDenseSchurMaxCols;
+  bool use_dense = false;
+  if (N <= dense_max_cols) {
+    DeviceMemoryInfo mem;
+    const size_t dense_bytes = size_t(N) * size_t(N) * sizeof(double) + (size_t(512) << 20);
+    if (TryQueryDeviceMemory(mem) && mem.free_bytes >= dense_bytes)
+      use_dense = true;
+  }
+
+  const double fn_tol =
+      opt.function_tolerance > 0.0
+          ? opt.function_tolerance
+          : (opt.iterations <= 100 && opt.planes.empty() && !packed.prob_velocity_requested ? 1e-5
+                                                                                            : 1e-6);
+  const int max_cg_iters =
+      (hooks && hooks->override_max_cg_iters > 0)
+          ? hooks->override_max_cg_iters
+          : std::clamp(int(packed.used_images.size() / 2), 1000, 1500);
+  constexpr double kInitialRadius = 1e4;
+  constexpr double kMaxRadius = 1e16;
+  constexpr double kMinRadius = 1e-32;
+  constexpr double kMinRelativeDecrease = 1e-3;
+  constexpr double kGradientTolerance = 1e-10;
+  constexpr double kQNormTolerance = 0.1;
+  constexpr int kMaxConsecutiveInvalid = 5;
+
+  Log("BA " + stage + ": " + std::to_string(packed.used_images.size()) + " images, " +
+      std::to_string(packed.observations) + " observations (" +
+      std::string(use_dense ? "GPU_DENSE_SCHUR" : "GPU_ITERATIVE_SCHUR") + ", N=" +
+      std::to_string(N) + ", S_upper=" + std::to_string(int(s_upper_mb)) + " MB)");
+
+  GpuBaBcjBridge bcj;
+  std::vector<double> cur_img, cand_img;
+  std::array<double, 18> cur_cam{}, cand_cam{};
+  Pose cur_rig, cand_rig;
+
+  struct PassResult {
+    bool usable = false;
+    bool converged = false;
+    std::string termination = "FAILURE";
+    std::string message;
+    double initial_cost = 0.0;
+    double final_cost = 0.0;
+    int successful_steps = 0;
+    int unsuccessful_steps = 0;
+    int residual_evals = 0;
+    int jacobian_evals = 0;
+    int linear_solves = 0;
+    int linear_iterations = 0;
+    int max_linear_iterations = 0;
+    int linear_limit_hits = 0;
+    double gpu_elim_seconds = 0.0;
+    double bcj_update_seconds = 0.0;
+    double gpu_cg_seconds = 0.0;
+    double prior_seconds = 0.0;
+    double backsub_seconds = 0.0;
+    double residual_seconds = 0.0;
+    double dense_solve_seconds = 0.0;
+    Json iteration_profile = Json::array();
+  };
+
+  auto run_pass = [&](bool dense_mode) -> PassResult {
+    PassResult pr;
+    cur_img = packed.init_img_params;
+    cur_cam = packed.init_cam_params;
+    cur_rig = packed.initial_rig;
+    ProjectInitialBoundsHost(packed, cur_img, cur_cam);
+    GpuBaUploadState(st.get(), packed.init_points.data(), cur_img.data(), cur_cam.data());
+    prior.SetState(cur_img, cur_cam, cur_rig);
+
+    // Iter 0: unscaled eval + Jacobi scaling
+    const auto t_init = Clock::now();
+    std::vector<double> ones(static_cast<size_t>(N), 1.0);
+    double prior_cost0 = 0.0;
+    std::vector<double> prior_grad0, prior_diag0;
+    GpuBaPriorHessianBlocks prior_blocks0;
+    const auto t_p0 = Clock::now();
+    if (!prior.EvaluateLinearized(ones, &prior_cost0, &prior_grad0, &prior_diag0, &prior_blocks0))
+      throw std::runtime_error("GPU BA initial prior evaluation failed");
+    pr.prior_seconds += Seconds(t_p0);
+
+    double obs_cost0 = 0.0;
+    std::vector<double> obs_grad0(static_cast<size_t>(N), 0.0);
+    std::vector<double> s_f(static_cast<size_t>(N), 1.0);
+    if (!GpuBaEvalCostGradDiag(st.get(), prior_diag0.data(), true, &obs_cost0, obs_grad0.data(),
+                               nullptr, s_f.data()))
+      throw std::runtime_error("GPU BA initial evaluation failed (invalid depth <= 1e-6)");
+    ++pr.residual_evals;
+
+    double x_cost = obs_cost0 + prior_cost0;
+    if (!std::isfinite(x_cost))
+      throw std::runtime_error("GPU BA initial cost is non-finite");
+    pr.initial_cost = x_cost;
+    pr.final_cost = x_cost;
+
+    std::vector<double> g_z_unscaled(static_cast<size_t>(N), 0.0);
+    for (int i = 0; i < N; ++i)
+      g_z_unscaled[size_t(i)] = obs_grad0[size_t(i)] + prior_grad0[size_t(i)];
+    double cur_grad_max = ProjectedGradMaxNormHost(
+        packed, cur_img, cur_cam, cur_rig, g_z_unscaled,
+        GpuBaComputeUnscaledPtGradInf(st.get(), false));
+
+    pr.iteration_profile.push_back({{"iteration", 0},
+                                    {"seconds", Seconds(t_init)},
+                                    {"step_solver_seconds", 0.0},
+                                    {"linear_iterations", 0},
+                                    {"cost", x_cost},
+                                    {"cost_change", 0.0},
+                                    {"gradient_max_norm", cur_grad_max},
+                                    {"trust_region_radius", kInitialRadius},
+                                    {"valid", true},
+                                    {"accepted", true}});
+    if (cur_grad_max <= kGradientTolerance) {
+      pr.usable = true;
+      pr.converged = true;
+      pr.termination = "CONVERGENCE";
+      pr.message = "Gradient tolerance reached at iteration 0";
+      return pr;
+    }
+
+    double radius = kInitialRadius;
+    double decrease_factor = 2.0;
+    bool reuse_diagonal = false;
+    int consecutive_invalid = 0;
+    auto last_log = Clock::now();
+
+    double cached_prior_cost = 0.0;
+    std::vector<double> cached_prior_grad, cached_prior_diag;
+    GpuBaPriorHessianBlocks cached_prior_blocks;
+    PriorScatterPlan cached_prior_plan;
+
+    std::vector<double> g_z_scaled(static_cast<size_t>(N), 0.0);
+    std::vector<double> dz(static_cast<size_t>(N), 0.0);
+    std::vector<double> delta_z(static_cast<size_t>(N), 0.0);
+
+    for (int iter = 1; iter <= opt.iterations; ++iter) {
+      const auto t_iter = Clock::now();
+      if (!reuse_diagonal) {
+        prior.SetState(cur_img, cur_cam, cur_rig);
+        const auto t_pr = Clock::now();
+        if (!prior.EvaluateLinearized(s_f, &cached_prior_cost, &cached_prior_grad,
+                                      &cached_prior_diag, &cached_prior_blocks))
+          throw std::runtime_error("GPU BA prior linearization failed");
+        cached_prior_plan =
+            BuildPriorScatterPlan(cached_prior_blocks, row_ptr, col_blk, val_offset);
+        pr.prior_seconds += Seconds(t_pr);
+      }
+
+      const auto t_el = Clock::now();
+      double obs_cost_lin = 0.0;
+      const bool lin_ok = GpuBaLinearizeAndEliminate(
+          st.get(), radius, reuse_diagonal,
+          cached_prior_plan.s_offsets.empty() ? nullptr : cached_prior_plan.s_offsets.data(),
+          cached_prior_plan.r_sizes.empty() ? nullptr : cached_prior_plan.r_sizes.data(),
+          cached_prior_plan.c_sizes.empty() ? nullptr : cached_prior_plan.c_sizes.data(),
+          cached_prior_plan.val_offsets.empty() ? nullptr : cached_prior_plan.val_offsets.data(),
+          int(cached_prior_blocks.blocks.size()),
+          cached_prior_blocks.values.empty() ? nullptr : cached_prior_blocks.values.data(),
+          int(cached_prior_blocks.values.size()), cached_prior_grad.data(),
+          cached_prior_diag.data(), &obs_cost_lin);
+      pr.gpu_elim_seconds += Seconds(t_el);
+      ++pr.jacobian_evals;
+      if (!lin_ok)
+        throw std::runtime_error("GPU BA linearization failed at accepted state");
+
+      if (!reuse_diagonal) {
+        GpuBaDownloadScaledGz(st.get(), g_z_scaled.data());
+        for (int i = 0; i < N; ++i)
+          g_z_unscaled[size_t(i)] = g_z_scaled[size_t(i)] / s_f[size_t(i)];
+        cur_grad_max = ProjectedGradMaxNormHost(
+            packed, cur_img, cur_cam, cur_rig, g_z_unscaled,
+            GpuBaComputeUnscaledPtGradInf(st.get(), true));
+        if (cur_grad_max <= kGradientTolerance) {
+          pr.usable = true;
+          pr.converged = true;
+          pr.termination = "CONVERGENCE";
+          pr.message = "Gradient tolerance reached";
+          pr.final_cost = x_cost;
+          return pr;
+        }
+      }
+
+      // Linear solve on reduced camera system S * dz = -g_red.
+      const auto t_step = Clock::now();
+      ++pr.linear_solves;
+      GpuBaLinearResult lin_res{};
+      if (dense_mode) {
+        const auto t_d = Clock::now();
+        if (hooks && hooks->force_dense_cholesky_failure)
+          lin_res = {GpuBaLinearStatus::NumericalFailure, 0};
+        else
+          lin_res = GpuBaSolveDenseCholeskyFp64(st.get());
+        pr.dense_solve_seconds += Seconds(t_d);
+      } else {
+        const auto t_b = Clock::now();
+        if (!bcj.Initialized())
+          bcj.InitStructure(st.get(), f_size, f_pos, row_ptr, col_blk, val_offset);
+        bcj.UpdateNumeric(st.get(), opt.workers);
+        pr.bcj_update_seconds += Seconds(t_b);
+
+        const auto t_cg = Clock::now();
+        lin_res = GpuBaSolveBcjPcgFp64(st.get(), max_cg_iters, kQNormTolerance, 0.0);
+        pr.gpu_cg_seconds += Seconds(t_cg);
+      }
+
+      pr.linear_iterations += lin_res.iterations;
+      pr.max_linear_iterations = std::max(pr.max_linear_iterations, lin_res.iterations);
+      if (!dense_mode && lin_res.iterations >= max_cg_iters)
+        ++pr.linear_limit_hits;
+
+      bool step_valid = (lin_res.status != GpuBaLinearStatus::NumericalFailure);
+      double model_cost_change = 0.0;
+      double pt_g_dot_dy = 0.0;
+      if (step_valid) {
+        const auto t_bs = Clock::now();
+        const bool bs_ok = GpuBaBackSubstituteAndModelCostChange(st.get(), radius,
+                                                                 &model_cost_change, &pt_g_dot_dy);
+        pr.backsub_seconds += Seconds(t_bs);
+        if (!bs_ok || !(model_cost_change > 0.0))
+          step_valid = false;
+      }
+      const double step_solver_seconds = Seconds(t_step);
+
+      if (!step_valid) {
+        ++pr.unsuccessful_steps;
+        ++consecutive_invalid;
+        radius /= decrease_factor;
+        decrease_factor *= 2.0;
+        reuse_diagonal = true;
+        pr.iteration_profile.push_back({{"iteration", iter},
+                                        {"seconds", Seconds(t_iter)},
+                                        {"step_solver_seconds", step_solver_seconds},
+                                        {"linear_iterations", lin_res.iterations},
+                                        {"cost", x_cost},
+                                        {"cost_change", 0.0},
+                                        {"gradient_max_norm", cur_grad_max},
+                                        {"trust_region_radius", radius},
+                                        {"valid", false},
+                                        {"accepted", false}});
+        if (consecutive_invalid >= kMaxConsecutiveInvalid || radius < kMinRadius) {
+          pr.usable = (pr.successful_steps > 0 && consecutive_invalid < kMaxConsecutiveInvalid);
+          pr.converged = false;
+          pr.termination = "FAILURE";
+          pr.message = "Max consecutive invalid steps reached (" +
+                       std::to_string(consecutive_invalid) + ")";
+          pr.final_cost = x_cost;
+          return pr;
+        }
+        continue;
+      }
+      consecutive_invalid = 0;
+
+      // Undo Jacobi scaling on F-step and evaluate candidate (concurrent GPU obs + CPU prior).
+      GpuBaDownloadLinearStep(st.get(), dz.data(), nullptr, nullptr);
+      for (int i = 0; i < N; ++i)
+        delta_z[size_t(i)] = s_f[size_t(i)] * dz[size_t(i)];
+
+      auto eval_trial = [&](double alpha) -> double {
+        const auto t_res = Clock::now();
+        PlusAndProjectHost(packed, cur_img, cur_cam, cur_rig, delta_z, alpha, &cand_img, &cand_cam,
+                           &cand_rig);
+        GpuBaLaunchCandidateCostAsync(st.get(), alpha, cand_img.data(), cand_cam.data());
+        prior.SetState(cand_img, cand_cam, cand_rig);
+        double prior_cand = 0.0;
+        const bool pr_ok = prior.EvaluateCost(&prior_cand);
+        double obs_cand = 0.0;
+        const bool obs_ok = GpuBaFinishCandidateCost(st.get(), &obs_cand);
+        pr.residual_seconds += Seconds(t_res);
+        ++pr.residual_evals;
+        if (!pr_ok || !obs_ok || !std::isfinite(obs_cand + prior_cand))
+          return std::numeric_limits<double>::infinity();
+        return obs_cand + prior_cand;
+      };
+
+      double cand_cost = eval_trial(1.0);
+      if (packed.is_constrained) {
+        // Match Ceres TrustRegionMinimizer::DoLineSearch (Armijo + 2-point quadratic contraction):
+        // initial_gradient = g_unscaled^T delta = g_y_scaled . dy + g_z_scaled . dz.
+        double g_dot_d = pt_g_dot_dy;
+        for (int i = 0; i < N; ++i)
+          g_dot_d += g_z_scaled[size_t(i)] * dz[size_t(i)];
+        if (g_dot_d < 0.0 &&
+            (!std::isfinite(cand_cost) || cand_cost > x_cost + 1e-4 * g_dot_d)) {
+          bool ls_success = false;
+          double a_cur = 1.0;
+          double c_cur = cand_cost;
+          for (int ls = 1; ls < 20; ++ls) {
+            double a_next = 0.5 * a_cur;
+            if (std::isfinite(c_cur)) {
+              const double denom = 2.0 * (c_cur - x_cost - g_dot_d * a_cur);
+              if (denom > 0.0)
+                a_next = -(g_dot_d * a_cur * a_cur) / denom;
+              a_next = std::clamp(a_next, 1e-3 * a_cur, 0.9 * a_cur);
+            }
+            if (a_next < 1e-9)
+              break;
+            a_cur = a_next;
+            c_cur = eval_trial(a_cur);
+            if (std::isfinite(c_cur) && c_cur <= x_cost + 1e-4 * g_dot_d * a_cur) {
+              cand_cost = c_cur;
+              ls_success = true;
+              break;
+            }
+          }
+          if (!ls_success) {
+            // Match Ceres DoLineSearch: on failure leave delta at alpha=1 so LM rejects & shrinks.
+            cand_cost = eval_trial(1.0);
+          }
+        }
+      }
+
+      const double cost_change =
+          std::isfinite(cand_cost) ? (x_cost - cand_cost) : -std::numeric_limits<double>::infinity();
+      const double relative_decrease =
+          std::isfinite(cand_cost) ? (cost_change / model_cost_change)
+                                   : -std::numeric_limits<double>::infinity();
+
+      // Match Ceres TrustRegionMinimizer: check FunctionToleranceReached() before IsStepSuccessful().
+      if (std::isfinite(cand_cost) && std::abs(cost_change) <= fn_tol * x_cost) {
+        if (cand_cost < x_cost) {
+          GpuBaAcceptCandidateState(st.get());
+          cur_img.swap(cand_img);
+          cur_cam = cand_cam;
+          cur_rig = cand_rig;
+          x_cost = cand_cost;
+          ++pr.successful_steps;
+        }
+        pr.iteration_profile.push_back({{"iteration", iter},
+                                        {"seconds", Seconds(t_iter)},
+                                        {"step_solver_seconds", step_solver_seconds},
+                                        {"linear_iterations", lin_res.iterations},
+                                        {"cost", x_cost},
+                                        {"cost_change", cost_change},
+                                        {"gradient_max_norm", cur_grad_max},
+                                        {"trust_region_radius", radius},
+                                        {"valid", true},
+                                        {"accepted", cand_cost <= x_cost}});
+        pr.usable = true;
+        pr.converged = true;
+        pr.termination = "CONVERGENCE";
+        pr.message = "Function tolerance reached";
+        pr.final_cost = x_cost;
+        return pr;
+      }
+
+      const bool accepted = std::isfinite(cand_cost) && (relative_decrease > kMinRelativeDecrease);
+      if (accepted) {
+        GpuBaAcceptCandidateState(st.get());
+        cur_img.swap(cand_img);
+        cur_cam = cand_cam;
+        cur_rig = cand_rig;
+        x_cost = cand_cost;
+        ++pr.successful_steps;
+        const double t = 2.0 * relative_decrease - 1.0;
+        radius = std::min(kMaxRadius, radius / std::max(1.0 / 3.0, 1.0 - t * t * t));
+        decrease_factor = 2.0;
+        reuse_diagonal = false;
+      } else {
+        ++pr.unsuccessful_steps;
+        radius /= decrease_factor;
+        decrease_factor *= 2.0;
+        reuse_diagonal = true;
+      }
+
+      pr.iteration_profile.push_back({{"iteration", iter},
+                                      {"seconds", Seconds(t_iter)},
+                                      {"step_solver_seconds", step_solver_seconds},
+                                      {"linear_iterations", lin_res.iterations},
+                                      {"cost", x_cost},
+                                      {"cost_change", accepted ? cost_change : 0.0},
+                                      {"gradient_max_norm", cur_grad_max},
+                                      {"trust_region_radius", radius},
+                                      {"valid", true},
+                                      {"accepted", accepted}});
+
+      if (Seconds(last_log) >= 25.0) {
+        Log("BA iteration " + std::to_string(iter) + ", cost " + std::to_string(x_cost));
+        last_log = Clock::now();
+      }
+      if (radius < kMinRadius) {
+        pr.usable = true;
+        pr.converged = true;
+        pr.termination = "CONVERGENCE";
+        pr.message = "Trust region radius < min_trust_region_radius";
+        pr.final_cost = x_cost;
+        return pr;
+      }
+    }
+
+    pr.usable = true;
+    pr.converged = false;
+    pr.termination = "NO_CONVERGENCE";
+    pr.message = "Maximum number of iterations reached";
+    pr.final_cost = x_cost;
+    return pr;
+  };
+
+  PassResult res = run_pass(use_dense);
+  bool cuda_fallback_iterative = false;
+  if (!res.usable && use_dense) {
+    Log("BA GPU_DENSE_SCHUR failed (" + res.message +
+        "); resetting untouched inputs and retrying GPU_ITERATIVE_SCHUR");
+    use_dense = false;
+    cuda_fallback_iterative = true;
+    res = run_pass(false);
+  }
+  if (!res.usable)
+    throw std::runtime_error("GPU BA failed: " + res.message);
+
+  // Commit accepted GPU solution back to host Reconstruction & ShutterMotion.
+  std::vector<double> final_pts(packed.tracks.size() * 3, 0.0);
+  GpuBaDownloadPoints(st.get(), final_pts.data());
+  for (size_t ti = 0; ti < packed.tracks.size(); ++ti) {
+    if (packed.tracks[ti].is_fixed)
+      continue;
+    m.points[packed.tracks[ti].orig_point_id].xyz =
+        Eigen::Vector3d(final_pts[ti * 3 + 0], final_pts[ti * 3 + 1], final_pts[ti * 3 + 2]);
+  }
+  const int img_stride = packed.shutter ? 13 : 7;
+  for (size_t di = 0; di < packed.images.size(); ++di) {
+    const uint32_t oid = packed.images[di].orig_image_id;
+    const double* src = cur_img.data() + di * size_t(img_stride);
+    std::copy_n(src, 7, m.images[oid].pose.params.data());
+    if (packed.shutter) {
+      std::copy_n(src + 7, 3, opt.shutter->rotation[oid].data());
+      if (packed.images[di].v_var)
+        std::copy_n(src + 10, 3, opt.shutter->velocity[oid].data());
+    }
+  }
+  const int cam_stride = packed.shutter ? 9 : 8;
+  for (const uint32_t cid : packed.used_cameras) {
+    const double* src = cur_cam.data() + size_t(cid * cam_stride);
+    std::copy_n(src, 8, m.cameras[cid].params.data());
+    if (packed.shutter)
+      opt.shutter->readout[cid] = src[8];
+  }
+  if (packed.metric)
+    m.gauge_baseline =
+        (m.images[m.gauge_image].pose.Center() - m.images[m.scale_image].pose.Center()).norm();
+  for (const auto& c : m.cameras)
+    c.Radius();
+
+  bool cg_truncated_termination = false;
+  if (!use_dense && res.termination == "CONVERGENCE" && !res.iteration_profile.empty()) {
+    const auto& last_it = res.iteration_profile.back();
+    if (last_it.at("linear_iterations").get<int>() >= max_cg_iters &&
+        last_it.at("gradient_max_norm").get<double>() > 1e4) {
+      cg_truncated_termination = true;
+      Log("BA warning: terminated at CG limit (" +
+          std::to_string(last_it.at("linear_iterations").get<int>()) +
+          ") with gradient_max_norm=" +
+          std::to_string(last_it.at("gradient_max_norm").get<double>()));
+    }
+  }
+
+  const double elapsed = Seconds(started);
+  const double linear_solver_seconds =
+      res.dense_solve_seconds + res.bcj_update_seconds + res.gpu_cg_seconds + res.backsub_seconds;
+  const std::string solver_name = use_dense ? "GPU_DENSE_SCHUR" : "GPU_ITERATIVE_SCHUR";
+
+  Log("GPU BA Report: Solver: " + solver_name + ", Iterations: " +
+      std::to_string(res.iteration_profile.size()) + ", Initial cost: " +
+      std::to_string(res.initial_cost) + ", Final cost: " + std::to_string(res.final_cost) +
+      ", Termination: " + res.termination + " (" + std::to_string(elapsed) + " s)");
+  if (elapsed >= 5.0)
+    Log("BA timing: build " + std::to_string(build_seconds) + " s, elim " +
+        std::to_string(res.gpu_elim_seconds) + " s, linear " +
+        std::to_string(linear_solver_seconds) + " s (bcj " +
+        std::to_string(res.bcj_update_seconds) + " s, cg " + std::to_string(res.gpu_cg_seconds) +
+        " s, backsub " + std::to_string(res.backsub_seconds) + " s), prior " +
+        std::to_string(res.prior_seconds) + " s, residual " + std::to_string(res.residual_seconds) +
+        " s, linear iterations " + std::to_string(res.linear_iterations));
+
+  return Json{
+      {"stage", stage},
+      {"seconds", elapsed},
+      {"iterations", res.iteration_profile.size()},
+      {"initial_cost", res.initial_cost},
+      {"final_cost", res.final_cost},
+      {"images", packed.used_images.size()},
+      {"variable_images", packed.variable_image_count},
+      {"metric_constraints", packed.metric},
+      {"rig_frames", prior.RigFrames()},
+      {"relative_rotation_priors", prior.RelativeRotationCount()},
+      {"relative_position_priors", prior.RelativePositionCount()},
+      {"body_relative_position_priors", prior.BodyRelativePositionCount()},
+      {"shutter_velocity_priors", prior.ShutterVelocityPriorCount()},
+      {"kinematic_velocity_pairs", prior.KinematicPairCount()},
+      {"rolling_shutter", packed.shutter},
+      {"observations", packed.observations},
+      {"solver", solver_name},
+      {"cuda_dense", use_dense},
+      {"cuda_fallback_iterative", cuda_fallback_iterative},
+      {"explicit_schur", true},
+      {"build_seconds", build_seconds},
+      {"linear_solver_seconds", linear_solver_seconds},
+      {"jacobian_seconds", res.gpu_elim_seconds + res.prior_seconds},
+      {"timing",
+       {{"gpu_elim_seconds", res.gpu_elim_seconds},
+        {"bcj_update_seconds", res.bcj_update_seconds},
+        {"gpu_cg_seconds", res.gpu_cg_seconds},
+        {"dense_solve_seconds", res.dense_solve_seconds},
+        {"prior_seconds", res.prior_seconds},
+        {"backsub_seconds", res.backsub_seconds},
+        {"residual_seconds", res.residual_seconds},
+        {"s_upper_mb", s_upper_mb}}},
+      {"threads", std::clamp(opt.workers, 1, std::max(1, int(std::thread::hardware_concurrency())))},
+      {"preconditioner", use_dense ? "NONE" : "BORDERED_CLUSTER_JACOBI"},
+      {"termination", res.termination},
+      {"termination_message", res.message},
+      {"successful_steps", res.successful_steps},
+      {"unsuccessful_steps", res.unsuccessful_steps},
+      {"residual_evaluations", res.residual_evals},
+      {"jacobian_evaluations", res.jacobian_evals},
+      {"linear_solves", res.linear_solves},
+      {"linear_iterations", res.linear_iterations},
+      {"maximum_linear_iterations", res.max_linear_iterations},
+      {"linear_iteration_limit_hits", res.linear_limit_hits},
+      {"max_linear_solver_iterations", use_dense ? 1 : max_cg_iters},
+      {"cg_truncated_termination", cg_truncated_termination},
+      {"function_tolerance", fn_tol},
+      {"iteration_profile", res.iteration_profile},
+      {"converged", res.converged && !cg_truncated_termination}};
+}
+
 }  // namespace geosun

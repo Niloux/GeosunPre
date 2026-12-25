@@ -107,6 +107,21 @@ GpuBaPackedProblem PackGpuBaProblem(const Reconstruction& m, const std::array<Ca
 // Upfront VRAM capacity check against free device memory (with 512 MiB safety margin).
 bool CanUseGpuBa(const GpuBaPackedProblem& packed);
 
+struct GpuBaTestHooks {
+  int force_dense_max_cols = -1;
+  bool force_dense_cholesky_failure = false;
+  int override_max_cg_iters = -1;
+};
+
+// Pure-FP64 GPU fused Schur Bundle Adjustment entry point.
+// Returns std::nullopt ONLY if problem doesn't meet dispatch criteria (when hooks == nullptr) or
+// exceeds free VRAM (+512 MiB), leaving `m` and `opt.shutter` completely untouched.
+// Throws std::runtime_error on any CUDA API/kernel error, non-finite initial state, or
+// unrecoverable solver failure.
+std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Camera, 2>& initial,
+                                        const std::string& stage, const OptimizationOptions& opt,
+                                        const GpuBaTestHooks* hooks = nullptr);
+
 struct GpuBaDebugSnapshot {
   bool eval_ok = false;
   int f_dim = 0;

@@ -1,6 +1,6 @@
 #include "sfm/optimization.h"
+#include "sfm/gpu_ba.h"
 #include "sfm/optimization_internal.h"
-#include "gpu/device.h"
 #include "io/scene.h"
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
@@ -20,19 +20,11 @@ class Progress : public ceres::IterationCallback {
   Clock::time_point last = Clock::now();
 
  public:
-  int max_invalid_steps = 0;
-  int invalid_steps = 0;
-  bool early_fp64_promote = false;
   ceres::CallbackReturnType operator()(const ceres::IterationSummary& s) override {
-    if (s.iteration > 0 && !s.step_is_valid)
-      ++invalid_steps;
+    (void)s;
     if (Seconds(last) >= 25) {
       Log("BA iteration " + std::to_string(s.iteration) + ", cost " + std::to_string(s.cost));
       last = Clock::now();
-    }
-    if (max_invalid_steps > 0 && invalid_steps >= max_invalid_steps) {
-      early_fp64_promote = true;
-      return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
     }
     return ceres::SOLVER_CONTINUE;
   }
@@ -150,6 +142,10 @@ std::vector<RelativePositionPrior> BuildRelativePositionPriors(
 }
 Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
               const OptimizationOptions& opt) {
+  if (opt.variable_images.empty() && m.Registered() >= 64) {
+    if (auto gpu_report = TryOptimizeGpuSchur(m, initial, stage, opt); gpu_report.has_value())
+      return *gpu_report;
+  }
   const int workers = opt.workers;
   const int iterations = opt.iterations;
   const auto& variable_images = opt.variable_images;
@@ -324,7 +320,6 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   const double observation_build_seconds = Seconds(started);
   if (used_images.size() < 2)
     throw std::runtime_error("Insufficient BA observations");
-  size_t variable_velocity_count = 0;
   for (uint32_t id : used_images) {
     const bool fixed_pose =
         (!metric && id == m.gauge_image) || (!variable_images.empty() && !variable_images.count(id));
@@ -340,7 +335,6 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       } else if (fixed_pose) {
         if (v_var) {
           problem.SetManifold(block, new ceres::SubsetManifold(13, {0, 1, 2, 3, 4, 5, 6}));
-          ++variable_velocity_count;
         } else {
           problem.SetManifold(block,
                               new ceres::SubsetManifold(13, {0, 1, 2, 3, 4, 5, 6, 10, 11, 12}));
@@ -350,7 +344,6 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           problem.SetManifold(
               block, new ceres::ProductManifold<ceres::EigenQuaternionManifold,
                                                 ceres::EuclideanManifold<9>>());
-          ++variable_velocity_count;
         } else {
           problem.SetManifold(
               block,
@@ -447,29 +440,11 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
   options.logging_type = ceres::SILENT;
   const bool global_large =
       has_variable_points && variable_images.empty() && used_images.size() >= 64;
-  size_t schur_cols = 0;
-  bool use_cuda_dense = false;
-  if (global_large) {
-    const size_t img_tangent = shutter ? (variable_velocity_count ? 12 : 9) : 6;
-    schur_cols = used_images.size() * img_tangent +
-                 used_cameras.size() * (shutter ? 9 : 8) + (rig_frames ? 6 : 0);
-    // Mixed-precision CUDA Cholesky holds ~12 B/entry on GPU (FP64 + FP32 lhs plus workspace).
-    const size_t dense_bytes = size_t(12) * schur_cols * schur_cols;
-    DeviceMemoryInfo mem;
-    if (schur_cols <= 12000 && TryQueryDeviceMemory(mem) &&
-        mem.free_bytes >= 2 * dense_bytes + (size_t(512) << 20))
-      use_cuda_dense = true;
-  }
-  const bool iterative = global_large && !use_cuda_dense;
+  const bool iterative = global_large;
   options.linear_solver_type = !has_variable_points
                                    ? ceres::DENSE_QR
-                                   : (use_cuda_dense
-                                          ? ceres::DENSE_SCHUR
-                                          : (iterative ? ceres::ITERATIVE_SCHUR : ceres::SPARSE_SCHUR));
-  if (use_cuda_dense) {
-    options.dense_linear_algebra_library_type = ceres::CUDA;
-    options.use_mixed_precision_solves = (schur_cols > 6000);
-  } else if (iterative) {
+                                   : (iterative ? ceres::ITERATIVE_SCHUR : ceres::SPARSE_SCHUR);
+  if (iterative) {
     options.preconditioner_type = ceres::SCHUR_JACOBI;
     // Explicit Schur CG uses our Bordered Cluster-Jacobi preconditioner (dependencies/ceres-schur.cmake);
     // cap generously above real-scene convergence (< 600 iters) so low-frequency modes never truncate.
@@ -487,128 +462,12 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           : (iterations <= 100 && planes.empty() && !prob_velocity_requested ? 1e-5 : 1e-6);
   options.parameter_tolerance = 0.0;
   Progress progress;
-  if (use_cuda_dense && options.use_mixed_precision_solves)
-    progress.max_invalid_steps = 4;
   options.callbacks.push_back(&progress);
   ceres::Solver::Summary summary;
   Log("BA " + stage + ": " + std::to_string(used_images.size()) + " images, " +
       std::to_string(observations) + " observations");
-  struct BaSnapshot {
-    std::vector<Eigen::Vector3d> points;
-    std::vector<std::array<double, 7>> poses;
-    std::array<std::array<double, 8>, 2> cameras{};
-    std::vector<std::array<double, 13>> shutter_images;
-    std::array<std::array<double, 9>, 2> shutter_cameras{};
-    std::array<double, 7> rig{};
-  };
-  std::optional<BaSnapshot> snapshot;
-  if (use_cuda_dense) {
-    BaSnapshot snap;
-    snap.points.resize(m.points.size());
-    for (size_t i = 0; i < m.points.size(); ++i)
-      snap.points[i] = m.points[i].xyz;
-    snap.poses.resize(m.images.size());
-    for (size_t i = 0; i < m.images.size(); ++i)
-      snap.poses[i] = m.images[i].pose.params;
-    for (size_t c = 0; c < 2; ++c)
-      snap.cameras[c] = m.cameras[c].params;
-    snap.shutter_images = shutter_images;
-    snap.shutter_cameras = shutter_cameras;
-    snap.rig = rig.params;
-    snapshot = std::move(snap);
-  }
-  auto restore_snapshot = [&] {
-    if (!snapshot)
-      return;
-    for (size_t i = 0; i < m.points.size(); ++i)
-      m.points[i].xyz = snapshot->points[i];
-    for (size_t i = 0; i < m.images.size(); ++i)
-      m.images[i].pose.params = snapshot->poses[i];
-    for (size_t c = 0; c < 2; ++c)
-      m.cameras[c].params = snapshot->cameras[c];
-    shutter_images = snapshot->shutter_images;
-    shutter_cameras = snapshot->shutter_cameras;
-    rig.params = snapshot->rig;
-  };
   const double build_seconds = Seconds(started);
   ceres::Solve(options, &problem, &summary);
-  bool mixed_precision_fallback = false;
-  bool cuda_fallback_iterative = false;
-  if (progress.early_fp64_promote && summary.IsSolutionUsable() && use_cuda_dense &&
-      options.use_mixed_precision_solves) {
-    const int used_iters = std::max(1, int(summary.iterations.size()) - 1);
-    const int remaining = iterations - used_iters;
-    if (remaining > 0) {
-      Log("BA CUDA mixed-precision hit " + std::to_string(progress.invalid_steps) +
-          " invalid steps; promoting hot state to CUDA FP64 (" + std::to_string(remaining) +
-          " iters left)");
-      const ceres::Solver::Summary first_summary = summary;
-      options.use_mixed_precision_solves = false;
-      options.max_num_iterations = remaining;
-      progress.max_invalid_steps = 0;
-      progress.early_fp64_promote = false;
-      mixed_precision_fallback = true;
-      ceres::Solver::Summary fp64_summary;
-      ceres::Solve(options, &problem, &fp64_summary);
-      if (fp64_summary.IsSolutionUsable()) {
-        summary = std::move(fp64_summary);
-        summary.initial_cost = first_summary.initial_cost;
-        summary.total_time_in_seconds += first_summary.total_time_in_seconds;
-        summary.preprocessor_time_in_seconds += first_summary.preprocessor_time_in_seconds;
-        summary.minimizer_time_in_seconds += first_summary.minimizer_time_in_seconds;
-        summary.postprocessor_time_in_seconds += first_summary.postprocessor_time_in_seconds;
-        summary.linear_solver_time_in_seconds += first_summary.linear_solver_time_in_seconds;
-        summary.jacobian_evaluation_time_in_seconds +=
-            first_summary.jacobian_evaluation_time_in_seconds;
-        summary.residual_evaluation_time_in_seconds +=
-            first_summary.residual_evaluation_time_in_seconds;
-        summary.num_successful_steps += first_summary.num_successful_steps;
-        summary.num_unsuccessful_steps += first_summary.num_unsuccessful_steps;
-        summary.num_linear_solves += first_summary.num_linear_solves;
-        summary.num_residual_evaluations += first_summary.num_residual_evaluations;
-        summary.num_jacobian_evaluations += first_summary.num_jacobian_evaluations;
-        auto merged_iters = first_summary.iterations;
-        int next_iter = merged_iters.empty() ? 0 : merged_iters.back().iteration + 1;
-        for (const auto& it : summary.iterations) {
-          if (it.iteration == 0 && !merged_iters.empty())
-            continue;
-          auto shifted = it;
-          shifted.iteration = next_iter++;
-          merged_iters.push_back(std::move(shifted));
-        }
-        summary.iterations = std::move(merged_iters);
-      } else {
-        summary = std::move(fp64_summary);
-      }
-    }
-  }
-  if (!summary.IsSolutionUsable() && use_cuda_dense && options.use_mixed_precision_solves) {
-    Log("BA CUDA mixed-precision failed (" + summary.message + "); retrying CUDA FP64");
-    restore_snapshot();
-    options.use_mixed_precision_solves = false;
-    options.max_num_iterations = iterations;
-    progress.max_invalid_steps = 0;
-    progress.early_fp64_promote = false;
-    mixed_precision_fallback = true;
-    summary = ceres::Solver::Summary();
-    ceres::Solve(options, &problem, &summary);
-  }
-  if (!summary.IsSolutionUsable() && use_cuda_dense) {
-    Log("BA CUDA DENSE_SCHUR failed (" + summary.message + "); falling back to ITERATIVE_SCHUR");
-    restore_snapshot();
-    use_cuda_dense = false;
-    cuda_fallback_iterative = true;
-    options.max_num_iterations = iterations;
-    progress.max_invalid_steps = 0;
-    progress.early_fp64_promote = false;
-    options.linear_solver_type = ceres::ITERATIVE_SCHUR;
-    options.preconditioner_type = ceres::SCHUR_JACOBI;
-    options.use_explicit_schur_complement = true;
-    options.max_linear_solver_iterations =
-        std::clamp(int(used_images.size() / 2), 1000, 1500);
-    summary = ceres::Solver::Summary();
-    ceres::Solve(options, &problem, &summary);
-  }
   if (!summary.IsSolutionUsable())
     throw std::runtime_error("BA failed: " + summary.BriefReport());
   if (shutter) {
@@ -655,7 +514,7 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
         std::to_string(summary.residual_evaluation_time_in_seconds) + " s, linear iterations " +
         std::to_string(linear_iterations));
   bool cg_truncated_termination = false;
-  if ((iterative || cuda_fallback_iterative) && summary.termination_type == ceres::CONVERGENCE &&
+  if (iterative && summary.termination_type == ceres::CONVERGENCE &&
       !summary.iterations.empty()) {
     const auto& last_it = summary.iterations.back();
     if (last_it.linear_solver_iterations >= options.max_linear_solver_iterations &&
@@ -683,10 +542,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           {"rolling_shutter", shutter != nullptr},
           {"observations", observations},
           {"solver", ceres::LinearSolverTypeToString(summary.linear_solver_type_used)},
-          {"cuda_dense", use_cuda_dense},
-          {"mixed_precision", summary.mixed_precision_solves_used},
-          {"mixed_precision_fallback", mixed_precision_fallback},
-          {"cuda_fallback_iterative", cuda_fallback_iterative},
+          {"cuda_dense", false},
+          {"cuda_fallback_iterative", false},
           {"explicit_schur", options.use_explicit_schur_complement},
           {"build_seconds", build_seconds},
           {"linear_solver_seconds", summary.linear_solver_time_in_seconds},

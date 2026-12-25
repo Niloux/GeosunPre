@@ -1904,9 +1904,10 @@ __global__ void SolvePointDyAndAccumDmKernel(int num_tracks, double inv_radius,
                                              const GpuBaTrackMeta* tracks, const double* inv_ED,
                                              const double* g_y, const double* etf_dz,
                                              const double* diag_EtE, double* dy_out,
-                                             double* dm_accum) {
+                                             double* dm_and_gdot_accum) {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   double local_dm = 0.0;
+  double local_gdot = 0.0;
   if (tid < num_tracks) {
     if (tracks[tid].is_fixed) {
       dy_out[tid * 3 + 0] = 0.0;
@@ -1935,23 +1936,190 @@ __global__ void SolvePointDyAndAccumDmKernel(int num_tracks, double inv_radius,
       const double dy2_0 = diag_EtE[tid * 3 + 0] * inv_radius;
       const double dy2_1 = diag_EtE[tid * 3 + 1] * inv_radius;
       const double dy2_2 = diag_EtE[tid * 3 + 2] * inv_radius;
-      local_dm = -(g0 * d0 + g1 * d1 + g2 * d2) + dy2_0 * d0 * d0 + dy2_1 * d1 * d1 +
-                 dy2_2 * d2 * d2;
+      local_gdot = g0 * d0 + g1 * d1 + g2 * d2;
+      local_dm = -local_gdot + dy2_0 * d0 * d0 + dy2_1 * d1 * d1 + dy2_2 * d2 * d2;
     }
   }
   local_dm = WarpReduceSum(local_dm);
+  local_gdot = WarpReduceSum(local_gdot);
   __shared__ double sh_dm[8];
+  __shared__ double sh_gd[8];
   const int w = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  if (lane == 0)
+  if (lane == 0) {
     sh_dm[w] = local_dm;
+    sh_gd[w] = local_gdot;
+  }
   __syncthreads();
   if (w == 0) {
     const int n_warps = blockDim.x >> 5;
     double s = (lane < n_warps) ? sh_dm[lane] : 0.0;
+    double sg = (lane < n_warps) ? sh_gd[lane] : 0.0;
+    s = WarpReduceSum(s);
+    sg = WarpReduceSum(sg);
+    if (lane == 0) {
+      if (s != 0.0)
+        atomicAdd(&dm_and_gdot_accum[0], s);
+      if (sg != 0.0)
+        atomicAdd(&dm_and_gdot_accum[1], sg);
+    }
+  }
+}
+
+__global__ void UpdateCandidatePointsKernel(int num_tracks, double alpha,
+                                            const GpuBaTrackMeta* tracks, const double* points,
+                                            const double* s_pt, const double* dy,
+                                            double* cand_points) {
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_tracks)
+    return;
+  if (tracks[tid].is_fixed) {
+    cand_points[tid * 3 + 0] = points[tid * 3 + 0];
+    cand_points[tid * 3 + 1] = points[tid * 3 + 1];
+    cand_points[tid * 3 + 2] = points[tid * 3 + 2];
+  } else {
+    cand_points[tid * 3 + 0] = points[tid * 3 + 0] + alpha * s_pt[tid * 3 + 0] * dy[tid * 3 + 0];
+    cand_points[tid * 3 + 1] = points[tid * 3 + 1] + alpha * s_pt[tid * 3 + 1] * dy[tid * 3 + 1];
+    cand_points[tid * 3 + 2] = points[tid * 3 + 2] + alpha * s_pt[tid * 3 + 2] * dy[tid * 3 + 2];
+  }
+}
+
+__global__ void EvalObsCostOnlyKernel(bool shutter, const GpuBaObs* obs, const int* obs_track_id,
+                                      int num_obs, const double* points, const double* img_params,
+                                      const GpuBaImageDesc* images, const double* cam_params,
+                                      double* out_cost, int* eval_failed) {
+  double local_cost = 0.0;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_obs) {
+    const GpuBaObs o = obs[idx];
+    const int tid = obs_track_id[idx];
+    const GpuBaImageDesc img_desc = images[o.img_idx];
+    const int img_stride = shutter ? 13 : 7;
+    const int cam_stride = shutter ? 9 : 8;
+    const double* pose = img_params + size_t(o.img_idx) * img_stride;
+    const double* cam = cam_params + size_t(img_desc.cam_id) * cam_stride;
+
+    double R[9];
+    QuatToRotMatDev(pose, R);
+    const double px3 = points[tid * 3 + 0];
+    const double py3 = points[tid * 3 + 1];
+    const double pz3 = points[tid * 3 + 2];
+    const double rx = R[0] * px3 + R[1] * py3 + R[2] * pz3;
+    const double ry = R[3] * px3 + R[4] * py3 + R[5] * pz3;
+    const double rz = R[6] * px3 + R[7] * py3 + R[8] * pz3;
+    const double base_z = rz + pose[6];
+    if (base_z <= 1e-6) {
+      atomicExch(eval_failed, 1);
+    } else {
+      double vx = rx + pose[4];
+      double vy = ry + pose[5];
+      double vz = base_z;
+      if (shutter) {
+        const double readout = cam[8];
+        const double bx = vx - o.s * readout * pose[10];
+        const double by = vy - o.s * readout * pose[11];
+        const double bz = vz - o.s * readout * pose[12];
+        double Rrs[9], dummy[9];
+        RodriguesAndLeftJacDev(o.s * pose[7], o.s * pose[8], o.s * pose[9], Rrs, dummy, false);
+        vx = Rrs[0] * bx + Rrs[1] * by + Rrs[2] * bz;
+        vy = Rrs[3] * bx + Rrs[4] * by + Rrs[5] * bz;
+        vz = Rrs[6] * bx + Rrs[7] * by + Rrs[8] * bz;
+      }
+      if (vz <= 1e-6) {
+        atomicExch(eval_failed, 1);
+      } else {
+        double ux, uy;
+        double dv[6], dcam[16];
+        ProjectAndJacobiansDev(cam, vx, vy, vz, ux, uy, dv, dcam, false, false);
+        const double ex = ux - o.px;
+        const double ey = uy - o.py;
+        const double sq = ex * ex + ey * ey;
+        constexpr double a = 2.0;
+        local_cost = 0.5 * ((sq <= a * a) ? sq : (2.0 * a * sqrt(sq) - a * a));
+        if (o.depth_gain > 0.0 && base_z < o.depth_min) {
+          const double rd = o.depth_gain * (o.depth_min - base_z);
+          local_cost += 0.5 * rd * rd;
+        }
+      }
+    }
+  }
+  local_cost = WarpReduceSum(local_cost);
+  __shared__ double sh_c[8];
+  const int w = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (lane == 0)
+    sh_c[w] = local_cost;
+  __syncthreads();
+  if (w == 0) {
+    const int n_warps = blockDim.x >> 5;
+    double s = (lane < n_warps) ? sh_c[lane] : 0.0;
     s = WarpReduceSum(s);
     if (lane == 0 && s != 0.0)
-      atomicAdd(dm_accum, s);
+      atomicAdd(out_cost, s);
+  }
+}
+
+__global__ void EvalPlaneCostOnlyKernel(const GpuBaPlane* planes, const int* plane_track_id,
+                                        int num_planes, const double* points, double a2,
+                                        double* out_cost) {
+  double local_cost = 0.0;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_planes) {
+    const GpuBaPlane pl = planes[idx];
+    const int tid = plane_track_id[idx];
+    const double rp = pl.ux * (points[tid * 3 + 0] - pl.cx) +
+                      pl.uy * (points[tid * 3 + 1] - pl.cy) +
+                      pl.uz * (points[tid * 3 + 2] - pl.cz);
+    local_cost = 0.5 * pl.weight * a2 * log(1.0 + (rp * rp) / a2);
+  }
+  local_cost = WarpReduceSum(local_cost);
+  __shared__ double sh_c[8];
+  const int w = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (lane == 0)
+    sh_c[w] = local_cost;
+  __syncthreads();
+  if (w == 0) {
+    const int n_warps = blockDim.x >> 5;
+    double s = (lane < n_warps) ? sh_c[lane] : 0.0;
+    s = WarpReduceSum(s);
+    if (lane == 0 && s != 0.0)
+      atomicAdd(out_cost, s);
+  }
+}
+
+__device__ __forceinline__ double WarpReduceMax(double v) {
+  for (int offset = 16; offset > 0; offset >>= 1)
+    v = fmax(v, __shfl_down_sync(0xFFFFFFFFu, v, offset));
+  return v;
+}
+
+__global__ void ComputePtGradInfKernel(int num_tracks, bool from_scaled_gy,
+                                       const GpuBaTrackMeta* tracks, const double* g_y,
+                                       const double* s_pt, double* block_max) {
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  double v = 0.0;
+  if (tid < num_tracks && !tracks[tid].is_fixed) {
+    for (int a = 0; a < 3; ++a) {
+      double g = fabs(g_y[tid * 3 + a]);
+      if (from_scaled_gy)
+        g /= s_pt[tid * 3 + a];
+      v = fmax(v, g);
+    }
+  }
+  v = WarpReduceMax(v);
+  __shared__ double sh_m[8];
+  const int w = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (lane == 0)
+    sh_m[w] = v;
+  __syncthreads();
+  if (w == 0) {
+    const int n_warps = blockDim.x >> 5;
+    double m = (lane < n_warps) ? sh_m[lane] : 0.0;
+    m = WarpReduceMax(m);
+    if (lane == 0)
+      block_max[blockIdx.x] = m;
   }
 }
 
@@ -2027,10 +2195,14 @@ struct GpuBaCudaState {
   CudaArray<int> d_bucket2_scratch_offsets;
   CudaArray<double> d_bucket2_ef;
 
-  // Dynamic state
+  // Dynamic state (current & candidate for O(1) swap on accept)
   CudaArray<double> d_points;
   CudaArray<double> d_img_params;
   CudaArray<double> d_cam_params;
+  CudaArray<double> d_cand_points;
+  CudaArray<double> d_cand_img_params;
+  CudaArray<double> d_cand_cam_params;
+  CudaArray<double> d_pt_grad_block_max;
 
   // Upper-triangular Block-CSR S_upper
   CudaArray<int> d_row_ptr;
@@ -2206,6 +2378,9 @@ bool GpuBaInitStaticAndBuildUpperCsr(GpuBaCudaState* st, const GpuBaCudaInitDesc
   st->d_img_params.Upload(desc.init_img_params, size_t(desc.num_images) * size_t(img_stride),
                           st->stream, "d_img_params");
   st->d_cam_params.Upload(desc.init_cam_params, size_t(2 * cam_stride), st->stream, "d_cam_params");
+  st->d_cand_points.Alloc(size_t(desc.num_tracks) * 3, "d_cand_points");
+  st->d_cand_img_params.Alloc(size_t(desc.num_images) * size_t(img_stride), "d_cand_img_params");
+  st->d_cand_cam_params.Alloc(size_t(2 * cam_stride), "d_cand_cam_params");
 
   // Build upper-triangular adjacency bitset on GPU.
   const int words_per_row = (desc.num_f_blocks + 31) / 32;
@@ -2348,7 +2523,7 @@ bool GpuBaInitStaticAndBuildUpperCsr(GpuBaCudaState* st, const GpuBaCudaInitDesc
   st->d_S_dz.Alloc(size_t(desc.total_f_tangent_dim), "d_S_dz");
   st->d_dy.Alloc(size_t(desc.num_tracks) * 3, "d_dy");
   st->d_etf_dz.Alloc(size_t(desc.num_tracks) * 3, "d_etf_dz");
-  st->d_dm_accum.Alloc(1, "d_dm_accum");
+  st->d_dm_accum.Alloc(2, "d_dm_accum");
   st->d_cg_scalars.Alloc(2, "d_cg_scalars");
 
   CheckCuda(cudaStreamSynchronize(st->stream), "init sync");
@@ -2928,7 +3103,8 @@ GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double
 }
 
 bool GpuBaBackSubstituteAndModelCostChange(GpuBaCudaState* st, double radius,
-                                           double* out_model_cost_change) {
+                                           double* out_model_cost_change,
+                                           double* out_pt_g_dot_dy) {
   EnsureCudaDeviceOnCurrentThread();
   st->d_etf_dz.Zero(st->stream, "zero etf_dz");
   st->d_dm_accum.Zero(st->stream, "zero dm_accum");
@@ -2957,19 +3133,126 @@ bool GpuBaBackSubstituteAndModelCostChange(GpuBaCudaState* st, double radius,
   }
 
   int h_fail = 0;
-  double h_dm = 0.0;
+  double h_vals[2] = {0.0, 0.0};
   CheckCuda(cudaMemcpyAsync(&h_fail, st->d_eval_failed.ptr, sizeof(int), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H backsub fail");
-  CheckCuda(cudaMemcpyAsync(&h_dm, st->d_dm_accum.ptr, sizeof(double), cudaMemcpyDeviceToHost,
+  CheckCuda(cudaMemcpyAsync(h_vals, st->d_dm_accum.ptr, 2 * sizeof(double), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H dm_accum");
   CheckCuda(cudaStreamSynchronize(st->stream), "BackSub sync");
-  if (h_fail != 0 || !std::isfinite(h_dm))
+  if (h_fail != 0 || !std::isfinite(h_vals[0]) || !std::isfinite(h_vals[1]))
     return false;
   if (out_model_cost_change)
-    *out_model_cost_change = 0.5 * h_dm;
+    *out_model_cost_change = 0.5 * h_vals[0];
+  if (out_pt_g_dot_dy)
+    *out_pt_g_dot_dy = h_vals[1];
   return true;
+}
+
+double GpuBaComputeUnscaledPtGradInf(GpuBaCudaState* st, bool from_scaled_gy) {
+  EnsureCudaDeviceOnCurrentThread();
+  if (st->num_tracks <= 0)
+    return 0.0;
+  const int grid = (st->num_tracks + 255) / 256;
+  st->d_pt_grad_block_max.Alloc(size_t(grid), "d_pt_grad_block_max");
+  ComputePtGradInfKernel<<<grid, 256, 0, st->stream>>>(
+      st->num_tracks, from_scaled_gy, st->d_tracks.ptr, st->d_g_y.ptr, st->d_s_pt.ptr,
+      st->d_pt_grad_block_max.ptr);
+  CheckCuda(cudaGetLastError(), "ComputePtGradInfKernel");
+  std::vector<double> h_max(size_t(grid), 0.0);
+  CheckCuda(cudaMemcpyAsync(h_max.data(), st->d_pt_grad_block_max.ptr,
+                            size_t(grid) * sizeof(double), cudaMemcpyDeviceToHost, st->stream),
+            "D2H pt_grad_max");
+  CheckCuda(cudaStreamSynchronize(st->stream), "pt_grad_max sync");
+  double m = 0.0;
+  for (double v : h_max)
+    m = std::max(m, v);
+  return m;
+}
+
+void GpuBaDownloadScaledGz(const GpuBaCudaState* st, double* out_g_z_scaled) {
+  EnsureCudaDeviceOnCurrentThread();
+  if (out_g_z_scaled && st->total_f_tangent_dim > 0) {
+    CheckCuda(cudaMemcpyAsync(out_g_z_scaled, st->d_g_z.ptr,
+                              size_t(st->total_f_tangent_dim) * sizeof(double),
+                              cudaMemcpyDeviceToHost, st->stream),
+              "D2H g_z_scaled");
+    CheckCuda(cudaStreamSynchronize(st->stream), "g_z_scaled sync");
+  }
+}
+
+void GpuBaLaunchCandidateCostAsync(GpuBaCudaState* st, double alpha, const double* cand_img_params,
+                                   const double* cand_cam_params) {
+  EnsureCudaDeviceOnCurrentThread();
+  const int img_stride = st->shutter ? 13 : 7;
+  const int cam_stride = st->shutter ? 9 : 8;
+  if (st->num_tracks > 0) {
+    UpdateCandidatePointsKernel<<<(st->num_tracks + 255) / 256, 256, 0, st->stream>>>(
+        st->num_tracks, alpha, st->d_tracks.ptr, st->d_points.ptr, st->d_s_pt.ptr, st->d_dy.ptr,
+        st->d_cand_points.ptr);
+    CheckCuda(cudaGetLastError(), "UpdateCandidatePointsKernel");
+  }
+  if (st->num_images > 0)
+    CheckCuda(cudaMemcpyAsync(st->d_cand_img_params.ptr, cand_img_params,
+                              size_t(st->num_images) * size_t(img_stride) * sizeof(double),
+                              cudaMemcpyHostToDevice, st->stream),
+              "H2D cand_img_params");
+  CheckCuda(cudaMemcpyAsync(st->d_cand_cam_params.ptr, cand_cam_params,
+                            size_t(2 * cam_stride) * sizeof(double), cudaMemcpyHostToDevice,
+                            st->stream),
+            "H2D cand_cam_params");
+
+  st->d_obs_cost.Zero(st->stream, "zero cand obs_cost");
+  st->d_eval_failed.Zero(st->stream, "zero cand eval_failed");
+  if (st->num_obs > 0) {
+    EvalObsCostOnlyKernel<<<(st->num_obs + 255) / 256, 256, 0, st->stream>>>(
+        st->shutter, st->d_obs.ptr, st->d_obs_track_id.ptr, st->num_obs, st->d_cand_points.ptr,
+        st->d_cand_img_params.ptr, st->d_images.ptr, st->d_cand_cam_params.ptr, st->d_obs_cost.ptr,
+        st->d_eval_failed.ptr);
+    CheckCuda(cudaGetLastError(), "EvalObsCostOnlyKernel");
+  }
+  if (st->num_planes > 0) {
+    EvalPlaneCostOnlyKernel<<<(st->num_planes + 255) / 256, 256, 0, st->stream>>>(
+        st->d_planes.ptr, st->d_plane_track_id.ptr, st->num_planes, st->d_cand_points.ptr,
+        st->plane_a2, st->d_obs_cost.ptr);
+    CheckCuda(cudaGetLastError(), "EvalPlaneCostOnlyKernel");
+  }
+}
+
+bool GpuBaFinishCandidateCost(GpuBaCudaState* st, double* out_obs_cost) {
+  EnsureCudaDeviceOnCurrentThread();
+  int h_fail = 0;
+  double h_cost = 0.0;
+  CheckCuda(cudaMemcpyAsync(&h_fail, st->d_eval_failed.ptr, sizeof(int), cudaMemcpyDeviceToHost,
+                            st->stream),
+            "D2H cand eval_failed");
+  CheckCuda(cudaMemcpyAsync(&h_cost, st->d_obs_cost.ptr, sizeof(double), cudaMemcpyDeviceToHost,
+                            st->stream),
+            "D2H cand obs_cost");
+  CheckCuda(cudaStreamSynchronize(st->stream), "cand cost sync");
+  if (h_fail != 0 || !std::isfinite(h_cost))
+    return false;
+  if (out_obs_cost)
+    *out_obs_cost = h_cost;
+  return true;
+}
+
+void GpuBaAcceptCandidateState(GpuBaCudaState* st) {
+  std::swap(st->d_points.ptr, st->d_cand_points.ptr);
+  std::swap(st->d_img_params.ptr, st->d_cand_img_params.ptr);
+  std::swap(st->d_cam_params.ptr, st->d_cand_cam_params.ptr);
+}
+
+void GpuBaDownloadPoints(const GpuBaCudaState* st, double* out_points) {
+  EnsureCudaDeviceOnCurrentThread();
+  if (out_points && st->num_tracks > 0) {
+    CheckCuda(cudaMemcpyAsync(out_points, st->d_points.ptr,
+                              size_t(st->num_tracks) * 3 * sizeof(double), cudaMemcpyDeviceToHost,
+                              st->stream),
+              "D2H points");
+    CheckCuda(cudaStreamSynchronize(st->stream), "download points sync");
+  }
 }
 
 void GpuBaDownloadLinearStep(const GpuBaCudaState* st, double* out_dz, double* out_s_dz,

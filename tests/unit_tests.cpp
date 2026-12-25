@@ -12463,6 +12463,394 @@ void TestGpuBaSpMvSolversAndBackSubstituteParity() {
   }
 }
 
+void TestGpuBaEndToEndConvergenceBoundsAndFallback() {
+  Camera cam0;
+  cam0.width = 3000;
+  cam0.height = 4000;
+  cam0.params = {970.0, 970.0, 1500.0, 2000.0, -0.03, 0.002, -0.001, 0.0002};
+  Camera cam1 = cam0;
+  cam1.params[0] = 965.0;
+  cam1.params[1] = 965.0;
+  cam1.params[2] = 1492.0;
+  cam1.params[3] = 2010.0;
+
+  // Helper: build a clean 6D metric scene with rig, planes, fixed_points, perturbed poses/points/cams.
+  auto make_6d_scene = [&](uint32_t num_imgs, int num_pts, uint32_t seed, Reconstruction& gt_out,
+                           Reconstruction& pert_out, OptimizationOptions& opt_out) {
+    gt_out = Reconstruction{};
+    gt_out.cameras = {cam0, cam1};
+    gt_out.gauge_image = 0;
+    gt_out.scale_image = 1;
+    gt_out.gauge_baseline = 0.12;
+    gt_out.images.resize(num_imgs);
+    std::vector<Eigen::Vector3d> nav(num_imgs);
+    for (uint32_t i = 0; i < num_imgs; ++i) {
+      gt_out.images[i].camera = i % 2;
+      gt_out.images[i].registered = true;
+      nav[i] = Eigen::Vector3d(0.22 * double(i / 2), 0.12 * double(i % 2),
+                               0.04 * std::sin(0.25 * double(i)));
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.03 * std::sin(0.2 * double(i)),
+                            Eigen::Vector3d(0.2, 1.0, -0.1).normalized()));
+      gt_out.images[i].pose.Set(q, -(q * nav[i]));
+    }
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u_ang_x(-1.1, 1.1), u_ang_y(-1.1, 1.1), uz(1.8, 6.5),
+        pix_n(-0.15, 0.15);
+    for (int pi = 0; pi < num_pts; ++pi) {
+      const double z = uz(rng);
+      const double cx_mid = 0.11 * double(num_imgs / 2);
+      ModelPoint pt;
+      pt.xyz = Eigen::Vector3d(cx_mid + z * std::tan(u_ang_x(rng)), z * std::tan(u_ang_y(rng)), z);
+      const uint32_t len = std::min<uint32_t>(num_imgs, 8);
+      const uint32_t start = uint32_t((pi * 2) % std::max<uint32_t>(1, num_imgs - len + 1));
+      for (uint32_t id = start; id < start + len; ++id) {
+        const Eigen::Vector3d v = gt_out.images[id].pose.Apply(pt.xyz);
+        if (v.z() <= 0.4)
+          continue;
+        const Eigen::Vector2d px =
+            gt_out.cameras[gt_out.images[id].camera].Project(v) +
+            Eigen::Vector2d(pix_n(rng), pix_n(rng));
+        if (px.x() < 20 || px.x() > cam0.width - 20 || px.y() < 20 || px.y() > cam0.height - 20)
+          continue;
+        const uint32_t fid = uint32_t(gt_out.images[id].pixels.size());
+        gt_out.images[id].pixels.push_back(px);
+        gt_out.images[id].points.push_back(uint64_t(gt_out.points.size()));
+        pt.track.push_back({id, fid});
+      }
+      if (pt.track.size() >= 2)
+        gt_out.points.push_back(std::move(pt));
+    }
+
+    pert_out = gt_out;
+    std::normal_distribution<double> p_rot(0.0, 0.004), p_tr(0.0, 0.015), p_pt(0.0, 0.02);
+    for (uint32_t i = 0; i < num_imgs; ++i) {
+      const Eigen::Vector3d dr(p_rot(rng), p_rot(rng), p_rot(rng));
+      const Eigen::Quaterniond dq(Eigen::AngleAxisd(dr.norm(), dr.norm() > 1e-12 ? dr.normalized()
+                                                                                 : Eigen::Vector3d::UnitX()));
+      const Eigen::Quaterniond q = (dq * gt_out.images[i].pose.Rotation()).normalized();
+      const Eigen::Vector3d c = gt_out.images[i].pose.Center() +
+                                Eigen::Vector3d(p_tr(rng), p_tr(rng), p_tr(rng));
+      pert_out.images[i].pose.Set(q, -(q * c));
+    }
+    for (size_t pi = 1; pi < pert_out.points.size(); ++pi)
+      pert_out.points[pi].xyz += Eigen::Vector3d(p_pt(rng), p_pt(rng), p_pt(rng));
+    pert_out.cameras[0].params[0] += 3.0;
+    pert_out.cameras[1].params[1] -= 2.5;
+
+    opt_out = OptimizationOptions{};
+    opt_out.workers = 2;
+    opt_out.iterations = 60;
+    opt_out.function_tolerance = 1e-9;
+    opt_out.navigation = nav;
+    opt_out.fixed_points.insert(0);
+    for (uint32_t i = 0; i + 1 < num_imgs; i += 2)
+      opt_out.frames.push_back(
+          {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    if (pert_out.points.size() > 5) {
+      opt_out.planes.push_back({2, gt_out.points[2].xyz, Eigen::Vector3d(0, 0, 1), 0.02});
+      opt_out.planes.push_back({3, gt_out.points[3].xyz, Eigen::Vector3d(0, 1, 0), 0.02});
+    }
+  };
+
+  // 1. 6D end-to-end parity: Ceres vs GPU Path 1 (Dense) & Path 2 (Iterative)
+  {
+    Reconstruction gt, pert;
+    OptimizationOptions opt;
+    make_6d_scene(16, 320, 20261231, gt, pert, opt);
+
+    Reconstruction m_ceres = pert;
+    const Json rep_ceres = Optimize(m_ceres, {cam0, cam1}, "principal", opt);
+    Require(rep_ceres.at("converged").get<bool>(), "6D Ceres reference must converge");
+    Require(!rep_ceres.contains("mixed_precision") &&
+                !rep_ceres.contains("mixed_precision_fallback"),
+            "Retired mixed_precision keys must be removed from Ceres report");
+
+    for (const bool dense_path : {true, false}) {
+      Reconstruction m_gpu = pert;
+      GpuBaTestHooks hooks;
+      hooks.force_dense_max_cols = dense_path ? 10000 : 0;
+      const auto rep_opt = TryOptimizeGpuSchur(m_gpu, {cam0, cam1}, "principal", opt, &hooks);
+      Require(rep_opt.has_value(), "6D GPU BA must run");
+      const Json& rep = *rep_opt;
+      const std::string tag = dense_path ? "6D_Dense" : "6D_Iter";
+      Require(rep.at("solver").get<std::string>() ==
+                  (dense_path ? "GPU_DENSE_SCHUR" : "GPU_ITERATIVE_SCHUR"),
+              tag + ": unexpected solver name");
+      Require(rep.at("converged").get<bool>(), tag + ": must converge");
+      Require(!rep.at("cg_truncated_termination").get<bool>(), tag + ": must not truncate CG");
+      Require(!rep.contains("mixed_precision") && !rep.contains("mixed_precision_fallback"),
+              tag + ": retired keys must be absent");
+      Require(rep.at("timing").contains("gpu_elim_seconds") &&
+                  rep.at("timing").contains("prior_seconds") &&
+                  rep.at("timing").contains("backsub_seconds") &&
+                  rep.at("timing").contains("s_upper_mb"),
+              tag + ": missing GPU sub-timings");
+
+      const double c_ref = rep_ceres.at("final_cost").get<double>();
+      const double c_gpu = rep.at("final_cost").get<double>();
+      const double c_rel = std::abs(c_gpu - c_ref) / std::max(1.0, std::abs(c_ref));
+      Require(c_rel < 1e-5, tag + ": final_cost diff rel=" + std::to_string(c_rel));
+      double max_center_diff = 0.0;
+      for (size_t i = 0; i < m_gpu.images.size(); ++i)
+        max_center_diff =
+            std::max(max_center_diff, (m_gpu.images[i].pose.Center() - m_ceres.images[i].pose.Center()).norm());
+      Require(max_center_diff < 1e-4,
+              tag + ": max camera center diff=" + std::to_string(max_center_diff));
+      double max_cam_diff = 0.0;
+      for (int c = 0; c < 2; ++c)
+        for (int k = 0; k < 8; ++k)
+          max_cam_diff =
+              std::max(max_cam_diff,
+                       std::abs(m_gpu.cameras[c].params[k] - m_ceres.cameras[c].params[k]) /
+                           std::max(1.0, std::abs(m_ceres.cameras[c].params[k])));
+      Require(max_cam_diff < 1e-3, tag + ": max intrinsics diff=" + std::to_string(max_cam_diff));
+    }
+
+    // 4. Path 1 forced Cholesky FAILURE -> Path 2 recovery (Review Focus #5)
+    {
+      Reconstruction m_rec = pert;
+      GpuBaTestHooks hooks;
+      hooks.force_dense_max_cols = 10000;
+      hooks.force_dense_cholesky_failure = true;
+      const auto rep_opt = TryOptimizeGpuSchur(m_rec, {cam0, cam1}, "principal", opt, &hooks);
+      Require(rep_opt.has_value(), "Path 1->2 recovery must return report");
+      const Json& rep = *rep_opt;
+      Require(rep.at("cuda_fallback_iterative").get<bool>(),
+              "Recovery must set cuda_fallback_iterative=true");
+      Require(rep.at("solver").get<std::string>() == "GPU_ITERATIVE_SCHUR",
+              "Recovery solver must be GPU_ITERATIVE_SCHUR");
+      Require(rep.at("converged").get<bool>(), "Recovery must converge");
+      const double c_ref = rep_ceres.at("final_cost").get<double>();
+      const double c_rec = rep.at("final_cost").get<double>();
+      const double c_rel = std::abs(c_rec - c_ref) / std::max(1.0, std::abs(c_ref));
+      Require(c_rel < 1e-5, "Recovery final_cost diff rel=" + std::to_string(c_rel));
+    }
+  }
+
+  // 2. 12D rolling-shutter end-to-end parity: Ceres vs GPU Path 1 & Path 2
+  {
+    constexpr uint32_t kN = 24;
+    Reconstruction gt;
+    gt.cameras = {cam0, cam1};
+    gt.images.resize(kN);
+    ShutterMotion gt_sh;
+    gt_sh.axis = 0;
+    gt_sh.readout = {0.022, 0.022};
+    gt_sh.rotation.resize(kN);
+    gt_sh.velocity.resize(kN);
+    std::vector<Eigen::Vector3d> nav(kN), imu_omega(kN);
+    const Eigen::Vector3d v_world_gt(1.2, 0.16, -0.08);
+    const Eigen::Vector3d omega_world_gt(0.95, -0.75, 0.55);
+    const double dt_step = 0.25;
+    for (uint32_t i = 0; i < kN; ++i) {
+      gt.images[i].camera = i % 2;
+      gt.images[i].registered = true;
+      nav[i] = v_world_gt * (dt_step * double(i / 2)) + Eigen::Vector3d(0.0, 0.12 * double(i % 2), 0.0);
+      const Eigen::Quaterniond q(
+          Eigen::AngleAxisd(0.03 * std::cos(0.3 * double(i / 2)),
+                            Eigen::Vector3d(0.2, 1.0, 0.1).normalized()));
+      gt.images[i].pose.Set(q, -(q * nav[i]));
+      imu_omega[i] = q * omega_world_gt;
+      gt_sh.rotation[i] = gt_sh.readout[i % 2] * imu_omega[i];
+      gt_sh.velocity[i] = q * v_world_gt;
+    }
+    std::mt19937 rng(20261232);
+    std::uniform_real_distribution<double> u_ang_x(-1.05, 1.05), u_ang_y(-1.05, 1.05), uz(1.8, 6.5),
+        pix_n(-0.15, 0.15);
+    for (int pi = 0; pi < 360; ++pi) {
+      const double z = uz(rng);
+      const uint32_t start = uint32_t((pi * 2) % (kN - 5));
+      const Eigen::Vector3d mid_c = nav[start + 2];
+      ModelPoint pt;
+      pt.xyz = Eigen::Vector3d(mid_c.x() + z * std::tan(u_ang_x(rng)),
+                               mid_c.y() + z * std::tan(u_ang_y(rng)), mid_c.z() + z);
+      for (uint32_t id = start; id < start + 6; ++id) {
+        const auto& c = gt.cameras[gt.images[id].camera];
+        const Eigen::Vector3d v_ref = gt.images[id].pose.Apply(pt.xyz);
+        if (v_ref.z() <= 0.4)
+          continue;
+        Eigen::Vector2d px = c.Project(v_ref);
+        const double s = gt_sh.Fraction(c, px);
+        const Eigen::Vector3d v_exp = gt_sh.Apply(id, gt.images[id].camera, s, v_ref);
+        if (v_exp.z() <= 0.4)
+          continue;
+        px = c.Project(v_exp) + Eigen::Vector2d(pix_n(rng), pix_n(rng));
+        if (px.x() < 20 || px.x() > cam0.width - 20 || px.y() < 20 || px.y() > cam0.height - 20)
+          continue;
+        const uint32_t fid = uint32_t(gt.images[id].pixels.size());
+        gt.images[id].pixels.push_back(px);
+        gt.images[id].points.push_back(uint64_t(gt.points.size()));
+        pt.track.push_back({id, fid});
+      }
+      if (pt.track.size() >= 2)
+        gt.points.push_back(std::move(pt));
+    }
+
+    Reconstruction pert = gt;
+    ShutterMotion pert_sh = gt_sh;
+    pert_sh.readout = {0.016, 0.015};
+    std::normal_distribution<double> pr(0.0, 0.003), pt_n(0.0, 0.012);
+    for (uint32_t i = 0; i < kN; ++i) {
+      pert_sh.rotation[i] += Eigen::Vector3d(0.002, -0.0015, 0.001);
+      pert_sh.velocity[i] += Eigen::Vector3d(0.05, -0.03, 0.02);
+      const Eigen::Vector3d dr(pr(rng), pr(rng), pr(rng));
+      const Eigen::Quaterniond dq(Eigen::AngleAxisd(dr.norm(), dr.norm() > 1e-12 ? dr.normalized()
+                                                                                 : Eigen::Vector3d::UnitX()));
+      const Eigen::Quaterniond q = (dq * gt.images[i].pose.Rotation()).normalized();
+      const Eigen::Vector3d c = gt.images[i].pose.Center() + Eigen::Vector3d(pt_n(rng), pt_n(rng), pt_n(rng));
+      pert.images[i].pose.Set(q, -(q * c));
+    }
+    for (auto& pt : pert.points)
+      pt.xyz += Eigen::Vector3d(pt_n(rng), pt_n(rng), pt_n(rng));
+
+    OptimizationOptions base_opt;
+    base_opt.workers = 2;
+    base_opt.iterations = 80;
+    base_opt.function_tolerance = 1e-9;
+    base_opt.navigation = nav;
+    base_opt.imu_omega = imu_omega;
+    for (uint32_t i = 0; i + 1 < kN; i += 2)
+      base_opt.frames.push_back(
+          {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+    for (uint32_t i = 0; i < kN; ++i)
+      base_opt.shutter_velocities.push_back({i, v_world_gt, 0.04});
+    for (uint32_t i = 0; i + 2 < kN; i += 2)
+      base_opt.kinematic_pairs.push_back({i, i + 2, dt_step});
+
+    Reconstruction m_ceres = pert;
+    ShutterMotion sh_ceres = pert_sh;
+    OptimizationOptions opt_ceres = base_opt;
+    opt_ceres.shutter = &sh_ceres;
+    const Json rep_ceres = Optimize(m_ceres, {cam0, cam1}, "principal", opt_ceres);
+    Require(rep_ceres.at("converged").get<bool>(), "12D Ceres reference must converge");
+
+    for (const bool dense_path : {true, false}) {
+      Reconstruction m_gpu = pert;
+      ShutterMotion sh_gpu = pert_sh;
+      OptimizationOptions opt_gpu = base_opt;
+      opt_gpu.shutter = &sh_gpu;
+      GpuBaTestHooks hooks;
+      hooks.force_dense_max_cols = dense_path ? 10000 : 0;
+      const auto rep_opt = TryOptimizeGpuSchur(m_gpu, {cam0, cam1}, "principal", opt_gpu, &hooks);
+      Require(rep_opt.has_value(), "12D GPU BA must run");
+      const Json& rep = *rep_opt;
+      const std::string tag = dense_path ? "12D_Dense" : "12D_Iter";
+      Require(rep.at("converged").get<bool>(), tag + ": must converge");
+      const double c_ref = rep_ceres.at("final_cost").get<double>();
+      const double c_gpu = rep.at("final_cost").get<double>();
+      const double c_rel = std::abs(c_gpu - c_ref) / std::max(1.0, std::abs(c_ref));
+      Require(c_rel < 1e-5, tag + ": final_cost diff rel=" + std::to_string(c_rel));
+      for (int c = 0; c < 2; ++c)
+        Require(std::abs(sh_gpu.readout[c] - sh_ceres.readout[c]) < 1e-5,
+                tag + ": readout mismatch diff=" +
+                    std::to_string(std::abs(sh_gpu.readout[c] - sh_ceres.readout[c])));
+      double max_w = 0.0, max_v = 0.0;
+      for (uint32_t i = 0; i < kN; ++i) {
+        max_w = std::max(max_w, (sh_gpu.rotation[i] - sh_ceres.rotation[i]).norm());
+        max_v = std::max(max_v, (sh_gpu.velocity[i] - sh_ceres.velocity[i]).norm());
+      }
+      Require(max_w < 1e-4, tag + ": shutter rotation diff=" + std::to_string(max_w));
+      Require(max_v < 1e-3, tag + ": shutter velocity diff=" + std::to_string(max_v));
+    }
+
+    // 3. Active box bounds + out-of-bounds initial projection + near-zero depth step rejection
+    //    (Review Focus #4)
+    {
+      Reconstruction m_bnd = pert;
+      ShutterMotion sh_bnd = pert_sh;
+      // Push initial readout and w OUTSIDE their box bounds!
+      sh_bnd.readout = {0.068, -0.064};
+      sh_bnd.rotation[0] = Eigen::Vector3d(0.31, -0.29, 0.24);
+      sh_bnd.velocity[1] = Eigen::Vector3d(24.0, -22.0, 0.5);
+      // Add a point very close to cameras 0 & 1 so aggressive steps can probe v.z <= 1e-6
+      ModelPoint near_pt;
+      near_pt.xyz = m_bnd.images[0].pose.Rotation().conjugate() *
+                    (Eigen::Vector3d(0.01, 0.01, 0.04) - m_bnd.images[0].pose.Translation());
+      if (m_bnd.images[1].pose.Apply(near_pt.xyz).z() > 0.005) {
+        const uint64_t npid = m_bnd.points.size();
+        for (uint32_t id : {0u, 1u}) {
+          const Eigen::Vector2d px =
+              m_bnd.cameras[m_bnd.images[id].camera].Project(m_bnd.images[id].pose.Apply(near_pt.xyz)) +
+              Eigen::Vector2d(40.0, -35.0);
+          const uint32_t fid = uint32_t(m_bnd.images[id].pixels.size());
+          m_bnd.images[id].pixels.push_back(px);
+          m_bnd.images[id].points.push_back(npid);
+          near_pt.track.push_back({id, fid});
+        }
+        m_bnd.points.push_back(std::move(near_pt));
+      }
+      OptimizationOptions opt_bnd = base_opt;
+      opt_bnd.shutter = &sh_bnd;
+      GpuBaTestHooks hooks;
+      hooks.force_dense_max_cols = 10000;
+      const auto rep_opt = TryOptimizeGpuSchur(m_bnd, {cam0, cam1}, "principal", opt_bnd, &hooks);
+      Require(rep_opt.has_value(), "Bounded GPU BA must run");
+      const Json& rep = *rep_opt;
+      Require(rep.at("final_cost").get<double>() < rep.at("initial_cost").get<double>(),
+              "Bounded GPU BA must reduce cost");
+      for (int c = 0; c < 2; ++c) {
+        Require(sh_bnd.readout[c] >= -0.05 - 1e-12 && sh_bnd.readout[c] <= 0.05 + 1e-12,
+                "Readout violated [-0.05, 0.05] box bound");
+        const auto delta = (c == 0 ? cam0 : cam1).CalibrationBounds();
+        for (int k = 0; k < 8; ++k) {
+          const double init_v = (c == 0 ? cam0 : cam1).params[k];
+          Require(m_bnd.cameras[c].params[k] >= init_v - delta[k] - 1e-12 &&
+                      m_bnd.cameras[c].params[k] <= init_v + delta[k] + 1e-12,
+                  "Camera intrinsics violated CalibrationBounds");
+        }
+      }
+      for (uint32_t i = 0; i < kN; ++i) {
+        for (int a = 0; a < 3; ++a) {
+          Require(std::abs(sh_bnd.rotation[i][a]) <= ShutterRotationBound + 1e-12,
+                  "Shutter rotation w violated box bound");
+          Require(std::abs(sh_bnd.velocity[i][a]) <= 20.0 + 1e-12,
+                  "Shutter velocity v violated box bound");
+        }
+      }
+    }
+
+    // 5. CG truncated termination diagnostic (Review Focus #5)
+    {
+      Reconstruction m_trunc = pert;
+      for (auto& pt : m_trunc.points)
+        pt.xyz += Eigen::Vector3d(0.45, -0.35, 0.3);
+      ShutterMotion sh_trunc = pert_sh;
+      OptimizationOptions opt_trunc = base_opt;
+      opt_trunc.shutter = &sh_trunc;
+      opt_trunc.function_tolerance = 0.99;  // triggers early function_tolerance on 1st 1-iter CG step
+      GpuBaTestHooks hooks;
+      hooks.force_dense_max_cols = 0;
+      hooks.override_max_cg_iters = 1;
+      const auto rep_opt =
+          TryOptimizeGpuSchur(m_trunc, {cam0, cam1}, "principal", opt_trunc, &hooks);
+      Require(rep_opt.has_value(), "CG truncation test must return report");
+      Require(rep_opt->at("cg_truncated_termination").get<bool>(),
+              "Expected cg_truncated_termination=true on 1-iter CG with huge gradient");
+      Require(!rep_opt->at("converged").get<bool>(),
+              "cg_truncated_termination must set converged=false");
+    }
+  }
+
+  // 6. Large-scale Optimize() automatic dispatch (>= 64 images -> GPU_DENSE_SCHUR)
+  {
+    Reconstruction gt, pert;
+    OptimizationOptions opt;
+    make_6d_scene(68, 420, 20261233, gt, pert, opt);
+    opt.iterations = 50;
+    opt.function_tolerance = 0.0;
+    const Json rep = Optimize(pert, {cam0, cam1}, "principal", opt);
+    Require(rep.at("solver").get<std::string>() == "GPU_DENSE_SCHUR",
+            "68-image Optimize() must dispatch to GPU_DENSE_SCHUR, got " +
+                rep.at("solver").get<std::string>());
+    Require(rep.at("converged").get<bool>(), "68-image GPU_DENSE_SCHUR must converge");
+    Require(rep.at("final_cost").get<double>() < rep.at("initial_cost").get<double>(),
+            "68-image GPU_DENSE_SCHUR must decrease cost");
+    Require(!rep.contains("mixed_precision") && !rep.contains("mixed_precision_fallback"),
+            "68-image report must not emit retired mixed_precision keys");
+  }
+}
+
 }  // namespace
 }  // namespace geosun
 
@@ -12635,6 +13023,8 @@ int main() {
        geosun::TestGpuBaNormalEquationsMatchCeres6DAnd12D},
       {"GpuBa_SpMvSolversAndBackSubstituteParity",
        geosun::TestGpuBaSpMvSolversAndBackSubstituteParity},
+      {"GpuBa_EndToEndConvergenceBoundsAndFallback",
+       geosun::TestGpuBaEndToEndConvergenceBoundsAndFallback},
   };
   for (const auto& c : cases) {
     try {

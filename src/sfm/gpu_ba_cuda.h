@@ -178,12 +178,33 @@ GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double
                                        double r_tolerance);
 
 // Zero-Jacobian-storage GPU BackSubstitute: recomputes E^T F dz across observations, solves
-// dy = -inv_ED * (g_y + E^T F dz), and computes exact algebraic model_cost_change.
+// dy = -inv_ED * (g_y + E^T F dz), and computes exact algebraic model_cost_change (and optionally
+// pt_g_dot_dy = g_y_scaled . dy = g_y_unscaled . delta_y for Armijo directional derivative).
 bool GpuBaBackSubstituteAndModelCostChange(GpuBaCudaState* st, double radius,
-                                           double* out_model_cost_change);
+                                           double* out_model_cost_change,
+                                           double* out_pt_g_dot_dy = nullptr);
 
 void GpuBaDownloadLinearStep(const GpuBaCudaState* st, double* out_dz, double* out_s_dz,
                              double* out_dy);
+
+// Computes max_i |g_y_unscaled[i]| over all variable tracks on GPU.
+double GpuBaComputeUnscaledPtGradInf(GpuBaCudaState* st, bool from_scaled_gy);
+
+void GpuBaDownloadScaledGz(const GpuBaCudaState* st, double* out_g_z_scaled);
+
+// Updates d_cand_points = d_points + alpha * s_pt * dy, uploads cand_img/cand_cam, and launches
+// cost-only obs+depth+plane evaluation asynchronously on st->stream.
+void GpuBaLaunchCandidateCostAsync(GpuBaCudaState* st, double alpha, const double* cand_img_params,
+                                   const double* cand_cam_params);
+
+// Synchronizes st->stream and retrieves candidate obs+depth+plane cost. Returns false if any
+// observation failed depth positivity (v.z <= 1e-6) or produced a non-finite cost.
+bool GpuBaFinishCandidateCost(GpuBaCudaState* st, double* out_obs_cost);
+
+// O(1) GPU device pointer swap promoting candidate (points, images, cameras) to current state.
+void GpuBaAcceptCandidateState(GpuBaCudaState* st);
+
+void GpuBaDownloadPoints(const GpuBaCudaState* st, double* out_points);
 
 // Test-only helper: adds delta to scalar (0,0) of block 0 diagonal in d_S_vals to induce non-SPD.
 void GpuBaPerturbFirstDiagForTest(GpuBaCudaState* st, double delta);
