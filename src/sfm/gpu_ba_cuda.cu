@@ -2636,12 +2636,7 @@ bool GpuBaEvalCostGradDiag(GpuBaCudaState* st, const double* prior_diag_z_unscal
   return true;
 }
 
-bool GpuBaLinearizeAndEliminate(GpuBaCudaState* st, double radius, bool reuse_diagonal,
-                                const int64_t* prior_s_offsets, const int* prior_r_sizes,
-                                const int* prior_c_sizes, const int* prior_val_offsets,
-                                int num_prior_blocks, const double* prior_vals,
-                                int total_prior_vals, const double* prior_grad_scaled,
-                                const double* prior_diag_scaled, double* out_obs_cost) {
+void GpuBaLaunchTrackEliminateAsync(GpuBaCudaState* st, double radius, bool reuse_diagonal) {
   EnsureCudaDeviceOnCurrentThread();
   st->d_S_vals.Zero(st->stream, "zero S_vals");
   st->d_g_z.Zero(st->stream, "zero g_z");
@@ -2689,7 +2684,15 @@ bool GpuBaLinearizeAndEliminate(GpuBaCudaState* st, double radius, bool reuse_di
         st->d_obs_cost.ptr, st->d_eval_failed.ptr);
     CheckCuda(cudaGetLastError(), "LinearizeAndEliminateLongTrackKernel");
   }
+}
 
+bool GpuBaFinishEliminateWithPriors(GpuBaCudaState* st, double radius, bool reuse_diagonal,
+                                    const int64_t* prior_s_offsets, const int* prior_r_sizes,
+                                    const int* prior_c_sizes, const int* prior_val_offsets,
+                                    int num_prior_blocks, const double* prior_vals,
+                                    int total_prior_vals, const double* prior_grad_scaled,
+                                    const double* prior_diag_scaled, double* out_obs_cost) {
+  EnsureCudaDeviceOnCurrentThread();
   // Scatter CPU camera-only priors into S_upper, g_z, g_red, diag_FtF.
   if (num_prior_blocks > 0 && total_prior_vals > 0) {
     st->d_prior_s_offsets.Upload(prior_s_offsets, size_t(num_prior_blocks), st->stream,
@@ -2735,6 +2738,19 @@ bool GpuBaLinearizeAndEliminate(GpuBaCudaState* st, double radius, bool reuse_di
   if (out_obs_cost)
     *out_obs_cost = h_cost;
   return h_fail == 0;
+}
+
+bool GpuBaLinearizeAndEliminate(GpuBaCudaState* st, double radius, bool reuse_diagonal,
+                                const int64_t* prior_s_offsets, const int* prior_r_sizes,
+                                const int* prior_c_sizes, const int* prior_val_offsets,
+                                int num_prior_blocks, const double* prior_vals,
+                                int total_prior_vals, const double* prior_grad_scaled,
+                                const double* prior_diag_scaled, double* out_obs_cost) {
+  GpuBaLaunchTrackEliminateAsync(st, radius, reuse_diagonal);
+  return GpuBaFinishEliminateWithPriors(
+      st, radius, reuse_diagonal, prior_s_offsets, prior_r_sizes, prior_c_sizes, prior_val_offsets,
+      num_prior_blocks, prior_vals, total_prior_vals, prior_grad_scaled, prior_diag_scaled,
+      out_obs_cost);
 }
 
 void GpuBaDownloadDebugState(const GpuBaCudaState* st, double* out_s_vals, double* out_g_z,

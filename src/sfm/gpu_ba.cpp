@@ -606,7 +606,22 @@ struct GpuBaPriorSubproblem::Impl {
           pair_set.emplace(row_fblks[i], row_fblks[j]);
     }
     block_pairs.assign(pair_set.begin(), pair_set.end());
+    pair_to_idx.reserve(block_pairs.size() * 2);
+    template_blocks.reserve(block_pairs.size());
+    total_block_vals = 0;
+    for (const auto& [rb, cb] : block_pairs) {
+      const int rsz = f_blk_size[size_t(rb)];
+      const int csz = f_blk_size[size_t(cb)];
+      pair_to_idx[(uint64_t(uint32_t(rb)) << 32) | uint64_t(uint32_t(cb))] =
+          template_blocks.size();
+      template_blocks.push_back({rb, cb, rsz, csz, int(total_block_vals)});
+      total_block_vals += size_t(rsz) * size_t(csz);
+    }
   }
+
+  std::unordered_map<uint64_t, size_t> pair_to_idx;
+  std::vector<GpuBaPriorHessianBlock> template_blocks;
+  size_t total_block_vals = 0;
 };
 
 GpuBaPriorSubproblem::GpuBaPriorSubproblem(const GpuBaPackedProblem& packed,
@@ -671,44 +686,71 @@ bool GpuBaPriorSubproblem::EvaluateLinearized(const std::vector<double>& s_f, do
   for (int i = 0; i < n; ++i)
     (*out_grad)[size_t(i)] *= s_f[size_t(i)];
 
-  // Pre-allocate contiguous dense storage for every upper-triangle prior block pair.
-  std::unordered_map<uint64_t, size_t> pair_to_idx;
-  pair_to_idx.reserve(impl_->block_pairs.size() * 2);
-  size_t total_vals = 0;
-  out_blocks->blocks.reserve(impl_->block_pairs.size());
-  for (const auto& [rb, cb] : impl_->block_pairs) {
-    const int rsz = impl_->f_blk_size[size_t(rb)];
-    const int csz = impl_->f_blk_size[size_t(cb)];
-    const uint64_t key = (uint64_t(uint32_t(rb)) << 32) | uint64_t(uint32_t(cb));
-    pair_to_idx[key] = out_blocks->blocks.size();
-    out_blocks->blocks.push_back({rb, cb, rsz, csz, int(total_vals)});
-    total_vals += size_t(rsz) * size_t(csz);
-  }
-  out_blocks->values.assign(total_vals, 0.0);
+  // Reuse pre-built block metadata and accumulate J_p^T J_p at block-span granularity
+  // (1 hash lookup per (bi, bj) block pair per row instead of per scalar entry).
+  out_blocks->blocks = impl_->template_blocks;
+  out_blocks->values.assign(impl_->total_block_vals, 0.0);
 
-  // Accumulate scaled J_p^T J_p and diagonal row by row (tiny: ~15k rows, <= 5 blocks/row).
+  struct RowSpan {
+    int blk;
+    int beg;
+    int end;
+  };
+  RowSpan spans[16];
+  std::vector<RowSpan> overflow_spans;
   for (int r = 0; r < jac.num_rows; ++r) {
     const int beg = jac.rows[size_t(r)];
     const int end = jac.rows[size_t(r + 1)];
-    for (int i = beg; i < end; ++i) {
-      const int ci = jac.cols[size_t(i)];
-      const double vi = jac.values[size_t(i)] * s_f[size_t(ci)];
-      (*out_diag)[size_t(ci)] += vi * vi;
-      const int bi = impl_->col_to_f_blk[size_t(ci)];
-      const int li = ci - impl_->f_blk_pos[size_t(bi)];
-      for (int j = beg; j < end; ++j) {
-        const int cj = jac.cols[size_t(j)];
-        const int bj = impl_->col_to_f_blk[size_t(cj)];
+    if (beg >= end)
+      continue;
+    int n_spans = 0;
+    overflow_spans.clear();
+    int k = beg;
+    while (k < end) {
+      const int b = impl_->col_to_f_blk[size_t(jac.cols[size_t(k)])];
+      const int sb = k++;
+      while (k < end && impl_->col_to_f_blk[size_t(jac.cols[size_t(k)])] == b)
+        ++k;
+      if (n_spans < 16)
+        spans[n_spans++] = {b, sb, k};
+      else {
+        if (overflow_spans.empty())
+          overflow_spans.assign(spans, spans + 16);
+        overflow_spans.push_back({b, sb, k});
+      }
+    }
+    const RowSpan* sp_ptr = overflow_spans.empty() ? spans : overflow_spans.data();
+    const int sp_cnt = overflow_spans.empty() ? n_spans : int(overflow_spans.size());
+
+    for (int si = 0; si < sp_cnt; ++si) {
+      const int bi = sp_ptr[si].blk;
+      const int pi = impl_->f_blk_pos[size_t(bi)];
+      for (int i = sp_ptr[si].beg; i < sp_ptr[si].end; ++i) {
+        const int ci = jac.cols[size_t(i)];
+        const double vi = jac.values[size_t(i)] * s_f[size_t(ci)];
+        (*out_diag)[size_t(ci)] += vi * vi;
+      }
+      for (int sj = 0; sj < sp_cnt; ++sj) {
+        const int bj = sp_ptr[sj].blk;
         if (bi > bj)
           continue;
-        const double vj = jac.values[size_t(j)] * s_f[size_t(cj)];
-        const int lj = cj - impl_->f_blk_pos[size_t(bj)];
-        const uint64_t key = (uint64_t(uint32_t(bi)) << 32) | uint64_t(uint32_t(bj));
-        const auto it = pair_to_idx.find(key);
-        if (it == pair_to_idx.end())
+        const auto it =
+            impl_->pair_to_idx.find((uint64_t(uint32_t(bi)) << 32) | uint64_t(uint32_t(bj)));
+        if (it == impl_->pair_to_idx.end())
           throw std::runtime_error("PriorSubproblem encountered unlisted block pair");
         const auto& blk = out_blocks->blocks[it->second];
-        out_blocks->values[size_t(blk.data_offset + li * blk.c_size + lj)] += vi * vj;
+        double* dst = out_blocks->values.data() + blk.data_offset;
+        const int pj = impl_->f_blk_pos[size_t(bj)];
+        const int csz = blk.c_size;
+        for (int i = sp_ptr[si].beg; i < sp_ptr[si].end; ++i) {
+          const int ci = jac.cols[size_t(i)];
+          const double vi = jac.values[size_t(i)] * s_f[size_t(ci)];
+          double* row_dst = dst + (ci - pi) * csz;
+          for (int j = sp_ptr[sj].beg; j < sp_ptr[sj].end; ++j) {
+            const int cj = jac.cols[size_t(j)];
+            row_dst[cj - pj] += vi * (jac.values[size_t(j)] * s_f[size_t(cj)]);
+          }
+        }
       }
     }
   }
@@ -2097,6 +2139,10 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
 
     for (int iter = 1; iter <= opt.iterations; ++iter) {
       const auto t_iter = Clock::now();
+      // Overlap GPU 3-bucket track elimination with CPU camera-only prior linearization.
+      const auto t_el = Clock::now();
+      GpuBaLaunchTrackEliminateAsync(st.get(), radius, reuse_diagonal);
+
       if (!reuse_diagonal) {
         prior.SetState(cur_img, cur_cam, cur_rig);
         const auto t_pr = Clock::now();
@@ -2108,9 +2154,8 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         pr.prior_seconds += Seconds(t_pr);
       }
 
-      const auto t_el = Clock::now();
       double obs_cost_lin = 0.0;
-      const bool lin_ok = GpuBaLinearizeAndEliminate(
+      const bool lin_ok = GpuBaFinishEliminateWithPriors(
           st.get(), radius, reuse_diagonal,
           cached_prior_plan.s_offsets.empty() ? nullptr : cached_prior_plan.s_offsets.data(),
           cached_prior_plan.r_sizes.empty() ? nullptr : cached_prior_plan.r_sizes.data(),
@@ -2456,7 +2501,7 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
       {"explicit_schur", true},
       {"build_seconds", build_seconds},
       {"linear_solver_seconds", linear_solver_seconds},
-      {"jacobian_seconds", res.gpu_elim_seconds + res.prior_seconds},
+      {"jacobian_seconds", res.gpu_elim_seconds},
       {"timing",
        {{"gpu_elim_seconds", res.gpu_elim_seconds},
         {"bcj_update_seconds", res.bcj_update_seconds},

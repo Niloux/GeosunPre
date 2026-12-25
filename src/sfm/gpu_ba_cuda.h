@@ -140,6 +140,17 @@ bool GpuBaEvalCostGradDiag(GpuBaCudaState* st, const double* prior_diag_z_unscal
                            double* out_g_z_unscaled, double* out_diag_z_unscaled,
                            double* out_s_f);
 
+// Asynchronous 2-stage version allowing CPU PriorSubproblem linearization to overlap GPU
+// 3-bucket track elimination before scattering priors and adding diagonal damping.
+void GpuBaLaunchTrackEliminateAsync(GpuBaCudaState* st, double radius, bool reuse_diagonal);
+
+bool GpuBaFinishEliminateWithPriors(GpuBaCudaState* st, double radius, bool reuse_diagonal,
+                                    const int64_t* prior_s_offsets, const int* prior_r_sizes,
+                                    const int* prior_c_sizes, const int* prior_val_offsets,
+                                    int num_prior_blocks, const double* prior_vals,
+                                    int total_prior_vals, const double* prior_grad_scaled,
+                                    const double* prior_diag_scaled, double* out_obs_cost);
+
 // Runs 3-bucket pure-FP64 fused linearization + 3x3 Schur elimination, scatters CPU prior
 // blocks/gradient/diagonal, and adds D_z^2 = clamp(diag_FtF, 1e-6, 1e32) / radius to S_upper.
 // Returns false if any observation fails depth positivity (v.z <= 1e-6).
