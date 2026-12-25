@@ -1093,6 +1093,8 @@ __global__ void LinearizeAndEliminateWarpBucketKernel(
               atomicAdd(&S_vals[slot + idx], -val);
             }
           }
+          // Ensure all warp lanes finish reading w_Ti before next i or c1 overwrites it (SM >= 70 ITS).
+          __syncwarp();
         }
         // Camera-Camera pairs (block-shared mem)
         for (int c1 = 0; c1 < 2; ++c1) {
@@ -1125,6 +1127,7 @@ __global__ void LinearizeAndEliminateWarpBucketKernel(
               atomicAdd(&sh_S_cam[pair][idx], -val);
             }
           }
+          __syncwarp();
         }
       }
     }
@@ -1523,6 +1526,8 @@ __global__ void LinearizeAndEliminateLongTrackKernel(
             sh_S_cam[pair][idx] -= val;
           }
         }
+        // Ensure all warp-0 lanes finish reading sh_Ti before next c1 overwrites it (SM >= 70 ITS).
+        __syncwarp();
       }
     }
   }
@@ -2302,6 +2307,8 @@ struct GpuBaCudaState {
   }
 
   ~GpuBaCudaState() {
+    if (stream)
+      cudaStreamSynchronize(stream);
     DestroyBcjDescriptors();
     if (cusparse)
       cusparseDestroy(cusparse);
@@ -2470,14 +2477,21 @@ bool GpuBaInitStaticAndBuildUpperCsr(GpuBaCudaState* st, const GpuBaCudaInitDesc
   st->num_upper_blocks = total_blocks;
   st->s_nnz_upper = scalar_nnz;
 
-  // Post-bitset VRAM capacity check (with 512 MiB margin for BCJ/CG/Dense scratch).
+  // Post-bitset VRAM capacity check (with 512 MiB margin + Path 2 BCJ scratch when > 6000 cols).
   size_t free_b = 0, total_b = 0;
   CheckCuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+  const size_t bcj_est_bytes =
+      (desc.total_f_tangent_dim > 6000)
+          ? size_t(desc.total_f_tangent_dim) *
+                (192 * (sizeof(int) + sizeof(double)) + 48 * sizeof(double) + 192 * sizeof(double))
+          : 0;
   const size_t need_bytes =
       size_t(scalar_nnz) * sizeof(double) +
       size_t(total_blocks) * (2 * sizeof(int) + sizeof(int64_t)) +
+      size_t(desc.num_f_blocks + 1) * (sizeof(int) + sizeof(int64_t)) +
       size_t(desc.num_tracks) * 21 * sizeof(double) +
-      size_t(desc.total_f_tangent_dim) * 18 * sizeof(double) + (size_t(512) << 20);
+      size_t(desc.total_f_tangent_dim) * 18 * sizeof(double) + bcj_est_bytes +
+      (size_t(512) << 20);
   if (need_bytes > free_b)
     return false;
 
@@ -2885,6 +2899,17 @@ GpuBaLinearResult GpuBaSolveDenseCholeskyFp64(GpuBaCudaState* st) {
   if (h_info > 0 || !std::isfinite(dz_norm))
     return {GpuBaLinearStatus::NumericalFailure, 0};
   return {GpuBaLinearStatus::Success, 1};
+}
+
+void GpuBaReleaseDenseBuffers(GpuBaCudaState* st) {
+  if (!st)
+    return;
+  EnsureCudaDeviceOnCurrentThread();
+  CheckCuda(cudaStreamSynchronize(st->stream), "release dense sync");
+  st->d_dense_S.Free();
+  st->d_cusolver_work.Free();
+  st->d_dev_info.Free();
+  st->cusolver_lwork = 0;
 }
 
 void GpuBaInitBcjGpu(GpuBaCudaState* st, const int64_t* gather_s_offsets,

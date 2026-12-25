@@ -366,6 +366,14 @@ GpuBaPackedProblem PackGpuBaProblem(const Reconstruction& m, const std::array<Ca
         return a.img_f_blk < b.img_f_blk;
       return a.img_idx < b.img_idx;
     });
+    for (size_t k = 1; k < rt.obs.size(); ++k) {
+      if (rt.obs[k].img_idx == rt.obs[k - 1].img_idx) {
+        throw std::runtime_error(
+            "GPU BA track contains duplicate image observation (point " +
+            std::to_string(rt.pid) + ", image " +
+            std::to_string(p.images[size_t(rt.obs[k].img_idx)].orig_image_id) + ")");
+      }
+    }
     bucket_indices[rt.bucket].push_back(i);
   }
 
@@ -416,11 +424,12 @@ bool CanUseGpuBa(const GpuBaPackedProblem& packed) {
   const size_t n_f = packed.f_blocks.size();
   const size_t bitset_words_per_row = (n_f + 31) / 32;
   const size_t base_bytes =
-      packed.obs.size() * sizeof(GpuBaObs) + packed.tracks.size() * (sizeof(GpuBaTrackMeta) + 128) +
-      packed.planes.size() * sizeof(GpuBaPlane) +
+      packed.obs.size() * (sizeof(GpuBaObs) + sizeof(int)) +
+      packed.tracks.size() * (sizeof(GpuBaTrackMeta) + 27 * sizeof(double)) +
+      packed.planes.size() * (sizeof(GpuBaPlane) + sizeof(int)) +
       size_t(packed.bucket2_obs_total) * 36 * sizeof(double) +
       n_f * bitset_words_per_row * sizeof(uint32_t) +
-      size_t(packed.total_f_tangent_dim) * 128;
+      size_t(packed.total_f_tangent_dim) * 18 * sizeof(double);
   constexpr size_t kMargin = size_t(512) << 20;
   return mem.free_bytes > base_bytes + kMargin;
 }
@@ -2324,7 +2333,8 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
 
       // Match Ceres TrustRegionMinimizer: check FunctionToleranceReached() before IsStepSuccessful().
       if (std::isfinite(cand_cost) && std::abs(cost_change) <= fn_tol * x_cost) {
-        if (cand_cost < x_cost) {
+        const bool step_accepted = cand_cost < x_cost;
+        if (step_accepted) {
           GpuBaAcceptCandidateState(st.get());
           cur_img.swap(cand_img);
           cur_cam = cand_cam;
@@ -2337,11 +2347,11 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
                                         {"step_solver_seconds", step_solver_seconds},
                                         {"linear_iterations", lin_res.iterations},
                                         {"cost", x_cost},
-                                        {"cost_change", cost_change},
+                                        {"cost_change", step_accepted ? cost_change : 0.0},
                                         {"gradient_max_norm", cur_grad_max},
                                         {"trust_region_radius", radius},
                                         {"valid", true},
-                                        {"accepted", cand_cost <= x_cost}});
+                                        {"accepted", step_accepted}});
         pr.usable = true;
         pr.converged = true;
         pr.termination = "CONVERGENCE";
@@ -2407,6 +2417,7 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
   if (!res.usable && use_dense) {
     Log("BA GPU_DENSE_SCHUR failed (" + res.message +
         "); resetting untouched inputs and retrying GPU_ITERATIVE_SCHUR");
+    GpuBaReleaseDenseBuffers(st.get());
     use_dense = false;
     cuda_fallback_iterative = true;
     res = run_pass(false);

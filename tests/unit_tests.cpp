@@ -12248,6 +12248,47 @@ void TestGpuBaNormalEquationsMatchCeres6DAnd12D() {
     check_parity(m, {cam0, cam1}, "fixed", opt, 25.0, "12D_fixed_r25", &shifted_pts);
     opt.fixed_rig_and_readout = true;
     check_parity(m, {cam0, cam1}, "principal", opt, 1e4, "12D_fixedRigReadout", &shifted_pts);
+
+    // Non-metric rolling shutter (Review Focus #1): gauge_image=0 has fixed_pose=true,
+    // exercising image tangent dims 6 (fixed_pose + v_var), 3 (fixed_pose + !v_var), and
+    // 0 (fixed_pose + fixed_rig_and_readout -> img_f_blk == -1 && cam_f_blk == -1!).
+    {
+      OptimizationOptions opt_nm = opt;
+      opt_nm.navigation.clear();
+      opt_nm.fixed_rig_and_readout = false;
+      m.gauge_image = 0;
+      m.scale_image = 1;
+      m.gauge_baseline = (nav[1] - nav[0]).norm();
+      // 6D on image 0 (v_var=true), 12D on 1..45, 9D on 46..47
+      check_parity(m, {cam0, cam1}, "principal", opt_nm, 1e4, "Shutter_NonMetric_6D_Gauge",
+                   &shifted_pts);
+      // Remove velocity prior on image 0 -> 3D on image 0 (fixed_pose + !v_var)
+      opt_nm.shutter_velocities.erase(opt_nm.shutter_velocities.begin());
+      opt_nm.kinematic_pairs.erase(opt_nm.kinematic_pairs.begin());
+      check_parity(m, {cam0, cam1}, "fixed", opt_nm, 50.0, "Shutter_NonMetric_3D_Gauge",
+                   &shifted_pts);
+      // fixed_rig_and_readout=true -> 0D on image 0 (f_blk==-1) AND 0D on cameras (f_blk==-1)!
+      opt_nm.fixed_rig_and_readout = true;
+      check_parity(m, {cam0, cam1}, "principal", opt_nm, 1e4, "Shutter_NonMetric_0D_Gauge",
+                   &shifted_pts);
+    }
+
+    // Duplicate image observation within a single track must throw cleanly at pack time!
+    {
+      Reconstruction dup = m;
+      const uint32_t img0 = dup.points[0].track[0].image;
+      const uint32_t fid_extra = uint32_t(dup.images[img0].pixels.size());
+      dup.images[img0].pixels.push_back(dup.images[img0].pixels[dup.points[0].track[0].feature]);
+      dup.images[img0].points.push_back(0);
+      dup.points[0].track.push_back({img0, fid_extra});
+      bool threw = false;
+      try {
+        (void)PackGpuBaProblem(dup, {cam0, cam1}, "principal", opt);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      Require(threw, "PackGpuBaProblem must reject duplicate image observations in one track");
+    }
   }
 }
 
@@ -12460,6 +12501,17 @@ void TestGpuBaSpMvSolversAndBackSubstituteParity() {
     opt.planes.push_back({0, m.points[0].xyz + Eigen::Vector3d(0, 0.03, 0),
                           Eigen::Vector3d(0, 1, 0), 0.015});
     run_solver_suite(m, {cam0, cam1}, "principal", opt, 200.0, true, "12D_80img_principal");
+
+    // Non-metric shutter BackSub & solver parity with fixed_pose 0D gauge image (img_f_blk==-1
+    // && cam_f_blk==-1) and mixed 12D/9D/0D blocks (Review Focus #1).
+    OptimizationOptions opt_nm = opt;
+    opt_nm.navigation.clear();
+    opt_nm.fixed_rig_and_readout = true;
+    m.gauge_image = 0;
+    m.scale_image = 1;
+    m.gauge_baseline = (nav[1] - nav[0]).norm();
+    run_solver_suite(m, {cam0, cam1}, "principal", opt_nm, 200.0, false,
+                     "12D_80img_nonMetric0DGauge");
   }
 }
 

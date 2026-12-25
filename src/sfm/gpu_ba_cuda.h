@@ -171,6 +171,9 @@ void GpuBaSymmetricBlockCsrSpMvHost(GpuBaCudaState* st, const double* h_x, doubl
 // via cusolverDnDpotrf/potrs. Returns NumericalFailure cleanly if S is not SPD (devInfo > 0).
 GpuBaLinearResult GpuBaSolveDenseCholeskyFp64(GpuBaCudaState* st);
 
+// Releases Path 1 dense Cholesky GPU buffers (called before Path 1 -> Path 2 fallback).
+void GpuBaReleaseDenseBuffers(GpuBaCudaState* st);
+
 // Path 2 BCJ setup: uploads fixed block gather indices and BCJ CSR sparsity structure.
 void GpuBaInitBcjGpu(GpuBaCudaState* st, const int64_t* gather_s_offsets,
                      const int* gather_dst_offsets, const int* gather_lengths, int num_gather,
