@@ -4686,4 +4686,173 @@ void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque() {
           "Opaque wall pixels must preserve exact 2.0 m verified LAS depth");
 }
 
+void TestA6ExtendedCloseupScaleAndHighSupportFoliageGate() {
+  const uint32_t code_front = (32768u << 16) | 32768u;
+  // Normal (0, 0, -1) in octahedral encoding is corner (1, 1); (1, 0, 0) is (65535, 32768).
+  auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
+    n.normalize();
+    const float s = std::abs(n.x()) + std::abs(n.y()) + std::abs(n.z());
+    float x = n.x() / s, y = n.y() / s;
+    if (n.z() < 0.f) {
+      const float fx = (1.f - std::abs(y)) * (x < 0.f ? -1.f : 1.f);
+      const float fy = (1.f - std::abs(x)) * (y < 0.f ? -1.f : 1.f);
+      x = fx;
+      y = fy;
+    }
+    const uint32_t u = uint32_t(std::lround((x * 0.5f + 0.5f) * 65534.f)) + 1u;
+    const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
+    return (u << 16) | v;
+  };
+  (void)code_front;
+  const uint32_t oct_front = encode_oct({0.0f, 0.0f, -1.0f});
+  const uint32_t oct_ortho = encode_oct({1.0f, 0.0f, 0.0f});
+
+  // Part 1: Close-up / scale-ambiguous tunnel where geometry-base predicts 10.0 m cavern while
+  // LiDAR measures a solid 1.2 m rock wall (a = 0.12 in [0.05, 0.20)) with tight relative relief.
+  {
+    Camera grid;
+    grid.label = "R";
+    grid.width = 64;
+    grid.height = 64;
+    grid.params = {80.0, 80.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
+    Image allowed = Image::Create(64, 64, 1, PixelType::U8, false);
+    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+    MonocularEstimate est;
+    est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    est.logd = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.sky = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.log_scale = std::log(10.0f);  // raw_dist ~ 10.0 m
+    est.transform = {64, 0, 0, 64, 64, false};
+    Image las_depth = Image::Create(64, 64, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(size_t(64 * 64), oct_front);
+    for (int y = 0; y < 64; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        const float rel = 0.08f * float(x - 32) / 32.0f;
+        est.logd.At<float>(y, x) = rel;
+        est.valid.At<float>(y, x) = 1.0f;
+        float* np = &est.normal.At<float>(y, x, 0);
+        np[0] = 0.0f;
+        np[1] = 0.0f;
+        np[2] = -1.0f;
+        las_depth.At<float>(y, x) = 1.2f * std::exp(rel);  // exact a = 0.12
+      }
+    }
+    const MonocularSsiResult res =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
+    const auto& al = res.report.at("las_alignment");
+    Require(res.las_aligned && al.at("frame_depth_valid").get<bool>() &&
+                al.at("scale_regime").get<std::string>() == "extended_closeup",
+            "Tight close-up tunnel scale a=0.12 must be accepted under extended_closeup regime");
+    RequireNearScalar(res.aligned_scale, 0.12, 0.01, "Close-up aligned_scale mismatch");
+    Require(al.at("verified_ratio").get<double>() > 0.95 &&
+                res.depth_u16.At<uint16_t>(32, 32) >= 1311,
+            "Accepted close-up frame must emit verified sparse LAS depth");
+
+    // Counterexample 1a: bimodal/noisy ratios around a=0.12 (half 0.06, half 0.24 -> log MAD ~ 0.69 > 0.22).
+    Image las_noisy = Image::Create(64, 64, 1, PixelType::F32, false);
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x)
+        las_noisy.At<float>(y, x) = (x < 32) ? 0.6f : 2.4f;
+    const MonocularSsiResult res_noisy =
+        EncodeSupervisionMaps(lens, est, allowed, &las_noisy, &las_codes);
+    Require(!res_noisy.las_aligned &&
+                !res_noisy.report.at("las_alignment").at("frame_depth_valid").get<bool>(),
+            "Noisy/bimodal scale collapse below 0.20 must be rejected");
+
+    // Counterexample 1b: too few samples (< 1024) at a=0.12 -> must reject.
+    Image las_sparse = Image::Create(64, 64, 1, PixelType::F32, true);
+    for (int y = 20; y < 44; ++y)
+      for (int x = 20; x < 44; ++x)  // 576 < 1024
+        las_sparse.At<float>(y, x) = 1.2f;
+    const MonocularSsiResult res_sparse =
+        EncodeSupervisionMaps(lens, est, allowed, &las_sparse, &las_codes);
+    Require(!res_sparse.las_aligned, "Sparse < 1024 samples below 0.20 must be rejected");
+
+    // Counterexample 1c: through-glass upper bound (a = 5.5 > 4.0) must NEVER be accepted even if tight.
+    est.log_scale = std::log(2.0f);
+    Image las_far = Image::Create(64, 64, 1, PixelType::F32, false);
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x)
+        las_far.At<float>(y, x) = 11.0f * std::exp(est.logd.At<float>(y, x));
+    const MonocularSsiResult res_far =
+        EncodeSupervisionMaps(lens, est, allowed, &las_far, &las_codes);
+    Require(!res_far.las_aligned, "Through-glass scale a > 4.0 must stay strictly rejected");
+  }
+
+  // Part 2: 1D consensus mode rescues skewed/bimodal foliage scale where penetrated background
+  // pulls the naive median into the low-density valley between modes (keeping the strict 25%
+  // frame honest gate intact!).
+  {
+    Camera grid;
+    grid.label = "R";
+    grid.width = 128;
+    grid.height = 128;
+    grid.params = {140.0, 140.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+    const MonocularLens lens = PlanMonocularLens(grid, grid, 64);
+    Image allowed = Image::Create(128, 128, 1, PixelType::U8, false);
+    std::memset(allowed.Data<uint8_t>(), 255, allowed.ByteSize());
+
+    MonocularEstimate est;
+    est.normal = Image::Create(64, 64, 3, PixelType::F32, false);
+    est.logd = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.sky = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.see_through = Image::Create(64, 64, 1, PixelType::F32, true);
+    est.valid = Image::Create(64, 64, 1, PixelType::F32, false);
+    est.log_scale = std::log(4.0f);  // raw_dist = 4.0 m
+    est.transform = {64, 0, 0, 64, 64, false};
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x) {
+        est.valid.At<float>(y, x) = 1.0f;
+        float* np = &est.normal.At<float>(y, x, 0);
+        np[0] = 0.0f;
+        np[1] = 0.0f;
+        np[2] = -1.0f;
+      }
+
+    // 45% solid ground at 2.0 m (ratio = 0.50); 55% penetrated foliage in 4 flat depth layers
+    // (ratios 1.5, 3.0, 6.0, 11.0 -> CleanLasDepth preserves each layer; naive median lands near
+    // ~1.5 with < 25% inliers, while consensus_mode locks onto the 45% ground cluster at 0.50!).
+    Image las_depth = Image::Create(128, 128, 1, PixelType::F32, false);
+    std::vector<uint32_t> las_codes(size_t(128 * 128), oct_front);
+    for (int y = 0; y < 128; ++y) {
+      float d_row = 2.0f;
+      if (y < 18) d_row = 44.0f;
+      else if (y < 36) d_row = 24.0f;
+      else if (y < 54) d_row = 12.0f;
+      else if (y < 70) d_row = 6.0f;
+      for (int x = 0; x < 128; ++x)
+        las_depth.At<float>(y, x) = d_row;
+    }
+    const MonocularSsiResult res_mode =
+        EncodeSupervisionMaps(lens, est, allowed, &las_depth, &las_codes);
+    const auto& al = res_mode.report.at("las_alignment");
+    Require(res_mode.las_aligned && al.at("frame_depth_valid").get<bool>() &&
+                al.at("scale_regime").get<std::string>() == "consensus_mode",
+            "Skewed multi-layer foliage distribution must lock onto dominant surface via consensus_mode");
+    RequireNearScalar(res_mode.aligned_scale, 0.50, 0.05,
+                      "Consensus mode must recover true 0.50 ground scale");
+    Require(res_mode.depth_u16.At<uint16_t>(100, 64) >= 1311,
+            "Dominant ground cluster must be verified after consensus_mode scale recovery");
+
+    // Counterexample: strict 25% honest gate stays intact when dominant coherent cluster is < 25%
+    // (even on a large frame with > 16k agreeing pixels if 80% have orthogonal normal conflict!).
+    std::vector<uint32_t> codes_low(size_t(128 * 128), oct_ortho);
+    for (int y = 104; y < 128; ++y)  // 24/128 = 18.75% < 25%
+      for (int x = 0; x < 128; ++x)
+        codes_low[size_t(y * 128 + x)] = oct_front;
+    Image las_flat = Image::Create(128, 128, 1, PixelType::F32, false);
+    for (int y = 0; y < 128; ++y)
+      for (int x = 0; x < 128; ++x)
+        las_flat.At<float>(y, x) = 4.0f;
+    const MonocularSsiResult res_low =
+        EncodeSupervisionMaps(lens, est, allowed, &las_flat, &codes_low);
+    Require(!res_low.report.at("las_alignment").at("frame_depth_valid").get<bool>(),
+            "Frame with < 25% verified ratio must still be rejected by honest gate");
+  }
+}
+
 }  // namespace geosun

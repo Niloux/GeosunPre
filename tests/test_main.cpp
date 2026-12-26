@@ -120,6 +120,7 @@ int main(int argc, char** argv) {
       {"Grounding_MovableMirrorAndPositiveMotionJudge", geosun::TestA4GroundingMovableMirrorAndStaticMotionJudge},
       {"Supervision_SeeThroughBlocksThroughGlassLas", geosun::TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque},
       {"RecolorPlyDiffuse_VisibilityFirstTier2AndDiffuseDepth", geosun::TestA5RecolorVisibilityFirstTier2AndDiffuseDepth},
+      {"Monocular_ExtendedCloseupScaleAndHighSupportFoliageGate", geosun::TestA6ExtendedCloseupScaleAndHighSupportFoliageGate},
   };
 
   std::string filter;

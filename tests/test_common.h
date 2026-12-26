@@ -344,5 +344,6 @@ void TestLasDriftWarpLocalSe3AndChordBoresight();
 void TestA4GroundingMovableMirrorAndStaticMotionJudge();
 void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque();
 void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth();
+void TestA6ExtendedCloseupScaleAndHighSupportFoliageGate();
 
 }  // namespace geosun

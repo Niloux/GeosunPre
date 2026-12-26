@@ -53,6 +53,7 @@ constexpr double FarHorizonExitRatio = 0.50;
 constexpr double FarHorizonMinDepthM = 8.0;
 constexpr int OutOfBoxIgnoreVersion = 1;
 constexpr int PhotometricBlindVersion = 1;
+constexpr int LasVerificationVersion = 2;
 constexpr double OutOfBoxLasMarginM = 1.0;
 constexpr double OutOfBoxDepthMarginM = 1.5;
 constexpr int OutOfBoxMinCompArea = 16;
@@ -2482,6 +2483,7 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
                   {"dynamic_las_filter_version", DynamicLasFilter::kVersion},
                   {"las_drift_warp_version", LasDriftWarp::kVersion},
                   {"photometric_blind_version", PhotometricBlindVersion},
+                  {"las_verification_version", LasVerificationVersion},
                   {"geometry", GeometryIdentity(options.geometry_models)}};
   if (options.crop)
     request["crop_windows"] = {(*options.crop)[0].ToJson(), (*options.crop)[1].ToJson()};

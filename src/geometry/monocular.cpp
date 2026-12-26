@@ -11,7 +11,13 @@ namespace geosun {
 namespace {
 constexpr size_t MinimumFrameLasSamples = 32;
 constexpr double FrameScaleMin = 0.20;
+constexpr double FrameScaleExtendedMin = 0.05;
 constexpr double FrameScaleMax = 4.0;
+constexpr size_t ExtendedScaleMinSamples = 1024;
+constexpr double ExtendedScaleMinInlierShare = 0.70;
+constexpr double ExtendedScaleMaxLogMad = 0.25;
+constexpr size_t ConsensusModeMinInliers = 4096;
+constexpr double ConsensusModeMinGainRatio = 1.15;
 constexpr float LasNormalAgreeMinCos = 0.50f;
 constexpr float LasVerifyMinLogRatio = -0.55f;
 constexpr float LasVerifyMaxLogRatio = 0.45f;
@@ -737,11 +743,19 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       decoded_las_n.size() == pixels && decoded_las_n_valid.size() == pixels;
 
   // Single per-frame median LAS scale fit on non-blind normal-consistent pixels.
+  // Nominal range [0.20, 4.0] covers standard scenes; close-up / scale-ambiguous tunnels where
+  // LiDAR is strictly closer than monocular (a in [0.05, 0.20)) are accepted only when relative
+  // 3D shape self-verifies tightly (>= 1024 normal-consistent pixels, >= 70% inliers, log MAD <= 0.22).
+  // Upper bound stays strictly 4.0 to block through-glass laser penetration (d_las >> raw_dist).
   double aligned_scale = 1.0;
   bool las_aligned = false;
+  std::string scale_regime = "rejected";
+  double extended_scale_inlier_share = 0.0;
+  double extended_scale_log_mad = 0.0;
   if (las_clean_ptr) {
     std::vector<double> ratios;
     ratios.reserve(pixels / 4);
+    size_t normal_confirmed_samples = 0;
     for (size_t i = 0; i < pixels; ++i) {
       if (!allowed_ptr[i] || geo_st_ptr[i] || (rgb_blind_ptr && rgb_blind_ptr[i]) ||
           !geo_valid_flag[i] || !(raw_dist[i] > 0.05f))
@@ -749,16 +763,112 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       const float d_las = las_clean_ptr[i];
       if (!(d_las > 0.f))
         continue;
-      if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
-          decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
+      const bool has_valid_pair_n =
+          have_las_normals && decoded_las_n_valid[i] && has_normal[i];
+      if (has_valid_pair_n && decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
         continue;
+      if (has_valid_pair_n)
+        ++normal_confirmed_samples;
       ratios.push_back(double(d_las) / double(raw_dist[i]));
     }
     if (ratios.size() >= MinimumFrameLasSamples) {
-      const double a_scale = QuantileInPlace(ratios, 0.5);
+      double a_scale = QuantileInPlace(ratios, 0.5);
       if (std::isfinite(a_scale) && a_scale >= FrameScaleMin && a_scale <= FrameScaleMax) {
         aligned_scale = a_scale;
         las_aligned = true;
+        scale_regime = "nominal";
+        // If a skewed/bimodal ratio distribution (e.g. dense multi-layer foliage penetration)
+        // pulls the median off the dominant coherent surface (< 50% inliers), refine with a 1D
+        // sliding-window consensus mode inside [FrameScaleMin, FrameScaleMax].
+        if (ratios.size() >= ConsensusModeMinInliers) {
+          const double inv_a = 1.0 / a_scale;
+          size_t med_inliers = 0;
+          for (const double r : ratios) {
+            const double lr = std::log(r * inv_a);
+            if (lr >= double(LasVerifyMinLogRatio) && lr <= double(LasVerifyMaxLogRatio))
+              ++med_inliers;
+          }
+          if (med_inliers * 2 < ratios.size()) {
+            constexpr double kBinW = 0.05;
+            const double kLo = std::log(FrameScaleMin) - 1.0;
+            const double kHi = std::log(FrameScaleMax) + 1.0;
+            const int n_bins = int(std::ceil((kHi - kLo) / kBinW));
+            std::vector<size_t> hist(size_t(n_bins), 0);
+            for (const double r : ratios) {
+              if (r <= 0.0)
+                continue;
+              const int b = int(std::floor((std::log(r) - kLo) / kBinW));
+              if (b >= 0 && b < n_bins)
+                ++hist[size_t(b)];
+            }
+            const int b_min_center = std::max(0, int(std::floor((std::log(FrameScaleMin) - kLo) / kBinW)));
+            const int b_max_center = std::min(n_bins - 1, int(std::floor((std::log(FrameScaleMax) - kLo) / kBinW)));
+            const int win_lo = int(std::floor(double(LasVerifyMinLogRatio) / kBinW));
+            const int win_hi = int(std::ceil(double(LasVerifyMaxLogRatio) / kBinW));
+            int best_c = -1;
+            size_t best_cnt = 0;
+            for (int c = b_min_center; c <= b_max_center; ++c) {
+              size_t cnt = 0;
+              const int lo = std::max(0, c + win_lo);
+              const int hi = std::min(n_bins - 1, c + win_hi);
+              for (int b = lo; b <= hi; ++b)
+                cnt += hist[size_t(b)];
+              if (cnt > best_cnt) {
+                best_cnt = cnt;
+                best_c = c;
+              }
+            }
+            if (best_c >= 0 && best_cnt >= ConsensusModeMinInliers &&
+                double(best_cnt) >= ConsensusModeMinGainRatio * double(med_inliers)) {
+              const double c_log = kLo + (double(best_c) + 0.5) * kBinW;
+              std::vector<double> mode_inliers;
+              mode_inliers.reserve(best_cnt);
+              for (const double r : ratios) {
+                const double lr = std::log(r) - c_log;
+                if (lr >= double(LasVerifyMinLogRatio) && lr <= double(LasVerifyMaxLogRatio))
+                  mode_inliers.push_back(r);
+              }
+              if (mode_inliers.size() >= ConsensusModeMinInliers) {
+                const double a_mode = QuantileInPlace(mode_inliers, 0.5);
+                if (std::isfinite(a_mode) && a_mode >= FrameScaleMin && a_mode <= FrameScaleMax) {
+                  size_t exact_inliers = 0;
+                  const double inv_m = 1.0 / a_mode;
+                  for (const double r : ratios) {
+                    const double lr = std::log(r * inv_m);
+                    if (lr >= double(LasVerifyMinLogRatio) && lr <= double(LasVerifyMaxLogRatio))
+                      ++exact_inliers;
+                  }
+                  if (exact_inliers >= ConsensusModeMinInliers &&
+                      double(exact_inliers) >= ConsensusModeMinGainRatio * double(med_inliers)) {
+                    aligned_scale = a_mode;
+                    scale_regime = "consensus_mode";
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (std::isfinite(a_scale) && a_scale >= FrameScaleExtendedMin &&
+                 a_scale < FrameScaleMin &&
+                 normal_confirmed_samples >= ExtendedScaleMinSamples) {
+        const double inv_a = 1.0 / a_scale;
+        size_t inliers = 0;
+        std::vector<double> abs_log_res;
+        abs_log_res.reserve(ratios.size());
+        for (const double r : ratios) {
+          const double lr = std::log(r * inv_a);
+          if (lr >= double(LasVerifyMinLogRatio) && lr <= double(LasVerifyMaxLogRatio))
+            ++inliers;
+          abs_log_res.push_back(std::abs(lr));
+        }
+        extended_scale_inlier_share = double(inliers) / double(ratios.size());
+        extended_scale_log_mad = QuantileInPlace(abs_log_res, 0.5);
+        if (extended_scale_inlier_share >= ExtendedScaleMinInlierShare &&
+            extended_scale_log_mad <= ExtendedScaleMaxLogMad) {
+          aligned_scale = a_scale;
+          las_aligned = true;
+          scale_regime = "extended_closeup";
+        }
       }
     }
   }
@@ -953,6 +1063,9 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
                   {"see_through_las_excluded", see_through_las_excluded},
                   {"verified_ratio", verified_ratio},
                   {"las_aligned", las_aligned},
+                  {"scale_regime", scale_regime},
+                  {"extended_scale_inlier_share", extended_scale_inlier_share},
+                  {"extended_scale_log_mad", extended_scale_log_mad},
                   {"frame_depth_valid", frame_depth_valid}}},
                 {"las_normal_fusion",
                  {{"las_normal_pixels", normal_fusion.las_normal_pixels},
