@@ -33,63 +33,115 @@ void JpegErrorExit(j_common_ptr info) {
   std::longjmp(err->jump, 1);
 }
 
-bool DecodeJpegRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* out_w, int* out_h,
-                   int* out_ch, std::vector<uint8_t>* out_pixels, char* err_buf) {
+struct JpegDecompGuard {
+  JpegError error{};
   jpeg_decompress_struct cinfo{};
-  JpegError jerr{};
-  cinfo.err = jpeg_std_error(&jerr.manager);
-  jerr.manager.error_exit = JpegErrorExit;
-  if (setjmp(jerr.jump)) {
-    std::memcpy(err_buf, jerr.message, JMSG_LENGTH_MAX);
-    jpeg_destroy_decompress(&cinfo);
+  bool created = false;
+  ~JpegDecompGuard() {
+    if (created)
+      jpeg_destroy_decompress(&cinfo);
+  }
+};
+
+struct JpegCompGuard {
+  JpegError error{};
+  jpeg_compress_struct cinfo{};
+  bool created = false;
+  unsigned char* mem_buf = nullptr;
+  unsigned long mem_size = 0;
+  ~JpegCompGuard() {
+    if (created)
+      jpeg_destroy_compress(&cinfo);
+    if (mem_buf)
+      std::free(mem_buf);
+  }
+};
+
+struct PngReaderState {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  size_t offset = 0;
+};
+
+struct PngReadGuard {
+  PngReaderState reader{};
+  png_structp png = nullptr;
+  png_infop info = nullptr;
+  ~PngReadGuard() {
+    if (png)
+      png_destroy_read_struct(&png, info ? &info : nullptr, nullptr);
+  }
+};
+
+struct PngWriteGuard {
+  png_structp png = nullptr;
+  png_infop info = nullptr;
+  ~PngWriteGuard() {
+    if (png)
+      png_destroy_write_struct(&png, info ? &info : nullptr);
+  }
+};
+
+#ifdef _MSC_VER
+#define GEOSUN_NOINLINE __declspec(noinline)
+#else
+#define GEOSUN_NOINLINE __attribute__((noinline))
+#endif
+
+GEOSUN_NOINLINE bool DecodeJpegRaw(JpegDecompGuard* guard, const uint8_t* bytes, size_t size,
+                                   ImageReadMode mode, int* out_w, int* out_h, int* out_ch,
+                                   std::vector<uint8_t>* out_pixels, char* err_buf) {
+  guard->cinfo.err = jpeg_std_error(&guard->error.manager);
+  guard->error.manager.error_exit = JpegErrorExit;
+  if (setjmp(guard->error.jump)) {
+    std::memcpy(err_buf, guard->error.message, JMSG_LENGTH_MAX);
     return false;
   }
-  jpeg_create_decompress(&cinfo);
-  jpeg_mem_src(&cinfo, bytes, static_cast<unsigned long>(size));
-  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-    jpeg_destroy_decompress(&cinfo);
+  jpeg_create_decompress(&guard->cinfo);
+  guard->created = true;
+  jpeg_mem_src(&guard->cinfo, bytes, static_cast<unsigned long>(size));
+  if (jpeg_read_header(&guard->cinfo, TRUE) != JPEG_HEADER_OK) {
     std::snprintf(err_buf, JMSG_LENGTH_MAX, "Invalid JPEG header");
     return false;
   }
   if (mode == ImageReadMode::Gray) {
-    cinfo.out_color_space = JCS_GRAYSCALE;
-  } else if (mode == ImageReadMode::Unchanged && cinfo.num_components == 1) {
-    cinfo.out_color_space = JCS_GRAYSCALE;
+    guard->cinfo.out_color_space = JCS_GRAYSCALE;
+  } else if (mode == ImageReadMode::Unchanged && guard->cinfo.num_components == 1) {
+    guard->cinfo.out_color_space = JCS_GRAYSCALE;
   } else if (mode == ImageReadMode::ColorRgb) {
-    cinfo.out_color_space = JCS_RGB;
+    guard->cinfo.out_color_space = JCS_RGB;
   } else {
 #ifdef JCS_EXTENSIONS
-    cinfo.out_color_space = JCS_EXT_BGR;
+    guard->cinfo.out_color_space = JCS_EXT_BGR;
 #else
-    cinfo.out_color_space = JCS_RGB;
+    guard->cinfo.out_color_space = JCS_RGB;
 #endif
   }
   if (mode == ImageReadMode::ColorHalf) {
-    cinfo.scale_num = 1;
-    cinfo.scale_denom = 2;
+    guard->cinfo.scale_num = 1;
+    guard->cinfo.scale_denom = 2;
   } else if (mode == ImageReadMode::ColorQuarter) {
-    cinfo.scale_num = 1;
-    cinfo.scale_denom = 4;
+    guard->cinfo.scale_num = 1;
+    guard->cinfo.scale_denom = 4;
   }
-  jpeg_start_decompress(&cinfo);
-  const int w = int(cinfo.output_width);
-  const int h = int(cinfo.output_height);
-  const int ch = int(cinfo.output_components);
+  jpeg_start_decompress(&guard->cinfo);
+  const int w = int(guard->cinfo.output_width);
+  const int h = int(guard->cinfo.output_height);
+  const int ch = int(guard->cinfo.output_components);
   *out_w = w;
   *out_h = h;
   *out_ch = ch;
   out_pixels->resize(size_t(w) * size_t(h) * size_t(ch));
   const size_t row_bytes = size_t(w) * size_t(ch);
   JSAMPROW row_ptrs[16]{};
-  while (cinfo.output_scanline < cinfo.output_height) {
+  while (guard->cinfo.output_scanline < guard->cinfo.output_height) {
     const JDIMENSION batch =
-        std::min<JDIMENSION>(16, cinfo.output_height - cinfo.output_scanline);
+        std::min<JDIMENSION>(16, guard->cinfo.output_height - guard->cinfo.output_scanline);
     for (JDIMENSION k = 0; k < batch; ++k)
-      row_ptrs[k] = out_pixels->data() + size_t(cinfo.output_scanline + k) * row_bytes;
-    jpeg_read_scanlines(&cinfo, row_ptrs, batch);
+      row_ptrs[k] = out_pixels->data() + size_t(guard->cinfo.output_scanline + k) * row_bytes;
+    jpeg_read_scanlines(&guard->cinfo, row_ptrs, batch);
   }
-  jpeg_finish_decompress(&cinfo);
-  jpeg_destroy_decompress(&cinfo);
+  jpeg_finish_decompress(&guard->cinfo);
   return true;
 }
 
@@ -97,7 +149,8 @@ Image DecodeJpeg(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs
   int w = 0, h = 0, ch = 0;
   std::vector<uint8_t> pixels;
   char err[JMSG_LENGTH_MAX]{};
-  if (!DecodeJpegRaw(bytes.data(), bytes.size(), mode, &w, &h, &ch, &pixels, err))
+  JpegDecompGuard guard;
+  if (!DecodeJpegRaw(&guard, bytes.data(), bytes.size(), mode, &w, &h, &ch, &pixels, err))
     throw std::runtime_error("Cannot decode JPEG " + path.u8string() + ": " + err);
   Image out;
   out.width = w;
@@ -112,63 +165,48 @@ Image DecodeJpeg(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs
   return out;
 }
 
-bool EncodeJpegRaw(const uint8_t* pixels, int w, int h, int ch, int quality,
-                   std::vector<uint8_t>* out_bytes, char* err_buf) {
-  jpeg_compress_struct cinfo{};
-  JpegError jerr{};
-  unsigned char* mem_buf = nullptr;
-  unsigned long mem_size = 0;
-  cinfo.err = jpeg_std_error(&jerr.manager);
-  jerr.manager.error_exit = JpegErrorExit;
-  if (setjmp(jerr.jump)) {
-    std::memcpy(err_buf, jerr.message, JMSG_LENGTH_MAX);
-    jpeg_destroy_compress(&cinfo);
-    if (mem_buf)
-      std::free(mem_buf);
+GEOSUN_NOINLINE bool EncodeJpegRaw(JpegCompGuard* guard, const uint8_t* pixels, int w, int h,
+                                   int ch, int quality, char* err_buf) {
+  guard->cinfo.err = jpeg_std_error(&guard->error.manager);
+  guard->error.manager.error_exit = JpegErrorExit;
+  if (setjmp(guard->error.jump)) {
+    std::memcpy(err_buf, guard->error.message, JMSG_LENGTH_MAX);
     return false;
   }
-  jpeg_create_compress(&cinfo);
-  jpeg_mem_dest(&cinfo, &mem_buf, &mem_size);
-  cinfo.image_width = JDIMENSION(w);
-  cinfo.image_height = JDIMENSION(h);
-  cinfo.input_components = ch;
+  jpeg_create_compress(&guard->cinfo);
+  guard->created = true;
+  jpeg_mem_dest(&guard->cinfo, &guard->mem_buf, &guard->mem_size);
+  guard->cinfo.image_width = JDIMENSION(w);
+  guard->cinfo.image_height = JDIMENSION(h);
+  guard->cinfo.input_components = ch;
   if (ch == 1) {
-    cinfo.in_color_space = JCS_GRAYSCALE;
+    guard->cinfo.in_color_space = JCS_GRAYSCALE;
   } else {
 #ifdef JCS_EXTENSIONS
-    cinfo.in_color_space = JCS_EXT_BGR;
+    guard->cinfo.in_color_space = JCS_EXT_BGR;
 #else
-    cinfo.in_color_space = JCS_RGB;
+    guard->cinfo.in_color_space = JCS_RGB;
 #endif
   }
-  jpeg_set_defaults(&cinfo);
-  jpeg_set_quality(&cinfo, quality, TRUE);
-  jpeg_start_compress(&cinfo, TRUE);
+  jpeg_set_defaults(&guard->cinfo);
+  jpeg_set_quality(&guard->cinfo, quality, TRUE);
+  jpeg_start_compress(&guard->cinfo, TRUE);
   const size_t row_bytes = size_t(w) * size_t(ch);
   JSAMPROW row_ptrs[16]{};
-  while (cinfo.next_scanline < cinfo.image_height) {
-    const JDIMENSION batch = std::min<JDIMENSION>(16, cinfo.image_height - cinfo.next_scanline);
+  while (guard->cinfo.next_scanline < guard->cinfo.image_height) {
+    const JDIMENSION batch =
+        std::min<JDIMENSION>(16, guard->cinfo.image_height - guard->cinfo.next_scanline);
     for (JDIMENSION k = 0; k < batch; ++k)
-      row_ptrs[k] = const_cast<uint8_t*>(pixels + size_t(cinfo.next_scanline + k) * row_bytes);
-    jpeg_write_scanlines(&cinfo, row_ptrs, batch);
+      row_ptrs[k] = const_cast<uint8_t*>(pixels + size_t(guard->cinfo.next_scanline + k) * row_bytes);
+    jpeg_write_scanlines(&guard->cinfo, row_ptrs, batch);
   }
-  jpeg_finish_compress(&cinfo);
-  out_bytes->assign(mem_buf, mem_buf + mem_size);
-  jpeg_destroy_compress(&cinfo);
-  if (mem_buf)
-    std::free(mem_buf);
+  jpeg_finish_compress(&guard->cinfo);
   return true;
 }
 
-struct PngReaderState {
-  const uint8_t* data = nullptr;
-  size_t size = 0;
-  size_t offset = 0;
-};
-
 void PngReadCallback(png_structp png, png_bytep out, png_size_t length) {
   auto* state = static_cast<PngReaderState*>(png_get_io_ptr(png));
-  if (!state || state->offset + length > state->size) {
+  if (!state || state->offset > state->size || length > state->size - state->offset) {
     png_error(png, "Truncated PNG data");
     return;
   }
@@ -178,7 +216,11 @@ void PngReadCallback(png_structp png, png_bytep out, png_size_t length) {
 
 void PngWriteCallback(png_structp png, png_bytep in, png_size_t length) {
   auto* out = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(png));
-  out->insert(out->end(), in, in + length);
+  try {
+    out->insert(out->end(), in, in + length);
+  } catch (...) {
+    png_error(png, "Out of memory writing PNG");
+  }
 }
 
 void PngFlushCallback(png_structp) {}
@@ -192,73 +234,71 @@ void PngErrorCallback(png_structp png, png_const_charp msg) {
 
 void PngWarningCallback(png_structp, png_const_charp) {}
 
-bool DecodePngRaw(const uint8_t* bytes, size_t size, ImageReadMode mode, int* out_w, int* out_h,
-                  int* out_ch, int* out_bits, std::vector<uint8_t>* out_pixels,
-                  std::vector<png_bytep>* row_ptrs, char* err_buf) {
-  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
-                                           PngWarningCallback);
-  if (!png)
+GEOSUN_NOINLINE bool DecodePngRaw(PngReadGuard* guard, const uint8_t* bytes, size_t size,
+                                  ImageReadMode mode, int* out_w, int* out_h, int* out_ch,
+                                  int* out_bits, std::vector<uint8_t>* out_pixels,
+                                  std::vector<png_bytep>* row_ptrs, char* err_buf) {
+  guard->png = png_create_read_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
+                                      PngWarningCallback);
+  if (!guard->png)
     return false;
-  png_infop info = png_create_info_struct(png);
-  if (!info) {
-    png_destroy_read_struct(&png, nullptr, nullptr);
+  guard->info = png_create_info_struct(guard->png);
+  if (!guard->info)
     return false;
-  }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &info, nullptr);
+  if (setjmp(png_jmpbuf(guard->png)))
     return false;
-  }
-  PngReaderState reader{bytes, size, 0};
-  png_set_read_fn(png, &reader, PngReadCallback);
-  png_read_info(png, info);
+  guard->reader = PngReaderState{bytes, size, 0};
+  png_set_read_fn(guard->png, &guard->reader, PngReadCallback);
+  png_read_info(guard->png, guard->info);
 
-  const int color_type = png_get_color_type(png, info);
-  const int bit_depth = png_get_bit_depth(png, info);
+  const int color_type = png_get_color_type(guard->png, guard->info);
+  const int bit_depth = png_get_bit_depth(guard->png, guard->info);
   if (color_type == PNG_COLOR_TYPE_PALETTE)
-    png_set_palette_to_rgb(png);
+    png_set_palette_to_rgb(guard->png);
   if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
-    png_set_expand_gray_1_2_4_to_8(png);
-  if (png_get_valid(png, info, PNG_INFO_tRNS))
-    png_set_tRNS_to_alpha(png);
+    png_set_expand_gray_1_2_4_to_8(guard->png);
+  const bool has_trns = png_get_valid(guard->png, guard->info, PNG_INFO_tRNS) != 0;
+  if (has_trns)
+    png_set_tRNS_to_alpha(guard->png);
+  const bool has_alpha = ((color_type & PNG_COLOR_MASK_ALPHA) != 0) || has_trns;
 
   if (mode == ImageReadMode::Unchanged) {
-    if (color_type & PNG_COLOR_MASK_ALPHA)
-      png_set_strip_alpha(png);
+    if (has_alpha)
+      png_set_strip_alpha(guard->png);
     if (bit_depth == 16)
-      png_set_swap(png);
+      png_set_swap(guard->png);
     if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
         color_type == PNG_COLOR_TYPE_PALETTE)
-      png_set_bgr(png);
+      png_set_bgr(guard->png);
   } else {
     if (bit_depth == 16)
-      png_set_strip_16(png);
-    if (color_type & PNG_COLOR_MASK_ALPHA)
-      png_set_strip_alpha(png);
+      png_set_strip_16(guard->png);
+    if (has_alpha)
+      png_set_strip_alpha(guard->png);
     if (mode == ImageReadMode::Gray) {
       if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
           color_type == PNG_COLOR_TYPE_PALETTE)
-        png_set_rgb_to_gray_fixed(png, 1, -1, -1);
+        png_set_rgb_to_gray_fixed(guard->png, 1, -1, -1);
     } else {
       if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
-        png_set_gray_to_rgb(png);
+        png_set_gray_to_rgb(guard->png);
       if (mode != ImageReadMode::ColorRgb)
-        png_set_bgr(png);
+        png_set_bgr(guard->png);
     }
   }
 
-  png_read_update_info(png, info);
-  *out_w = int(png_get_image_width(png, info));
-  *out_h = int(png_get_image_height(png, info));
-  *out_ch = int(png_get_channels(png, info));
-  *out_bits = int(png_get_bit_depth(png, info));
-  const size_t row_bytes = png_get_rowbytes(png, info);
+  png_read_update_info(guard->png, guard->info);
+  *out_w = int(png_get_image_width(guard->png, guard->info));
+  *out_h = int(png_get_image_height(guard->png, guard->info));
+  *out_ch = int(png_get_channels(guard->png, guard->info));
+  *out_bits = int(png_get_bit_depth(guard->png, guard->info));
+  const size_t row_bytes = png_get_rowbytes(guard->png, guard->info);
   out_pixels->resize(size_t(*out_h) * row_bytes);
   row_ptrs->resize(size_t(*out_h));
   for (int y = 0; y < *out_h; ++y)
     (*row_ptrs)[size_t(y)] = out_pixels->data() + size_t(y) * row_bytes;
-  png_read_image(png, row_ptrs->data());
-  png_read_end(png, nullptr);
-  png_destroy_read_struct(&png, &info, nullptr);
+  png_read_image(guard->png, row_ptrs->data());
+  png_read_end(guard->png, nullptr);
   return true;
 }
 
@@ -267,7 +307,9 @@ Image DecodePng(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs:
   std::vector<uint8_t> pixels;
   std::vector<png_bytep> row_ptrs;
   char err[256]{};
-  if (!DecodePngRaw(bytes.data(), bytes.size(), mode, &w, &h, &ch, &bits, &pixels, &row_ptrs, err))
+  PngReadGuard guard;
+  if (!DecodePngRaw(&guard, bytes.data(), bytes.size(), mode, &w, &h, &ch, &bits, &pixels,
+                    &row_ptrs, err))
     throw std::runtime_error("Cannot decode PNG " + path.u8string() + ": " + err);
   if (bits != 8 && bits != 16)
     throw std::runtime_error("Unsupported PNG bit depth in " + path.u8string());
@@ -284,52 +326,48 @@ Image DecodePng(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs:
   return out;
 }
 
-bool EncodePngRaw(const ImageView& image, int png_compression, std::vector<uint8_t>* out_bytes,
-                  std::vector<png_bytep>* row_ptrs, char* err_buf) {
+GEOSUN_NOINLINE bool EncodePngRaw(PngWriteGuard* guard, const ImageView& image, int png_compression,
+                                  std::vector<uint8_t>* out_bytes, std::vector<png_bytep>* row_ptrs,
+                                  char* err_buf) {
   out_bytes->reserve(std::max<size_t>(4096, image.ByteSize() / 3 + 1024));
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
-                                            PngWarningCallback);
-  if (!png)
+  guard->png = png_create_write_struct(PNG_LIBPNG_VER_STRING, err_buf, PngErrorCallback,
+                                       PngWarningCallback);
+  if (!guard->png)
     return false;
-  png_infop info = png_create_info_struct(png);
-  if (!info) {
-    png_destroy_write_struct(&png, nullptr);
+  guard->info = png_create_info_struct(guard->png);
+  if (!guard->info)
     return false;
-  }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_write_struct(&png, &info);
+  if (setjmp(png_jmpbuf(guard->png)))
     return false;
-  }
-  png_set_write_fn(png, out_bytes, PngWriteCallback, PngFlushCallback);
+  png_set_write_fn(guard->png, out_bytes, PngWriteCallback, PngFlushCallback);
   if (png_compression >= 0)
-    png_set_compression_level(png, std::clamp(png_compression, 0, 9));
+    png_set_compression_level(guard->png, std::clamp(png_compression, 0, 9));
 
   const int color_type = image.channels == 1 ? PNG_COLOR_TYPE_GRAY : PNG_COLOR_TYPE_RGB;
   const int bit_depth = image.type == PixelType::U16 ? 16 : 8;
-  png_set_IHDR(png, info, png_uint_32(image.width), png_uint_32(image.height), bit_depth,
-               color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+  png_set_IHDR(guard->png, guard->info, png_uint_32(image.width), png_uint_32(image.height),
+               bit_depth, color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                PNG_FILTER_TYPE_DEFAULT);
   if (png_compression >= 0 && png_compression <= 2) {
     if (image.channels == 1 && image.type == PixelType::U8)
-      png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
+      png_set_filter(guard->png, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
     else if ((image.channels == 1 && image.type == PixelType::U16) ||
              (image.channels == 3 && image.type == PixelType::U8))
-      png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
+      png_set_filter(guard->png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
   }
-  png_write_info(png, info);
+  png_write_info(guard->png, guard->info);
   if (image.channels == 3)
-    png_set_bgr(png);
+    png_set_bgr(guard->png);
   if (bit_depth == 16)
-    png_set_swap(png);
+    png_set_swap(guard->png);
 
   const size_t stride = image.RowBytes();
   auto* base = static_cast<png_bytep>(const_cast<void*>(image.data));
   row_ptrs->resize(size_t(image.height));
   for (int y = 0; y < image.height; ++y)
     (*row_ptrs)[size_t(y)] = base + size_t(y) * stride;
-  png_write_image(png, row_ptrs->data());
-  png_write_end(png, nullptr);
-  png_destroy_write_struct(&png, &info);
+  png_write_image(guard->png, row_ptrs->data());
+  png_write_end(guard->png, nullptr);
   return true;
 }
 
@@ -405,9 +443,9 @@ ImageMetadata ReadJpegMetadata(const fs::path& path) {
   return result;
 }
 std::pair<int, double> TimeName(const std::string& name, int& frame, std::string& camera) {
+  static const std::regex kPattern("(\\d+)-(\\d+)-(\\d+)_(\\d+)-([LRM])\\.JPG", std::regex::icase);
   std::smatch parts;
-  if (!std::regex_match(name, parts,
-                        std::regex("(\\d+)-(\\d+)-(\\d+)_(\\d+)-([LRM])\\.JPG", std::regex::icase)))
+  if (!std::regex_match(name, parts, kPattern))
     throw std::runtime_error("Unrecognized image filename: " + name);
   frame = std::stoi(parts[4]);
   camera = parts[5];
@@ -467,7 +505,8 @@ void WriteImage(const fs::path& path, ImageView image, int png_compression) {
   if (ext == ".png") {
     std::vector<png_bytep> row_ptrs;
     char err[256]{};
-    if (!EncodePngRaw(image, png_compression, &bytes, &row_ptrs, err))
+    PngWriteGuard guard;
+    if (!EncodePngRaw(&guard, image, png_compression, &bytes, &row_ptrs, err))
       throw std::runtime_error("Cannot encode PNG " + path.u8string() + ": " + err);
   } else if (ext == ".jpg" || ext == ".jpeg") {
     if (image.type != PixelType::U8)
@@ -482,8 +521,10 @@ void WriteImage(const fs::path& path, ImageView image, int png_compression) {
       ptr = swapped.data();
     }
 #endif
-    if (!EncodeJpegRaw(ptr, image.width, image.height, image.channels, 95, &bytes, err))
+    JpegCompGuard guard;
+    if (!EncodeJpegRaw(&guard, ptr, image.width, image.height, image.channels, 95, err))
       throw std::runtime_error("Cannot encode JPEG " + path.u8string() + ": " + err);
+    bytes.assign(guard.mem_buf, guard.mem_buf + guard.mem_size);
   } else {
     throw std::runtime_error("Unsupported image output extension: " + path.u8string());
   }
@@ -604,7 +645,7 @@ Scene ReadScene(const SceneInputs& inputs) {
   }
   if (has_project) {
     s.project = RequireFile(inputs.project, ".pro project");
-    if (_wcsicmp(s.project.extension().c_str(), L".pro") != 0)
+    if (!PathEqualIgnoreCase(s.project.extension(), ".pro"))
       throw std::runtime_error("Expected a .pro project: " + s.project.u8string());
   } else {
     s.camera_calib = RequireFile(inputs.camera_calib, "camera calibration JSON");
@@ -834,7 +875,13 @@ std::shared_ptr<const Navigation> ReadNavigation(const Scene& scene) {
         throw std::runtime_error("Cannot read navigation: " + file.u8string());
       std::vector<Row> rows;
       std::string line;
+      bool first_line = true;
       while (std::getline(stream, line)) {
+        if (first_line) {
+          first_line = false;
+          if (line.size() >= 3 && line[0] == '\xef' && line[1] == '\xbb' && line[2] == '\xbf')
+            line.erase(0, 3);
+        }
         if (line.find_first_not_of(" \t\r") == std::string::npos)
           continue;
         std::istringstream fields(line);
@@ -845,10 +892,17 @@ std::shared_ptr<const Navigation> ReadNavigation(const Scene& scene) {
         r.point = {x, y, z};
         if (!r.point.allFinite() || !std::isfinite(r.time))
           throw std::runtime_error("Nonfinite navigation row");
-        double vx, vy, vz, pitch_deg, roll_deg, yaw_deg;
-        if (fields >> vx >> vy >> vz >> pitch_deg >> roll_deg >> yaw_deg) {
-          if (!std::isfinite(pitch_deg) || !std::isfinite(roll_deg) || !std::isfinite(yaw_deg))
-            throw std::runtime_error("Nonfinite navigation attitude");
+        const std::streampos after_xyz = fields.tellg();
+        std::string extra_token;
+        if (fields >> extra_token) {
+          fields.clear();
+          fields.seekg(after_xyz);
+          double vx, vy, vz, pitch_deg, roll_deg, yaw_deg;
+          if (!(fields >> vx >> vy >> vz >> pitch_deg >> roll_deg >> yaw_deg))
+            throw std::runtime_error("Malformed navigation velocity/attitude columns");
+          if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) ||
+              !std::isfinite(pitch_deg) || !std::isfinite(roll_deg) || !std::isfinite(yaw_deg))
+            throw std::runtime_error("Nonfinite navigation velocity/attitude");
           const double rx = pitch_deg * Pi / 180.0;
           const double ry = roll_deg * Pi / 180.0;
           const double rz = yaw_deg * Pi / 180.0;

@@ -176,6 +176,8 @@ GpuBaPackedProblem PackGpuBaProblem(const Reconstruction& m, const std::array<Ca
       if (opt.variable_images.count(kp.a) || opt.variable_images.count(kp.b)) {
         p.used_images.insert(kp.a);
         p.used_images.insert(kp.b);
+        p.used_cameras.insert(m.images[kp.a].camera);
+        p.used_cameras.insert(m.images[kp.b].camera);
       }
     }
   }

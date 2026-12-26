@@ -13,9 +13,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $tools = Join-Path $PSScriptRoot 'tools\windows'
 if (-not $AllowDirty) {
-    & git -C $PSScriptRoot diff --quiet HEAD --
-    if ($LASTEXITCODE -eq 1) { throw 'Commit your changes and rerun package.ps1.' }
+    $dirtyStatus = & git -C $PSScriptRoot status --porcelain -- src sdk cmake dependencies configs docs tools CMakeLists.txt CMakePresets.json package.ps1 run.ps1
     if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery.' }
+    if ($dirtyStatus) { throw 'Commit or clean uncommitted/untracked source changes and rerun package.ps1.' }
 }
 if ($Preprocess -or $Trainer -or $SdkVersion) {
     if (-not ($Preprocess -and $Trainer -and $SdkVersion) -or $Models) {
@@ -166,6 +166,32 @@ public static class GsModelIndexWriter {
     [GsModelIndexWriter]::Write((Join-Path $modelOutput 'index.dat'), $indexJsonBytes)
     Get-ChildItem -LiteralPath $pending -Recurse -File -Filter '*.pdb' | Remove-Item -Force
     Get-ChildItem -LiteralPath (Join-Path $modelOutput 'runtime') -File -Filter 'LICENSE*' -ErrorAction SilentlyContinue | Remove-Item -Force
+
+    $stagedExe = Join-Path $pending 'gs_pre.exe'
+    $stagedVer = (Get-Item -LiteralPath $stagedExe).VersionInfo.ProductVersion
+    if (-not $stagedVer -or $stagedVer.Trim() -ne $preVersion) {
+        throw "Delivery audit failed: gs_pre.exe ProductVersion ('$stagedVer') differs from CMakeLists.txt ($preVersion)."
+    }
+    $rootRegex = ([regex]::Escape($PSScriptRoot) -replace '\\\\', '[\\/]+')
+    $forbiddenBinaryRegexes = @(
+        $rootRegex,
+        '\bGeosunPre\b',
+        'ceres-src',
+        '\bSpirula\b',
+        '\bLoMa\b',
+        'masks-small',
+        'geometry-base',
+        'C\+\+/CUDA/TensorRT'
+    )
+    $rawBytes = [IO.File]::ReadAllBytes($stagedExe)
+    $asciiText = [Text.Encoding]::ASCII.GetString($rawBytes)
+    $utf16Text = [Text.Encoding]::Unicode.GetString($rawBytes)
+    foreach ($pattern in $forbiddenBinaryRegexes) {
+        if ([regex]::IsMatch($asciiText, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase) -or
+            [regex]::IsMatch($utf16Text, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            throw "Delivery binary audit failed: forbidden pattern '$pattern' found in gs_pre.exe"
+        }
+    }
 } else {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs\deployment.md') -Destination (Join-Path $pending 'README.md')
     # Only user-facing contracts; model preparation is a development task.

@@ -264,14 +264,37 @@ std::array<CropWindow, 2> ValidDomainCrop(const Scene& scene, const Reconstructi
       extent.y1 = std::max(extent.y1, box.y1);
     }
   }
+  for (int c = 0; c < 2; ++c) {
+    if (extents[c].x1 <= extents[c].x0 || extents[c].y1 <= extents[c].y0)
+      throw std::runtime_error("Camera " + model.cameras[c].label +
+                               " has no valid mask pixels to crop to");
+  }
+  // Ensure every feature pixel written to COLMAP on registered frames stays inside the crop window
+  // even if static_masks removed an edge occluder that originally had detected keypoints.
+  for (const auto& image : model.images) {
+    if (!image.registered || image.camera >= 2)
+      continue;
+    const auto& camera = model.cameras[image.camera];
+    auto& extent = extents[image.camera];
+    for (const auto& p : image.pixels) {
+      if (!p.allFinite())
+        continue;
+      const int px0 = std::clamp(int(std::floor(p.x())), 0, std::max(0, camera.width - 1));
+      const int py0 = std::clamp(int(std::floor(p.y())), 0, std::max(0, camera.height - 1));
+      const int px1 = std::clamp(int(std::ceil(p.x())), 1, camera.width);
+      const int py1 = std::clamp(int(std::ceil(p.y())), 1, camera.height);
+      extent.x0 = std::min(extent.x0, px0);
+      extent.y0 = std::min(extent.y0, py0);
+      extent.x1 = std::max(extent.x1, px1);
+      extent.y1 = std::max(extent.y1, py1);
+    }
+  }
   // Observations of the original rolling-shutter photos may sit a few pixels off the masks.
   constexpr int Margin = 16;
   std::array<CropWindow, 2> windows;
   for (int c = 0; c < 2; ++c) {
     const auto& camera = model.cameras[c];
     const auto& extent = extents[c];
-    if (extent.x1 <= extent.x0 || extent.y1 <= extent.y0)
-      throw std::runtime_error("Camera " + camera.label + " has no valid mask pixels to crop to");
     // Start on the MCU grid along both axes; along the readout axis also cut the far side by the
     // same amount so the window stays centred.
     const std::array<int, 2> size{camera.width, camera.height};
@@ -318,6 +341,8 @@ Reconstruction CropModel(const Reconstruction& model, const std::array<CropWindo
   auto cropped = model;
   CropCameras(cropped.cameras, windows);
   for (auto& image : cropped.images) {
+    if (!image.registered)
+      continue;
     const Eigen::Vector2d offset(windows[image.camera].x, windows[image.camera].y);
     for (auto& pixel : image.pixels) {
       pixel -= offset;
@@ -344,6 +369,152 @@ ShutterMotion CropMotion(const ShutterMotion& motion, const Reconstruction& uncr
     cropped.rotation[i] *= scale[uncropped.images[i].camera];
   return cropped;
 }
+namespace {
+struct JpegDecompGuard {
+  JpegError error{};
+  jpeg_decompress_struct info{};
+  bool created = false;
+  ~JpegDecompGuard() {
+    if (created)
+      jpeg_destroy_decompress(&info);
+  }
+};
+#ifdef _MSC_VER
+#define GEOSUN_NOINLINE __declspec(noinline)
+#else
+#define GEOSUN_NOINLINE __attribute__((noinline))
+#endif
+
+GEOSUN_NOINLINE bool ReadJpegMcuRaw(const uint8_t* bytes, size_t size, JpegDecompGuard* guard,
+                                    int* out_mcu, char* err_buf) {
+  guard->info.err = jpeg_std_error(&guard->error.manager);
+  guard->error.manager.error_exit = JpegExit;
+  if (setjmp(guard->error.jump)) {
+    std::memcpy(err_buf, guard->error.message, JMSG_LENGTH_MAX);
+    return false;
+  }
+  jpeg_create_decompress(&guard->info);
+  guard->created = true;
+  jpeg_mem_src(&guard->info, bytes, static_cast<unsigned long>(size));
+  jpeg_read_header(&guard->info, TRUE);
+  *out_mcu = std::max(guard->info.max_h_samp_factor, guard->info.max_v_samp_factor) * DCTSIZE;
+  return true;
+}
+
+struct CropJpegState {
+  JpegError error{};
+  jpeg_decompress_struct in{};
+  jpeg_compress_struct out{};
+  bool in_created = false;
+  bool out_created = false;
+  unsigned char* buffer = nullptr;
+  unsigned long buffer_size = 0;
+  std::vector<jvirt_barray_ptr> arrays;
+  std::vector<JDIMENSION> width_blocks;
+  std::vector<JDIMENSION> height_blocks;
+  ~CropJpegState() {
+    if (out_created)
+      jpeg_destroy_compress(&out);
+    if (in_created)
+      jpeg_destroy_decompress(&in);
+    if (buffer)
+      std::free(buffer);
+  }
+};
+
+GEOSUN_NOINLINE bool CropJpegRaw(const uint8_t* bytes, size_t size, const CropWindow& window,
+                                 CropJpegState* st, char* err_buf, bool* bad_window) {
+  // Both objects share one error manager, so a single jump target covers them.
+  st->in.err = st->out.err = jpeg_std_error(&st->error.manager);
+  st->error.manager.error_exit = JpegExit;
+  if (setjmp(st->error.jump)) {
+    std::memcpy(err_buf, st->error.message, JMSG_LENGTH_MAX);
+    return false;
+  }
+  jpeg_create_decompress(&st->in);
+  st->in_created = true;
+  jpeg_create_compress(&st->out);
+  st->out_created = true;
+  jpeg_mem_src(&st->in, bytes, static_cast<unsigned long>(size));
+  jpeg_save_markers(&st->in, JPEG_COM, 0xffff);
+  for (int m = 0; m < 16; ++m)
+    jpeg_save_markers(&st->in, JPEG_APP0 + m, 0xffff);
+  jpeg_read_header(&st->in, TRUE);
+  const int mcu_w = st->in.max_h_samp_factor * DCTSIZE;
+  const int mcu_h = st->in.max_v_samp_factor * DCTSIZE;
+  if (window.x < 0 || window.y < 0 || window.width <= 0 || window.height <= 0 ||
+      window.x % mcu_w || window.y % mcu_h ||
+      window.width > int(st->in.image_width) || window.height > int(st->in.image_height) ||
+      window.x > int(st->in.image_width) - window.width ||
+      window.y > int(st->in.image_height) - window.height) {
+    *bad_window = true;
+    return false;
+  }
+  // Destination coefficient arrays must be requested before the source realizes its own.
+  st->arrays.resize(st->in.num_components);
+  st->width_blocks.resize(st->in.num_components);
+  st->height_blocks.resize(st->in.num_components);
+  for (int ci = 0; ci < st->in.num_components; ++ci) {
+    const auto& comp = st->in.comp_info[ci];
+    st->width_blocks[ci] = static_cast<JDIMENSION>(
+        (long(window.width) * comp.h_samp_factor + mcu_w - 1) / mcu_w);
+    st->height_blocks[ci] = static_cast<JDIMENSION>(
+        (long(window.height) * comp.v_samp_factor + mcu_h - 1) / mcu_h);
+    const auto rounded_w = (st->width_blocks[ci] + comp.h_samp_factor - 1) / comp.h_samp_factor *
+                           comp.h_samp_factor;
+    const auto rounded_h = (st->height_blocks[ci] + comp.v_samp_factor - 1) / comp.v_samp_factor *
+                           comp.v_samp_factor;
+    st->arrays[ci] = (*st->in.mem->request_virt_barray)(
+        reinterpret_cast<j_common_ptr>(&st->in), JPOOL_IMAGE, TRUE, rounded_w, rounded_h,
+        comp.v_samp_factor);
+  }
+  jvirt_barray_ptr* source_arrays = jpeg_read_coefficients(&st->in);
+  for (int ci = 0; ci < st->in.num_components; ++ci) {
+    const auto& comp = st->in.comp_info[ci];
+    const JDIMENSION x_blocks = window.x / mcu_w * comp.h_samp_factor;
+    const JDIMENSION y_blocks = window.y / mcu_h * comp.v_samp_factor;
+    const JDIMENSION rows = (st->height_blocks[ci] + comp.v_samp_factor - 1) / comp.v_samp_factor *
+                            comp.v_samp_factor;
+    const JDIMENSION cols = (st->width_blocks[ci] + comp.h_samp_factor - 1) / comp.h_samp_factor *
+                            comp.h_samp_factor;
+    for (JDIMENSION row = 0; row < rows; row += comp.v_samp_factor) {
+      JBLOCKARRAY destination_rows = (*st->in.mem->access_virt_barray)(
+          reinterpret_cast<j_common_ptr>(&st->in), st->arrays[ci], row, comp.v_samp_factor, TRUE);
+      for (int k = 0; k < comp.v_samp_factor; ++k) {
+        // Rows past the source's last block row repeat it; they lie outside the image.
+        const JDIMENSION source_row =
+            std::min<JDIMENSION>(row + k + y_blocks, comp.height_in_blocks - 1);
+        JBLOCKARRAY source_rows = (*st->in.mem->access_virt_barray)(
+            reinterpret_cast<j_common_ptr>(&st->in), source_arrays[ci], source_row, 1, FALSE);
+        for (JDIMENSION col = 0; col < cols; ++col) {
+          const JDIMENSION source_col =
+              std::min<JDIMENSION>(col + x_blocks, comp.width_in_blocks - 1);
+          std::memcpy(destination_rows[k][col], source_rows[0][source_col], sizeof(JBLOCK));
+        }
+      }
+    }
+  }
+  jpeg_mem_dest(&st->out, &st->buffer, &st->buffer_size);
+  jpeg_copy_critical_parameters(&st->in, &st->out);
+  st->out.image_width = window.width;
+  st->out.image_height = window.height;
+  jpeg_write_coefficients(&st->out, st->arrays.data());
+  for (auto* marker = st->in.marker_list; marker; marker = marker->next) {
+    // The compressor already wrote JFIF and Adobe headers matching the copied parameters.
+    if (st->out.write_JFIF_header && marker->marker == JPEG_APP0 && marker->data_length >= 5 &&
+        !std::memcmp(marker->data, "JFIF", 5))
+      continue;
+    if (st->out.write_Adobe_marker && marker->marker == JPEG_APP0 + 14 &&
+        marker->data_length >= 5 && !std::memcmp(marker->data, "Adobe", 5))
+      continue;
+    jpeg_write_marker(&st->out, marker->marker, marker->data, marker->data_length);
+  }
+  jpeg_finish_compress(&st->out);
+  jpeg_finish_decompress(&st->in);
+  return true;
+}
+}  // namespace
+
 int JpegMcuSize(const fs::path& path) {
   {
     std::ifstream stream(path, std::ios::binary);
@@ -407,118 +578,25 @@ int JpegMcuSize(const fs::path& path) {
     }
   }
   const auto bytes = ReadBytes(path);
-  jpeg_decompress_struct info{};
-  JpegError error{};
-  info.err = jpeg_std_error(&error.manager);
-  error.manager.error_exit = JpegExit;
-  if (setjmp(error.jump)) {
-    jpeg_destroy_decompress(&info);
-    throw std::runtime_error(std::string("Cannot read JPEG header: ") + error.message);
-  }
-  jpeg_create_decompress(&info);
-  jpeg_mem_src(&info, bytes.data(), static_cast<unsigned long>(bytes.size()));
-  jpeg_read_header(&info, TRUE);
-  const int mcu = std::max(info.max_h_samp_factor, info.max_v_samp_factor) * DCTSIZE;
-  jpeg_destroy_decompress(&info);
+  JpegDecompGuard guard;
+  int mcu = 0;
+  char err[JMSG_LENGTH_MAX]{};
+  if (!ReadJpegMcuRaw(bytes.data(), bytes.size(), &guard, &mcu, err))
+    throw std::runtime_error(std::string("Cannot read JPEG header: ") + err);
   return mcu;
 }
 void CropJpeg(const fs::path& source, const fs::path& destination, const CropWindow& window) {
   const auto bytes = ReadBytes(source);
-  jpeg_decompress_struct in{};
-  jpeg_compress_struct out{};
-  JpegError error{};
-  unsigned char* buffer = nullptr;
-  unsigned long buffer_size = 0;
-  // Everything with a destructor exists before setjmp, so a libjpeg error jumps past none.
-  std::vector<jvirt_barray_ptr> arrays;
-  std::vector<JDIMENSION> width_blocks, height_blocks;
-  // Both objects share one error manager, so a single jump target covers them.
-  in.err = out.err = jpeg_std_error(&error.manager);
-  error.manager.error_exit = JpegExit;
-  if (setjmp(error.jump)) {
-    // The output buffer is left to the process: after the jump its pointer may be stale.
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
-    throw std::runtime_error("Cannot crop JPEG " + source.u8string() + ": " + error.message);
+  CropJpegState st;
+  char err[JMSG_LENGTH_MAX]{};
+  bool bad_window = false;
+  if (!CropJpegRaw(bytes.data(), bytes.size(), window, &st, err, &bad_window)) {
+    if (bad_window)
+      throw std::runtime_error("Crop window is off the JPEG MCU grid or outside " +
+                               source.u8string());
+    throw std::runtime_error("Cannot crop JPEG " + source.u8string() + ": " + err);
   }
-  jpeg_create_decompress(&in);
-  jpeg_create_compress(&out);
-  jpeg_mem_src(&in, bytes.data(), static_cast<unsigned long>(bytes.size()));
-  jpeg_save_markers(&in, JPEG_COM, 0xffff);
-  for (int m = 0; m < 16; ++m)
-    jpeg_save_markers(&in, JPEG_APP0 + m, 0xffff);
-  jpeg_read_header(&in, TRUE);
-  const int mcu_w = in.max_h_samp_factor * DCTSIZE, mcu_h = in.max_v_samp_factor * DCTSIZE;
-  if (window.x % mcu_w || window.y % mcu_h || window.x + window.width > int(in.image_width) ||
-      window.y + window.height > int(in.image_height) || window.width <= 0 || window.height <= 0) {
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
-    throw std::runtime_error("Crop window is off the JPEG MCU grid or outside " + source.u8string());
-  }
-  // Destination coefficient arrays must be requested before the source realizes its own.
-  arrays.resize(in.num_components);
-  width_blocks.resize(in.num_components);
-  height_blocks.resize(in.num_components);
-  for (int ci = 0; ci < in.num_components; ++ci) {
-    const auto& comp = in.comp_info[ci];
-    width_blocks[ci] = static_cast<JDIMENSION>(
-        (long(window.width) * comp.h_samp_factor + mcu_w - 1) / mcu_w);
-    height_blocks[ci] = static_cast<JDIMENSION>(
-        (long(window.height) * comp.v_samp_factor + mcu_h - 1) / mcu_h);
-    const auto rounded_w = (width_blocks[ci] + comp.h_samp_factor - 1) / comp.h_samp_factor *
-                           comp.h_samp_factor;
-    const auto rounded_h = (height_blocks[ci] + comp.v_samp_factor - 1) / comp.v_samp_factor *
-                           comp.v_samp_factor;
-    arrays[ci] = (*in.mem->request_virt_barray)(reinterpret_cast<j_common_ptr>(&in), JPOOL_IMAGE,
-                                                TRUE, rounded_w, rounded_h, comp.v_samp_factor);
-  }
-  jvirt_barray_ptr* source_arrays = jpeg_read_coefficients(&in);
-  for (int ci = 0; ci < in.num_components; ++ci) {
-    const auto& comp = in.comp_info[ci];
-    const JDIMENSION x_blocks = window.x / mcu_w * comp.h_samp_factor;
-    const JDIMENSION y_blocks = window.y / mcu_h * comp.v_samp_factor;
-    const JDIMENSION rows = (height_blocks[ci] + comp.v_samp_factor - 1) / comp.v_samp_factor *
-                            comp.v_samp_factor;
-    const JDIMENSION cols = (width_blocks[ci] + comp.h_samp_factor - 1) / comp.h_samp_factor *
-                            comp.h_samp_factor;
-    for (JDIMENSION row = 0; row < rows; row += comp.v_samp_factor) {
-      JBLOCKARRAY destination_rows = (*in.mem->access_virt_barray)(
-          reinterpret_cast<j_common_ptr>(&in), arrays[ci], row, comp.v_samp_factor, TRUE);
-      for (int k = 0; k < comp.v_samp_factor; ++k) {
-        // Rows past the source's last block row repeat it; they lie outside the image.
-        const JDIMENSION source_row =
-            std::min<JDIMENSION>(row + k + y_blocks, comp.height_in_blocks - 1);
-        JBLOCKARRAY source_rows = (*in.mem->access_virt_barray)(
-            reinterpret_cast<j_common_ptr>(&in), source_arrays[ci], source_row, 1, FALSE);
-        for (JDIMENSION col = 0; col < cols; ++col) {
-          const JDIMENSION source_col =
-              std::min<JDIMENSION>(col + x_blocks, comp.width_in_blocks - 1);
-          std::memcpy(destination_rows[k][col], source_rows[0][source_col], sizeof(JBLOCK));
-        }
-      }
-    }
-  }
-  jpeg_mem_dest(&out, &buffer, &buffer_size);
-  jpeg_copy_critical_parameters(&in, &out);
-  out.image_width = window.width;
-  out.image_height = window.height;
-  jpeg_write_coefficients(&out, arrays.data());
-  for (auto* marker = in.marker_list; marker; marker = marker->next) {
-    // The compressor already wrote JFIF and Adobe headers matching the copied parameters.
-    if (out.write_JFIF_header && marker->marker == JPEG_APP0 && marker->data_length >= 5 &&
-        !std::memcmp(marker->data, "JFIF", 5))
-      continue;
-    if (out.write_Adobe_marker && marker->marker == JPEG_APP0 + 14 && marker->data_length >= 5 &&
-        !std::memcmp(marker->data, "Adobe", 5))
-      continue;
-    jpeg_write_marker(&out, marker->marker, marker->data, marker->data_length);
-  }
-  jpeg_finish_compress(&out);
-  jpeg_finish_decompress(&in);
-  jpeg_destroy_compress(&out);
-  jpeg_destroy_decompress(&in);
-  WriteBytes(destination, buffer, buffer_size);
-  std::free(buffer);
+  WriteBytes(destination, st.buffer, st.buffer_size);
 }
 std::optional<double> ReadJpegExifEv(const fs::path& path) {
   std::ifstream stream(path, std::ios::binary);
@@ -686,71 +764,100 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   const auto& cam = correction.source_camera;
   const double fx = cam.params[0], fy = cam.params[1], cx = cam.params[2], cy = cam.params[3];
 
+  struct SavedMarker {
+    uint8_t marker = 0;
+    std::vector<uint8_t> data;
+  };
+  struct DecodeNormState {
+    JpegError error{};
+    jpeg_decompress_struct in{};
+    bool created = false;
+    int src_w = 0;
+    int src_h = 0;
+    int components = 0;
+    std::vector<uint8_t> decoded_rgb;
+    std::vector<SavedMarker> markers;
+    ~DecodeNormState() {
+      if (created)
+        jpeg_destroy_decompress(&in);
+    }
+  };
+  struct DecodeNormHelper {
+    static GEOSUN_NOINLINE bool Run(const uint8_t* bytes, size_t size, int expect_w, int expect_h,
+                                    DecodeNormState* st, char* err_buf, bool* bad_geom) {
+      st->in.err = jpeg_std_error(&st->error.manager);
+      st->error.manager.error_exit = JpegExit;
+      if (setjmp(st->error.jump)) {
+        std::memcpy(err_buf, st->error.message, JMSG_LENGTH_MAX);
+        return false;
+      }
+      jpeg_create_decompress(&st->in);
+      st->created = true;
+      jpeg_mem_src(&st->in, bytes, static_cast<unsigned long>(size));
+      jpeg_save_markers(&st->in, JPEG_COM, 0xffff);
+      for (int m = 0; m < 16; ++m)
+        jpeg_save_markers(&st->in, JPEG_APP0 + m, 0xffff);
+      jpeg_read_header(&st->in, TRUE);
+      st->in.out_color_space = JCS_RGB;
+      jpeg_start_decompress(&st->in);
+      st->src_w = int(st->in.output_width);
+      st->src_h = int(st->in.output_height);
+      st->components = int(st->in.output_components);
+      if (st->components != 3 || st->src_w != expect_w || st->src_h != expect_h) {
+        *bad_geom = true;
+        return false;
+      }
+      st->decoded_rgb.resize(size_t(st->src_w) * size_t(st->src_h) * 3);
+      const size_t src_row_bytes = size_t(st->src_w) * 3;
+      JSAMPROW row_ptrs[16]{};
+      while (st->in.output_scanline < st->in.output_height) {
+        const JDIMENSION batch =
+            std::min<JDIMENSION>(16, st->in.output_height - st->in.output_scanline);
+        for (JDIMENSION k = 0; k < batch; ++k)
+          row_ptrs[k] = st->decoded_rgb.data() + size_t(st->in.output_scanline + k) * src_row_bytes;
+        jpeg_read_scanlines(&st->in, row_ptrs, batch);
+      }
+      jpeg_finish_decompress(&st->in);
+      return true;
+    }
+  };
+
   const auto bytes = ReadBytes(source);
-  jpeg_decompress_struct in{};
-  jpeg_compress_struct out{};
-  JpegError error{};
-  unsigned char* buffer = nullptr;
-  unsigned long buffer_size = 0;
-  std::vector<uint8_t> decoded_rgb;
-  std::vector<uint8_t> out_rgb;
-  in.err = out.err = jpeg_std_error(&error.manager);
-  error.manager.error_exit = JpegExit;
-  if (setjmp(error.jump)) {
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
-    throw std::runtime_error("Cannot normalize JPEG " + source.u8string() + ": " + error.message);
+  DecodeNormState dec;
+  char err[JMSG_LENGTH_MAX]{};
+  bool bad_geom = false;
+  if (!DecodeNormHelper::Run(bytes.data(), bytes.size(), cam.width, cam.height, &dec, err,
+                             &bad_geom)) {
+    if (bad_geom)
+      throw std::runtime_error("Unexpected image geometry/channels in " + source.u8string());
+    throw std::runtime_error("Cannot normalize JPEG " + source.u8string() + ": " + err);
   }
-  jpeg_create_decompress(&in);
-  jpeg_create_compress(&out);
-  jpeg_mem_src(&in, bytes.data(), static_cast<unsigned long>(bytes.size()));
-  jpeg_save_markers(&in, JPEG_COM, 0xffff);
-  for (int m = 0; m < 16; ++m)
-    jpeg_save_markers(&in, JPEG_APP0 + m, 0xffff);
-  jpeg_read_header(&in, TRUE);
-  in.out_color_space = JCS_RGB;
-  jpeg_start_decompress(&in);
-  const int src_w = int(in.output_width), src_h = int(in.output_height);
-  if (in.output_components != 3 || src_w != cam.width || src_h != cam.height) {
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
-    throw std::runtime_error("Unexpected image geometry/channels in " + source.u8string());
+  for (auto* marker = dec.in.marker_list; marker; marker = marker->next) {
+    if (marker->marker == JPEG_APP0 + 1 && IsExifApp1(marker->data, marker->data_length))
+      continue;
+    SavedMarker saved;
+    saved.marker = marker->marker;
+    saved.data.assign(marker->data, marker->data + marker->data_length);
+    dec.markers.push_back(std::move(saved));
   }
+  const int src_w = dec.src_w, src_h = dec.src_h;
+  const auto& decoded_rgb = dec.decoded_rgb;
   const int wx = window ? window->x : 0;
   const int wy = window ? window->y : 0;
   const int out_w = window ? window->width : src_w;
   const int out_h = window ? window->height : src_h;
-  if (wx < 0 || wy < 0 || out_w <= 0 || out_h <= 0 || wx + out_w > src_w || wy + out_h > src_h) {
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
+  if (wx < 0 || wy < 0 || out_w <= 0 || out_h <= 0 || wx + out_w > src_w || wy + out_h > src_h)
     throw std::runtime_error("Crop window lies outside " + source.u8string());
-  }
 
-  decoded_rgb.resize(size_t(src_w) * size_t(src_h) * 3);
-  const size_t src_row_bytes = size_t(src_w) * 3;
-  JSAMPROW row_ptrs[16]{};
-  while (in.output_scanline < in.output_height) {
-    const JDIMENSION batch = std::min<JDIMENSION>(16, in.output_height - in.output_scanline);
-    for (JDIMENSION k = 0; k < batch; ++k)
-      row_ptrs[k] = decoded_rgb.data() + size_t(in.output_scanline + k) * src_row_bytes;
-    jpeg_read_scanlines(&in, row_ptrs, batch);
-  }
-
-  out_rgb.resize(size_t(out_w) * size_t(out_h) * 3);
   if (!std::isfinite(correction.pixel_ev_shift) ||
       !std::isfinite(correction.wb_gains[0]) || !std::isfinite(correction.wb_gains[1]) ||
       !std::isfinite(correction.wb_gains[2]) || correction.wb_gains[0] < 0.0 ||
-      correction.wb_gains[1] < 0.0 || correction.wb_gains[2] < 0.0) {
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
+      correction.wb_gains[1] < 0.0 || correction.wb_gains[2] < 0.0)
     throw std::runtime_error("Invalid photometric correction gains for " + source.u8string());
-  }
   const float exp_gain = float(std::exp2(-correction.pixel_ev_shift));
-  if (!std::isfinite(exp_gain) || exp_gain < 0.0f) {
-    jpeg_destroy_compress(&out);
-    jpeg_destroy_decompress(&in);
+  if (!std::isfinite(exp_gain) || exp_gain < 0.0f)
     throw std::runtime_error("Invalid exposure gain for " + source.u8string());
-  }
+  std::vector<uint8_t> out_rgb(size_t(out_w) * size_t(out_h) * 3);
   const float wb_r = float(correction.wb_gains[0]);
   const float wb_g = float(correction.wb_gains[1]);
   const float wb_b = float(correction.wb_gains[2]);
@@ -846,41 +953,71 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
     }
   }
 
-  jpeg_mem_dest(&out, &buffer, &buffer_size);
-  out.image_width = JDIMENSION(out_w);
-  out.image_height = JDIMENSION(out_h);
-  out.input_components = 3;
-  out.in_color_space = JCS_RGB;
-  jpeg_set_defaults(&out);
-  jpeg_set_quality(&out, std::clamp(jpeg_quality, 1, 100), TRUE);
-  for (int ci = 0; ci < out.num_components; ++ci) {
-    out.comp_info[ci].h_samp_factor = 1;
-    out.comp_info[ci].v_samp_factor = 1;
-  }
-  jpeg_start_compress(&out, TRUE);
-  for (auto* marker = in.marker_list; marker; marker = marker->next) {
-    if (out.write_JFIF_header && marker->marker == JPEG_APP0 && marker->data_length >= 5 &&
-        !std::memcmp(marker->data, "JFIF", 5))
-      continue;
-    if (out.write_Adobe_marker && marker->marker == JPEG_APP0 + 14 && marker->data_length >= 5 &&
-        !std::memcmp(marker->data, "Adobe", 5))
-      continue;
-    if (marker->marker == JPEG_APP0 + 1 && IsExifApp1(marker->data, marker->data_length))
-      continue;
-    jpeg_write_marker(&out, marker->marker, marker->data, marker->data_length);
-  }
-  const size_t out_row_bytes = size_t(out_w) * 3;
-  while (out.next_scanline < out.image_height) {
-    const JDIMENSION batch = std::min<JDIMENSION>(16, out.image_height - out.next_scanline);
-    for (JDIMENSION k = 0; k < batch; ++k)
-      row_ptrs[k] = out_rgb.data() + size_t(out.next_scanline + k) * out_row_bytes;
-    jpeg_write_scanlines(&out, row_ptrs, batch);
-  }
-  jpeg_finish_compress(&out);
-  jpeg_finish_decompress(&in);
-  jpeg_destroy_compress(&out);
-  jpeg_destroy_decompress(&in);
-  WriteBytes(destination, buffer, buffer_size);
-  std::free(buffer);
+  struct EncodeNormState {
+    JpegError error{};
+    jpeg_compress_struct out{};
+    bool created = false;
+    unsigned char* buffer = nullptr;
+    unsigned long buffer_size = 0;
+    ~EncodeNormState() {
+      if (created)
+        jpeg_destroy_compress(&out);
+      if (buffer)
+        std::free(buffer);
+    }
+  };
+  struct EncodeNormHelper {
+    static GEOSUN_NOINLINE bool Run(const uint8_t* rgb_ptr, int w, int h, int quality,
+                                    const std::vector<SavedMarker>* markers, EncodeNormState* st,
+                                    char* err_buf) {
+      st->out.err = jpeg_std_error(&st->error.manager);
+      st->error.manager.error_exit = JpegExit;
+      if (setjmp(st->error.jump)) {
+        std::memcpy(err_buf, st->error.message, JMSG_LENGTH_MAX);
+        return false;
+      }
+      jpeg_create_compress(&st->out);
+      st->created = true;
+      jpeg_mem_dest(&st->out, &st->buffer, &st->buffer_size);
+      st->out.image_width = JDIMENSION(w);
+      st->out.image_height = JDIMENSION(h);
+      st->out.input_components = 3;
+      st->out.in_color_space = JCS_RGB;
+      jpeg_set_defaults(&st->out);
+      jpeg_set_quality(&st->out, std::clamp(quality, 1, 100), TRUE);
+      for (int ci = 0; ci < st->out.num_components; ++ci) {
+        st->out.comp_info[ci].h_samp_factor = 1;
+        st->out.comp_info[ci].v_samp_factor = 1;
+      }
+      jpeg_start_compress(&st->out, TRUE);
+      for (const auto& marker : *markers) {
+        if (st->out.write_JFIF_header && marker.marker == JPEG_APP0 && marker.data.size() >= 5 &&
+            !std::memcmp(marker.data.data(), "JFIF", 5))
+          continue;
+        if (st->out.write_Adobe_marker && marker.marker == JPEG_APP0 + 14 &&
+            marker.data.size() >= 5 && !std::memcmp(marker.data.data(), "Adobe", 5))
+          continue;
+        jpeg_write_marker(&st->out, marker.marker, marker.data.data(),
+                          static_cast<unsigned int>(marker.data.size()));
+      }
+      const size_t out_row_bytes = size_t(w) * 3;
+      JSAMPROW row_ptrs[16]{};
+      while (st->out.next_scanline < st->out.image_height) {
+        const JDIMENSION batch =
+            std::min<JDIMENSION>(16, st->out.image_height - st->out.next_scanline);
+        for (JDIMENSION k = 0; k < batch; ++k)
+          row_ptrs[k] =
+              const_cast<uint8_t*>(rgb_ptr + size_t(st->out.next_scanline + k) * out_row_bytes);
+        jpeg_write_scanlines(&st->out, row_ptrs, batch);
+      }
+      jpeg_finish_compress(&st->out);
+      return true;
+    }
+  };
+
+  EncodeNormState enc;
+  if (!EncodeNormHelper::Run(out_rgb.data(), out_w, out_h, jpeg_quality, &dec.markers, &enc, err))
+    throw std::runtime_error("Cannot normalize JPEG " + source.u8string() + ": " + err);
+  WriteBytes(destination, enc.buffer, enc.buffer_size);
 }
 }  // namespace geosun

@@ -8,6 +8,7 @@
 namespace geosun {
 struct LasReachData;
 struct RoiCropBox;
+struct SceneBundle;
 class DynamicLasFilter;
 class LasDriftWarp;
 struct SupervisionOptions {
@@ -172,5 +173,10 @@ void ProjectLasDepths(LasSurfelCache& cache, const LasHeader& header, const Reco
                       const ShutterMotion* motion, int max_size,
                       const std::function<void(uint32_t, Image&&)>& consume);
 void CheckSupervision(const fs::path& output, const Reconstruction& model, const Json& photos,
-                      const Json& summary);
+                      const Json& summary, const char* depth_dir = nullptr,
+                      const char* normal_dir = nullptr);
+// Validates delivery-mode (sidecar-less) supervision PNGs directly against scene.dat metadata.
+Json CheckSupervisionBundle(const fs::path& output, const Reconstruction& model,
+                            const SceneBundle& bundle, const char* depth_dir,
+                            const char* normal_dir);
 }  // namespace geosun

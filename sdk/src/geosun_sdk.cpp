@@ -64,21 +64,27 @@ std::string PathToUtf8(const fs::path& p) {
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
-fs::path Utf8ToPath(const char* s) {
-  if (!s || *s == '\0')
-    return {};
-  return fs::u8path(s);
-}
-
 std::wstring Utf8ToWide(std::string_view s) {
   if (s.empty())
     return {};
-  const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  const int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                      static_cast<int>(s.size()), nullptr, 0);
   if (len <= 0)
     return {};
   std::wstring out(static_cast<size_t>(len), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()),
+                          out.data(), len) <= 0)
+    return {};
   return out;
+}
+
+fs::path Utf8ToPath(const char* s) {
+  if (!s || *s == '\0')
+    return {};
+  const std::wstring w = Utf8ToWide(s);
+  if (w.empty())
+    return {};
+  return fs::path(w);
 }
 
 std::string WideToUtf8(const std::wstring& s) {
@@ -153,10 +159,12 @@ class LogFile {
     std::error_code ec;
     if (const auto parent = path.parent_path(); !parent.empty())
       fs::create_directories(parent, ec);
-    handle_.h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    handle_.h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   }
   bool Valid() const noexcept { return handle_.Valid(); }
+  void Close() noexcept { handle_.Close(); }
   void WriteLine(const std::string& msg) const {
     if (!handle_.Valid())
       return;
@@ -252,16 +260,16 @@ uint64_t PhotoDirectoryBytes(const fs::path& folder, const std::atomic<bool>& ca
   return total;
 }
 
-bool HasEnoughDiskSpace(const fs::path& output_dir, uint64_t required_bytes,
-                        std::string& out_error) {
+GeosunErrorCode CheckDiskSpace(const fs::path& output_dir, uint64_t required_bytes,
+                               std::string& out_error) {
   if (required_bytes == 0)
-    return true;
+    return GEOSUN_OK;
   std::error_code ec;
   const fs::path probe = ExistingAncestor(output_dir);
   const auto info = fs::space(probe, ec);
   if (ec) {
     out_error = "Failed to query disk space for " + PathToUtf8(probe) + ": " + ErrorCodeToUtf8(ec);
-    return false;
+    return GEOSUN_ERR_IO;
   }
   if (static_cast<uint64_t>(info.available) < required_bytes) {
     auto fmt_gib = [](uint64_t b) {
@@ -272,9 +280,9 @@ bool HasEnoughDiskSpace(const fs::path& output_dir, uint64_t required_bytes,
     out_error = "Insufficient free disk space on " + PathToUtf8(probe) + ": " +
                 fmt_gib(info.available) + " GiB available, at least " + fmt_gib(required_bytes) +
                 " GiB required";
-    return false;
+    return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
   }
-  return true;
+  return GEOSUN_OK;
 }
 
 Json ReadJsonFile(const fs::path& path) {
@@ -323,6 +331,8 @@ std::vector<wchar_t> BuildChildEnvironment(const fs::path& gsplat_log_dir) {
     block.insert(block.end(), e.begin(), e.end());
     block.push_back(L'\0');
   }
+  if (block.empty())
+    block.push_back(L'\0');
   block.push_back(L'\0');
   return block;
 }
@@ -755,12 +765,14 @@ struct ScopedTempDir {
       fs::create_directories(path, ec);
     }
   }
-  ~ScopedTempDir() {
+  void Cleanup() noexcept {
     if (!path.empty()) {
       std::error_code ec;
       fs::remove_all(path, ec);
+      path.clear();
     }
   }
+  ~ScopedTempDir() { Cleanup(); }
 };
 #endif
 
@@ -843,6 +855,7 @@ struct GeosunSdkInstance {
   RuntimePaths runtime;
   std::optional<int32_t> explicit_gpu_device;
   mutable std::mutex mutex;
+  bool launching = false;
   GeosunTaskStatus status{};
   GeosunTaskResult result{};
   std::atomic<bool> cancel_requested{false};
@@ -995,31 +1008,44 @@ struct GeosunSdkInstance {
     } proc_cleanup{job, hProcess, in_job, reader};
 
     reader = std::thread([&] {
+      constexpr size_t kMaxLineBytes = 16384;
       char buf[4096];
       DWORD n = 0;
       std::string pending;
+      bool saw_cr = false;
+      auto flush_line = [&](bool record_last) {
+        stage_log.WriteRawLine(pending);
+        if (record_last && !pending.empty()) {
+          std::lock_guard<std::mutex> lk(line_mutex);
+          last_line = pending;
+        }
+        pending.clear();
+      };
       while (ReadFile(read_pipe.h, buf, sizeof(buf), &n, nullptr) && n > 0) {
         for (DWORD i = 0; i < n; ++i) {
           const char ch = buf[i];
-          if (ch == '\r')
+          if (ch == '\r') {
+            saw_cr = true;
             continue;
-          if (ch == '\n') {
-            stage_log.WriteRawLine(pending);
-            if (!pending.empty()) {
-              std::lock_guard<std::mutex> lk(line_mutex);
-              last_line = pending;
-            }
-            pending.clear();
-          } else {
-            pending.push_back(ch);
           }
+          if (ch == '\n') {
+            saw_cr = false;
+            flush_line(true);
+            continue;
+          }
+          if (saw_cr) {
+            // Bare '\r' (in-place CLI progress bar overwrite): discard overwritten line so memory
+            // stays bounded instead of concatenating megabytes.
+            pending.clear();
+            saw_cr = false;
+          }
+          pending.push_back(ch);
+          if (pending.size() >= kMaxLineBytes)
+            flush_line(true);
         }
       }
-      if (!pending.empty()) {
-        stage_log.WriteRawLine(pending);
-        std::lock_guard<std::mutex> lk(line_mutex);
-        last_line = pending;
-      }
+      if (!pending.empty())
+        flush_line(true);
     });
     ResumeThread(hThread.h);
     hThread.Close();
@@ -1028,7 +1054,9 @@ struct GeosunSdkInstance {
     bool cancel_sent = false;
     std::chrono::steady_clock::time_point cancel_sent_at{};
     for (;;) {
-      const DWORD wait = WaitForSingleObject(hProcess.h, 100);
+      const DWORD timeout_ms =
+          (!cancel_sent && cancel_requested.load(std::memory_order_acquire)) ? 0u : 100u;
+      const DWORD wait = WaitForSingleObject(hProcess.h, timeout_ms);
       tail.Poll(on_event, &sdk_log);
       if (wait != WAIT_TIMEOUT)
         break;
@@ -1083,38 +1111,62 @@ struct GeosunSdkInstance {
     struct LockCleanup {
       UniqueHandle handle;
       fs::path lock_path;
-      ~LockCleanup() {
+      void Release() noexcept {
         handle.Close();
 #ifdef GEOSUN_DELIVERY_MODE
         if (!lock_path.empty()) {
           std::error_code ec;
           fs::remove(lock_path, ec);
+          lock_path.clear();
         }
 #endif
       }
+      ~LockCleanup() { Release(); }
     } lock_guard{std::move(spec.lock_handle), spec.lock_path};
 #ifdef GEOSUN_DELIVERY_MODE
     ScopedTempDir temp_dir(spec.log_dir);
 #endif
     LogFile sdk_log(spec.sdk_log_path);
-    sdk_log.WriteLine("Task started");
+    auto write_sdk_log = [&](const std::string& line) noexcept {
+      try {
+        sdk_log.WriteLine(line);
+      } catch (...) {
+      }
+    };
+    auto release_task_resources = [&]() noexcept {
+      sdk_log.Close();
+#ifdef GEOSUN_DELIVERY_MODE
+      temp_dir.Cleanup();
+#endif
+      lock_guard.Release();
+    };
+    write_sdk_log("Task started");
 
     const fs::path pre_final =
         (spec.kind == TaskKind::Pipeline) ? (spec.output_dir / "dataset") : spec.output_dir;
     const fs::path pre_out = (spec.kind == TaskKind::Pipeline)
                                  ? (spec.output_dir / ".dataset.pending")
                                  : (spec.output_dir / ".preprocess.pending");
+    const fs::path train_pending = spec.output_dir / ".train.pending";
     bool pipeline_dataset_published = false;
-    auto cleanup_pipeline_pending = [&]() noexcept {
-      if (spec.kind == TaskKind::Pipeline && !pipeline_dataset_published) {
+    bool pre_pending_active = false;
+    bool train_pending_active = false;
+    auto cleanup_pending_dirs = [&]() noexcept {
+      if (pre_pending_active && !pipeline_dataset_published) {
         CleanupPreprocessScratch(pre_out, true);
+        pre_pending_active = false;
+      }
+      if (train_pending_active) {
+        RemoveTreeRetry(train_pending);
+        train_pending_active = false;
       }
     };
 
     auto finish_failed = [&](GeosunErrorCode code, GeosunTaskStage stage,
-                             const std::string& stage_name, const std::string& msg) {
-      cleanup_pipeline_pending();
-      sdk_log.WriteLine("Task failed [" + stage_name + "]: " + msg);
+                             const std::string& stage_name, const std::string& msg) noexcept {
+      cleanup_pending_dirs();
+      write_sdk_log("Task failed [" + stage_name + "]: " + msg);
+      release_task_resources();
       {
         std::lock_guard<std::mutex> lock(mutex);
         active_cancel_event.Close();
@@ -1134,9 +1186,10 @@ struct GeosunSdkInstance {
     };
 
     auto finish_cancelled = [&](GeosunTaskStage stage, const std::string& stage_name,
-                                const std::string& msg) {
-      cleanup_pipeline_pending();
-      sdk_log.WriteLine("Task cancelled [" + stage_name + "]: " + msg);
+                                const std::string& msg) noexcept {
+      cleanup_pending_dirs();
+      write_sdk_log("Task cancelled [" + stage_name + "]: " + msg);
+      release_task_resources();
       {
         std::lock_guard<std::mutex> lock(mutex);
         active_cancel_event.Close();
@@ -1173,6 +1226,7 @@ struct GeosunSdkInstance {
       std::error_code ec;
       fs::remove(pre_progress, ec);
       CleanupPreprocessScratch(pre_out, true);
+      pre_pending_active = true;
 
       uint64_t input_bytes = 0;
       if (fs::is_regular_file(spec.las, ec) && !ec) {
@@ -1194,9 +1248,9 @@ struct GeosunSdkInstance {
               ? (std::max<uint64_t>(8ULL << 30, input_bytes * 3 / 2) + (6ULL << 30))
               : std::max<uint64_t>(8ULL << 30, input_bytes * 3 / 2);
       std::string disk_err;
-      if (!HasEnoughDiskSpace(spec.output_dir, required_disk, disk_err)) {
-        finish_failed(GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, GEOSUN_STAGE_PREPROCESS, init_stage_name,
-                      disk_err);
+      if (const auto disk_rc = CheckDiskSpace(spec.output_dir, required_disk, disk_err);
+          disk_rc != GEOSUN_OK) {
+        finish_failed(disk_rc, GEOSUN_STAGE_PREPROCESS, init_stage_name, disk_err);
         return;
       }
 
@@ -1292,7 +1346,8 @@ struct GeosunSdkInstance {
       std::string ds_err;
       if (!ValidateGeosunPreDataset(pre_out, ds_err)) {
         CleanupPreprocessScratch(pre_out, true);
-        finish_failed(GEOSUN_ERR_PREPROCESS_FAILED, GEOSUN_STAGE_PREPROCESS, "export", ds_err);
+        pre_pending_active = false;
+        finish_failed(GEOSUN_ERR_PREPROCESS_FAILED, GEOSUN_STAGE_PREPROCESS, last_pre_stage, ds_err);
         return;
       }
       if (spec.kind == TaskKind::Preprocess) {
@@ -1307,6 +1362,7 @@ struct GeosunSdkInstance {
             for (const auto& m : moved_entries)
               fs::remove_all(m, ec);
             CleanupPreprocessScratch(pre_out, true);
+            pre_pending_active = false;
             finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_PUBLISH, "publish",
                           "Failed to publish preprocessed dataset entry (win32=" +
                               std::to_string(err) + ")");
@@ -1318,23 +1374,28 @@ struct GeosunSdkInstance {
           for (const auto& m : moved_entries)
             fs::remove_all(m, ec);
           CleanupPreprocessScratch(pre_out, true);
+          pre_pending_active = false;
           finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_PUBLISH, "publish",
                         iter_ec ? ("Failed to enumerate preprocessed output: " + ErrorCodeToUtf8(iter_ec))
                                 : "Preprocessed output directory was empty");
           return;
         }
         CleanupPreprocessScratch(pre_out, true);
+        pre_pending_active = false;
       }
       if (spec.kind == TaskKind::Preprocess) {
+        const std::string published_dir = PathToUtf8(pre_final);
+        write_sdk_log("Preprocess task succeeded");
+        release_task_resources();
         std::lock_guard<std::mutex> lock(mutex);
-        CopyStringToFixed(result.dataset_dir, PathToUtf8(pre_final));
+        active_cancel_event.Close();
+        CopyStringToFixed(result.dataset_dir, published_dir);
         status.state = GEOSUN_STATE_SUCCEEDED;
         status.stage = GEOSUN_STAGE_PUBLISH;
         CopyStringToFixed(status.stage_name, "completed");
         CopyStringToFixed(status.message, "Preprocessing completed");
         result.state = GEOSUN_STATE_SUCCEEDED;
         result.error_code = GEOSUN_OK;
-        sdk_log.WriteLine("Preprocess task succeeded");
         return;
       }
     }
@@ -1342,17 +1403,16 @@ struct GeosunSdkInstance {
     // 2. Training phase (for Training or Pipeline)
 #ifdef GEOSUN_DELIVERY_MODE
     const fs::path train_progress = temp_dir.path / "t_prog.jsonl";
-    const fs::path train_pending = spec.output_dir / ".train.pending";
     const fs::path gsplat_log_dir;
 #else
     const fs::path train_progress = spec.log_dir / "train_progress.jsonl";
-    const fs::path train_pending = spec.output_dir / ".train.pending";
     const fs::path gsplat_log_dir = spec.log_dir / "runtime";
 #endif
     std::error_code ec;
     fs::remove(train_progress, ec);
     fs::remove_all(train_pending, ec);
     fs::create_directories(train_pending, ec);
+    train_pending_active = true;
     if (!gsplat_log_dir.empty())
       fs::create_directories(gsplat_log_dir, ec);
     const uint32_t expected_iters = spec.iterations;
@@ -1535,6 +1595,7 @@ struct GeosunSdkInstance {
                            spec.export_format == GEOSUN_EXPORT_PLY_AND_SOG);
 
     bool has_fg_ply = false, has_fg_sog = false;
+    bool has_bg_ply = false, has_bg_sog = false;
     struct PendingPublish {
       fs::path src;
       fs::path dst;
@@ -1549,11 +1610,14 @@ struct GeosunSdkInstance {
         const auto count = VerifyPlyFileHeader(f.path, ply_err);
         if (!count) {
           fs::remove_all(train_pending, ec);
+          train_pending_active = false;
           finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_TRAIN_EXPORTING, "exporting",
                         ply_err);
           return;
         }
-        if (!f.with_background)
+        if (f.with_background)
+          has_bg_ply = true;
+        else
           has_fg_ply = true;
         publishes.push_back({f.path, spec.output_dir / f.path.filename(), f.format,
                              f.with_background, *count});
@@ -1562,11 +1626,14 @@ struct GeosunSdkInstance {
         const uint64_t sog_bytes = fs::file_size(f.path, sz_ec);
         if (!fs::is_regular_file(f.path, ec) || ec || sz_ec || sog_bytes == 0 || f.gaussians == 0) {
           fs::remove_all(train_pending, ec);
+          train_pending_active = false;
           finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_TRAIN_EXPORTING, "exporting",
                         "Invalid or empty SOG file: " + PathToUtf8(f.path));
           return;
         }
-        if (!f.with_background)
+        if (f.with_background)
+          has_bg_sog = true;
+        else
           has_fg_sog = true;
         publishes.push_back({f.path, spec.output_dir / f.path.filename(), f.format,
                              f.with_background, f.gaussians});
@@ -1575,8 +1642,16 @@ struct GeosunSdkInstance {
 
     if ((need_ply && !has_fg_ply) || (need_sog && !has_fg_sog)) {
       fs::remove_all(train_pending, ec);
+      train_pending_active = false;
       finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_TRAIN_EXPORTING, "exporting",
                     "Missing required foreground splat output file");
+      return;
+    }
+    if (completed_info.has_background && ((need_ply && !has_bg_ply) || (need_sog && !has_bg_sog))) {
+      fs::remove_all(train_pending, ec);
+      train_pending_active = false;
+      finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_TRAIN_EXPORTING, "exporting",
+                    "Missing required background splat output file");
       return;
     }
 
@@ -1608,14 +1683,25 @@ struct GeosunSdkInstance {
         for (const auto& m : moved_dsts)
           fs::remove(m, ec);
         fs::remove_all(train_pending, ec);
+        train_pending_active = false;
         finish_failed(GEOSUN_ERR_EXPORT_FAILED, GEOSUN_STAGE_PUBLISH, "publish",
                       "Failed to publish " + PathToUtf8(pre_final) + " (win32=" + std::to_string(err) +
                           ")");
         return;
       }
       pipeline_dataset_published = true;
+      pre_pending_active = false;
     }
     fs::remove_all(train_pending, ec);
+    train_pending_active = false;
+    const std::string published_dataset =
+        (spec.kind == TaskKind::Pipeline) ? PathToUtf8(pre_final) : std::string();
+    std::vector<std::pair<size_t, std::string>> published_paths;
+    published_paths.reserve(publishes.size());
+    for (size_t i = 0; i < publishes.size(); ++i)
+      published_paths.emplace_back(i, PathToUtf8(publishes[i].dst));
+    write_sdk_log("Task completed successfully");
+    release_task_resources();
 
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -1632,24 +1718,24 @@ struct GeosunSdkInstance {
       result.completed_iterations = completed_info.completed_iterations;
       result.has_background = completed_info.has_background ? 1 : 0;
       if (spec.kind == TaskKind::Pipeline)
-        CopyStringToFixed(result.dataset_dir, PathToUtf8(pre_final));
-      for (const auto& p : publishes) {
+        CopyStringToFixed(result.dataset_dir, published_dataset);
+      for (const auto& [idx, dst_utf8] : published_paths) {
+        const auto& p = publishes[idx];
         if (p.format == "ply" && !p.with_background) {
-          CopyStringToFixed(result.foreground_ply_path, PathToUtf8(p.dst));
+          CopyStringToFixed(result.foreground_ply_path, dst_utf8);
           result.foreground_ply_gaussians = p.gaussians;
         } else if (p.format == "ply" && p.with_background) {
-          CopyStringToFixed(result.background_ply_path, PathToUtf8(p.dst));
+          CopyStringToFixed(result.background_ply_path, dst_utf8);
           result.background_ply_gaussians = p.gaussians;
         } else if (p.format == "sog" && !p.with_background) {
-          CopyStringToFixed(result.foreground_sog_path, PathToUtf8(p.dst));
+          CopyStringToFixed(result.foreground_sog_path, dst_utf8);
           result.foreground_sog_gaussians = p.gaussians;
         } else if (p.format == "sog" && p.with_background) {
-          CopyStringToFixed(result.background_sog_path, PathToUtf8(p.dst));
+          CopyStringToFixed(result.background_sog_path, dst_utf8);
           result.background_sog_gaussians = p.gaussians;
         }
       }
     }
-    sdk_log.WriteLine("Task completed successfully");
     } catch (const std::exception& e) {
       finish_failed(GEOSUN_ERR_INTERNAL, GEOSUN_STAGE_NONE, "internal", e.what());
     } catch (...) {
@@ -1660,43 +1746,96 @@ struct GeosunSdkInstance {
 
 namespace {
 
+bool IsInstanceBusy(GeosunSdkInstance* instance) noexcept {
+  if (!instance)
+    return false;
+  try {
+    std::lock_guard<std::mutex> lock(instance->mutex);
+    return instance->status.state == GEOSUN_STATE_RUNNING || instance->launching;
+  } catch (...) {
+    return true;
+  }
+}
+
+void RecordSyncErrorLocked(GeosunSdkInstance* instance, GeosunErrorCode code,
+                           std::string_view msg) noexcept {
+  if (instance->result.state != GEOSUN_STATE_IDLE) {
+    instance->result = {};
+    instance->result.struct_size = sizeof(GeosunTaskResult);
+    instance->result.state = GEOSUN_STATE_FAILED;
+    instance->status = {};
+    instance->status.struct_size = sizeof(GeosunTaskStatus);
+    instance->status.state = GEOSUN_STATE_FAILED;
+    instance->status.stage = GEOSUN_STAGE_NONE;
+    CopyStringToFixed(instance->status.message, msg);
+  }
+  instance->result.error_code = static_cast<int32_t>(code);
+  CopyStringToFixed(instance->result.error_message, msg);
+}
+
 void RecordSyncError(GeosunSdkInstance* instance, GeosunErrorCode code, std::string_view msg) noexcept {
   if (!instance)
     return;
   try {
     std::lock_guard<std::mutex> lock(instance->mutex);
-    if (instance->status.state != GEOSUN_STATE_RUNNING) {
-      instance->result.error_code = static_cast<int32_t>(code);
-      CopyStringToFixed(instance->result.error_message, msg);
-    }
+    if (instance->status.state != GEOSUN_STATE_RUNNING && !instance->launching)
+      RecordSyncErrorLocked(instance, code, msg);
   } catch (...) {
   }
 }
 
 int32_t LaunchTask(GeosunSdkInstance* instance, TaskSpec spec) {
-  std::lock_guard<std::mutex> lock(instance->mutex);
-  if (instance->status.state == GEOSUN_STATE_RUNNING)
-    return GEOSUN_ERR_BUSY;
-  if (instance->worker.joinable())
-    instance->worker.join();
+  std::thread previous_worker;
+  {
+    std::lock_guard<std::mutex> lock(instance->mutex);
+    if (instance->status.state == GEOSUN_STATE_RUNNING || instance->launching)
+      return GEOSUN_ERR_BUSY;
+    instance->launching = true;
+    previous_worker = std::move(instance->worker);
+  }
+  struct LaunchGuard {
+    GeosunSdkInstance* inst;
+    bool active = true;
+    ~LaunchGuard() {
+      if (active) {
+        std::lock_guard<std::mutex> lock(inst->mutex);
+        inst->launching = false;
+      }
+    }
+  } launch_guard{instance, true};
+
+  auto fail_launch = [&](GeosunErrorCode code, std::string_view msg) -> int32_t {
+    std::lock_guard<std::mutex> lock(instance->mutex);
+    RecordSyncErrorLocked(instance, code, msg);
+    instance->launching = false;
+    launch_guard.active = false;
+    return static_cast<int32_t>(code);
+  };
+
+  if (previous_worker.joinable())
+    previous_worker.join();
 
   std::error_code ec;
   fs::create_directories(spec.log_dir, ec);
   if (ec) {
-    instance->result.error_code = GEOSUN_ERR_IO;
-    CopyStringToFixed(instance->result.error_message,
-                      "Failed to create log directory: " + ErrorCodeToUtf8(ec));
-    return GEOSUN_ERR_IO;
+    return fail_launch(GEOSUN_ERR_IO, "Failed to create log directory: " + ErrorCodeToUtf8(ec));
   }
 
   const fs::path lock_path = spec.log_dir / "geosun_sdk.lock";
   UniqueHandle lock_handle(CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (!lock_handle.Valid())
-    return GEOSUN_ERR_BUSY;
+  if (!lock_handle.Valid()) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+      return fail_launch(GEOSUN_ERR_BUSY, "Output directory is locked by another running task");
+    }
+    return fail_launch(GEOSUN_ERR_IO,
+                       "Failed to open task lock file (win32=" + std::to_string(err) + ")");
+  }
   spec.lock_path = lock_path;
   spec.lock_handle = std::move(lock_handle);
 
+  std::lock_guard<std::mutex> lock(instance->mutex);
   // Inline InitTaskState under the already-held lock:
   instance->cancel_requested.store(false, std::memory_order_release);
   instance->active_cancel_event.Close();
@@ -1739,8 +1878,12 @@ int32_t LaunchTask(GeosunSdkInstance* instance, TaskSpec spec) {
     instance->result.state = GEOSUN_STATE_IDLE;
     instance->result.error_code = GEOSUN_ERR_INTERNAL;
     CopyStringToFixed(instance->result.error_message, "Failed to start worker thread");
+    instance->launching = false;
+    launch_guard.active = false;
     return GEOSUN_ERR_INTERNAL;
   }
+  instance->launching = false;
+  launch_guard.active = false;
   return GEOSUN_OK;
 }
 
@@ -1764,7 +1907,11 @@ GEOSUN_SDK_API int32_t geosun_sdk_create(const GeosunSdkConfig* config,
       constexpr size_t kLegacyConfigSize = offsetof(GeosunSdkConfig, flags);
       if (config->struct_size != sizeof(GeosunSdkConfig) && config->struct_size != kLegacyConfigSize)
         return GEOSUN_ERR_INVALID_ARGUMENT;
-      requested_root = Utf8ToPath(config->runtime_root_utf8);
+      if (config->runtime_root_utf8 && *config->runtime_root_utf8 != '\0') {
+        requested_root = Utf8ToPath(config->runtime_root_utf8);
+        if (requested_root.empty())
+          return GEOSUN_ERR_INVALID_ARGUMENT;
+      }
       if (config->struct_size >= sizeof(GeosunSdkConfig)) {
         if ((config->flags & ~GEOSUN_SDK_FLAG_EXPLICIT_GPU) != 0)
           return GEOSUN_ERR_INVALID_ARGUMENT;
@@ -1810,13 +1957,21 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline(GeosunSdkInstance* instance,
                                                  const char* output_dir_utf8,
                                                  const GeosunTrainOptions* train_options) {
   try {
-    if (!instance || !output_dir_utf8 || *output_dir_utf8 == '\0') {
+    if (!instance)
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    if (IsInstanceBusy(instance))
+      return GEOSUN_ERR_BUSY;
+    if (!output_dir_utf8 || *output_dir_utf8 == '\0') {
       RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Missing instance or output_dir_utf8");
       return GEOSUN_ERR_INVALID_ARGUMENT;
     }
 
     std::error_code abs_ec;
     const fs::path raw_output = Utf8ToPath(output_dir_utf8);
+    if (raw_output.empty()) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid UTF-8 in output_dir_utf8");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
     const fs::path abs_output = fs::absolute(raw_output, abs_ec);
     if (abs_ec || abs_output.empty()) {
       RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid output_dir_utf8");
@@ -1846,9 +2001,9 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline(GeosunSdkInstance* instance,
 
     std::string existing;
     if (HasAnyExistingFile(output_dir,
-                           {"dataset/scene.dat", "scene.dat", "dataset/manifest.json", "manifest.json",
-                            "splats.ply", "splats.sog", "splats_with_background.ply",
-                            "splats_with_background.sog"},
+                           {"dataset", "dataset/scene.dat", "scene.dat", "dataset/manifest.json",
+                            "manifest.json", "splats.ply", "splats.sog",
+                            "splats_with_background.ply", "splats_with_background.sog"},
                            existing)) {
       RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
       return GEOSUN_ERR_OUTPUT_EXISTS;
@@ -1862,9 +2017,9 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_pipeline(GeosunSdkInstance* instance,
         las_bytes = las_sz;
     }
     const uint64_t min_required = std::max<uint64_t>(8ULL << 30, las_bytes * 3 / 2) + (6ULL << 30);
-    if (!HasEnoughDiskSpace(output_dir, min_required, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, err);
-      return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
+    if (const auto disk_rc = CheckDiskSpace(output_dir, min_required, err); disk_rc != GEOSUN_OK) {
+      RecordSyncError(instance, disk_rc, err);
+      return disk_rc;
     }
 
     TaskSpec spec;
@@ -1899,13 +2054,21 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_preprocess(GeosunSdkInstance* instance,
                                                    const GeosunPreprocessInput* input,
                                                    const char* output_dir_utf8) {
   try {
-    if (!instance || !output_dir_utf8 || *output_dir_utf8 == '\0') {
+    if (!instance)
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    if (IsInstanceBusy(instance))
+      return GEOSUN_ERR_BUSY;
+    if (!output_dir_utf8 || *output_dir_utf8 == '\0') {
       RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Missing instance or output_dir_utf8");
       return GEOSUN_ERR_INVALID_ARGUMENT;
     }
 
     std::error_code abs_ec;
     const fs::path raw_output = Utf8ToPath(output_dir_utf8);
+    if (raw_output.empty()) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid UTF-8 in output_dir_utf8");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
     const fs::path abs_output = fs::absolute(raw_output, abs_ec);
     if (abs_ec || abs_output.empty()) {
       RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid output_dir_utf8");
@@ -1928,8 +2091,9 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_preprocess(GeosunSdkInstance* instance,
 
     std::string existing;
     if (HasAnyExistingFile(output_dir,
-                           {"scene.dat", "manifest.json", "sparse/0/cameras.bin", "splats.ply",
-                            "splats.sog"},
+                           {"scene.dat", "manifest.json", "sparse", "images", "masks", "depths",
+                            "normals", ".gs", "quality.json", "result.json", "initialization.json",
+                            "rolling_shutter.json", "supervision.json", "splats.ply", "splats.sog"},
                            existing)) {
       RecordSyncError(instance, GEOSUN_ERR_OUTPUT_EXISTS, "Output already exists: " + existing);
       return GEOSUN_ERR_OUTPUT_EXISTS;
@@ -1943,9 +2107,9 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_preprocess(GeosunSdkInstance* instance,
         las_bytes = las_sz;
     }
     const uint64_t min_required = std::max<uint64_t>(8ULL << 30, las_bytes * 3 / 2);
-    if (!HasEnoughDiskSpace(output_dir, min_required, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, err);
-      return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
+    if (const auto disk_rc = CheckDiskSpace(output_dir, min_required, err); disk_rc != GEOSUN_OK) {
+      RecordSyncError(instance, disk_rc, err);
+      return disk_rc;
     }
 
     TaskSpec spec;
@@ -1977,7 +2141,11 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_training(GeosunSdkInstance* instance,
                                                  const char* output_dir_utf8,
                                                  const GeosunTrainOptions* train_options) {
   try {
-    if (!instance || !dataset_dir_utf8 || *dataset_dir_utf8 == '\0' || !output_dir_utf8 ||
+    if (!instance)
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    if (IsInstanceBusy(instance))
+      return GEOSUN_ERR_BUSY;
+    if (!dataset_dir_utf8 || *dataset_dir_utf8 == '\0' || !output_dir_utf8 ||
         *output_dir_utf8 == '\0') {
       RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT,
                       "Missing instance, dataset_dir_utf8, or output_dir_utf8");
@@ -1985,8 +2153,15 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_training(GeosunSdkInstance* instance,
     }
 
     std::error_code abs_ec1, abs_ec2;
-    const fs::path abs_ds = fs::absolute(Utf8ToPath(dataset_dir_utf8), abs_ec1);
-    const fs::path abs_out = fs::absolute(Utf8ToPath(output_dir_utf8), abs_ec2);
+    const fs::path raw_ds = Utf8ToPath(dataset_dir_utf8);
+    const fs::path raw_out = Utf8ToPath(output_dir_utf8);
+    if (raw_ds.empty() || raw_out.empty()) {
+      RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT,
+                      "Invalid UTF-8 in dataset_dir or output_dir");
+      return GEOSUN_ERR_INVALID_ARGUMENT;
+    }
+    const fs::path abs_ds = fs::absolute(raw_ds, abs_ec1);
+    const fs::path abs_out = fs::absolute(raw_out, abs_ec2);
     if (abs_ec1 || abs_ec2 || abs_ds.empty() || abs_out.empty()) {
       RecordSyncError(instance, GEOSUN_ERR_INVALID_ARGUMENT, "Invalid dataset_dir or output_dir");
       return GEOSUN_ERR_INVALID_ARGUMENT;
@@ -2026,9 +2201,9 @@ GEOSUN_SDK_API int32_t geosun_sdk_start_training(GeosunSdkInstance* instance,
       return GEOSUN_ERR_OUTPUT_EXISTS;
     }
 
-    if (!HasEnoughDiskSpace(output_dir, 6ULL << 30, err)) {
-      RecordSyncError(instance, GEOSUN_ERR_INSUFFICIENT_DISK_SPACE, err);
-      return GEOSUN_ERR_INSUFFICIENT_DISK_SPACE;
+    if (const auto disk_rc = CheckDiskSpace(output_dir, 6ULL << 30, err); disk_rc != GEOSUN_OK) {
+      RecordSyncError(instance, disk_rc, err);
+      return disk_rc;
     }
 
     TaskSpec spec;

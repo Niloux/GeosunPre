@@ -88,7 +88,8 @@ KeypointDetector::~KeypointDetector() = default;
 std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits, int w, int h,
                                                            size_t maximum, StreamHandle stream_handle,
                                                            const uint8_t* valid_mask) {
-  if (logits.Count() != size_t(w) * h)
+  EnsureCudaDeviceOnCurrentThread();
+  if (w <= 0 || h <= 0 || logits.Count() != size_t(w) * size_t(h))
     throw std::runtime_error("Unexpected detector output dimensions");
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const size_t size = size_t(w) * h;
@@ -129,8 +130,17 @@ std::vector<std::array<float, 3>> KeypointDetector::Detect(const Tensor& logits,
   CudaCheck(cudaGetLastError());
   uint32_t count = 0;
   double mass = 0.0;
+  struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+    ~StreamSyncOnUnwind() {
+      if (armed)
+        (void)cudaStreamSynchronize(stream);
+    }
+  } sync_guard{stream, true};
   CudaCheck(cudaMemcpyAsync(&count, d.counter->data, sizeof(count), cudaMemcpyDeviceToHost, stream));
   CudaCheck(cudaMemcpyAsync(&mass, d.total->data, sizeof(mass), cudaMemcpyDeviceToHost, stream));
+  sync_guard.armed = false;
   CudaCheck(cudaStreamSynchronize(stream));
   if (!std::isfinite(mass) || mass <= 0)
     throw std::runtime_error("Nonfinite detector density");

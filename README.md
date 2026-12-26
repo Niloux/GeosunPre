@@ -37,7 +37,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 本地开发快捷方式：`run.ps1` 额外接受 `--input "D:/数据/场景" [--project 名称.pro]`，按常规 PCC 场景布局（最新 `.pro` 及同名 CameraPos/导航表、`Image/L`+`Image/R` 或平铺 `Image/`、`ResultOut/场景.las` 或根目录 `场景.las`）展开成上述显式参数并打印展开结果，未给 `--output`/`--work` 时默认 `output/<场景目录名>`。该展开只在开发脚本中进行，程序和运行包不接受 `--input`。
 
-**生产模式**（默认）：工作目录及缓存放在 `OUT.work`（或 `--work` 指定的目录），交付发布并回读校验后整个删除，最后只剩交付目录。中途失败时保留工作目录，以相同命令重跑即可续跑，成功后再删除。交付目录已存在而没有对应工作目录时拒绝重跑。
+**生产模式**（默认）：自动创建的工作目录及缓存放在 `OUT.work`，交付发布并回读校验后整个删除，最后只剩交付目录（显式指定 `--work` 的工作目录默认保留）。中途失败时保留工作目录，以相同命令重跑即可续跑，成功后再删除。交付目录已存在而没有对应工作目录时拒绝重跑。
 
 **调试模式**（`--debug`）：工作目录（默认 `work/<输出目录名>`）及 `cache/` 全部保留，可 `run --work WORK` 续跑或 `--stage` 单独执行阶段，也可用于独立 `export`。模式在首次运行时记入 `state.json`；生产工作目录续跑时加 `--debug` 可改为保留，调试工作目录不会被删除。
 
@@ -53,7 +53,7 @@ $in = @('--project', 'D:/数据/场景/场景.pro', '--images', 'D:/数据/场�
 
 默认流程的最终所选模型在 `cache/cleaned.bin`，配准模型保留在 `cache/aligned.bin`，卷帘校正阶段的所选模型在 `cache/shutter.bin`。程序更新后使用新工作目录。
 
-`run.ps1` 增量编译后启动 `build/ninja/bin/geosunpre.exe`，启动日志和 `info` 显示程序路径、构建版本及时间；全链路支持通过 `--gpu INDEX` 或环境变量 `GEOSUN_GPU_DEVICE` 指定 CUDA 设备（未指定时自动选择满足算力 ≥ 8.0 的最优 GPU）。
+`run.ps1` 增量编译后启动 `build/ninja/bin/geosunpre.exe`，启动日志和 `info` 显示程序路径、构建版本及时间；全链路支持通过 `--gpu INDEX` 或环境变量 `GEOSUN_GPU_DEVICE` / `GSPLAT_GPU_DEVICE` 指定 CUDA 设备（未指定时自动选择满足算力 ≥ 8.0 的最优 GPU）。
 
 ## 模型与工作目录
 
@@ -82,7 +82,7 @@ models/
 .\package.ps1
 ```
 
-`package.ps1` 自动增量编译，并从本机 `models/` 的 ONNX 首次生成 `ampere_plus` 引擎，之后按本机模型清单复用缓存。也可以用 `-Models` 指定已准备好的兼容模型。通过五模型检查和文件哈希回读后，默认输出 `packages/GeosunPre-版本-提交-ampere_plus/`（含 `geosunpre.exe`）；附加 `-Delivery` 时输出脱敏黑盒包 `packages/GeosunPre-版本-delivery-ampere_plus/`（含 `gs_pre.exe` 与 `models/index.dat`、`engines/m0..m4.bin`）。可用 `-Output` 指定一个新目录，或用 `-Image` 指定用于验证的真实照片。
+`package.ps1` 自动增量编译，并从本机 `models/` 的 ONNX 首次生成 `ampere_plus` 引擎，之后按本机模型清单复用缓存。也可以用 `-Models` 指定已准备好的兼容模型。通过五模型检查和文件哈希回读后，默认输出 `packages/GeosunPre-版本-提交-ampere_plus/`（含 `geosunpre.exe`）；附加 `-Delivery` 时输出脱敏黑盒包 `packages/GeosunPre-版本-delivery-ampere_plus/`（含 `gs_pre.exe` 与 `models/index.dat`、`engines/m0..m4.bin`；`gs_pre.exe` 仅保留强制 `--camera-calib` 的 `run` 与 `check-models` 命令）。可用 `-Output` 指定一个新目录，或用 `-Image` 指定用于验证的真实照片。
 
 独立部署时，将整个包目录复制到目标 Windows 机器，按包内 README 运行。独立 EXE 默认读取同级 `models/`，详细说明见[部署文档](docs/deployment.md)。
 
@@ -92,8 +92,8 @@ models/
 .\package.ps1 -Delivery -SdkVersion 2.0.0 -Preprocess packages/GeosunPre-2.0.0-delivery-ampere_plus -Trainer ..\GeosunSplat\build-delivery\gs_train-sm80-时间
 ```
 
-`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `2.0.0` 这类版本号，候选版用 `2.0.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-2.0.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。SDK 版本与两个子包各自的版本、提交和校验和都记录在 `sdk.json`，发出新包时分配新的 SDK 版本。
+`-SdkVersion` 指定 Geosun 3DGS SDK 的发布版本。正式版用 `2.0.0` 这类版本号，候选版用 `2.0.0-rc.2` 这类版本号。默认输出 `packages/Geosun-3DGS-SDK-2.0.0-Windows-x64.zip`、同名解压目录和 `.zip.sha256` 文件。非 `-Delivery` 模式下 `sdk.json` 记录 SDK 版本及两个子包各自的版本、提交与 `package.json` 校验和，并附带 `README.md`；`-Delivery` 模式下省略 `README.md` 与内部提交信息，以脱敏路径记录顶层文件及 `runtime/` 全量文件 SHA256，并在打包门禁中强制校验 `gs_pre.exe` / `gs_train.exe` `ProductVersion` 与 `-SdkVersion` 一致以及二进制无内部路径/敏感标识泄露。发出新包时分配新的 SDK 版本。
 
-`package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/` 与 `sdk/README.md`。脚本核对文件哈希与提交（交付模式 `-Delivery` 额外审计脱敏目录并校验黑盒产物），验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
+`package.ps1` 在 SDK 模式下编译 `geosun_sdk.dll`（静态 CRT `/MT`），原样复制两个子包到 `runtime/preprocess/` 和 `runtime/trainer/`，并附带 `include/`、`lib/`、`examples/cpp_host/`（非 `-Delivery` 另附 `README.md`）。脚本核对文件哈希与提交（交付模式 `-Delivery` 额外审计脱敏目录、二进制敏感串与产物版本），验证五模型与训练器可启动，并在临时目录独立编译运行 `examples/cpp_host` 完成冒烟校验。SDK 集成说明见 [sdk/README.md](sdk/README.md)。
 
-构建依赖使用固定版本；工程内部分为五层单向 CMake 静态库（`geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app`），Ceres 对 `schur_cols <= 6000` 全局 BA 直接使用纯 CUDA FP64 `DENSE_SCHUR`、对 `6000 < schur_cols <= 12000` 启用 CUDA 混合精度 `DENSE_SCHUR`（并保留 `ITERATIVE_SCHUR` / `EIGEN_SPARSE` 回退）与轻量日志，图像编解码与算子采用原生 C++17 + zlib/libpng/libjpeg-turbo（无 OpenCV 依赖）。Ceres 回代补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。
+构建依赖使用固定版本；工程内部分为五层单向 CMake 静态库（`geosunpre_base -> geosunpre_model -> geosunpre_io -> geosunpre_stages -> geosunpre_app`），含可变三维点且 `>= 64` 图的全局 BA 优先由原生纯 FP64 GPU 融合 Schur 引擎（`gpu_ba`：`schur_cols <= 6000` 使用 `GPU_DENSE_SCHUR`，更大规模使用 `GPU_ITERATIVE_SCHUR` + `BorderedClusterJacobiCore` 预条件器，显存极端不足时无损回退纯 FP64 Ceres `ITERATIVE_SCHUR`；历史 Ceres 混合精度路径已移除）求解，局部及 `< 64` 图 BA 使用 Ceres `SPARSE_SCHUR`/`EIGEN_SPARSE`；图像编解码与算子采用原生 C++17 + zlib/libpng/libjpeg-turbo（无 OpenCV 依赖）。Ceres 显式 Schur 补丁由 CMake 自动应用，清空 `build/` 后重新构建同样生效。

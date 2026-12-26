@@ -57,9 +57,9 @@ $Trainer = Resolve-Dir $Trainer
 
 if ($Delivery) {
     if (-not $AllowDirty) {
-        & git -C $projectRoot diff --quiet HEAD --
-        if ($LASTEXITCODE -eq 1) { throw 'Working tree has uncommitted changes. Commit before packaging delivery SDK, or pass -AllowDirty.' }
+        $dirtyStatus = & git -C $projectRoot status --porcelain -- src sdk cmake dependencies configs docs tools CMakeLists.txt CMakePresets.json package.ps1 run.ps1
         if ($LASTEXITCODE) { throw 'Cannot verify the source revision for delivery SDK packaging.' }
+        if ($dirtyStatus) { throw 'Working tree has uncommitted or untracked source changes. Commit/clean before packaging delivery SDK, or pass -AllowDirty.' }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $Preprocess 'gs_pre.exe') -PathType Leaf)) {
         throw "Not a delivery preprocess package (missing gs_pre.exe): $Preprocess"
@@ -148,7 +148,10 @@ Copy-Item -LiteralPath $sdkLib -Destination (Join-Path $pending 'lib')
 Copy-Item -LiteralPath $sdkDll -Destination (Join-Path $pending 'bin')
 Copy-Item -LiteralPath $Preprocess -Destination (Join-Path $pending 'runtime\preprocess') -Recurse
 Copy-Item -LiteralPath $Trainer -Destination (Join-Path $pending 'runtime\trainer') -Recurse
-Copy-Item -LiteralPath (Join-Path $projectRoot 'sdk\examples\cpp_host') -Destination (Join-Path $pending 'examples\cpp_host') -Recurse
+New-Item -ItemType Directory -Path (Join-Path $pending 'examples\cpp_host') | Out-Null
+foreach ($exFile in @('CMakeLists.txt', 'main.cpp')) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot "sdk\examples\cpp_host\$exFile") -Destination (Join-Path $pending "examples\cpp_host\$exFile")
+}
 if (-not $Delivery) {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'sdk\README.md') -Destination (Join-Path $pending 'README.md')
 }
@@ -163,6 +166,10 @@ $sdkFiles = [ordered]@{
     'examples/cpp_host/main.cpp' = Get-Sha256 (Join-Path $pending 'examples/cpp_host/main.cpp')
 }
 if ($Delivery) {
+    $runtimeFiles = Get-Files (Join-Path $pending 'runtime')
+    foreach ($rel in $runtimeFiles.Keys) {
+        $sdkFiles["runtime/$rel"] = $runtimeFiles[$rel]
+    }
     $record = [ordered]@{
         name = 'Geosun 3DGS SDK'
         version = $SdkVersion
@@ -227,11 +234,44 @@ if (-not $Delivery) {
             throw "Delivery audit failed: forbidden directory in stage: $forbiddenDir"
         }
     }
+    $rootRegex = ([regex]::Escape($projectRoot) -replace '\\\\', '[\\/]+')
+    $forbiddenBinaryRegexes = @(
+        $rootRegex,
+        '\bGeosunPre\b',
+        'ceres-src',
+        '\bSpirula\b',
+        '\bLoMa\b',
+        'masks-small',
+        'geometry-base',
+        'C\+\+/CUDA/TensorRT'
+    )
+    foreach ($binRel in @('runtime\preprocess\gs_pre.exe', 'bin\geosun_sdk.dll')) {
+        $binPath = Join-Path $pending $binRel
+        $rawBytes = [IO.File]::ReadAllBytes($binPath)
+        $ascii = [Text.Encoding]::ASCII.GetString($rawBytes)
+        $utf16 = [Text.Encoding]::Unicode.GetString($rawBytes)
+        foreach ($pattern in $forbiddenBinaryRegexes) {
+            if ([regex]::IsMatch($ascii, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase) -or
+                [regex]::IsMatch($utf16, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                throw "Delivery binary audit failed: forbidden pattern '$pattern' found in $binRel"
+            }
+        }
+    }
 }
 $before = Get-Files $pending
 
 $preExePath = if ($Delivery) { Join-Path $pending 'runtime\preprocess\gs_pre.exe' } else { Join-Path $pending 'runtime\preprocess\geosunpre.exe' }
 $trainExePath = if ($Delivery) { Join-Path $pending 'runtime\trainer\bin\gs_train.exe' } else { Join-Path $pending 'runtime\trainer\bin\GeosunSplat.exe' }
+$sdkDllPath = Join-Path $pending 'bin\geosun_sdk.dll'
+
+$preProductVer = (Get-Item -LiteralPath $preExePath).VersionInfo.ProductVersion
+if (-not $preProductVer -or $preProductVer.Trim() -ne $expectedBaseVer) {
+    throw "Packaged preprocess ProductVersion ('$preProductVer') differs from -SdkVersion base ($expectedBaseVer). Rebuild preprocess."
+}
+$sdkProductVer = (Get-Item -LiteralPath $sdkDllPath).VersionInfo.ProductVersion
+if (-not $sdkProductVer -or $sdkProductVer.Trim() -ne $expectedBaseVer) {
+    throw "Packaged geosun_sdk.dll ProductVersion ('$sdkProductVer') differs from -SdkVersion base ($expectedBaseVer). Rebuild geosun_sdk."
+}
 
 $preModelsPath = Join-Path $pending 'runtime\preprocess\models'
 & $preExePath check-models --models $preModelsPath --image $Image
@@ -240,8 +280,8 @@ $version = & $trainExePath --version
 if ($LASTEXITCODE) { throw "Packaged trainer failed to start. Files remain in $pending" }
 Write-Host ($version -join "`n")
 $trainProductVer = (Get-Item -LiteralPath $trainExePath).VersionInfo.ProductVersion
-if ($trainProductVer -and $trainProductVer.Trim() -ne $expectedBaseVer) {
-    throw "Packaged trainer ProductVersion ($($trainProductVer.Trim())) differs from -SdkVersion base ($expectedBaseVer). Rebuild trainer."
+if (-not $trainProductVer -or $trainProductVer.Trim() -ne $expectedBaseVer) {
+    throw "Packaged trainer ProductVersion ('$trainProductVer') differs from -SdkVersion base ($expectedBaseVer). Rebuild trainer."
 }
 
 # Standalone compile & smoke test of examples/cpp_host against the staged SDK layout.

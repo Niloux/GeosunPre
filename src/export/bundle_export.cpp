@@ -430,13 +430,18 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     const auto mask = pending / kBundleMaskDir / fs::u8path(e.name + ".png");
     const auto source_mask = masks / (std::to_string(e.id) + ".png");
     const auto cal_it = calibrated_photos.find(e.id);
-    if (cal_it != calibrated_photos.end()) {
-      const auto& cp = cal_it->second;
+    if (cal_it != calibrated_photos.end() || photometric_calibrated) {
       PhotometricCorrection corr;
       corr.source_camera = selected.cameras[e.camera];
       corr.vig_coeffs_rgb = vig_coeffs_rgb[e.camera];
-      corr.wb_gains = cp.wb_gains;
-      corr.pixel_ev_shift = cp.pixel_ev_shift;
+      if (cal_it != calibrated_photos.end()) {
+        const auto& cp = cal_it->second;
+        corr.wb_gains = cp.wb_gains;
+        corr.pixel_ev_shift = cp.pixel_ev_shift;
+      } else {
+        corr.wb_gains = {1.0, 1.0, 1.0};
+        corr.pixel_ev_shift = 0.0;
+      }
       const std::optional<CropWindow> win =
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
       ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera],
@@ -517,11 +522,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const auto registration = ModelRegistration(model, scene);
   const auto& report_quality = report.at("quality");
   auto quality = report_quality;
-  if (rolling) {
+  if (rolling || windows.has_value()) {
     const double median = quality.at("limits").at("median_px"),
                  p90 = quality.at("limits").at("p90_px");
     quality = ModelQuality(model, windows ? CropScene(scene, *windows) : scene, median, p90,
-                           &motion);
+                           rolling ? &motion : nullptr);
     if (report_quality.contains("visual_seams")) {
       const auto& seam_audit = report_quality.at("visual_seams");
       quality["visual_seams"] = seam_audit;
@@ -644,7 +649,7 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
     if (recorded.empty())
       throw std::runtime_error("Existing delivery has no recorded PCC project. Choose a new output.");
     const auto name = fs::u8path(project).filename();
-    if (_wcsicmp(fs::u8path(recorded).c_str(), name.c_str()) != 0)
+    if (!PathEqualIgnoreCase(fs::u8path(recorded), name))
       throw std::runtime_error("Existing delivery was made from " + recorded +
                                ". Choose a new output for " + name.u8string() + ".");
   }
@@ -663,6 +668,21 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   const bool has_supervision = (bundle.flags & SceneBundle::kFlagHasSupervision) != 0;
   const bool photometric_calibrated = (bundle.flags & SceneBundle::kFlagHasBlurWeights) != 0;
 
+  if ((bundle.flags & SceneBundle::kFlagHasCropboxRotation) != 0 &&
+      (bundle.flags & SceneBundle::kFlagHasCropbox) == 0)
+    throw std::runtime_error("scene.dat has cropbox rotation flag without cropbox");
+  if ((bundle.flags & SceneBundle::kFlagHasCropbox) != 0) {
+    for (double v : bundle.cropbox)
+      if (!std::isfinite(v))
+        throw std::runtime_error("Nonfinite cropbox in scene.dat");
+    for (double v : bundle.cropbox_rotation)
+      if (!std::isfinite(v))
+        throw std::runtime_error("Nonfinite cropbox rotation in scene.dat");
+    if (!(bundle.cropbox[0] < bundle.cropbox[3] && bundle.cropbox[1] < bundle.cropbox[4] &&
+          bundle.cropbox[2] < bundle.cropbox[5]))
+      throw std::runtime_error("Invalid cropbox min/max ordering in scene.dat");
+  }
+
   Scene scene;
   ShutterMotion motion;
   if (rolling) {
@@ -671,9 +691,28 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
       throw std::runtime_error("Invalid motion camera table");
     motion.axis = (bundle.flags & SceneBundle::kFlagRsReadoutRows) != 0;
     motion.readout = {bundle.rs_cameras[0].readout_s, bundle.rs_cameras[1].readout_s};
+    for (int c = 0; c < 2; ++c) {
+      if (!std::isfinite(motion.readout[c]) ||
+          std::abs(motion.readout[c]) > ShutterReadoutBound)
+        throw std::runtime_error("Rolling-shutter readout_s exceeds downstream bound");
+    }
     motion.rotation.reserve(bundle.images.size());
     motion.velocity.reserve(bundle.images.size());
     for (const auto& rec : bundle.images) {
+      if (rec.camera_id < 1 || rec.camera_id > 2)
+        throw std::runtime_error("Invalid rolling-shutter camera_id in scene.dat");
+      const double readout_s = motion.readout[size_t(rec.camera_id - 1)];
+      for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(rec.rs_rotation[k]) || !std::isfinite(rec.rs_velocity[k]) ||
+            !std::isfinite(rec.rs_translation[k]))
+          throw std::runtime_error("Nonfinite rolling-shutter motion in scene.dat for " + rec.name);
+        if (std::abs(rec.rs_rotation[k]) > ShutterRotationBound)
+          throw std::runtime_error("Rolling-shutter rotation exceeds downstream bound for " +
+                                   rec.name);
+        if (std::abs(rec.rs_translation[k] - readout_s * rec.rs_velocity[k]) > 1e-8)
+          throw std::runtime_error(
+              "Rolling-shutter translation disagrees with readout_s * velocity for " + rec.name);
+      }
       motion.rotation.emplace_back(rec.rs_rotation[0], rec.rs_rotation[1], rec.rs_rotation[2]);
       motion.velocity.emplace_back(rec.rs_velocity[0], rec.rs_velocity[1], rec.rs_velocity[2]);
     }
@@ -739,17 +778,23 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   if (bundle.init_point_count > 0)
     VerifyInitializationPly(sparse / "points3D.ply", bundle.init_point_count);
 
+  Json delivery_supervision = nullptr;
   if (has_supervision && has_manifest && fs::is_regular_file(output / "supervision.json")) {
     if (ReadJson(output / "supervision.json") != manifest.at("supervision") ||
         manifest.at("supervision").at("request") != manifest.at("request").at("supervision"))
       throw std::runtime_error("Supervision manifest differs");
-    CheckSupervision(output, model, manifest.at("images"), manifest.at("supervision"));
+    CheckSupervision(output, model, manifest.at("images"), manifest.at("supervision"), depth_dir,
+                     normal_dir);
+  } else if (has_supervision) {
+    delivery_supervision = CheckSupervisionBundle(output, model, bundle, depth_dir, normal_dir);
   }
 
   Json checked = {{"passed", true},
                   {"images", model.Registered()},
                   {"registered_images", bundle.registered_images},
                   {"selected_images", bundle.selected_images}};
+  if (!delivery_supervision.is_null())
+    checked["supervision"] = std::move(delivery_supervision);
   if (has_manifest && fs::is_regular_file(output / "quality.json")) {
     const auto saved = ReadJson(output / "quality.json");
     const auto registration = manifest.at("registration");

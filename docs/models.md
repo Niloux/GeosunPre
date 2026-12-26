@@ -1,6 +1,6 @@
 # GPU 模型契约
 
-固定 TensorRT 10.13.3.9，支持通过 `--gpu INDEX` 或环境变量 `GEOSUN_GPU_DEVICE` 选择 CUDA 设备（未指定时自动选取算力 ≥ 8.0 的最优 GPU）；按阶段加载释放模型，主程序直接调用 C++ API。运行库为 `models/runtime/nvinfer_10.dll`，运行包不包含 ONNX parser、builder resource、Python 或原始权重。
+固定 TensorRT 10.13.3.9，支持通过 `--gpu INDEX` 或环境变量 `GEOSUN_GPU_DEVICE` / `GSPLAT_GPU_DEVICE` 选择 CUDA 设备（未指定时自动选取算力 ≥ 8.0 的最优 GPU）；按阶段加载释放模型，主程序直接调用 C++ API。运行库为 `models/runtime/nvinfer_10.dll`，运行包不包含 ONNX parser、builder resource、Python 或原始权重。
 
 ## 默认准备流程
 
@@ -89,7 +89,7 @@
 
 ## 缓存与校验
 
-脚本自动准备项目内 uv、Python 3.11.13、PyTorch 2.8.0（CUDA 12.8）、ONNX、zstandard 与 TensorRT，均缓存于 `.cache/model-prepare/`，不修改系统 Python。首次需要联网；缓存完整后可离线准备与校验。
+脚本自动准备项目内 uv（下载前强制校验固定 SHA256）、Python 3.11.13、PyTorch 2.8.0（CUDA 12.8 索引，搭配 `nvidia-cuda-runtime-cu12==12.9.79`）、ONNX、zstandard 与 TensorRT，均缓存于 `.cache/model-prepare/`，不修改系统 Python。首次需要联网；缓存完整后可离线准备与校验。
 
 新模型在同级 `目录.pending/` 中准备，通过验证且 Python 进程退出后，由 PowerShell 改名为目标目录，避免进程中的 Windows 文件占用阻止发布。中断后相同请求复用已完成的 ONNX 和引擎；已有完整清单的 `.pending` 包重新校验后直接发布。参数或导出脚本变化时拒绝混用未完成目录。保留原始权重、已有模型和运行成果。新目录包含清单、`engines/`、`runtime/`、`onnx/` 与 `preparation.json`；打包仅携带运行资源。
 

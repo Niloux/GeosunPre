@@ -1,7 +1,9 @@
 #include "gpu/preprocessing.h"
 #include "gpu/device_cuda.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 namespace geosun {
 namespace {
@@ -18,6 +20,7 @@ struct PinnedBuffer {
     if (data)
       CudaCheck(cudaFreeHost(data));
     data = nullptr;
+    bytes = 0;
     CudaCheck(cudaHostAlloc(&data, size, cudaHostAllocDefault));
     bytes = size;
   }
@@ -101,6 +104,7 @@ struct ImagePreprocessor::Implementation {
   std::map<std::array<int, 4>, std::unique_ptr<ResizePlan>> plans;
   int width = 0, height = 0;
   explicit Implementation(cudaStream_t value) : stream(value) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
   }
   ~Implementation() {
@@ -112,6 +116,7 @@ ImagePreprocessor::ImagePreprocessor(StreamHandle stream)
     : impl_(std::make_unique<Implementation>(ToCudaStream(stream))) {}
 ImagePreprocessor::~ImagePreprocessor() = default;
 void ImagePreprocessor::Upload(ImageView rgb) {
+  EnsureCudaDeviceOnCurrentThread();
   if (rgb.Empty() || rgb.type != PixelType::U8 || rgb.channels != 3)
     throw std::runtime_error("Expected contiguous RGB8 image");
   auto& p = *impl_;
@@ -127,7 +132,17 @@ void ImagePreprocessor::Upload(ImageView rgb) {
 }
 Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<float, 3>& mean,
                                     const std::array<float, 3>& deviation) {
+  EnsureCudaDeviceOnCurrentThread();
   auto& p = *impl_;
+  if (!p.source || p.width <= 0 || p.height <= 0)
+    throw std::runtime_error("ImagePreprocessor::Normalize called before Upload");
+  if (width <= 0 || height <= 0)
+    throw std::invalid_argument("ImagePreprocessor::Normalize requires positive dimensions");
+  for (int c = 0; c < 3; ++c) {
+    if (!std::isfinite(mean[size_t(c)]) || !std::isfinite(deviation[size_t(c)]) ||
+        deviation[size_t(c)] == 0.f)
+      throw std::invalid_argument("ImagePreprocessor::Normalize received invalid mean/deviation");
+  }
   const size_t count = size_t(width) * height;
   Reserve(p.normalized, count * 3 * sizeof(float));
   const auto m = make_float3(mean[0], mean[1], mean[2]),
@@ -140,8 +155,10 @@ Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<floa
     const std::array<int, 4> key{p.width, p.height, width, height};
     auto found = p.plans.find(key);
     if (found == p.plans.end()) {
-      if (p.plans.size() == 4)
+      if (p.plans.size() == 4) {
+        CudaCheck(cudaStreamSynchronize(p.stream));
         p.plans.clear();
+      }
       found = p.plans.emplace(key, std::make_unique<ResizePlan>(p.width, p.height, width, height))
                   .first;
     }

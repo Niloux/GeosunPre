@@ -16,6 +16,8 @@ template <class Cost, class Linearize>
 void RefineTrackPoint(const std::vector<Observation>& track, Eigen::Vector3d& point, Cost cost_of,
                       Linearize linearize, const char* nonfinite) {
   double cost = cost_of(point);
+  if (!std::isfinite(cost))
+    return;
   for (int iteration = 0; iteration < 6; ++iteration) {
     Eigen::Matrix3d normal = Eigen::Matrix3d::Zero();
     Eigen::Vector3d rhs = Eigen::Vector3d::Zero();

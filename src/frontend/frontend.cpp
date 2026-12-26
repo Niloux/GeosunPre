@@ -362,6 +362,7 @@ class FeatureCache {
     upload_stream.Synchronize();
   }
   double read_seconds = 0, wait_seconds = 0, upload_seconds = 0;
+  void EnsureMinCapacity(size_t min_cap) { max_entries = std::max(max_entries, min_cap); }
   void Prefetch(uint32_t id) {
     if (entries.count(id) || pending.count(id) || pending.size() >= 8)
       return;
@@ -372,26 +373,29 @@ class FeatureCache {
                       return Loaded{std::move(value), Seconds(started)};
                     }));
   }
-  const Entry& Get(uint32_t id) {
+  const Entry& Get(uint32_t id, StreamHandle consumer_stream = {}) {
     auto it = entries.find(id);
     if (it != entries.end()) {
       order.splice(order.begin(), order, it->second.position);
       return it->second;
     }
-    if (entries.size() >= max_entries) {
+    if (entries.size() >= max_entries && !order.empty()) {
+      if (consumer_stream)
+        SynchronizeStream(consumer_stream);
       const auto evicted = entries.find(order.back());
-      auto recycle = [](std::shared_ptr<DeviceBuffer>& buf,
-                        std::vector<std::shared_ptr<DeviceBuffer>>& pool) {
-        if (buf && buf.use_count() == 1)
-          pool.push_back(std::move(buf));
-      };
-      recycle(evicted->second.keypoints.device, free_keypoints);
-      recycle(evicted->second.descriptors.device, free_descriptors);
-      recycle(evicted->second.mask.device, free_masks);
-      entries.erase(evicted);
+      if (evicted != entries.end()) {
+        auto recycle = [](std::shared_ptr<DeviceBuffer>& buf,
+                          std::vector<std::shared_ptr<DeviceBuffer>>& pool) {
+          if (buf && buf.use_count() == 1)
+            pool.push_back(std::move(buf));
+        };
+        recycle(evicted->second.keypoints.device, free_keypoints);
+        recycle(evicted->second.descriptors.device, free_descriptors);
+        recycle(evicted->second.mask.device, free_masks);
+        entries.erase(evicted);
+      }
       order.pop_back();
     }
-    order.push_front(id);
     Entry entry;
     const auto waiting = Clock::now();
     auto prefetched = pending.find(id);
@@ -446,8 +450,11 @@ class FeatureCache {
     entry.mask.type = 0;
     entry.mask.device = std::move(mask_dev);
     upload_seconds += Seconds(uploading);
+    order.push_front(id);
     entry.position = order.begin();
-    return entries.emplace(id, std::move(entry)).first->second;
+    auto [inserted, ok] = entries.emplace(id, std::move(entry));
+    (void)ok;
+    return inserted->second;
   }
 };
 class ArchiveWriterQueue {
@@ -1971,6 +1978,7 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
         max_batch = 4;
     }
     max_batch = std::max(1, max_batch);
+    cache.EnsureMinCapacity(size_t(max_batch) * 2 + 16);
     constexpr int64_t capacity = 3072;
     constexpr size_t kKpBytes = size_t(capacity) * 2 * sizeof(float);
     constexpr size_t kDescBytes = size_t(capacity) * 256 * sizeof(float);
@@ -2021,8 +2029,8 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
         auto phase_copy = Clock::now();
         for (size_t bi = 0; bi < batch; ++bi) {
           const auto [a, b] = pending[index + bi];
-          const auto& fa = cache.Get(a);
-          const auto& fb = cache.Get(b);
+          const auto& fa = cache.Get(a, stream);
+          const auto& fb = cache.Get(b, stream);
           na_list[bi] = fa.value.pixels.size();
           nb_list[bi] = fb.value.pixels.size();
           auto copy_slot = [&](const std::shared_ptr<DeviceBuffer>& dst,

@@ -78,9 +78,15 @@ fs::path FeaturePath(const fs::path& work, uint32_t id) {
 fs::path MatchesPath(const fs::path& work) {
   return work / "cache/matches.bin";
 }
+namespace {
+constexpr uint32_t FeatureCacheVersion = 1;
+constexpr uint32_t ModelCacheVersion = 1;
+}  // namespace
+
 void WriteFeatures(const fs::path& path, const FeatureSet& f) {
   BinaryWriter out(path);
   out.String("GEOSUN_FEATURES");
+  out.Value(FeatureCacheVersion);
   out.Value(f.image);
   out.Value(f.dimension);
   out.Value(uint64_t(f.pixels.size()));
@@ -96,7 +102,7 @@ void WriteFeatures(const fs::path& path, const FeatureSet& f) {
 }
 FeatureSet ReadFeatures(const fs::path& path) {
   BinaryReader in(path);
-  if (in.String() != "GEOSUN_FEATURES")
+  if (in.String() != "GEOSUN_FEATURES" || in.Value<uint32_t>() != FeatureCacheVersion)
     throw std::runtime_error("Unsupported feature cache");
   FeatureSet f;
   f.image = in.Value<uint32_t>();
@@ -133,17 +139,20 @@ std::array<float, 256> ReadFeatureRetrieval(const fs::path& path) {
   if (!stream)
     throw std::runtime_error("Cannot read: " + path.u8string());
   const uint64_t file_size = fs::file_size(path);
-  char header[39]{};
+  char header[43]{};
   if (file_size < sizeof(header) || !stream.read(header, sizeof(header)))
     throw std::runtime_error("Truncated feature cache header: " + path.u8string());
   uint64_t magic_len = 0;
   std::memcpy(&magic_len, header, 8);
-  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0)
+  uint32_t version = 0;
+  std::memcpy(&version, header + 23, 4);
+  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0 ||
+      version != FeatureCacheVersion)
     throw std::runtime_error("Unsupported feature cache");
   uint32_t dimension = 0;
   uint64_t n = 0;
-  std::memcpy(&dimension, header + 27, 4);
-  std::memcpy(&n, header + 31, 8);
+  std::memcpy(&dimension, header + 31, 4);
+  std::memcpy(&n, header + 35, 8);
   if (dimension != 256 || n < 32 || n > 3072)
     throw std::runtime_error("Invalid feature dimensions");
   const uint64_t retrieval_offset =
@@ -319,6 +328,7 @@ MatchSet ReadMatchRecord(std::ifstream& stream, uint64_t offset, uint32_t expect
 void WriteModel(const fs::path& path, const Reconstruction& model) {
   BinaryWriter out(path);
   out.String("GEOSUN_RECONSTRUCTION");
+  out.Value(ModelCacheVersion);
   out.String(Json({model.cameras[0].ToJson(), model.cameras[1].ToJson()}).dump());
   out.Value(model.gauge_image);
   out.Value(model.scale_image);
@@ -350,7 +360,7 @@ void WriteModel(const fs::path& path, const Reconstruction& model) {
 }
 Reconstruction ReadModel(const fs::path& path) {
   BinaryReader in(path);
-  if (in.String() != "GEOSUN_RECONSTRUCTION")
+  if (in.String() != "GEOSUN_RECONSTRUCTION" || in.Value<uint32_t>() != ModelCacheVersion)
     throw std::runtime_error("Unsupported reconstruction cache");
   Reconstruction m;
   const auto c = Json::parse(in.String());
@@ -359,6 +369,8 @@ Reconstruction ReadModel(const fs::path& path) {
   m.gauge_image = in.Value<uint32_t>();
   m.scale_image = in.Value<uint32_t>();
   m.gauge_baseline = in.Value<double>();
+  if (!std::isfinite(m.gauge_baseline) || m.gauge_baseline <= 0.0)
+    throw std::runtime_error("Invalid reconstruction gauge baseline");
   const auto ni = in.Value<uint64_t>(), np = in.Value<uint64_t>();
   if (ni > 1000000 || np > fs::file_size(path) / 43)
     throw std::runtime_error("Invalid reconstruction counts");
@@ -371,9 +383,22 @@ Reconstruction ReadModel(const fs::path& path) {
     const auto n = in.Value<uint64_t>();
     if (image.camera >= 2 || n > 12288)
       throw std::runtime_error("Invalid reconstruction image");
+    for (double v : image.pose.params)
+      if (!std::isfinite(v))
+        throw std::runtime_error("Nonfinite reconstruction pose");
+    if (image.registered) {
+      const double qn = image.pose.params[0] * image.pose.params[0] +
+                        image.pose.params[1] * image.pose.params[1] +
+                        image.pose.params[2] * image.pose.params[2] +
+                        image.pose.params[3] * image.pose.params[3];
+      if (qn < 0.95 * 0.95 || qn > 1.05 * 1.05)
+        throw std::runtime_error("Invalid reconstruction pose quaternion norm");
+    }
     image.pixels.resize(n);
     for (auto& xy : image.pixels) {
       const double x = in.Value<double>(), y = in.Value<double>();
+      if (!std::isfinite(x) || !std::isfinite(y))
+        throw std::runtime_error("Nonfinite reconstruction pixel");
       xy = {x, y};
     }
   }
@@ -389,6 +414,8 @@ Reconstruction ReadModel(const fs::path& path) {
     for (auto& o : p.track) {
       o.image = in.Value<uint32_t>();
       o.feature = in.Value<uint32_t>();
+      if (o.image >= ni || o.feature >= m.images[o.image].pixels.size())
+        throw std::runtime_error("Out-of-range reconstruction track observation");
     }
   }
   in.End();

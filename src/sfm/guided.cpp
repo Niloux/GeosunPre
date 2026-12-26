@@ -458,7 +458,7 @@ size_t GuidedRegisterStalled(const fs::path& work, const Scene& scene, Reconstru
     trial_image.camera = cam_id;
     trial_image.pixels = compaction.original_pixels[id];
     Pose known_pose;
-    if (!SolvePnPKnownRotation(cam, trial_image, xyz, old_features, R_pred, &C_screen, id,
+    if (!SolvePnPKnownRotation(cam, trial_image, xyz, old_features, R_screen, &C_screen, id,
                                known_pose))
       continue;
 
@@ -710,8 +710,14 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
 
       Eigen::Vector3d candidate_xyz = pt.xyz;
       pt.track.push_back({u, cf});
-      RefinePoint(m, pt.track, candidate_xyz);
-      bool all_ok = candidate_xyz.allFinite();
+      bool all_ok = true;
+      try {
+        RefinePoint(m, pt.track, candidate_xyz);
+      } catch (const std::runtime_error&) {
+        all_ok = false;
+      }
+      if (all_ok)
+        all_ok = candidate_xyz.allFinite();
       if (all_ok) {
         for (const auto& o : pt.track) {
           const auto& img_o = m.images[o.image];
@@ -730,6 +736,17 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
         ++added_observations;
       } else {
         pt.track.pop_back();
+        if (prev_new == UINT32_MAX && cf + 1 == compaction.new_to_old[u].size()) {
+          compaction.old_to_new[u][gm.old_feat] = UINT32_MAX;
+          compaction.new_to_old[u].pop_back();
+          m.images[u].pixels.pop_back();
+          m.images[u].points.pop_back();
+          colors[u].pop_back();
+          if (u < graph.lookup.size() && !graph.lookup[u].empty())
+            graph.lookup[u].pop_back();
+          if (restored_features > 0)
+            --restored_features;
+        }
       }
     }
   }

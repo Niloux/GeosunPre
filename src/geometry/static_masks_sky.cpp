@@ -361,6 +361,7 @@ Image GuidedFilterColor(ImageView bgr_roi, ImageView p, ImageView band, int radi
     for (int y = 0; y < rows; ++y) {
       const uint8_t* bp = band.Row<uint8_t>(y);
       const uint8_t* bgr_p = bgr_roi.Row<uint8_t>(y);
+      const float* p_in = p.Row<float>(y);
       const AxisSample& ys = y_axes[size_t(y)];
       const float* a0r0 = ma_sub[0].Row<float>(ys.i0);
       const float* a0r1 = ma_sub[0].Row<float>(ys.i1);
@@ -372,8 +373,10 @@ Image GuidedFilterColor(ImageView bgr_roi, ImageView p, ImageView band, int radi
       const float* br1 = mb_sub.Row<float>(ys.i1);
       float* qo = q.Row<float>(y);
       for (int x = 0; x < cols; ++x) {
-        if (!bp[x])
+        if (!bp[x]) {
+          qo[x] = p_in[x];
           continue;
+        }
         const AxisSample& xs = x_axes[size_t(x)];
         auto sample_row = [&](const float* r0, const float* r1) {
           const float v0 = r0[xs.i0] + xs.f * (r0[xs.i1] - r0[xs.i0]);
@@ -405,13 +408,14 @@ Image GuidedFilterColor(ImageView bgr_roi, ImageView p, ImageView band, int radi
   GuidedFilterCoefficients(ch, p, radius, eps, ma, mb);
   for (int y = 0; y < rows; ++y) {
     const uint8_t* bp = band.Row<uint8_t>(y);
+    const float* p_in = p.Row<float>(y);
     const float *p0 = ma[0].Row<float>(y), *p1 = ma[1].Row<float>(y), *p2 = ma[2].Row<float>(y),
                 *pb = mb.Row<float>(y);
     const float *i0 = ch[0].Row<float>(y), *i1 = ch[1].Row<float>(y), *i2 = ch[2].Row<float>(y);
     float* qo = q.Row<float>(y);
     for (int x = 0; x < cols; ++x)
-      if (bp[x])
-        qo[x] = std::clamp(p0[x] * i0[x] + p1[x] * i1[x] + p2[x] * i2[x] + pb[x], 0.f, 1.f);
+      qo[x] = bp[x] ? std::clamp(p0[x] * i0[x] + p1[x] * i1[x] + p2[x] * i2[x] + pb[x], 0.f, 1.f)
+                    : p_in[x];
   }
   return q;
 }

@@ -34,7 +34,6 @@ Image CopyMakeBorder(ImageView src, int top, int bottom, int left, int right, Bo
 std::vector<uint8_t> ReduceMaxCols(ImageView src);
 std::vector<uint8_t> ReduceMaxRows(ImageView src);
 
-std::array<Image, 3> SplitChannels(ImageView src);
 void SwapRedBlueInPlace(Image& img);
 Image SwapRedBlue(ImageView src);
 Image BgrToGray(ImageView src);

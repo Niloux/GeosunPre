@@ -982,6 +982,34 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
     uncertainty.push_back(FixedCameraPositionSigma(model, point, motion));
   }
   model.RebuildReferences();
+  if (model.gauge_image >= model.images.size() || !model.images[model.gauge_image].registered ||
+      model.scale_image >= model.images.size() || !model.images[model.scale_image].registered ||
+      model.gauge_image == model.scale_image) {
+    uint32_t first_reg = UINT32_MAX;
+    for (uint32_t id = 0; id < model.images.size(); ++id) {
+      if (model.images[id].registered) {
+        first_reg = id;
+        break;
+      }
+    }
+    if (first_reg != UINT32_MAX) {
+      const Eigen::Vector3d c0 = model.images[first_reg].pose.Center();
+      uint32_t best_scale = first_reg;
+      double best_dist = -1.0;
+      for (uint32_t id = first_reg + 1; id < model.images.size(); ++id) {
+        if (!model.images[id].registered)
+          continue;
+        const double d = (model.images[id].pose.Center() - c0).norm();
+        if (d > best_dist) {
+          best_dist = d;
+          best_scale = id;
+        }
+      }
+      model.gauge_image = first_reg;
+      model.scale_image = best_scale;
+      model.gauge_baseline = (best_dist > 1e-6) ? best_dist : 1.0;
+    }
+  }
   return {{"points_before", before},
           {"points_after", retained},
           {"removed_reprojection_or_parallax",
@@ -1054,7 +1082,10 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
   displacement.reserve(identities.size());
   for (uint64_t id : identities)
     displacement.push_back((candidate.points[id].xyz - model.points[id].xyz).norm());
-  const double after_px = quality.at("reprojection_px").at("p90").get<double>();
+  auto json_double_or_inf = [](const Json& v) -> double {
+    return v.is_number() ? v.get<double>() : INFINITY;
+  };
+  const double after_px = json_double_or_inf(quality.at("reprojection_px").at("p90"));
   const double scene_p90_floor = std::min(before_px, after_px);
   bool image_stable = true;
   Json unstable_images = Json::array();
@@ -1063,25 +1094,26 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
       continue;
     const auto& previous = base_quality.at("images")[i];
     const auto& next = quality.at("images")[i];
-    const double a = previous.at("reprojection_px").at("p90"),
-                 b = next.at("reprojection_px").at("p90");
+    const double a = json_double_or_inf(previous.at("reprojection_px").at("p90"));
+    const double b = json_double_or_inf(next.at("reprojection_px").at("p90"));
     const double limit = std::max(a, scene_p90_floor) * 1.1 + .1;
-    if (b > limit) {
+    if (!(b <= limit)) {
       image_stable = false;
       unstable_images.push_back({{"name", next.at("name")},
-                                 {"before_p90_px", a},
-                                 {"after_p90_px", b},
-                                 {"limit_px", limit}});
+                                 {"before_p90_px", std::isfinite(a) ? Json(a) : Json(nullptr)},
+                                 {"after_p90_px", std::isfinite(b) ? Json(b) : Json(nullptr)},
+                                 {"limit_px", std::isfinite(limit) ? Json(limit) : Json(nullptr)}});
     }
   }
-  const double after_med = proposed.at("point_to_plane_m").at("median").get<double>();
-  const double after_p90 = proposed.at("point_to_plane_m").at("p90").get<double>();
+  const double after_med = json_double_or_inf(proposed.at("point_to_plane_m").at("median"));
+  const double after_p90 = json_double_or_inf(proposed.at("point_to_plane_m").at("p90"));
   const bool improved =
-      (after_med < before_med && after_p90 <= before_p90 + .005) ||
-      (after_p90 < before_p90 * .9 && after_med <= std::max(before_med * 1.25 + .005, .025));
+      std::isfinite(after_med) && std::isfinite(after_p90) &&
+      ((after_med < before_med && after_p90 <= before_p90 + .005) ||
+       (after_p90 < before_p90 * .9 && after_med <= std::max(before_med * 1.25 + .005, .025)));
   const Json checks = {{"visual_acceptance", quality.at("passed")},
                        {"alignment_acceptance", proposed.at("passed")},
-                       {"global_reprojection", after_px <= before_px * 1.05 + .05},
+                       {"global_reprojection", std::isfinite(after_px) && after_px <= before_px * 1.05 + .05},
                        {"per_image_reprojection", image_stable},
                        {"point_displacement", Quantile(displacement, .9) <= limits.p90_m},
                        {"plane_improvement", improved}};
@@ -1100,7 +1132,7 @@ void JointRefinement(const Scene& scene, Reconstruction& model,
   joint["unstable_images"] = unstable_images;
   joint["point_displacement_m"] = Statistics(displacement);
   joint["comparison"] = {{"before_reprojection_p90_px", before_px},
-                         {"after_reprojection_p90_px", after_px},
+                         {"after_reprojection_p90_px", std::isfinite(after_px) ? Json(after_px) : Json(nullptr)},
                          {"reprojection_limit_px", before_px * 1.05 + .05},
                          {"point_displacement_p90_limit_m", limits.p90_m}};
   if (accepted) {
@@ -1537,16 +1569,16 @@ Json Align(const Scene& scene, Reconstruction& model, int workers, const Alignme
       kept_ids.push_back(identities[i]);
       kept_tiles.push_back(regions.tiles[i]);
     }
-    if (!kept_ids.empty()) {
-      aligned = std::move(kept_aligned);
-      identities = std::move(kept_ids);
-      regions.tiles = std::move(kept_tiles);
-      acceptance = EvaluateAlignmentAcceptance(Residuals(aligned, *surface, limits.p90_m),
-                                               regions.tiles, limits);
-      if (!acceptance.at("passed").get<bool>())
-        throw std::runtime_error("LAS alignment rejected after LAS surface check: " +
-                                 acceptance.at("failures").dump());
-    }
+    if (kept_ids.empty())
+      throw std::runtime_error("LAS alignment lost all fit points after LAS surface check");
+    aligned = std::move(kept_aligned);
+    identities = std::move(kept_ids);
+    regions.tiles = std::move(kept_tiles);
+    acceptance = EvaluateAlignmentAcceptance(Residuals(aligned, *surface, limits.p90_m),
+                                             regions.tiles, limits);
+    if (!acceptance.at("passed").get<bool>())
+      throw std::runtime_error("LAS alignment rejected after LAS surface check: " +
+                               acceptance.at("failures").dump());
   }
   auto reliable = CoherentSurfaces(target, fine, workers);
   std::vector<double> normalized;

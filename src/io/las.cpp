@@ -1,6 +1,5 @@
 #include "io/las.h"
 #include "io/cache.h"
-#include "io/scene.h"
 #include "geometry/model.h"
 
 #include <algorithm>
@@ -907,6 +906,16 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   if (fs::exists(workspace))
     throw std::runtime_error("Unfinished LAS initialization exists: " + workspace.u8string());
   fs::create_directories(workspace);
+  struct VoxelWorkspaceGuard {
+    fs::path dir;
+    bool armed = true;
+    ~VoxelWorkspaceGuard() {
+      if (armed) {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+      }
+    }
+  } workspace_guard{workspace, true};
   constexpr uint64_t MaxLinearGrid = (uint64_t(1) << 57) - 1;
   std::array<int64_t, 3> lower, shape;
   uint64_t grid = 1;
@@ -1383,7 +1392,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             pts.resize(n);
             for (size_t i = 0; i < n; ++i) {
               pts[i].raw = raw_buf[i];
-              pts[i].rgb = need_rgb ? rgb_buf[i] : std::array<uint16_t, 3>{0, 0, 0};
+              pts[i].rgb = need_rgb ? rgb_buf[i] : std::array<uint16_t, 3>{127, 127, 127};
               pts[i].classification = 0;
             }
             slots[slot_idx].start = offset;
@@ -1950,6 +1959,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   }
   vertices = total_vertices;
   // Only this invocation's newly created scratch directory is removed after publication.
+  workspace_guard.armed = false;
   if (fs::weakly_canonical(workspace).parent_path() != fs::weakly_canonical(output.parent_path()))
     throw std::runtime_error("Unexpected voxel workspace location");
   RemoveAll(workspace);

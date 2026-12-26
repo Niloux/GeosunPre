@@ -2,6 +2,7 @@
 #include <Eigen/SVD>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 
 namespace geosun {
@@ -51,8 +52,11 @@ Image Camera::Mask(double fov) const {
 }
 Eigen::Vector2d Camera::Project(const Eigen::Vector3d& v) const {
   const double r = std::hypot(v.x(), v.y());
-  if (r < 1e-15)
+  if (r < 1e-15) {
+    if (v.z() <= 0.0)
+      return {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
     return {params[2], params[3]};
+  }
   const double t = std::atan2(r, v.z()), t2 = t * t;
   const double d =
       t * (1 + t2 * (params[4] + t2 * (params[5] + t2 * (params[6] + t2 * params[7])))) / r;
@@ -62,6 +66,10 @@ Eigen::Matrix<double, 2, 3> Camera::ProjectionJacobian(const Eigen::Vector3d& v)
   Eigen::Matrix<double, 2, 3> j = Eigen::Matrix<double, 2, 3>::Zero();
   const double r = std::hypot(v.x(), v.y());
   if (r < 1e-10) {
+    if (v.z() <= 0.0) {
+      j.setConstant(std::numeric_limits<double>::quiet_NaN());
+      return j;
+    }
     j(0, 0) = params[0] / v.z();
     j(1, 1) = params[1] / v.z();
     return j;
@@ -84,20 +92,34 @@ Eigen::Vector3d Camera::Ray(const Eigen::Vector2d& pixel) const {
                r = std::hypot(x, y);
   if (r < 1e-15)
     return Eigen::Vector3d::UnitZ();
-  double t = r;
-  for (int i = 0; i < 30; ++i) {
+  auto eval_f = [&](double theta) {
+    const double t2 = theta * theta;
+    return theta * (1 + t2 * (params[4] + t2 * (params[5] + t2 * (params[6] + t2 * params[7])))) -
+           r;
+  };
+  double t = std::min(r, 1.8);
+  bool converged = false;
+  for (int i = 0; i < 40; ++i) {
     const double t2 = t * t;
-    const double f =
-        t * (1 + t2 * (params[4] + t2 * (params[5] + t2 * (params[6] + t2 * params[7])))) - r;
+    const double f = eval_f(t);
+    if (std::abs(f) < 1e-12) {
+      converged = true;
+      break;
+    }
     const double df =
         1 + t2 * (3 * params[4] + t2 * (5 * params[5] + t2 * (7 * params[6] + t2 * 9 * params[7])));
-    if (df <= 0)
+    if (!std::isfinite(df) || df <= 0.0)
       throw std::runtime_error("Fisheye inversion outside monotonic domain");
-    const double delta = f / df;
-    t -= delta;
-    if (std::abs(delta) < 1e-12)
+    const double raw_delta = f / df;
+    const double delta = std::clamp(raw_delta, -0.5, 0.5);
+    t = std::max(0.0, t - delta);
+    if (std::abs(raw_delta) < 1e-12) {
+      converged = (std::abs(eval_f(t)) <= 1e-6);
       break;
+    }
   }
+  if (!converged && std::abs(eval_f(t)) > 1e-6)
+    throw std::runtime_error("Fisheye inversion failed to converge");
   return {x * std::sin(t) / r, y * std::sin(t) / r, std::cos(t)};
 }
 std::array<double, 8> Camera::CalibrationBounds() const {

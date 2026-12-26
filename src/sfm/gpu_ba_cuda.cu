@@ -4,6 +4,7 @@
 #include <cusolverDn.h>
 #include <cusparse.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -2295,30 +2296,45 @@ struct GpuBaCudaState {
     }
   }
 
-  GpuBaCudaState() {
-    EnsureCudaDeviceOnCurrentThread();
-    CheckCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream create");
-    CheckCublas(cublasCreate(&cublas), "cublasCreate");
-    CheckCublas(cublasSetStream(cublas, stream), "cublasSetStream");
-    CheckCusolver(cusolverDnCreate(&cusolver), "cusolverDnCreate");
-    CheckCusolver(cusolverDnSetStream(cusolver, stream), "cusolverDnSetStream");
-    CheckCusparse(cusparseCreate(&cusparse), "cusparseCreate");
-    CheckCusparse(cusparseSetStream(cusparse, stream), "cusparseSetStream");
-  }
-
-  ~GpuBaCudaState() {
+  void DestroyHandles() noexcept {
     if (stream)
       cudaStreamSynchronize(stream);
     DestroyBcjDescriptors();
-    if (cusparse)
+    if (cusparse) {
       cusparseDestroy(cusparse);
-    if (cusolver)
+      cusparse = nullptr;
+    }
+    if (cusolver) {
       cusolverDnDestroy(cusolver);
-    if (cublas)
+      cusolver = nullptr;
+    }
+    if (cublas) {
       cublasDestroy(cublas);
-    if (stream)
+      cublas = nullptr;
+    }
+    if (stream) {
       cudaStreamDestroy(stream);
+      stream = nullptr;
+    }
   }
+
+  GpuBaCudaState() {
+    EnsureCudaDeviceOnCurrentThread();
+    try {
+      CheckCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream create");
+      CheckCublas(cublasCreate(&cublas), "cublasCreate");
+      CheckCublas(cublasSetStream(cublas, stream), "cublasSetStream");
+      CheckCusolver(cusolverDnCreate(&cusolver), "cusolverDnCreate");
+      CheckCusolver(cusolverDnSetStream(cusolver, stream), "cusolverDnSetStream");
+      CheckCusparse(cusparseCreate(&cusparse), "cusparseCreate");
+      CheckCusparse(cusparseSetStream(cusparse, stream), "cusparseSetStream");
+    } catch (...) {
+      DestroyHandles();
+      throw;
+    }
+  }
+
+  ~GpuBaCudaState() { DestroyHandles(); }
 };
 
 bool GpuBaCudaRuntimeReady() {
@@ -2599,10 +2615,25 @@ bool GpuBaEvalCostGradDiag(GpuBaCudaState* st, const double* prior_diag_z_unscal
     CheckCuda(cudaGetLastError(), "EvalPlaneCostGradDiagKernel");
   }
 
+  if (init_jacobi_scaling && st->num_tracks > 0) {
+    const int n3 = st->num_tracks * 3;
+    ComputePointJacobiScalingKernel<<<(n3 + 255) / 256, 256, 0, st->stream>>>(
+        st->d_diag_EtE.ptr, st->d_s_pt.ptr, n3);
+    CheckCuda(cudaGetLastError(), "ComputePointJacobiScalingKernel");
+  }
+
   int h_fail = 0;
   double h_cost = 0.0;
   std::vector<double> h_gz(size_t(st->total_f_tangent_dim), 0.0);
   std::vector<double> h_dz(size_t(st->total_f_tangent_dim), 0.0);
+  struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+    ~StreamSyncOnUnwind() {
+      if (armed && stream)
+        (void)cudaStreamSynchronize(stream);
+    }
+  } sync_guard{st->stream, true};
   CheckCuda(cudaMemcpyAsync(&h_fail, st->d_eval_failed.ptr, sizeof(int), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H eval_failed");
@@ -2619,12 +2650,7 @@ bool GpuBaEvalCostGradDiag(GpuBaCudaState* st, const double* prior_diag_z_unscal
                               cudaMemcpyDeviceToHost, st->stream),
               "D2H diag_z");
   }
-  if (init_jacobi_scaling && st->num_tracks > 0) {
-    const int n3 = st->num_tracks * 3;
-    ComputePointJacobiScalingKernel<<<(n3 + 255) / 256, 256, 0, st->stream>>>(
-        st->d_diag_EtE.ptr, st->d_s_pt.ptr, n3);
-    CheckCuda(cudaGetLastError(), "ComputePointJacobiScalingKernel");
-  }
+  sync_guard.armed = false;
   CheckCuda(cudaStreamSynchronize(st->stream), "EvalCostGradDiag sync");
   if (h_fail != 0)
     return false;
@@ -2672,8 +2698,18 @@ void GpuBaLaunchTrackEliminateAsync(GpuBaCudaState* st, double radius, bool reus
         st->d_g_y.ptr, st->d_diag_EtE.ptr, st->d_obs_cost.ptr, st->d_eval_failed.ptr);
     CheckCuda(cudaGetLastError(), "LinearizeAndEliminateWarpBucket<8,8>");
   }
-  // Bucket 1: 9 <= k <= 32 (4 warps/block = 128 threads)
+  // Bucket 1: 9 <= k <= 32 (4 warps/block = 128 threads, ~41 KB static shared memory)
   if (st->bucket_counts[1] > 0) {
+    static std::atomic<int> carveout_dev{-1};
+    const int cur_dev = ActiveCudaDevice();
+    if (carveout_dev.load(std::memory_order_relaxed) != cur_dev) {
+      if (cudaFuncSetAttribute(LinearizeAndEliminateWarpBucketKernel<32, 4>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+      carveout_dev.store(cur_dev, std::memory_order_relaxed);
+    }
     const int grid = (st->bucket_counts[1] + 3) / 4;
     LinearizeAndEliminateWarpBucketKernel<32, 4><<<grid, 128, 0, st->stream>>>(
         st->shutter, radius, reuse_diagonal, st->plane_a2, st->bucket_offsets[1],
@@ -2742,12 +2778,21 @@ bool GpuBaFinishEliminateWithPriors(GpuBaCudaState* st, double radius, bool reus
 
   int h_fail = 0;
   double h_cost = 0.0;
+  struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+    ~StreamSyncOnUnwind() {
+      if (armed && stream)
+        (void)cudaStreamSynchronize(stream);
+    }
+  } sync_guard{st->stream, true};
   CheckCuda(cudaMemcpyAsync(&h_fail, st->d_eval_failed.ptr, sizeof(int), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H eval_failed");
   CheckCuda(cudaMemcpyAsync(&h_cost, st->d_obs_cost.ptr, sizeof(double), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H obs_cost");
+  sync_guard.armed = false;
   CheckCuda(cudaStreamSynchronize(st->stream), "LinearizeAndEliminate sync");
   if (out_obs_cost)
     *out_obs_cost = h_cost;
@@ -3175,12 +3220,21 @@ bool GpuBaBackSubstituteAndModelCostChange(GpuBaCudaState* st, double radius,
 
   int h_fail = 0;
   double h_vals[2] = {0.0, 0.0};
+  struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+    ~StreamSyncOnUnwind() {
+      if (armed && stream)
+        (void)cudaStreamSynchronize(stream);
+    }
+  } sync_guard{st->stream, true};
   CheckCuda(cudaMemcpyAsync(&h_fail, st->d_eval_failed.ptr, sizeof(int), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H backsub fail");
   CheckCuda(cudaMemcpyAsync(h_vals, st->d_dm_accum.ptr, 2 * sizeof(double), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H dm_accum");
+  sync_guard.armed = false;
   CheckCuda(cudaStreamSynchronize(st->stream), "BackSub sync");
   if (h_fail != 0 || !std::isfinite(h_vals[0]) || !std::isfinite(h_vals[1]))
     return false;
@@ -3265,12 +3319,21 @@ bool GpuBaFinishCandidateCost(GpuBaCudaState* st, double* out_obs_cost) {
   EnsureCudaDeviceOnCurrentThread();
   int h_fail = 0;
   double h_cost = 0.0;
+  struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+    ~StreamSyncOnUnwind() {
+      if (armed && stream)
+        (void)cudaStreamSynchronize(stream);
+    }
+  } sync_guard{st->stream, true};
   CheckCuda(cudaMemcpyAsync(&h_fail, st->d_eval_failed.ptr, sizeof(int), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H cand eval_failed");
   CheckCuda(cudaMemcpyAsync(&h_cost, st->d_obs_cost.ptr, sizeof(double), cudaMemcpyDeviceToHost,
                             st->stream),
             "D2H cand obs_cost");
+  sync_guard.armed = false;
   CheckCuda(cudaStreamSynchronize(st->stream), "cand cost sync");
   if (h_fail != 0 || !std::isfinite(h_cost))
     return false;

@@ -1,6 +1,7 @@
 #include "core/image.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace geosun {
 namespace {
@@ -17,12 +18,20 @@ double CubicWeight(double x) {
 Image Image::Create(int width, int height, int channels, PixelType type, bool zero_init) {
   if (width < 0 || height < 0 || channels <= 0)
     throw std::runtime_error("Invalid image dimensions");
+  const size_t elem = PixelTypeBytes(type);
+  size_t total = 0;
+  if (width > 0 && height > 0) {
+    const size_t w = size_t(width), h = size_t(height), c = size_t(channels);
+    const size_t max_bytes = std::numeric_limits<size_t>::max();
+    if (w > max_bytes / h || (w * h) > max_bytes / c || (w * h * c) > max_bytes / elem)
+      throw std::overflow_error("Image byte size overflow");
+    total = w * h * c * elem;
+  }
   Image image;
   image.width = width;
   image.height = height;
   image.channels = channels;
   image.type = type;
-  const size_t total = size_t(width) * size_t(height) * size_t(channels) * PixelTypeBytes(type);
   if (zero_init)
     image.bytes.assign(total, 0);
   else
@@ -31,9 +40,12 @@ Image Image::Create(int width, int height, int channels, PixelType type, bool ze
 }
 
 std::vector<ResizeCoefficients> ResizeWeights(int input, int output) {
+  if (input <= 0 || output <= 0)
+    throw std::runtime_error("Invalid resize dimensions");
   const double scale = double(input) / output, filter_scale = std::max(1., scale),
                support = 2 * filter_scale;
   std::vector<ResizeCoefficients> coefficients;
+  coefficients.reserve(size_t(output));
   for (int i = 0; i < output; ++i) {
     const double center = (i + .5) * scale;
     const int lo = std::max(0, int(center - support + .5));
@@ -44,6 +56,8 @@ std::vector<ResizeCoefficients> ResizeWeights(int input, int output) {
       raw.push_back(CubicWeight((j - center + .5) / filter_scale));
       sum += raw.back();
     }
+    if (!std::isfinite(sum) || sum <= 0.0)
+      throw std::runtime_error("Degenerate resize filter weights");
     ResizeCoefficients row{lo, {}};
     for (double weight : raw) {
       weight = weight / sum * (1 << 22);

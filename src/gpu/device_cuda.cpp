@@ -9,6 +9,7 @@ namespace geosun {
 namespace {
 std::atomic<int> g_active_cuda_device{-1};
 std::mutex g_cuda_device_mutex;
+thread_local int g_tls_cuda_device = -1;
 
 int ParseDeviceOrdinal(const std::string& raw, const char* source) {
   if (raw.empty())
@@ -46,6 +47,7 @@ std::optional<int> ReadEnvDeviceOverride() {
 
 CudaDeviceSelection DescribeDevice(int index, int count, const cudaDeviceProp& prop) {
   CudaCheck(cudaSetDevice(index));
+  g_tls_cuda_device = index;
   size_t free_bytes = 0, total_bytes = 0;
   CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
   return CudaDeviceSelection{index,       count,       prop.name,  prop.major,
@@ -130,7 +132,10 @@ int ActiveCudaDevice() {
 
 void EnsureCudaDeviceOnCurrentThread() {
   const int dev = ActiveCudaDevice();
-  CudaCheck(cudaSetDevice(dev));
+  if (g_tls_cuda_device != dev) {
+    CudaCheck(cudaSetDevice(dev));
+    g_tls_cuda_device = dev;
+  }
 }
 
 void CudaCheck(cudaError_t e) {
@@ -139,6 +144,7 @@ void CudaCheck(cudaError_t e) {
 }
 
 ComputeEvent::ComputeEvent() {
+  EnsureCudaDeviceOnCurrentThread();
   cudaEvent_t ev = nullptr;
   CudaCheck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
   native_ = ev;
@@ -160,14 +166,17 @@ ComputeEvent& ComputeEvent::operator=(ComputeEvent&& other) noexcept {
 }
 
 void ComputeEvent::Record(StreamHandle stream) {
+  EnsureCudaDeviceOnCurrentThread();
   CudaCheck(cudaEventRecord(static_cast<cudaEvent_t>(native_), ToCudaStream(stream)));
 }
 
 void ComputeEvent::Synchronize() const {
+  EnsureCudaDeviceOnCurrentThread();
   CudaCheck(cudaEventSynchronize(static_cast<cudaEvent_t>(native_)));
 }
 
 ComputeStream::ComputeStream() {
+  EnsureCudaDeviceOnCurrentThread();
   cudaStream_t s = nullptr;
   CudaCheck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   native_ = s;
@@ -195,16 +204,20 @@ ComputeStream& ComputeStream::operator=(ComputeStream&& other) noexcept {
 }
 
 void ComputeStream::Synchronize() const {
+  EnsureCudaDeviceOnCurrentThread();
   CudaCheck(cudaStreamSynchronize(static_cast<cudaStream_t>(native_)));
 }
 
 void ComputeStream::Wait(const ComputeEvent& event) const {
+  EnsureCudaDeviceOnCurrentThread();
   CudaCheck(cudaStreamWaitEvent(static_cast<cudaStream_t>(native_), ToCudaEvent(event), 0));
 }
 
 DeviceBuffer::DeviceBuffer(size_t n) : bytes(n) {
-  if (n)
+  if (n) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMalloc(&data, n));
+  }
 }
 
 DeviceBuffer::~DeviceBuffer() {
@@ -213,8 +226,10 @@ DeviceBuffer::~DeviceBuffer() {
 }
 
 HostBuffer::HostBuffer(size_t n) : bytes(n) {
-  if (n)
+  if (n) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaHostAlloc(&data, n, cudaHostAllocDefault));
+  }
 }
 
 HostBuffer::~HostBuffer() {
@@ -223,47 +238,80 @@ HostBuffer::~HostBuffer() {
 }
 
 void CopyH2D(void* dst, const void* src, size_t bytes) {
-  if (bytes)
+  if (bytes) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+  }
 }
 
 void CopyH2DAsync(void* dst, const void* src, size_t bytes, StreamHandle stream) {
-  if (bytes)
+  if (bytes) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, ToCudaStream(stream)));
+  }
 }
 
 void CopyD2HAsync(void* dst, const void* src, size_t bytes, StreamHandle stream) {
-  if (bytes)
+  if (bytes) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, ToCudaStream(stream)));
+  }
 }
 
 void CopyD2DAsync(void* dst, const void* src, size_t bytes, StreamHandle stream) {
-  if (bytes)
+  if (bytes) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, ToCudaStream(stream)));
+  }
 }
 
 void MemsetDevice(void* dst, int value, size_t bytes) {
-  if (bytes)
+  if (bytes) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemset(dst, value, bytes));
+  }
 }
 
 void MemsetDeviceAsync(void* dst, int value, size_t bytes, StreamHandle stream) {
-  if (bytes)
+  if (bytes) {
+    EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemsetAsync(dst, value, bytes, ToCudaStream(stream)));
+  }
 }
 
 void SynchronizeStream(StreamHandle stream) {
+  EnsureCudaDeviceOnCurrentThread();
   CudaCheck(cudaStreamSynchronize(ToCudaStream(stream)));
 }
 
 DeviceMemoryInfo QueryDeviceMemory() {
+  EnsureCudaDeviceOnCurrentThread();
   DeviceMemoryInfo info;
   CudaCheck(cudaMemGetInfo(&info.free_bytes, &info.total_bytes));
   return info;
 }
 
 bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept {
-  return cudaMemGetInfo(&out.free_bytes, &out.total_bytes) == cudaSuccess;
+  int dev = g_active_cuda_device.load(std::memory_order_acquire);
+  if (dev < 0) {
+    try {
+      dev = ActiveCudaDevice();
+    } catch (...) {
+      return false;
+    }
+  }
+  if (g_tls_cuda_device != dev) {
+    if (cudaSetDevice(dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    g_tls_cuda_device = dev;
+  }
+  if (cudaMemGetInfo(&out.free_bytes, &out.total_bytes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return true;
 }
 
 Json GpuInfo() {

@@ -314,6 +314,8 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
       if (variable_images.count(kp.a) || variable_images.count(kp.b)) {
         used_images.insert(kp.a);
         used_images.insert(kp.b);
+        used_cameras.insert(m.images[kp.a].camera);
+        used_cameras.insert(m.images[kp.b].camera);
       }
     }
   }

@@ -109,19 +109,27 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
     down_masks[i] = Resize(raw, cams_[c].grid_w, cams_[c].grid_h, ResizeMode::Nearest);
   });
 
-  // Valid domain per lens = union of (mask > 0) across registered frames, excluding rig_down.
+  // Valid domain per lens = geometric 160-deg fisheye domain excluding fixed rig_down, so
+  // persistently operator-occluded regions (mask==0 on every frame) remain observable and get
+  // filtered instead of turning into unobservable blind spots.
   std::array<std::vector<uint8_t>, 2> domain;
-  for (size_t c = 0; c < n_cams; ++c)
-    domain[c].assign(size_t(cams_[c].grid_w) * size_t(cams_[c].grid_h), 0);
-  for (size_t i = 0; i < reg_ids.size(); ++i) {
-    if (down_masks[i].Empty())
-      continue;
-    const uint32_t c = uncropped_model.images[reg_ids[i]].camera;
-    const auto& bytes = down_masks[i].bytes;
-    auto& dom = domain[c];
-    for (size_t k = 0; k < bytes.size(); ++k)
-      if (bytes[k] > 0)
-        dom[k] = 1;
+  for (size_t c = 0; c < n_cams; ++c) {
+    const size_t n_px = size_t(cams_[c].grid_w) * size_t(cams_[c].grid_h);
+    domain[c].assign(n_px, 0);
+    const auto& cam = uncropped_model.cameras[c];
+    if (cam.width > 0 && cam.height > 0 && cam.params[0] > 0.0 && cam.params[1] > 0.0) {
+      Camera grid_cam = cam;
+      grid_cam.width = cams_[c].grid_w;
+      grid_cam.height = cams_[c].grid_h;
+      grid_cam.params[0] *= cams_[c].sx;
+      grid_cam.params[1] *= cams_[c].sy;
+      grid_cam.params[2] *= cams_[c].sx;
+      grid_cam.params[3] *= cams_[c].sy;
+      const Image geom_mask = grid_cam.Mask(FieldOfViewDegrees);
+      for (size_t k = 0; k < n_px && k < geom_mask.bytes.size(); ++k)
+        if (geom_mask.bytes[k] > 0)
+          domain[c][k] = 1;
+    }
   }
   for (size_t c = 0; c < n_cams; ++c) {
     if (!rig_down[c].Empty()) {
@@ -218,8 +226,13 @@ void DynamicLasFilter::DetectClockMode(const LasHeader& header,
   for (size_t k = 1; k < modes.size(); ++k)
     if (modes[k].hits > modes[best_idx].hits)
       best_idx = k;
+  size_t second_hits = 0;
+  for (size_t k = 0; k < modes.size(); ++k)
+    if (k != best_idx)
+      second_hits = std::max(second_hits, modes[k].hits);
   const double overlap = double(modes[best_idx].hits) / double(finite_count);
-  if (overlap < kMinClockOverlapFraction) {
+  const bool unique_sparse_hit = (modes[best_idx].hits >= 64 && second_hits == 0);
+  if (overlap < kMinClockOverlapFraction && !unique_sparse_hit) {
     // Do not latch failure on lead-in chunks before exposures begin; keep probing later chunks
     // cheaply while skipping both sync-mask and near-camera culling on this non-overlapping chunk.
     stats_.synced_gps_time = false;

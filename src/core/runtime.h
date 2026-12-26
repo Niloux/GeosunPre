@@ -1,14 +1,18 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <future>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -76,13 +80,40 @@ class WorkLock {
   WorkLock& operator=(const WorkLock&) = delete;
 };
 
+// Cross-platform case-insensitive path/filename equality (exact ASCII tolower on non-Windows).
+inline bool PathEqualIgnoreCase(const fs::path& a, const fs::path& b) {
+#ifdef _WIN32
+  return _wcsicmp(a.c_str(), b.c_str()) == 0;
+#else
+  const std::string sa = a.u8string(), sb = b.u8string();
+  if (sa.size() != sb.size())
+    return false;
+  for (size_t i = 0; i < sa.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(sa[i])) !=
+        std::tolower(static_cast<unsigned char>(sb[i])))
+      return false;
+  return true;
+#endif
+}
+
 // Calls function(i) for every i < count on workers threads, handing out chunk indices at a time.
 // A worker exception is rethrown once every worker has finished.
 template <class Function>
 void ParallelFor(size_t count, int workers, size_t chunk, Function function) {
+  if (count == 0)
+    return;
+  if (chunk == 0)
+    throw std::invalid_argument("ParallelFor chunk must be positive");
+  const size_t clamped = std::min<size_t>(count, size_t(std::max(1, workers)));
+  if (clamped <= 1) {
+    for (size_t i = 0; i < count; ++i)
+      function(i);
+    return;
+  }
   std::atomic<size_t> next{0};
   std::vector<std::future<void>> jobs;
-  for (int i = 0; i < workers; ++i)
+  jobs.reserve(clamped);
+  for (size_t i = 0; i < clamped; ++i)
     jobs.push_back(std::async(std::launch::async, [&] {
       for (;;) {
         const size_t start = next.fetch_add(chunk);

@@ -573,27 +573,6 @@ std::vector<uint8_t> ReduceMaxRows(ImageView src) {
   return out;
 }
 
-std::array<Image, 3> SplitChannels(ImageView src) {
-  if (src.Empty() || src.channels != 3 || src.type != PixelType::F32)
-    throw std::runtime_error("SplitChannels requires 3-channel F32 image");
-  std::array<Image, 3> out{
-      Image::Create(src.width, src.height, 1, PixelType::F32, false),
-      Image::Create(src.width, src.height, 1, PixelType::F32, false),
-      Image::Create(src.width, src.height, 1, PixelType::F32, false),
-  };
-  const float* p = src.TypedData<float>();
-  float* c0 = out[0].Data<float>();
-  float* c1 = out[1].Data<float>();
-  float* c2 = out[2].Data<float>();
-  const size_t n = src.Pixels();
-  for (size_t i = 0; i < n; ++i) {
-    c0[i] = p[3 * i];
-    c1[i] = p[3 * i + 1];
-    c2[i] = p[3 * i + 2];
-  }
-  return out;
-}
-
 void SwapRedBlueInPlace(Image& img) {
   if (img.Empty())
     return;

@@ -60,8 +60,6 @@ constexpr int OutOfBoxMinCompArea = 16;
 using namespace supervision_gpu;
 constexpr size_t DepthBudget = 1024 * 1024 * 1024;
 constexpr size_t PointChunk = 500000;
-// Mask decoding, PNG encoding and read-back run beside the GPU with this many images in flight.
-constexpr size_t Lookahead = 6;
 // Device bytes per point of a normal-estimation slab, all buffers at their worst-case size.
 constexpr size_t SlabPointBytes = 192;
 constexpr size_t MaxSlabPoints = 64 * 1000 * 1000;
@@ -392,7 +390,7 @@ class LasPointCache {
       reach_notifier.Fulfill(nullptr);
     }
     const auto mem = QueryDeviceMemory();
-    const size_t budget = std::min(size_t(cache_mb) * 1024 * 1024, mem.free_bytes / 4);
+    const size_t budget = LasResidentBudgetBytes(cache_mb, mem.free_bytes);
     const Vec3f scale{float(header.scale.x()), float(header.scale.y()), float(header.scale.z())};
 
     fs::path slab_coords_path = coordinates_file_;
@@ -2378,7 +2376,8 @@ SupervisionOptions ParseSupervisionOptions(const Arguments& args) {
   options.cache_mb = args.Integer("--supervision-cache-mb", 4096);
   if (!args.Get("--supervision-mask-dir").empty())
     options.mask_dir = args.Path("--supervision-mask-dir");
-  if (options.max_size < 128 || options.max_size > 4096 || options.boundary > 32)
+  if (options.max_size < 128 || options.max_size > 4096 || options.boundary < 1 ||
+      options.boundary > 32)
     throw std::runtime_error("Supervision max size must be 128-4096 and boundary 1-32 pixels");
   if (options.cache_mb < 1 || options.cache_mb > 8192)
     throw std::runtime_error("Supervision cache budget must be 1-8192 MiB");
@@ -3318,7 +3317,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   return summary;
 }
 void CheckSupervision(const fs::path& output, const Reconstruction& model, const Json& photos,
-                      const Json& summary) {
+                      const Json& summary, const char* depth_dir, const char* normal_dir) {
   if (summary.value("source", std::string()) != SupervisionSource ||
       summary.value("depth_source", std::string()) != DepthSource ||
       summary.value("normal_source", std::string()) != NormalSource ||
@@ -3328,6 +3327,8 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       summary.value("normal_frame", std::string()) != NormalFrame ||
       summary.at("images").size() != photos.size())
     throw std::runtime_error("Unexpected supervision output contract");
+  const char* d_dir = (depth_dir && *depth_dir) ? depth_dir : kBundleDepthDir;
+  const char* n_dir = (normal_dir && *normal_dir) ? normal_dir : kBundleNormalDir;
   const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   std::vector<std::pair<uint64_t, uint64_t>> per_image(photos.size(), {0, 0});
   ParallelFor(photos.size(), check_workers, 2, [&](size_t i) {
@@ -3338,8 +3339,7 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
     const auto camera = MapCamera(model.cameras[image.at("camera").get<size_t>()],
                                   summary.at("request").at("max_size"));
     const auto rel = fs::u8path(image.at("name").get<std::string>() + ".png");
-    const auto dp = output / kBundleDepthDir / rel,
-               np = output / kBundleNormalDir / rel;
+    const auto dp = output / d_dir / rel, np = output / n_dir / rel;
     if (fs::file_size(dp) != row.at("depth_size").get<uint64_t>() ||
         fs::file_size(np) != row.at("normal_size").get<uint64_t>())
       throw std::runtime_error("Supervision file size differs");
@@ -3365,5 +3365,62 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
   if (!depth_total || !normal_total || depth_total != summary.at("depth_pixels").get<uint64_t>() ||
       normal_total != summary.at("normal_pixels").get<uint64_t>())
     throw std::runtime_error("Supervision totals differ");
+}
+
+Json CheckSupervisionBundle(const fs::path& output, const Reconstruction& model,
+                            const SceneBundle& bundle, const char* depth_dir,
+                            const char* normal_dir) {
+  const char* d_dir = (depth_dir && *depth_dir) ? depth_dir : kBundleDepthDir;
+  const char* n_dir = (normal_dir && *normal_dir) ? normal_dir : kBundleNormalDir;
+  const bool has_metric_ranges = (bundle.flags & SceneBundle::kFlagHasMetricDepthRanges) != 0;
+  const bool has_depths = (bundle.flags & SceneBundle::kFlagHasDepths) != 0;
+  const bool has_normals = (bundle.flags & SceneBundle::kFlagHasNormals) != 0;
+  const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  std::vector<std::pair<uint64_t, uint64_t>> per_image(bundle.images.size(), {0, 0});
+  ParallelFor(bundle.images.size(), check_workers, 2, [&](size_t i) {
+    const auto& rec = bundle.images[i];
+    if (rec.camera_id < 1 || size_t(rec.camera_id) > model.cameras.size())
+      throw std::runtime_error("Supervision image references invalid camera");
+    const auto& camera = model.cameras[size_t(rec.camera_id - 1)];
+    const auto rel = fs::u8path(rec.name + ".png");
+    const auto dp = output / d_dir / rel;
+    const auto np = output / n_dir / rel;
+    const auto depth = ReadImage(dp, ImageReadMode::Unchanged);
+    const auto normal = ReadImage(np, ImageReadMode::Unchanged);
+    if (depth.type != PixelType::U16 || depth.channels != 1 || normal.type != PixelType::U8 ||
+        normal.channels != 3 || depth.width <= 0 || depth.height <= 0 ||
+        depth.width != normal.width || depth.height != normal.height ||
+        depth.width > camera.width || depth.height > camera.height)
+      throw std::runtime_error("Supervision map dimensions or pixel types differ for " + rec.name);
+    const double cam_aspect = double(camera.width) / double(camera.height);
+    const double map_aspect = double(depth.width) / double(depth.height);
+    if (std::abs(map_aspect - cam_aspect) > 0.01 * cam_aspect + 1e-3)
+      throw std::runtime_error("Supervision map aspect ratio differs from camera for " + rec.name);
+    const auto counts = Counts(depth, normal);
+    if (has_metric_ranges) {
+      if (!std::isfinite(rec.depth_min_m) || !std::isfinite(rec.depth_max_m))
+        throw std::runtime_error("Nonfinite depth range in scene.dat for " + rec.name);
+      const bool range_zero = (rec.depth_min_m == 0.0f && rec.depth_max_m == 0.0f);
+      const bool range_valid =
+          (rec.depth_min_m > 0.0f && rec.depth_max_m >= rec.depth_min_m + 1e-4f);
+      if (!range_zero && !range_valid)
+        throw std::runtime_error("Invalid metric depth range in scene.dat for " + rec.name);
+      if (counts.first > 0 && range_zero)
+        throw std::runtime_error("Non-empty depth map has zero scene.dat range for " + rec.name);
+      if (counts.first == 0 && range_valid)
+        throw std::runtime_error("Empty depth map has non-zero scene.dat range for " + rec.name);
+    }
+    per_image[i] = counts;
+  });
+  uint64_t depth_total = 0, normal_total = 0;
+  for (const auto& c : per_image) {
+    depth_total += c.first;
+    normal_total += c.second;
+  }
+  if ((has_depths && depth_total == 0) || (has_normals && normal_total == 0))
+    throw std::runtime_error("Supervision bundle contains zero valid depth or normal pixels");
+  return {{"images", bundle.images.size()},
+          {"depth_pixels", depth_total},
+          {"normal_pixels", normal_total}};
 }
 }  // namespace geosun

@@ -119,7 +119,11 @@ bool TriangulateShutterTrack(const Reconstruction& model, const ShutterMotion& m
   for (const auto& o : track)
     if (Exposed(model, motion, o, point).z() <= 1e-3)
       return false;
-  RefineShutterPoint(model, motion, track, point);
+  try {
+    RefineShutterPoint(model, motion, track, point);
+  } catch (const std::runtime_error&) {
+    return false;
+  }
   if (!point.allFinite())
     return false;
   for (const auto& o : track) {
@@ -845,7 +849,7 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
       opt.fixed_points = selected_points;
       opt.fixed_rig_and_readout = true;
       opt.imu_omega = inputs.imu_omega;
-      opt.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+      ApplyShutterPositionPriors(scene, model, inputs, opt);
       opt.shutter_velocities =
           BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
       opt.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);

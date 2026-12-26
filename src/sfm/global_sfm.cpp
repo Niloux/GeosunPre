@@ -362,11 +362,15 @@ RotSolvePassOut RunRotationAveragingPass(const Scene& scene, size_t n_images,
     Eigen::SparseMatrix<double> H(dim, dim);
     H.setFromTriplets(triplets.begin(), triplets.end());
     solver.factorize(H);
-    if (solver.info() != Eigen::Success)
-      return 0.0;
+    if (solver.info() != Eigen::Success) {
+      Log("Global rotation averaging warning: SimplicialLDLT factorize failed");
+      return -1.0;
+    }
     const Eigen::VectorXd dw = solver.solve(rhs);
-    if (solver.info() != Eigen::Success || !dw.allFinite())
-      return 0.0;
+    if (solver.info() != Eigen::Success || !dw.allFinite()) {
+      Log("Global rotation averaging warning: SimplicialLDLT solve failed");
+      return -1.0;
+    }
     double max_step = 0.0;
     for (uint32_t id : comp_nodes) {
       const int v = var_idx[id];
@@ -383,21 +387,32 @@ RotSolvePassOut RunRotationAveragingPass(const Scene& scene, size_t n_images,
   };
 
   double max_step = 0.0;
+  bool solver_failed = false;
   for (int it = 0; it < kL1Iters; ++it) {
     max_step = run_irls_step(false, kL1FloorRad);
     out.l1_iters = it + 1;
+    if (max_step < 0.0) {
+      solver_failed = true;
+      break;
+    }
     if (it >= 4 && max_step < 1e-4)
       break;
   }
-  for (int it = 0; it < kGmIters; ++it) {
-    const double t = std::min(1.0, double(it) / 7.0);
-    const double sigma_deg = 2.0 - 1.0 * t;  // 2.0 deg -> 1.0 deg
-    max_step = run_irls_step(true, sigma_deg * Pi / 180.0);
-    out.gm_iters = it + 1;
-    if (it >= 7 && max_step < 1e-5)
-      break;
+  if (!solver_failed) {
+    for (int it = 0; it < kGmIters; ++it) {
+      const double t = std::min(1.0, double(it) / 7.0);
+      const double sigma_deg = 2.0 - 1.0 * t;  // 2.0 deg -> 1.0 deg
+      max_step = run_irls_step(true, sigma_deg * Pi / 180.0);
+      out.gm_iters = it + 1;
+      if (max_step < 0.0) {
+        solver_failed = true;
+        break;
+      }
+      if (it >= 7 && max_step < 1e-5)
+        break;
+    }
   }
-  out.max_step_deg = max_step * 180.0 / Pi;
+  out.max_step_deg = solver_failed ? 180.0 : (max_step * 180.0 / Pi);
   return out;
 }
 
@@ -851,11 +866,15 @@ void SolveLinearIrls3D(int num_vars, const std::vector<LinFactor3>& factors, Eig
     Eigen::SparseMatrix<double> H(dim, dim);
     H.setFromTriplets(triplets.begin(), triplets.end());
     solver.factorize(H);
-    if (solver.info() != Eigen::Success)
+    if (solver.info() != Eigen::Success) {
+      Log("Global positioning linear IRLS warning: SimplicialLDLT factorize failed");
       break;
+    }
     const Eigen::VectorXd sol = solver.solve(g);
-    if (solver.info() != Eigen::Success || !sol.allFinite())
+    if (solver.info() != Eigen::Success || !sol.allFinite()) {
+      Log("Global positioning linear IRLS warning: SimplicialLDLT solve failed");
       break;
+    }
     x = sol;
   }
 }
@@ -2106,33 +2125,33 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
       // Pass 2 uses redescending CauchyLoss so isolated 20-60 cm POS glitches drop cleanly out.
       size_t m_count = 0;
       if (has_nav) {
-        ceres::LossFunction* body_loss =
-            pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(4.0))
-                  : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(4.0));
-        ceres::LossFunction* step_loss =
-            pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(3.3))
-                  : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(3.3));
-        ceres::LossFunction* stat_loss = new ceres::HuberLoss(2.5);
-        for (const auto& e : body_disp_edges) {
-          problem.AddResidualBlock(new GlobalDispCost(e.delta_true, 0.02), body_loss,
-                                   C_opt[e.a].data(), C_opt[e.b].data());
-          ++m_count;
+        if (!body_disp_edges.empty()) {
+          ceres::LossFunction* body_loss =
+              pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(4.0))
+                    : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(4.0));
+          for (const auto& e : body_disp_edges) {
+            problem.AddResidualBlock(new GlobalDispCost(e.delta_true, 0.02), body_loss,
+                                     C_opt[e.a].data(), C_opt[e.b].data());
+            ++m_count;
+          }
         }
-        for (const auto& e : scalar_step_edges) {
-          problem.AddResidualBlock(new GlobalStepLenCost(e.step_m, 0.03), step_loss,
-                                   C_opt[e.a].data(), C_opt[e.b].data());
-          ++m_count;
+        if (!scalar_step_edges.empty()) {
+          ceres::LossFunction* step_loss =
+              pass2 ? static_cast<ceres::LossFunction*>(new ceres::CauchyLoss(3.3))
+                    : static_cast<ceres::LossFunction*>(new ceres::HuberLoss(3.3));
+          for (const auto& e : scalar_step_edges) {
+            problem.AddResidualBlock(new GlobalStepLenCost(e.step_m, 0.03), step_loss,
+                                     C_opt[e.a].data(), C_opt[e.b].data());
+            ++m_count;
+          }
         }
-        for (const auto& [a, b] : stationary_edges) {
-          problem.AddResidualBlock(new GlobalDispCost(Eigen::Vector3d::Zero(), 0.015), stat_loss,
-                                   C_opt[a].data(), C_opt[b].data());
+        if (!stationary_edges.empty()) {
+          ceres::LossFunction* stat_loss = new ceres::HuberLoss(2.5);
+          for (const auto& [a, b] : stationary_edges) {
+            problem.AddResidualBlock(new GlobalDispCost(Eigen::Vector3d::Zero(), 0.015), stat_loss,
+                                     C_opt[a].data(), C_opt[b].data());
+          }
         }
-        if (body_disp_edges.empty())
-          delete body_loss;
-        if (scalar_step_edges.empty())
-          delete step_loss;
-        if (stationary_edges.empty())
-          delete stat_loss;
       }
       // Whenever no metric displacement/step priors were added (pure visual OR degenerate low-step
       // nav without verified IMU), lock a baseline scale gauge so GlobalRayCost + stationary edges
@@ -2148,11 +2167,12 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         problem.AddResidualBlock(new GlobalStepLenCost(gauge_len, 1e-3), nullptr,
                                  C_opt[scale_pair_a].data(), C_opt[scale_pair_b].data());
       }
-      if (use_rig) {
+      if (use_rig && !active_rigs.empty()) {
+        ceres::LossFunction* rig_loss = new ceres::HuberLoss(2.5);
         for (const auto& ar : active_rigs) {
           problem.AddResidualBlock(new GlobalRigPosCost(rot.rotations[ar.r], ar.dt_true, 0.02),
-                                   new ceres::HuberLoss(2.5), C_opt[ar.l].data(),
-                                   C_opt[ar.r].data(), t_ext_opt.data());
+                                   rig_loss, C_opt[ar.l].data(), C_opt[ar.r].data(),
+                                   t_ext_opt.data());
         }
       }
       metric_priors_active = m_count;
@@ -2169,7 +2189,8 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
 
       const size_t schur_cols = comp_nodes.size() * 3 + (use_rig ? 3 : 0);
       bool use_cuda_dense = false;
-      if (comp_nodes.size() >= 64 && schur_cols <= 12000) {
+      // Keep pure FP64 throughout: use CUDA DENSE_SCHUR only up to 6000 cols, FP64 ITERATIVE_SCHUR above.
+      if (comp_nodes.size() >= 64 && schur_cols <= 6000) {
         DeviceMemoryInfo mem;
         const size_t dense_bytes = size_t(12) * schur_cols * schur_cols;
         if (TryQueryDeviceMemory(mem) && mem.free_bytes >= 2 * dense_bytes + (size_t(512) << 20))
@@ -2178,7 +2199,7 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
       if (use_cuda_dense) {
         opt.linear_solver_type = ceres::DENSE_SCHUR;
         opt.dense_linear_algebra_library_type = ceres::CUDA;
-        opt.use_mixed_precision_solves = (schur_cols > 6000);
+        opt.use_mixed_precision_solves = false;
       } else if (comp_nodes.size() >= 64) {
         opt.linear_solver_type = ceres::ITERATIVE_SCHUR;
         opt.preconditioner_type = ceres::SCHUR_JACOBI;
@@ -2188,19 +2209,55 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         opt.linear_solver_type = ceres::DENSE_SCHUR;
       }
 
+      // Snapshot parameters before solving so fallback or unusable solves never leave corrupted state.
+      const std::vector<Eigen::Vector3d> C_snap = C_opt;
+      std::vector<Eigen::Vector3d> tr_snap;
+      tr_snap.reserve(active_tracks.size());
+      for (const auto& st : active_tracks)
+        tr_snap.push_back(st.xyz);
+      const Eigen::Vector3d t_ext_snap = t_ext_opt;
+      auto restore_snapshot = [&]() {
+        std::copy(C_snap.begin(), C_snap.end(), C_opt.begin());
+        for (size_t i = 0; i < active_tracks.size(); ++i)
+          active_tracks[i].xyz = tr_snap[i];
+        t_ext_opt = t_ext_snap;
+      };
+
       ceres::Solver::Summary summary;
       ceres::Solve(opt, &problem, &summary);
       if (!summary.IsSolutionUsable() && use_cuda_dense) {
+        Log("Global positioning CUDA DENSE_SCHUR unusable (" + summary.message +
+            "); restoring snapshot and retrying FP64 ITERATIVE_SCHUR");
+        restore_snapshot();
         opt.linear_solver_type = ceres::ITERATIVE_SCHUR;
+        opt.dense_linear_algebra_library_type = ceres::EIGEN;
         opt.preconditioner_type = ceres::SCHUR_JACOBI;
         opt.use_explicit_schur_complement = true;
         opt.use_mixed_precision_solves = false;
+        opt.max_linear_solver_iterations = std::clamp(int(comp_nodes.size() / 2), 500, 1500);
         ceres::Solve(opt, &problem, &summary);
+      }
+      if (!summary.IsSolutionUsable()) {
+        Log("Global positioning pass " + std::string(pass2 ? "2" : "1") +
+            " failed with unusable solution: " + summary.message);
+        restore_snapshot();
+        return -1;
       }
       return int(summary.iterations.size());
     };
 
     pass1_iters = run_ceres_positioning(false);
+    if (pass1_iters < 0) {
+      result.report = {{"seconds", Seconds(started)},
+                       {"init_path", init_path},
+                       {"component_images", comp_nodes.size()},
+                       {"sampled_tracks", picked_cands.size()},
+                       {"triangulated_tracks", active_tracks.size()},
+                       {"pass1_iters", pass1_iters},
+                       {"pass2_iters", 0},
+                       {"solver_usable", false}};
+      return result;
+    }
 
     // Prune ray observations > 10 deg before Pass 2 sharpening.
     const double cos_prune = std::cos(10.0 * Pi / 180.0);

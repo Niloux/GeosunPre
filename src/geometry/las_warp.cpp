@@ -432,8 +432,8 @@ Eigen::Vector3d LasDriftWarp::InterpolateScannerNav(double gps_time) const noexc
 
 bool LasDriftWarp::EvaluateAnchorSlice(const Eigen::Vector3d& p, const Eigen::Vector3d& u_hat,
                                        bool has_u, const uint32_t* indices, size_t count,
-                                       Eigen::Vector3d& out_gated,
-                                       Eigen::Vector3d& out_iso) const noexcept {
+                                       Eigen::Vector3d& out_gated, Eigen::Vector3d& out_iso,
+                                       double* out_d2_pos, double* out_d2_all) const noexcept {
   if (count == 0)
     return false;
   double d2_min_all = std::numeric_limits<double>::infinity();
@@ -476,6 +476,10 @@ bool LasDriftWarp::EvaluateAnchorSlice(const Eigen::Vector3d& p, const Eigen::Ve
   }
 
   out_iso = w_iso_sum > 1e-12 ? Eigen::Vector3d(disp_iso / w_iso_sum) : Eigen::Vector3d::Zero();
+  if (out_d2_pos)
+    *out_d2_pos = d2_min_pos;
+  if (out_d2_all)
+    *out_d2_all = d2_min_all;
   if (w_gated_sum >= 1e-6) {
     out_gated = disp_gated / w_gated_sum;
     return true;
@@ -510,13 +514,19 @@ Eigen::Vector3d LasDriftWarp::Displacement(const Eigen::Vector3d& world_point,
           (size_t(gz - gz0_) * size_t(ny_) + size_t(gy - gy0_)) * size_t(nx_) + size_t(gx - gx0_);
       const auto span = dense_cells_[ci];
       if (span.count > 0) {
-        if (EvaluateAnchorSlice(world_point, u_hat, has_u, merged_indices_.data() + span.offset,
-                                span.count, disp_gated, disp_iso)) {
+        double d2_pos = std::numeric_limits<double>::infinity();
+        double d2_all = std::numeric_limits<double>::infinity();
+        // The 27-neighbor dense grid covers all anchors within kGridCellM (8 m) of any point in
+        // the center cell. Requiring d_min <= 4 m (d2 <= 16) guarantees any omitted anchor outside
+        // the 27-neighbor box has relative Gaussian weight <= exp(-(64 - 16) / (2*2^2)) = exp(-6)
+        // (~0.0025), eliminating cell-boundary discontinuities from Gaussian tails.
+        constexpr double kCellTailSafeR2 = 16.0;
+        const bool gated_ok = EvaluateAnchorSlice(world_point, u_hat, has_u,
+                                                  merged_indices_.data() + span.offset, span.count,
+                                                  disp_gated, disp_iso, &d2_pos, &d2_all);
+        if (gated_ok && d2_pos <= kCellTailSafeR2)
           return disp_gated;
-        }
-        // Only accept isotropic local fallback immediately if there was no valid viewing ray;
-        // otherwise scan all anchors so a positive-half-space camera just beyond 8 m is not missed.
-        if (!has_u)
+        if (!has_u && d2_all <= kCellTailSafeR2)
           return disp_iso;
       }
     }

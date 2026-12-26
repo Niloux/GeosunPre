@@ -674,7 +674,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       const float n_norm = n.norm();
       const bool finite_probs = std::isfinite(p_sky) && std::isfinite(p_val);
       const float conf = finite_probs ? std::min(p_val, 1.f - p_sky) : 0.f;
-      const bool valid_px = finite_probs && conf >= 0.5f && std::isfinite(ld_val) &&
+      const bool valid_px = finite_probs && !is_sky && conf >= 0.5f && std::isfinite(ld_val) &&
                             std::isfinite(n_norm) && n_norm > 1e-6f;
       if (!valid_px) {
         if (need_geo_masks)
@@ -804,14 +804,14 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
         }
         if (!las_aligned)
           continue;
+        if (!geo_valid_flag[i] || !std::isfinite(merged[i]) || !(merged[i] > 0.05f))
+          continue;
         if (have_las_normals && decoded_las_n_valid[i] && has_normal[i] &&
             decoded_las_n[i].dot(blended_normals[i]) < LasNormalAgreeMinCos)
           continue;
-        if (geo_valid_flag[i] && std::isfinite(merged[i]) && merged[i] > 0.05f) {
-          const float log_r = std::log(d_las / merged[i]);
-          if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
-            continue;
-        }
+        const float log_r = std::log(d_las / merged[i]);
+        if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+          continue;
         ver_ptr[i] = d_las;
         ++verified_pixels;
       }

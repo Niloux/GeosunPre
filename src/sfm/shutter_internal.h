@@ -3,6 +3,7 @@
 #include "sfm/shutter.h"
 #include "sfm/optimization.h"
 #include "sfm/rig.h"
+#include "sfm/sfm_internal.h"
 #include "geometry/camera.h"
 #include "geometry/model.h"
 #include "io/scene.h"
@@ -47,8 +48,24 @@ struct ShutterInputs {
   bool imu_attitude_verified = false;
   std::array<double, 2> imu_boresight_median_deg{-1., -1.};
   std::vector<Eigen::Vector3d> imu_omega;
+  ImuPriorContext imu;
   std::string rig_mode = "none";
 };
+
+inline void ApplyShutterPositionPriors(const Scene& scene, const Reconstruction& model,
+                                       const ShutterInputs& inputs, OptimizationOptions& opt) {
+  if (inputs.navigation.empty())
+    return;
+  if (inputs.imu.available && (inputs.imu.verified[0] || inputs.imu.verified[1])) {
+    opt.body_relative_positions =
+        BuildBodyRelativePositionPriors(scene, model, inputs.navigation, inputs.imu);
+    const std::array<bool, 2> skip_verified = {inputs.imu.verified[0], inputs.imu.verified[1]};
+    opt.relative_positions =
+        BuildRelativePositionPriors(scene, model, inputs.navigation, skip_verified);
+  } else {
+    opt.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  }
+}
 
 struct EvaluatedAxis {
   ShutterCorrection correction;

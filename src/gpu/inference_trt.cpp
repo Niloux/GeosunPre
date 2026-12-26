@@ -8,6 +8,8 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 
 namespace geosun {
 size_t Tensor::Count() const {
@@ -197,10 +199,19 @@ struct Models::Implementation {
     }
     cudaEvent_t b = nullptr, e = nullptr;
     CudaCheck(cudaEventCreate(&b));
-    CudaCheck(cudaEventCreate(&e));
-    return std::make_unique<Measurement>(name, b, e);
+    try {
+      CudaCheck(cudaEventCreate(&e));
+      return std::make_unique<Measurement>(name, b, e);
+    } catch (...) {
+      if (e)
+        cudaEventDestroy(e);
+      if (b)
+        cudaEventDestroy(b);
+      throw;
+    }
   }
   Engine& EnsureEngine(const std::string& name) {
+    EnsureCudaDeviceOnCurrentThread();
     auto found = engines.find(name);
     if (found != engines.end())
       return found->second;
@@ -208,7 +219,11 @@ struct Models::Implementation {
     const auto path = ModelEnginePath(root, name);
     std::ifstream file(path, std::ios::binary);
     if (!file)
+#ifdef GEOSUN_DELIVERY_MODE
+      throw std::runtime_error("Missing model engine");
+#else
       throw std::runtime_error("Missing model engine: " + path.u8string());
+#endif
     std::vector<uint8_t> data(fs::file_size(path));
     if (!file.read(reinterpret_cast<char*>(data.data()), data.size()))
       throw std::runtime_error("Truncated model engine");
@@ -285,6 +300,7 @@ Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>())
     throw std::runtime_error("Unsupported model compatibility");
   }
 #endif
+  EnsureCudaDeviceOnCurrentThread();
   CudaCheck(cudaStreamCreate(&impl_->stream));
   using Create = void* (*)(void*, int32_t);
   const auto library_path =
@@ -301,6 +317,8 @@ Models::Models(const fs::path& root) : impl_(std::make_unique<Implementation>())
 Models::~Models() = default;
 const Json& Models::Manifest() const { return impl_->manifest; }
 std::array<int, 2> Models::DetectorSize(int width, int height) const {
+  if (width <= 0 || height <= 0)
+    throw std::invalid_argument("DetectorSize requires positive image dimensions");
   const int longest = std::max(width, height);
   const std::array<int, 2> size{int(int64_t(width) * 1536 / longest) / 8 * 8,
                                 int(int64_t(height) * 1536 / longest) / 8 * 8};
@@ -315,6 +333,7 @@ std::array<int, 2> Models::DetectorSize(int width, int height) const {
 }
 StreamHandle Models::Stream() const { return FromCudaStream(impl_->stream); }
 Json Models::Profile() {
+  EnsureCudaDeviceOnCurrentThread();
   impl_->Collect(true);
   Json result = Json::object();
   for (const auto& [name, t] : impl_->timings)
@@ -338,6 +357,7 @@ int Models::MaxBatch(const std::string& name) {
 }
 std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<Tensor>& inputs,
                                     bool device_output) {
+  EnsureCudaDeviceOnCurrentThread();
   const auto started = Clock::now();
   impl_->Collect(impl_->pending.size() >= 32);
   auto& e = impl_->EnsureEngine(name);
@@ -349,10 +369,29 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto key = spec.at("inputs")[i].get<std::string>();
     const auto& t = inputs[i];
-    nvinfer1::Dims dims;
+    if (t.type != 0 || t.shape.empty() || t.shape.size() > size_t(nvinfer1::Dims::MAX_DIMS))
+#ifdef GEOSUN_DELIVERY_MODE
+      throw std::runtime_error("Unsupported model input");
+#else
+      throw std::runtime_error("Unsupported model input rank/type: " + key);
+#endif
+    nvinfer1::Dims dims{};
     dims.nbDims = int32_t(t.shape.size());
-    for (int d = 0; d < dims.nbDims; ++d)
-      dims.d[d] = t.shape[d];
+    size_t elem_count = 1;
+    for (int d = 0; d < dims.nbDims; ++d) {
+      if (t.shape[size_t(d)] < 0)
+#ifdef GEOSUN_DELIVERY_MODE
+        throw std::runtime_error("Unsupported model input");
+#else
+        throw std::runtime_error("Negative model input dimension: " + key);
+#endif
+      dims.d[d] = t.shape[size_t(d)];
+      const size_t dim_u = size_t(t.shape[size_t(d)]);
+      if (dim_u > 0 && elem_count > (std::numeric_limits<size_t>::max() / sizeof(float)) / dim_u)
+        throw std::runtime_error("Model input byte size overflow");
+      elem_count *= dim_u;
+    }
+    const size_t needed_bytes = elem_count * sizeof(float);
     if (!e.context->setInputShape(key.c_str(), dims) ||
         e.engine->getTensorDataType(key.c_str()) != nvinfer1::DataType::kFLOAT)
 #ifdef GEOSUN_DELIVERY_MODE
@@ -361,10 +400,21 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
       throw std::runtime_error("Unsupported model input: " + key);
 #endif
     input_shapes.push_back(t.shape);
-    void* pointer = t.device ? t.device->data : e.Buffer(key, t.bytes.size());
-    if (!t.device)
-      CudaCheck(cudaMemcpyAsync(pointer, t.bytes.data(), t.bytes.size(), cudaMemcpyHostToDevice,
-                                impl_->stream));
+    void* pointer = nullptr;
+    if (t.device) {
+      if (t.device->bytes < needed_bytes)
+        throw std::runtime_error("Model input device buffer smaller than tensor shape");
+      pointer = t.device->data;
+    } else {
+      const void* host_ptr = t.HostData();
+      const size_t host_bytes = t.HostSize();
+      if (host_bytes < needed_bytes || (needed_bytes > 0 && !host_ptr))
+        throw std::runtime_error("Model input host buffer smaller than tensor shape");
+      pointer = e.Buffer(key, needed_bytes);
+      if (needed_bytes > 0)
+        CudaCheck(cudaMemcpyAsync(pointer, host_ptr, needed_bytes, cudaMemcpyHostToDevice,
+                                  impl_->stream));
+    }
     if (!e.context->setTensorAddress(key.c_str(), pointer))
       throw std::runtime_error("Cannot bind model input");
   }
@@ -430,14 +480,24 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
 #endif
   CudaCheck(cudaEventRecord(measurement->end, impl_->stream));
   impl_->pending.push_back(std::move(measurement));
-  for (size_t i = 0; !device_output && i < outputs.size(); ++i) {
-    const auto label = spec.at("outputs")[i].get<std::string>();
-    auto& t = outputs[i];
-    CudaCheck(cudaMemcpyAsync(t.host->data, e.buffers.at(label)->data, t.host_bytes,
-                              cudaMemcpyDeviceToHost, impl_->stream));
-  }
-  if (!device_output)
+  if (!device_output) {
+    struct StreamSyncOnUnwind {
+      cudaStream_t stream = nullptr;
+      bool armed = true;
+      ~StreamSyncOnUnwind() {
+        if (armed)
+          (void)cudaStreamSynchronize(stream);
+      }
+    } d2h_guard{impl_->stream, true};
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      const auto label = spec.at("outputs")[i].get<std::string>();
+      auto& t = outputs[i];
+      CudaCheck(cudaMemcpyAsync(t.host->data, e.buffers.at(label)->data, t.host_bytes,
+                                cudaMemcpyDeviceToHost, impl_->stream));
+    }
+    d2h_guard.armed = false;
     CudaCheck(cudaStreamSynchronize(impl_->stream));
+  }
   auto& timing = impl_->timings[name];
   ++timing.calls;
   timing.host_seconds += Seconds(started);

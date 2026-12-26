@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <math_constants.h>
 
 namespace geosun::supervision_gpu {
@@ -156,7 +158,7 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
                 y = float(int64_t(raw.y) - int64_t(c.ref_raw[1])) * c.scales[1],
                 z = float(int64_t(raw.z) - int64_t(c.ref_raw[2])) * c.scales[2];
     float pz = c.rotation[6] * x + c.rotation[7] * y + c.rotation[8] * z + c.translation[2];
-    if (pz <= 0.f)
+    if (!c.rolling && pz <= 0.f)
       continue;
     float px = c.rotation[0] * x + c.rotation[1] * y + c.rotation[2] * z + c.translation[0],
           py = c.rotation[3] * x + c.rotation[4] * y + c.rotation[5] * z + c.translation[1];
@@ -164,7 +166,8 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
     if (q2 > c.max_q2)
       continue;
     const float qz_bound = pz + c.qz_slack;
-    if (c.min_qz_slope > 0.f && qz_bound * qz_bound < c.min_qz_slope * c.min_qz_slope * q2)
+    if (c.min_qz_slope > 0.f &&
+        (qz_bound <= 0.f || qz_bound * qz_bound < c.min_qz_slope * c.min_qz_slope * q2))
       continue;
     float wx = 0.f, wy = 0.f, wz = 0.f;
     if (c.rolling) {
@@ -174,8 +177,9 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
       for (int iter = 0; iter < 3; ++iter) {
         float u, v;
         FisheyePixelF(px, py, pz, c.params, u, v);
-        const float s = c.axis ? (v - .5f * float(height)) / float(height)
-                               : (u - .5f * float(width)) / float(width);
+        const float raw_s = c.axis ? (v - .5f * float(height)) / float(height)
+                                   : (u - .5f * float(width)) / float(width);
+        const float s = fminf(0.5f, fmaxf(-0.5f, raw_s));
         const float bx = qx - s * c.motion[3], by = qy - s * c.motion[4], bz = qz - s * c.motion[5];
         wx = s * c.motion[0];
         wy = s * c.motion[1];
@@ -287,13 +291,25 @@ __global__ void ProjectNearestSurfels(const Surfel* __restrict__ points, int cou
     }
   }
 }
-// Grid-cell key of a slab-relative position; each index fits 21 bits.
+// Grid-cell key of a slab-relative position; each index is clamped to 21 bits so bit 63 stays 0
+// and keys never collide with EmptyCell (~0ull).
+constexpr int kMaxCellCoord = (1 << 21) - 1;
 __device__ unsigned long long CellKey(int x, int y, int z) {
-  return (unsigned long long)x << 42 | (unsigned long long)y << 21 | (unsigned long long)z;
+  const unsigned long long ux = unsigned(max(0, min(x, kMaxCellCoord))) & 0x1FFFFFull;
+  const unsigned long long uy = unsigned(max(0, min(y, kMaxCellCoord))) & 0x1FFFFFull;
+  const unsigned long long uz = unsigned(max(0, min(z, kMaxCellCoord))) & 0x1FFFFFull;
+  return (ux << 42) | (uy << 21) | uz;
 }
 __device__ int3 CellOf(float3 p) {
-  return make_int3(int(floorf(p.x / NormalCell)), int(floorf(p.y / NormalCell)),
-                   int(floorf(p.z / NormalCell)));
+  auto clamp_coord = [](float v) {
+    const float f = floorf(v / NormalCell);
+    if (!(f >= 0.f))
+      return 0;
+    if (f >= float(kMaxCellCoord))
+      return kMaxCellCoord;
+    return int(f);
+  };
+  return make_int3(clamp_coord(p.x), clamp_coord(p.y), clamp_coord(p.z));
 }
 constexpr unsigned long long EmptyCell = ~0ull;
 __device__ unsigned CellSlot(unsigned long long key, unsigned mask) {
@@ -305,8 +321,9 @@ __global__ void CellKeys(const int3* raw, int count, int3 origin, float3 scale, 
   if (i >= count)
     return;
   const auto r = raw[i];
-  const float3 p = make_float3(float(r.x - origin.x) * scale.x, float(r.y - origin.y) * scale.y,
-                               float(r.z - origin.z) * scale.z);
+  const float3 p = make_float3(float(int64_t(r.x) - int64_t(origin.x)) * scale.x,
+                               float(int64_t(r.y) - int64_t(origin.y)) * scale.y,
+                               float(int64_t(r.z) - int64_t(origin.z)) * scale.z);
   xyz[i] = p;
   const auto cell = CellOf(p);
   keys[i] = CellKey(cell.x, cell.y, cell.z);
@@ -626,11 +643,20 @@ __global__ void FinalizeCentroids(const VoxelAccum* agg, int count, int3 origin,
 std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Vec3i origin,
                                 Vec3f scale, StreamHandle stream_handle,
                                 SurfelStats& stats) {
+  if (points.empty() || own == 0)
+    return {};
+  EnsureCudaDeviceOnCurrentThread();
+  if (own > points.size() || points.size() > size_t(std::numeric_limits<int>::max()))
+    throw std::invalid_argument("Invalid SlabSurfels point count");
   const cudaStream_t stream = ToCudaStream(stream_handle);
-  const int count = int(points.size()), blocks = (count + 255) / 256;
-  DeviceBuffer raw(count * sizeof(int3)), xyz(count * sizeof(float3)),
-      sorted(count * sizeof(float3)), keys(count * 8), keys_out(count * 8), order(count * 4),
-      order_out(count * 4), unique(count * 8), counts(count * 4), starts(count * 4), runs(4),
+  const size_t count_sz = points.size();
+  const int count = int(count_sz);
+  const int blocks = int((count_sz + 255u) / 256u);
+  DeviceBuffer raw(count_sz * sizeof(int3)), xyz(count_sz * sizeof(float3)),
+      sorted(count_sz * sizeof(float3)), keys(count_sz * sizeof(unsigned long long)),
+      keys_out(count_sz * sizeof(unsigned long long)), order(count_sz * sizeof(unsigned)),
+      order_out(count_sz * sizeof(unsigned)), unique(count_sz * sizeof(unsigned long long)),
+      counts(count_sz * sizeof(unsigned)), starts(count_sz * sizeof(unsigned)), runs(sizeof(int)),
       surfels(own * sizeof(Surfel)), rms(own * sizeof(float));
   std::unique_ptr<DeviceBuffer> temporary;
   CudaCheck(cudaMemcpyAsync(raw.data, points.data(), raw.bytes, cudaMemcpyHostToDevice, stream));
@@ -659,6 +685,8 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   int cells = 0;
   CudaCheck(cudaMemcpyAsync(&cells, r, sizeof(int), cudaMemcpyDeviceToHost, stream));
   CudaCheck(cudaStreamSynchronize(stream));
+  if (cells <= 0 || uint64_t(cells) >= (1ULL << 29))
+    throw std::runtime_error("SlabSurfels cell table count out of bounds");
   Cub(temporary, [&](void* t, size_t& b) {
     return cub::DeviceScan::ExclusiveSum(t, b, c, static_cast<unsigned*>(starts.data), cells,
                                          stream);
@@ -666,7 +694,8 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   unsigned slots = 1;
   while (slots < 2u * unsigned(cells))
     slots <<= 1;
-  DeviceBuffer table(size_t(slots) * 8), ranges(size_t(slots) * sizeof(uint2));
+  DeviceBuffer table(size_t(slots) * sizeof(unsigned long long)),
+      ranges(size_t(slots) * sizeof(uint2));
   CudaCheck(cudaMemsetAsync(table.data, 0xff, table.bytes, stream));
   InsertCells<<<(cells + 255) / 256, 256, 0, stream>>>(
       u, static_cast<const unsigned*>(starts.data), c, r,
@@ -675,7 +704,7 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   const CellGrid grid{static_cast<const float3*>(sorted.data),
                       static_cast<const unsigned long long*>(table.data),
                       static_cast<const uint2*>(ranges.data), slots - 1};
-  DeviceBuffer spacing(count * sizeof(float));
+  DeviceBuffer spacing(count_sz * sizeof(float));
   Spacings<<<(count + 127) / 128, 128, 0, stream>>>(grid, count,
                                                     static_cast<float*>(spacing.data));
   CudaCheck(cudaGetLastError());
@@ -693,9 +722,18 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   CudaCheck(cudaGetLastError());
   std::vector<Surfel> result(own);
   std::vector<float> sigma(own);
+  struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+    ~StreamSyncOnUnwind() {
+      if (armed)
+        (void)cudaStreamSynchronize(stream);
+    }
+  } sync_guard{stream, true};
   CudaCheck(cudaMemcpyAsync(result.data(), surfels.data, surfels.bytes, cudaMemcpyDeviceToHost,
                             stream));
   CudaCheck(cudaMemcpyAsync(sigma.data(), rms.data, rms.bytes, cudaMemcpyDeviceToHost, stream));
+  sync_guard.armed = false;
   CudaCheck(cudaStreamSynchronize(stream));
   for (size_t i = 0; i < own; ++i) {
     stats.normals += result[i].normal != 0;
@@ -711,6 +749,9 @@ std::vector<Vec3i> DedupVoxelCentroids(const std::vector<Vec3i>& points, Vec3i o
                                        float voxel_m, StreamHandle stream_handle) {
   if (points.empty())
     return {};
+  if (points.size() > size_t(std::numeric_limits<int>::max()))
+    throw std::invalid_argument("DedupVoxelCentroids point count exceeds int range");
+  EnsureCudaDeviceOnCurrentThread();
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const int count = int(points.size()), blocks = (count + 255) / 256;
   const double inv_voxel = 1.0 / double(voxel_m);
@@ -778,6 +819,7 @@ void ProjectNearest(const Surfel* points, size_t count, size_t images, const Pro
                     StreamHandle stream_handle) {
   if (!count || !images)
     return;
+  EnsureCudaDeviceOnCurrentThread();
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const dim3 grid(unsigned((count + 255) / 256),
                   unsigned((images + kProjectCamTile - 1) / kProjectCamTile));
@@ -792,6 +834,7 @@ void ProjectNearestWithNormals(const Surfel* points, size_t count, size_t images
                                int width, int height, StreamHandle stream_handle) {
   if (!count || !images)
     return;
+  EnsureCudaDeviceOnCurrentThread();
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const dim3 grid(unsigned((count + 255) / 256),
                   unsigned((images + kProjectCamTile - 1) / kProjectCamTile));
@@ -810,6 +853,7 @@ __global__ void ClearEmptyNearest(float* depths, size_t count) {
 void ResolveNearest(float* depths, size_t count, StreamHandle stream) {
   if (!count)
     return;
+  EnsureCudaDeviceOnCurrentThread();
   ClearEmptyNearest<<<unsigned((count + 255) / 256), 256, 0, ToCudaStream(stream)>>>(depths, count);
   CudaCheck(cudaGetLastError());
 }
@@ -835,6 +879,7 @@ void ResolveNearestWithNormals(const uint64_t* packed, uint16_t* depth_mm, uint3
                                size_t count, StreamHandle stream) {
   if (!count)
     return;
+  EnsureCudaDeviceOnCurrentThread();
   ResolveNearestWithNormalsKernel<<<unsigned((count + 255) / 256), 256, 0, ToCudaStream(stream)>>>(
       reinterpret_cast<const unsigned long long*>(packed), depth_mm, normals, count);
   CudaCheck(cudaGetLastError());

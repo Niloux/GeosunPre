@@ -219,11 +219,12 @@ int WaitAndPrintResult(geosun::sdk::Client& client, uint32_t cancel_after_iter,
   return 0;
 }
 
-int RunSmoke(const fs::path& runtime_root) {
+int RunSmoke(const fs::path& runtime_root, std::optional<int32_t> gpu_device) {
   std::cout << "Geosun SDK v" << geosun_sdk_version() << " ABI=" << geosun_sdk_abi_version()
             << "\n";
   geosun::sdk::Client client;
-  const auto rc = geosun::sdk::Client::Create(client, runtime_root);
+  const auto rc = gpu_device ? geosun::sdk::Client::Create(client, runtime_root, *gpu_device)
+                             : geosun::sdk::Client::Create(client, runtime_root);
   if (rc != GEOSUN_OK) {
     std::cerr << "Client::Create failed: " << rc << "\n";
     return 1;
@@ -249,19 +250,20 @@ int RunSmoke(const fs::path& runtime_root) {
 int RunMain(const std::vector<std::string>& args) {
   if (args.size() < 2) {
     std::cout << "Usage:\n"
-              << "  geosun_sdk_example smoke [--runtime-root DIR]\n"
+              << "  geosun_sdk_example smoke [--runtime-root DIR] [--gpu INDEX]\n"
               << "  geosun_sdk_example pipeline --pro FILE.pro --images DIR --camera-pos FILE "
                  "--pos FILE --pos-enh FILE --las FILE --output DIR [--runtime-root DIR] "
-                 "[--iter N] [--cap-max N] [--format ply|sog|both]\n"
+                 "[--gpu INDEX] [--iter N] [--cap-max N] [--format ply|sog|both]\n"
               << "  geosun_sdk_example preprocess --pro FILE.pro --images DIR --camera-pos FILE "
-                 "--pos FILE --pos-enh FILE --las FILE --output DIR [--runtime-root DIR]\n"
+                 "--pos FILE --pos-enh FILE --las FILE --output DIR [--runtime-root DIR] "
+                 "[--gpu INDEX]\n"
               << "  geosun_sdk_example train --dataset DIR --output DIR [--runtime-root DIR] "
-                 "[--iter N] [--cap-max N] [--format ply|sog|both]\n"
+                 "[--gpu INDEX] [--iter N] [--cap-max N] [--format ply|sog|both]\n"
               << "  geosun_sdk_example cancel-train --dataset DIR --output DIR [--runtime-root DIR] "
-                 "[--iter N] [--cap-max N] [--cancel-after-iter N]\n"
+                 "[--gpu INDEX] [--iter N] [--cap-max N] [--cancel-after-iter N]\n"
               << "  geosun_sdk_example cancel-preprocess --pro FILE.pro --images DIR --camera-pos FILE "
                  "--pos FILE --pos-enh FILE --las FILE --output DIR [--runtime-root DIR] "
-                 "[--cancel-after-stage NAME]\n";
+                 "[--gpu INDEX] [--cancel-after-stage NAME]\n";
     return 1;
   }
 
@@ -270,6 +272,7 @@ int RunMain(const std::vector<std::string>& args) {
     fs::path runtime_root, pro, camera_pos, pos, pos_enh, las, dataset, output;
     std::vector<fs::path> image_dirs;
     uint32_t iterations = 0, cap_max = 0, cancel_after_iter = 50;
+    std::optional<int32_t> gpu_device;
     std::string cancel_after_stage = "__default__";
     GeosunExportFormat format = GEOSUN_EXPORT_PLY;
 
@@ -281,23 +284,25 @@ int RunMain(const std::vector<std::string>& args) {
         return args[i];
       };
       if (arg == "--runtime-root")
-        runtime_root = fs::u8path(next_val());
+        runtime_root = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--pro")
-        pro = fs::u8path(next_val());
+        pro = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--images")
-        image_dirs.push_back(fs::u8path(next_val()));
+        image_dirs.push_back(geosun::sdk::Utf8ToPath(next_val().c_str()));
       else if (arg == "--camera-pos")
-        camera_pos = fs::u8path(next_val());
+        camera_pos = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--pos")
-        pos = fs::u8path(next_val());
+        pos = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--pos-enh")
-        pos_enh = fs::u8path(next_val());
+        pos_enh = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--las")
-        las = fs::u8path(next_val());
+        las = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--dataset")
-        dataset = fs::u8path(next_val());
+        dataset = geosun::sdk::Utf8ToPath(next_val().c_str());
       else if (arg == "--output")
-        output = fs::u8path(next_val());
+        output = geosun::sdk::Utf8ToPath(next_val().c_str());
+      else if (arg == "--gpu")
+        gpu_device = static_cast<int32_t>(std::stoi(next_val()));
       else if (arg == "--iter")
         iterations = static_cast<uint32_t>(std::stoul(next_val()));
       else if (arg == "--cap-max")
@@ -313,11 +318,14 @@ int RunMain(const std::vector<std::string>& args) {
     }
 
     if (mode == "smoke")
-      return RunSmoke(runtime_root);
+      return RunSmoke(runtime_root, gpu_device);
 
     geosun::sdk::Client client;
-    if (const auto rc = geosun::sdk::Client::Create(client, runtime_root); rc != GEOSUN_OK) {
-      std::cerr << "Client::Create failed: " << rc << "\n";
+    const auto create_rc = gpu_device
+                               ? geosun::sdk::Client::Create(client, runtime_root, *gpu_device)
+                               : geosun::sdk::Client::Create(client, runtime_root);
+    if (create_rc != GEOSUN_OK) {
+      std::cerr << "Client::Create failed: " << create_rc << "\n";
       return 1;
     }
 

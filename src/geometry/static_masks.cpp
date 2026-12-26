@@ -469,6 +469,10 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
     Eigen::Vector3d flagged_pos_sum = Eigen::Vector3d::Zero();
   };
   std::map<std::tuple<int, int, int>, CellStat> cells;
+  const std::array<double, 2> max_valid_r2 = {
+      std::pow(model.cameras[0].Radius() * ValidShare, 2),
+      std::pow(model.cameras[1].Radius() * ValidShare, 2),
+  };
   const auto ck = cam_grid.Key(c.place);
   for (int dz = -1; dz <= 1; ++dz)
     for (int dy = -1; dy <= 1; ++dy)
@@ -482,13 +486,14 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
           if ((context.centers[b] - context.centers[c.image]).norm() < JudgeMinSelfDistM)
             continue;
           const Eigen::Vector3d seen = context.rotations[b] * c.place + context.translations[b];
-          const auto& other = model.cameras[model.images[b].camera];
+          const uint32_t other_cam_id = model.images[b].camera;
+          const auto& other = model.cameras[other_cam_id];
           if (seen.z() <= .3 || seen.norm() < .8 || seen.norm() > MaxRange)
             continue;
           const auto pixel = other.Project(seen);
           const double dx_r = (pixel.x() - other.params[2]) / other.params[0],
                        dy_r = (pixel.y() - other.params[3]) / other.params[1];
-          if (dx_r * dx_r + dy_r * dy_r > std::pow(other.Radius(), 2) * ValidShare * ValidShare ||
+          if (dx_r * dx_r + dy_r * dy_r > max_valid_r2[other_cam_id] ||
               pixel.x() < 0 || pixel.y() < 0 || pixel.x() >= other.width ||
               pixel.y() >= other.height)
             continue;
@@ -806,14 +811,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     context.translations.push_back(image.pose.Translation());
     context.centers.push_back(image.pose.Center());
   }
-  // Exposure times from the names: week-second-millisecond_frame-lens.
-  for (const auto& image : scene.images) {
-    const auto file = fs::u8path(image.name).filename().u8string();
-    int week, second, millisecond;
-    if (std::sscanf(file.c_str(), "%d-%d-%d_", &week, &second, &millisecond) != 3)
-      throw std::runtime_error("Cannot read the exposure time from " + image.name);
-    context.seconds.push_back(week * 604800. + second + millisecond / 1000.);
-  }
+  for (const auto& image : scene.images)
+    context.seconds.push_back(ExposureTime(image));
   // Pass 1: every image's candidates and their places, while the LAS is projected.
   const auto pass1_started = Clock::now();
   const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);

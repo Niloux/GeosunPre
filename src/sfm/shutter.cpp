@@ -893,7 +893,7 @@ AxisScreen ScreenAlongAxis(const Scene& scene, const Reconstruction& screen_base
   opt_cfg.shutter = &motion;
   opt_cfg.frames = inputs.frames;
   opt_cfg.imu_omega = inputs.imu_omega;
-  opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  ApplyShutterPositionPriors(scene, model, inputs, opt_cfg);
   opt_cfg.shutter_velocities =
       BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
   opt_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
@@ -979,7 +979,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   opt_cfg.shutter = &motion;
   opt_cfg.frames = inputs.frames;
   opt_cfg.imu_omega = inputs.imu_omega;
-  opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  ApplyShutterPositionPriors(scene, model, inputs, opt_cfg);
   opt_cfg.shutter_velocities =
       BuildShutterVelocityPriors(model, inputs.kinematics, inputs.imu_attitude_verified);
   opt_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
@@ -998,21 +998,29 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   auto before = source;
   ParallelFor(validation.size(), workers, 64, [&](size_t k) {
     const uint64_t id = validation[k];
-    RefinePoint(before, before.points[id].track, before.points[id].xyz);
+    try {
+      RefinePoint(before, before.points[id].track, before.points[id].xyz);
+    } catch (const std::runtime_error&) {
+    }
     model.points[id].xyz =
         SeedPointForUpdatedPoses(source_poses, model, motion, model.points[id].track,
                                  source.points[id].xyz);
-    RefineShutterPoint(model, motion, model.points[id].track, model.points[id].xyz);
+    try {
+      RefineShutterPoint(model, motion, model.points[id].track, model.points[id].xyz);
+    } catch (const std::runtime_error&) {
+    }
   });
   evaluated.unfinalized = model;
   HoldoutErrors held_before, held_after;
   for (const uint64_t id : validation)
     for (const auto& o : source.points[id].track) {
       const auto& image = before.images[o.image];
-      held_before.Add(o.image, (before.cameras[image.camera].Project(
-                                    image.pose.Apply(before.points[id].xyz)) -
-                                image.pixels[o.feature])
-                                   .norm());
+      const Eigen::Vector3d vb = image.pose.Apply(before.points[id].xyz);
+      const double err_b =
+          (vb.allFinite() && vb.z() > 1e-4)
+              ? (before.cameras[image.camera].Project(vb) - image.pixels[o.feature]).norm()
+              : INFINITY;
+      held_before.Add(o.image, std::isfinite(err_b) ? err_b : INFINITY);
       held_after.Add(o.image, ShutterError(model, motion, o, model.points[id].xyz));
     }
   Json degraded = Json::array();
@@ -1036,9 +1044,11 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
     std::sort(sorted.begin(), sorted.end());
     const size_t count = sorted.size(),
                  low = size_t(std::max(1., std::floor((count - 1.96 * std::sqrt(count)) / 2)));
-    const double allowance = (sorted[count - low] - sorted[low - 1]) / 2,
-                 limit = PerImageValidationLimit(a, allowance, scene_before_med, scene_after_med);
-    if (b > limit)
+    const double hi_stat = sorted[count - low], lo_stat = sorted[low - 1];
+    const double allowance =
+        (std::isfinite(hi_stat) && std::isfinite(lo_stat)) ? (hi_stat - lo_stat) / 2.0 : 0.0;
+    const double limit = PerImageValidationLimit(a, allowance, scene_before_med, scene_after_med);
+    if (!std::isfinite(b) || (std::isfinite(limit) && !(b <= limit)))
       degraded.push_back({{"image_index", image},
                           {"name", scene.images[image].name},
                           {"samples", errors.size()},
@@ -1065,10 +1075,14 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   const auto validation_before = Statistics(held_before.all),
              validation_after = Statistics(held_after.all);
   const double source_p90 = source_quality.at("reprojection_px").at("p90");
+  const bool held_stats_finite = validation_before.at("median").is_number() &&
+                                 validation_after.at("median").is_number() &&
+                                 validation_before.at("p90").is_number() &&
+                                 validation_after.at("p90").is_number();
   const Json checks = {
       {"visual_acceptance", quality.at("passed")},
       {"held_out_improvement",
-       !held_before.all.empty() &&
+       !held_before.all.empty() && held_stats_finite &&
            validation_after.at("median").get<double>() <
                validation_before.at("median").get<double>() &&
            validation_after.at("p90").get<double>() < validation_before.at("p90").get<double>()},
@@ -1076,7 +1090,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
       {"full_reprojection", quality.at("reprojection_px").at("p90").is_number() &&
                                 quality.at("reprojection_px").at("p90").get<double>() <=
                                     source_p90 * 1.05 + .05},
-      {"surface_fit", plane_after.at("p90").is_number() &&
+      {"surface_fit", plane_before.at("p90").is_number() && plane_after.at("p90").is_number() &&
                           plane_after.at("p90").get<double>() <=
                               plane_before.at("p90").get<double>() * 1.25 + .01},
       {"physical_readout", consistent},
@@ -1194,7 +1208,7 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
   opt_cfg.selected_points = active_points;
   opt_cfg.frames = inputs.frames;
   opt_cfg.imu_omega = inputs.imu_omega;
-  opt_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+  ApplyShutterPositionPriors(scene, model, inputs, opt_cfg);
   const auto opt = Optimize(model, scene.cameras, "principal", opt_cfg);
   bool cleared = false;
   for (auto& p : model.points)
@@ -1500,7 +1514,16 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     polish_cfg.frames = polish_frames;
     polish_cfg.imu_omega = polish_omega;
     polish_cfg.imu_shutter_sigma = polish_imu_sigma;
-    polish_cfg.relative_positions = BuildRelativePositionPriors(scene, model, inputs.navigation);
+    if (refreshed_kinematics && polish_kinematics.has_attitude &&
+        polish_kinematics.body_rotation.size() == model.images.size()) {
+      ShutterInputs polish_inputs = inputs;
+      polish_inputs.imu.available = true;
+      polish_inputs.imu.body_rotation = polish_kinematics.body_rotation;
+      polish_inputs.imu.RefreshFromNavigationModel(scene, model);
+      ApplyShutterPositionPriors(scene, model, polish_inputs, polish_cfg);
+    } else {
+      ApplyShutterPositionPriors(scene, model, inputs, polish_cfg);
+    }
     polish_cfg.shutter_velocities =
         BuildShutterVelocityPriors(model, polish_kinematics, inputs.imu_attitude_verified);
     polish_cfg.kinematic_pairs = BuildKinematicVelocityPairs(scene, model);
@@ -1615,6 +1638,12 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
         std::to_string(time_offset_report.at("after_median_deg").get<double>()) + " deg)");
   if (inputs.imu_attitude_verified)
     inputs.imu_omega = inputs.kinematics.omega_world;
+  if (inputs.kinematics.has_attitude &&
+      inputs.kinematics.body_rotation.size() == source.images.size()) {
+    inputs.imu.available = true;
+    inputs.imu.body_rotation = inputs.kinematics.body_rotation;
+    inputs.imu.RefreshFromNavigationModel(scene, source);
+  }
   inputs.velocity.assign(source.images.size(), Eigen::Vector3d::Zero());
   for (uint32_t i = 0; i < source.images.size(); ++i)
     if (source.images[i].registered) {
@@ -1672,7 +1701,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   base_cfg.navigation = inputs.navigation;
   base_cfg.selected_points = active_screen_tracks;
   base_cfg.frames = inputs.frames;
-  base_cfg.relative_positions = BuildRelativePositionPriors(scene, screen_base, inputs.navigation);
+  ApplyShutterPositionPriors(scene, screen_base, inputs, base_cfg);
   Optimize(screen_base, scene.cameras, "fixed", base_cfg);
   std::set<uint64_t> settled_screen_tracks;
   for (const uint64_t id : active_screen_tracks)

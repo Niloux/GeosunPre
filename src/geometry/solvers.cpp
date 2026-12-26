@@ -56,15 +56,18 @@ std::vector<double> SolveRealCubic(double c3, double c2, double c1, double c0) {
   const double q = (2.0 * b * b * b) / 27.0 - (b * c) / 3.0 + d;
   const double disc = (q * q) / 4.0 + (p * p * p) / 27.0;
 
-  if (disc > 1e-18) {
-    const double s = std::sqrt(disc);
+  if (std::abs(p) < 1e-15 && std::abs(q) < 1e-15) {
+    roots.push_back(-b / 3.0);
+  } else if (disc > 0.0 || p >= 0.0) {
+    const double s = std::sqrt(std::max(0.0, disc));
     const double t = std::cbrt(-0.5 * q + s) + std::cbrt(-0.5 * q - s);
     roots.push_back(t - b / 3.0);
-  } else if (std::abs(p) < 1e-15) {
-    roots.push_back(std::cbrt(-q) - b / 3.0);
+    if (p < 0.0 && disc <= 1e-12 * std::max(1.0, q * q))
+      roots.push_back(-std::cbrt(0.5 * q) - b / 3.0);
   } else {
-    const double r = std::sqrt(std::max(0.0, -p / 3.0));
-    const double arg = std::clamp(-0.5 * q / (r * r * r), -1.0, 1.0);
+    const double r = std::sqrt(-p / 3.0);
+    const double r3 = r * r * r;
+    const double arg = (r3 > 0.0) ? std::clamp(-0.5 * q / r3, -1.0, 1.0) : 0.0;
     const double phi = std::acos(arg) / 3.0;
     constexpr double TwoPiOver3 = 2.0943951023931954923;
     roots.push_back(2.0 * r * std::cos(phi) - b / 3.0);

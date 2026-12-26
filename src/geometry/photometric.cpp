@@ -344,8 +344,8 @@ PhotometricCalibration SolvePhotometricCalibration(
       raw_rg[s] -= med_rg;
       raw_bg[s] -= med_bg;
     }
-    out_rg_slot = SmoothWbChannel(model, written, seconds, raw_rg, train_obs_per_img);
-    out_bg_slot = SmoothWbChannel(model, written, seconds, raw_bg, train_obs_per_img);
+    out_rg_slot = SmoothWbChannel(model, written, seconds, raw_rg, post_obs_per_img);
+    out_bg_slot = SmoothWbChannel(model, written, seconds, raw_bg, post_obs_per_img);
     out_wb_slot.assign(n, {1.0, 1.0, 1.0});
     for (size_t s = 0; s < n; ++s) {
       const double gr = std::exp2(-out_rg_slot[s]);
@@ -409,6 +409,48 @@ PhotometricCalibration SolvePhotometricCalibration(
     }
   }
 
+  // If any lens still has out-of-bounds vignetting after order-2 downgrade, disable vignetting on
+  // that lens and re-solve Pass 2 + EV/WB + holdout (up to 2 passes in case zeroing one lens
+  // pushes the companion lens out of bounds via shared cross-lens tracks).
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::array<int, 2> safe_order = vig_order;
+    bool zeroed_any = false;
+    for (int c = 0; c < 2; ++c) {
+      if (safe_order[c] <= 0)
+        continue;
+      for (int ch = 0; ch < 3; ++ch) {
+        if (!VignettingInBounds(ch_sol[ch].vig[c], safe_order[c])) {
+          safe_order[c] = 0;
+          zeroed_any = true;
+          break;
+        }
+      }
+    }
+    if (!zeroed_any)
+      break;
+    std::array<ChannelSolution, 3> sol_safe = ch_sol;
+    if (!run_pass2(safe_order, sol_safe)) {
+      Log("Photometric calibration Pass 2 failed after vignetting bounds fallback");
+      return cal;
+    }
+    for (int c = 0; c < 2; ++c) {
+      if (safe_order[c] == 0) {
+        for (int ch = 0; ch < 3; ++ch)
+          sol_safe[ch].vig[c] = {0.0, 0.0, 0.0};
+      }
+    }
+    std::vector<double> ev_s, rg_s, bg_s;
+    std::vector<std::array<double, 3>> wb_s;
+    build_ev_wb(sol_safe, ev_s, wb_s, rg_s, bg_s);
+    holdout = EvaluateHoldout(tracks, sol_safe, ev_s, wb_s, safe_order);
+    vig_order = safe_order;
+    ch_sol = std::move(sol_safe);
+    ev_slot = std::move(ev_s);
+    wb_slot = std::move(wb_s);
+    rg_slot = std::move(rg_s);
+    bg_slot = std::move(bg_s);
+  }
+
   // Bridge any post-trim untied slots from same-lens temporal neighbors rather than keeping unanchored 0-med.
   std::vector<uint8_t> slot_tied(n, 0), slot_valid(n, 0);
   for (size_t s = 0; s < n; ++s) {
@@ -449,21 +491,40 @@ PhotometricCalibration SolvePhotometricCalibration(
           break;
         }
       }
+      auto rebuild_wb = [&](size_t slot_idx) {
+        const double gr = std::exp2(-rg_slot[slot_idx]);
+        const double gg = 1.0;
+        const double gb = std::exp2(-bg_slot[slot_idx]);
+        const double norm = 0.2126 * gr + 0.7152 * gg + 0.0722 * gb;
+        wb_slot[slot_idx] = {gr / norm, gg / norm, gb / norm};
+      };
       if (left >= 0 && right >= 0) {
         const double tl = seconds[written[size_t(left)]];
         const double tr = seconds[written[size_t(right)]];
         const double ts = seconds[written[s]];
         const double alpha = (tr > tl + 1e-6) ? std::clamp((ts - tl) / (tr - tl), 0.0, 1.0) : 0.5;
         ev_slot[s] = (1.0 - alpha) * ev_slot[size_t(left)] + alpha * ev_slot[size_t(right)];
+        rg_slot[s] = (1.0 - alpha) * rg_slot[size_t(left)] + alpha * rg_slot[size_t(right)];
+        bg_slot[s] = (1.0 - alpha) * bg_slot[size_t(left)] + alpha * bg_slot[size_t(right)];
+        rebuild_wb(s);
         slot_valid[s] = 1;
       } else if (left >= 0) {
         ev_slot[s] = ev_slot[size_t(left)];
+        rg_slot[s] = rg_slot[size_t(left)];
+        bg_slot[s] = bg_slot[size_t(left)];
+        rebuild_wb(s);
         slot_valid[s] = 1;
       } else if (right >= 0) {
         ev_slot[s] = ev_slot[size_t(right)];
+        rg_slot[s] = rg_slot[size_t(right)];
+        bg_slot[s] = bg_slot[size_t(right)];
+        rebuild_wb(s);
         slot_valid[s] = 1;
       } else {
         ev_slot[s] = 0.0;
+        rg_slot[s] = 0.0;
+        bg_slot[s] = 0.0;
+        wb_slot[s] = {1.0, 1.0, 1.0};
         slot_valid[s] = 0;
       }
     }
@@ -479,17 +540,6 @@ PhotometricCalibration SolvePhotometricCalibration(
     for (size_t s = 0; s < n; ++s) {
       if (slot_valid[s])
         ev_slot[s] -= center_med;
-    }
-  }
-
-  for (int c = 0; c < 2; ++c) {
-    for (int ch = 0; ch < 3; ++ch) {
-      if (!VignettingInBounds(ch_sol[ch].vig[c], vig_order[c])) {
-        vig_order[c] = 0;
-        for (int k = 0; k < 3; ++k)
-          ch_sol[k].vig[c] = {0.0, 0.0, 0.0};
-        break;
-      }
     }
   }
 

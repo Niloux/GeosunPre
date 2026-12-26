@@ -39,25 +39,50 @@ try {
         $uvPath = Join-Path $cache 'uv\uv.exe'
         if (-not (Test-Path -LiteralPath $uvPath)) {
             $archive = Join-Path $cache 'uv.zip'
+            $expectedUvSha256 = 'ddbfcee1ac615a0499f6aa97b5ec8ebdf3ee4a7714a48055ec2ba0030e3cf810'
             Write-Host 'Downloading the project-local model preparation tool...'
             Invoke-WebRequest -UseBasicParsing 'https://github.com/astral-sh/uv/releases/download/0.12.9/uv-x86_64-pc-windows-msvc.zip' -OutFile ($archive + '.pending')
+            $actualUvSha256 = (Get-FileHash -LiteralPath ($archive + '.pending') -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualUvSha256 -ne $expectedUvSha256) {
+                Remove-Item -LiteralPath ($archive + '.pending') -Force -ErrorAction SilentlyContinue
+                throw "Downloaded uv archive SHA256 mismatch: expected $expectedUvSha256, got $actualUvSha256"
+            }
             Move-Item -LiteralPath ($archive + '.pending') -Destination $archive -Force
             Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $cache 'uv') -Force
         }
     }
-    $python = Join-Path $cache 'venv\Scripts\python.exe'
-    if (-not (Test-Path -LiteralPath $python)) {
-        Invoke-Tool $uvPath @('python', 'install', '3.11.13', '--no-bin')
-        Invoke-Tool $uvPath @('venv', (Join-Path $cache 'venv'), '--python', '3.11.13', '--managed-python')
+    $pythonVersion = '3.11.13'
+    $torchSpec = 'torch==2.8.0'
+    $torchvisionSpec = 'torchvision==0.23.0'
+    $torchIndex = 'https://download.pytorch.org/whl/cu128'
+    $venvDir = Join-Path $cache 'venv'
+    $python = Join-Path $venvDir 'Scripts\python.exe'
+    $pyVerStamp = Join-Path $venvDir 'python_version.txt'
+    $needVenv = (-not (Test-Path -LiteralPath $python)) -or
+        (-not (Test-Path -LiteralPath $pyVerStamp)) -or
+        ((Get-Content -Raw -LiteralPath $pyVerStamp).Trim() -ne $pythonVersion)
+    if ($needVenv) {
+        if (Test-Path -LiteralPath $venvDir) {
+            Remove-Item -LiteralPath $venvDir -Recurse -Force
+        }
+        Invoke-Tool $uvPath @('python', 'install', $pythonVersion, '--no-bin')
+        Invoke-Tool $uvPath @('venv', $venvDir, '--python', $pythonVersion, '--managed-python')
+        Set-Content -LiteralPath $pyVerStamp -Value $pythonVersion -Encoding ASCII
     }
     $requirements = Join-Path $projectRoot 'tools\models\requirements.txt'
     $stamp = Join-Path $cache 'environment.sha256'
-    $identity = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash
+    $reqHash = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash.ToLowerInvariant()
+    $identitySeed = "$pythonVersion|$torchSpec|$torchvisionSpec|$torchIndex|$reqHash"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $identity = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($identitySeed))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
     if (-not (Test-Path -LiteralPath $stamp) -or (Get-Content -Raw -LiteralPath $stamp).Trim() -ne $identity) {
         Write-Host 'Installing the isolated model export/build environment (first run only)...'
-        Invoke-Tool $uvPath @('pip', 'install', '--python', $python, 'torch==2.8.0', 'torchvision==0.23.0', '--index-url', 'https://download.pytorch.org/whl/cu128')
+        Invoke-Tool $uvPath @('pip', 'install', '--python', $python, $torchSpec, $torchvisionSpec, '--index-url', $torchIndex)
         Invoke-Tool $uvPath @('pip', 'install', '--python', $python, '-r', $requirements, '--extra-index-url', 'https://pypi.nvidia.com')
-        Invoke-Tool $uvPath @('pip', 'uninstall', '--python', $python, 'ultralytics', 'clip')
         Set-Content -LiteralPath $stamp -Value $identity -Encoding ASCII
     }
     $target = if ($OnnxBundle) { $OnnxBundle } else { $Models }

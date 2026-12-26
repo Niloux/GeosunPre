@@ -240,7 +240,9 @@ Json PostprocessResult(const Scene& scene, const Reconstruction& selected, const
                    original.at("quality").at("limits").at("p90_px"), motion);
   result["selected_model"] = selected_model;
   result["navigation_error_m"] = Statistics(navigation_errors);
+#ifndef GEOSUN_DELIVERY_MODE
   result["build"] = BuildInfo();
+#endif
   return result;
 }
 // state.json of a work directory. It is saved after every change so an interruption keeps the
@@ -337,8 +339,10 @@ std::vector<fs::path> AlignVisual(const Scene& scene, const fs::path& work, cons
   result["sfm"] = ReadJson(work / "cache/sfm.json");
   for (const auto& name : {"masks", "features", "matches"})
     result["frontend"][name] = ReadJson(work / "cache" / (std::string(name) + "_profile.json"));
+#ifndef GEOSUN_DELIVERY_MODE
   result["runtime"] = "C++/CUDA/TensorRT";
   result["build"] = BuildInfo();
+#endif
   result["inputs"] = scene.SceneInputs::ToJson();
   WriteModel(work / "cache/aligned.bin", model);
   WriteJson(work / "cache/alignment.json", result);
@@ -481,6 +485,7 @@ void Run(const Arguments& args) {
     throw std::invalid_argument("Missing --output");
   auto output = NormalizeDirectory(args.Path("--output"));
   fs::path work = ProductionWork(output);
+  const bool auto_work = true;
 #else
   args.Validate(WithDeliveryOptions({"--work", "--models", "--config", "--stage", "--output",
                                      "--project", "--camera-calib", "--images", "--camera-pos",
@@ -495,20 +500,29 @@ void Run(const Arguments& args) {
   auto output = args.Get("--output").empty() ? fs::path()
                                              : NormalizeDirectory(args.Path("--output"));
   fs::path work;
+  bool auto_work = false;
   if (!args.Get("--work").empty())
     work = args.Path("--work");
   else {
     if (output.empty())
       throw std::invalid_argument("Missing --output");
-    work = args.Get("--debug") == "true" ? fs::absolute(fs::path("work") / output.filename())
-                                         : ProductionWork(output);
+    if (args.Get("--debug") == "true") {
+      work = fs::absolute(fs::path("work") / output.filename());
+    } else {
+      work = ProductionWork(output);
+      auto_work = true;
+    }
   }
 #endif
   const auto state_path = work / "state.json";
   const bool fresh = !fs::exists(state_path);
 #ifdef GEOSUN_DELIVERY_MODE
+  fs::path delivery_pending = output;
+  delivery_pending += ".pending";
   if (!fresh || fs::exists(output))
     throw std::runtime_error("Output already exists; choose a new output directory");
+  if (fs::exists(delivery_pending))
+    throw std::runtime_error("Pending output directory already exists; choose a new output directory");
 #else
   if (fresh && !inputs)
     throw std::invalid_argument(
@@ -526,33 +540,37 @@ void Run(const Arguments& args) {
   }
 #endif
   ValidateDeliveryPaths(*inputs, work, output);
+  auto verify_fresh_work_dir = [&]() {
+    if (fs::is_directory(work)) {
+      for (const auto& entry : fs::directory_iterator(work)) {
+        const auto name = entry.path().filename();
+        if (name != ".lock" && name != "state.json.writing")
+          throw std::runtime_error(
+              "Work directory contains existing files. Choose a new directory.");
+      }
+    }
+  };
   // A finished production run leaves no work directory; do not repeat it over its delivery.
   if (fresh && fs::exists(output))
     throw std::runtime_error("Output already exists; choose a new output directory");
   // A production run will remove its work directory. Do not adopt existing files as fresh work.
-  if (fresh && fs::is_directory(work)) {
-    for (const auto& entry : fs::directory_iterator(work)) {
-      const auto name = entry.path().filename();
-      if (name != ".lock" && name != "state.json.writing")
-        throw std::runtime_error("Work directory contains existing files. Choose a new directory.");
-    }
-  }
+  if (fresh)
+    verify_fresh_work_dir();
   bool debug = false, finished = false;
 #ifdef GEOSUN_DELIVERY_MODE
   struct DeliveryScratchCleanup {
     const fs::path& work;
-    const fs::path& output;
+    const fs::path& pending;
     bool& finished;
+    bool armed = false;
     ~DeliveryScratchCleanup() {
-      if (!finished) {
+      if (armed && !finished) {
         std::error_code ec;
         fs::remove_all(work, ec);
-        fs::path pend = output;
-        pend += ".pending";
-        fs::remove_all(pend, ec);
+        fs::remove_all(pending, ec);
       }
     }
-  } delivery_cleanup{work, output, finished};
+  } delivery_cleanup{work, delivery_pending, finished, false};
 #endif
   Json summary;
   const auto started = Clock::now();
@@ -562,6 +580,21 @@ void Run(const Arguments& args) {
   {
     fs::create_directories(work);
     WorkLock lock(work);
+#ifdef GEOSUN_DELIVERY_MODE
+    if (fs::exists(state_path) || fs::exists(output))
+      throw std::runtime_error("Output already exists; choose a new output directory");
+    if (fs::exists(delivery_pending))
+      throw std::runtime_error(
+          "Pending output directory already exists; choose a new output directory");
+    verify_fresh_work_dir();
+    delivery_cleanup.armed = true;
+#else
+    if (fresh) {
+      if (fs::exists(state_path) || fs::exists(output))
+        throw std::runtime_error("Output already exists; choose a new output directory");
+      verify_fresh_work_dir();
+    }
+#endif
     WorkState state{state_path, Json::object()};
     if (fs::exists(state.path))
       state.value = ReadJson(state.path);
@@ -595,6 +628,13 @@ void Run(const Arguments& args) {
 #else
     debug = args.Get("--debug") == "true" || state.value.value("debug", false);
 #endif
+    const bool output_changed =
+        !state.value.empty() && state.value.contains("output") &&
+        state.value.at("output").is_string() &&
+        !PathEqualIgnoreCase(
+            NormalizeDirectory(fs::u8path(state.value.at("output").get<std::string>())), output);
+    if (output_changed && state.value.contains("stages") && state.value.at("stages").is_object())
+      state.value["stages"].erase("export");
     state.value["debug"] = debug;
     state.value["output"] = output.u8string();
     state.value["status"] = "running";
@@ -641,8 +681,7 @@ void Run(const Arguments& args) {
           const auto& previous = *(std::find(stages.begin(), stages.end(), stage) - 1);
           if (!completed.contains(previous))
             throw std::runtime_error("Run prerequisite stage");
-          if (stage == "align" || stage == "shutter" || stage == "cleanup" || stage == "export")
-            Verify(work, completed.at(previous).at("files"));
+          Verify(work, completed.at(previous).at("files"));
           // SfM repair rounds run the matcher again with the recorded models.
           if (stage == "masks" || stage == "features" || stage == "matches" ||
               (stage == "sfm" && settings.at("sfm_repair_rounds").get<int>() > 0))
@@ -671,7 +710,7 @@ void Run(const Arguments& args) {
           completed["matches"].erase("repair_in_progress");
           state.Save();
         }
-        if (completed.contains(stage)) {
+        if (completed.contains(stage) && !(stage == "export" && output_changed)) {
           Verify(work, completed.at(stage).at("files"));
           if (stage == "export")
             ExportSelected(scene, work, output, delivery);
@@ -721,8 +760,8 @@ void Run(const Arguments& args) {
     summary = {{"status", state.value.at("status")},
                {"registration", state.value.value("registration", Json(nullptr))}};
   }
-  // The lock is released; a published production delivery no longer needs its work directory.
-  if (finished && !debug) {
+  // The lock is released; only an auto-created production work directory is removed on completion.
+  if (finished && !debug && auto_work) {
     RemoveAll(work);
     Log("Removed work directory " + work.u8string());
   }

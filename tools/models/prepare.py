@@ -401,7 +401,10 @@ def build_engine(path, name, shapes, matcher_precision, geometry_precision, hard
     if name == 'grounding':
         config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
         pin_ssnet_masks_head(network)
-    config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    config.profiling_verbosity = (
+        trt.ProfilingVerbosity.NONE if hardware == 'ampere_plus'
+        else trt.ProfilingVerbosity.DETAILED
+    )
     if hardware == 'ampere_plus':
         config.hardware_compatibility_level = trt.HardwareCompatibilityLevel.AMPERE_PLUS
     if name == 'detector':
@@ -841,16 +844,28 @@ def main():
             bundle = read_bundle(origin.parent)
         if (origin.parent / 'manifest.json').is_file():
             reuse_manifest = json.loads((origin.parent / 'manifest.json').read_text(encoding='utf-8'))
+        bare_onnx_dir = (bundle is None) and (reuse_manifest is None)
+        def bare_contract_ok(model_name):
+            candidate = origin / f'{model_name}.onnx'
+            if not candidate.is_file():
+                return False
+            try:
+                check_onnx(candidate, model_name, shapes[model_name])
+                return True
+            except Exception as exc:
+                print(f'Skipping incompatible ONNX {candidate}: {exc}', flush=True)
+                return False
+
         geometry_ok = bool(bundle) or (
             (reuse_manifest or {}).get('geometry_size') == GEOMETRY_SIZE and
             (reuse_manifest or {}).get('geometry_source') == GEOMETRY_SOURCE
-        )
+        ) or (bare_onnx_dir and bare_contract_ok('geometry'))
         grounding_ok = bool(bundle) or (
             (reuse_manifest or {}).get('grounding_size') == GROUNDING_SIZE and
             (reuse_manifest or {}).get('grounding_classes') == GROUNDING_CLASSES and
             (reuse_manifest or {}).get('grounding_precision') == settings['grounding_precision'] and
             (reuse_manifest or {}).get('grounding_source') == GROUNDING_SOURCE
-        )
+        ) or (bare_onnx_dir and bare_contract_ok('grounding'))
         settings['onnx_from'] = {
             name: sha256(origin / f'{name}.onnx')
             for name in names

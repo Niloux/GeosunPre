@@ -4,7 +4,7 @@ Windows x64 原生 3D Gaussian Splatting SDK，支持将双鱼眼照片与 LAS �
 
 ## 运行环境要求
 
-- Windows x64，NVIDIA GPU（Compute Capability ≥ 8.0，如 RTX 30/40/50、RTX A 系列），显存 ≥ 12 GB（推荐 16 GB 及以上），驱动支持 CUDA 12.8（建议 R570 及以上）。
+- Windows x64，NVIDIA GPU（Compute Capability ≥ 8.0，如 RTX 30/40/50、RTX A 系列），显存 ≥ 12 GB（推荐 16 GB 及以上），驱动支持 CUDA 12.8+（建议 R570 及以上）。
 - 无需安装 Python、CUDA Toolkit 或 Visual Studio（仅独立编译 `examples/cpp_host` 示例时需要 CMake + MSVC）。
 - **请将 SDK 解压到纯 ASCII 路径**（例如 `D:\GeosunSDK`），确保训练器开启 GPU JPEG 解码。
 
@@ -22,7 +22,7 @@ Geosun-3DGS-SDK-<version>-Windows-x64/
   runtime/                    # 内部运行时组件
   examples/
     cpp_host/                 # 独立 CMake C++ 集成示例
-  sdk.json                    # SDK 版本、ABI 与顶层文件 SHA256 清单
+  sdk.json                    # SDK 版本、ABI 与文件 SHA256 清单（交付模式覆盖 runtime/）
 ```
 
 ## 快速集成

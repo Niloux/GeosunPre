@@ -790,3 +790,31 @@
   - 方案 A 将 24M 高斯 / 亿级采样超大场景的 OSGB 宿主峰值工作集压稳在 **`~11.2 GB`**（提交峰值 **`~20.0–20.6 GB`**），在 32 GB 宿主机下留出 >11 GB 物理余量与 >24 GB 提交余量；同时在中大型场景（`树林`）上因消除 `unique_tets` 堆节点与全局超大规模简化开销获得 **`2.11×`** 端到端提速，原始跨面四面体数与基线吻合度达 `99.9999%`，且拓扑清理重复面/非流形/补洞数量均低于基线。
   - **未验证项**：尚未在桌面 GUI / OSGB 浏览端人工目视抽检 `树林-AB`、`日本` 与 `公园` 导出的 `.osgb` 网格细节与接缝。
 
+## 57. 全仓库健康度审查、四批次系统修复与 5 场景实景回归（`GeosunPre`，基准 `7ddc3ca` / `a76dce0`，2026-12-26）
+
+- **审查维度与四批次整改概览**（跨核心管线、几何/SfM/对齐、CUDA/TensorRT、OEM 交付与打包、C++ SDK、单测与文档 7 大维度，与 `GeosunSplat` 逐项核对外部契约）：
+  1. **Batch 1（P0 确定性缺陷与 I/O / SDK 健壮性）**：修复 `DeliveryScratchCleanup` 锁顺序与 `.pending` 检测（`src/app/pipeline.cpp`）、SDK 作业锁与生命周期并发缺陷（`sdk/src/geosun_sdk.cpp`）、libjpeg/libpng RAII 异常安全与 `CheckBundle` 缺失校验（`src/io/crop.cpp`、`src/io/scene.cpp`、`src/io/las.cpp`、`src/export/bundle_export.cpp`）及交付态 `index.dat` 单测门禁。
+  2. **Batch 2（核心算法与 CUDA/TensorRT P1 修复）**：修复单目几何过滤、天空边缘保护、光度拟合边界、动态 LAS 过滤跨帧/同步口径、对齐与全局 SfM 数值稳健性、卷帘快门/双目救援/引导匹配及 CUDA 核（`monocular.cpp`、`static_masks_sky.cpp`、`photometric.cpp`、`dynamic_las_filter.cpp`、`alignment.cpp`、`global_sfm.cpp`、`shutter.cpp`、`rig_rescue.cpp`、`guided.cpp`、`supervision_cuda.cu`、`preprocessing_cuda.cu`、`inference_trt.cpp`、`gpu_ba_cuda.cu`、`keypoints_cuda.cu`）。
+  3. **Batch 3（OEM 交付合规、反读校验与文档对齐）**：`CheckSupervisionBundle` 补齐无 sidecar 的 `.gs/c1..c2`、无条件 cropbox 与卷帘边界校验以及裁剪全局快门 `quality.json` 重算；新增 Win32 `VERSIONINFO` `2.0.0`（`cmake/version.rc.in`）与交付态 MSVC `/experimental:deterministic /pathmap:` 彻底剥离 `ceres-src` 等开发路径泄露；`package.ps1` / `tools/windows/package-sdk.ps1` 增加 ASCII + UTF-16LE 二进制脱敏门禁、`ProductVersion` 核验、`runtime/` SHA256 清单与 clean-tree 门禁；同步修正 10 处文档漂移（`README.md`、`docs/{output,cache,models,deployment}.md`、`sdk/README.md`）及模型准备脚本健壮性（`tools/models/prepare.py`、`tools/windows/prepare-models.ps1`）。
+  4. **Batch 4（P2/P3 边界收口、单测模块化与 SDK 真实子进程 E2E）**：补齐 `cache.cpp` v1 头校验、`las.cpp` `.voxel-work` RAII 守卫、`LasDriftWarp` 稠密网格快速路径误差控制、多项数值/退化分支保护并清理死代码；将单体 14.5k 行 `tests/unit_tests.cpp` 拆分为 `tests/test_{common.h,main.cpp,core_io.cpp,geometry_supervision.cpp,sfm_alignment.cpp,gpu_ba_and_regressions.cpp}`（支持 `--list` / `--filter`，全部临时目录迁移 `TempDirGuard`，共 `107` 项单测）；新增 `sdk/tests/mock_worker.cpp` 与 8 项真实子进程 E2E SDK 测试（含跨实例互斥锁与非法 UTF-8 校验）。
+
+- **5 场景实景回归对比**（输出完整留存于 `work/review-regression-20261226/<场景>/`，对照 §55 基线 `work/regression-20261226/` `v1.2.4-69-g7ddc3ca`；均执行 `geosunpre run --debug` + `geosunpre check`，总耗时 `22m 06s`，**5/5 100% 全图注册且 `check` 零错通过**）：
+
+| 场景（图数 / 特性） | 注册 / 三维点 | 重投影 (`med/p90 px`) | 平面 (`med/p90 mm`) | 卷帘轴 / val (`px`) | 光度 holdout (`EV`) | `dyn_sync` 检出变化 | 监督深度像素 / `ply` 点数 | 耗时（相对基线） |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| **`室内`**（`276` / 室内、同步、rows） | `276/276` / `76,645` (`+0`) | `0.9560 / 2.1359` | `4.93 / 23.62` | `rows` / `1.1305` | `T` / `0.0758` (`+0.0000`) | `264,357 → 283,701` (`+7.32%`) | `181.79M` / `968,151` (`-146`) | `109.9 s` (`111.4 s`) |
+| **`小场景`**（`296` / 室外天空、异步、rows） | `296/296` / `123,474` (`-2`) | `0.7352 / 1.8168` | `4.54 / 18.95` | `rows` / `0.9279` | `T` / `0.0453` (`-0.0001`) | `16,296 → 26,673` (`+63.68%`) | `181.07M` (`-0.09%`) / `1,901,404` (`-160`) | `125.3 s` (`190.6 s`) |
+| **`篮球场`**（`536` / 室外导线、同步、cols） | `536/536` / `133,312` (`+0`) | `0.6068 / 1.6272` | `3.99 / 19.47` | `cols` / `0.7869` | `T` / `0.0707` (`-0.0011`) | `132,131 → 174,534` (`+32.09%`) | `250.38M` (`-0.88%`) / `2,498,329` (`-68`) | `245.7 s` (`351.2 s`) |
+| **`涵洞`**（`832` / 室外+暗隧、异步、rows） | `832/832` / `399,534` (`-2`) | `0.7338 / 1.8088` | `6.46 / 20.71` | `rows` / `0.8187` | `F` / `0.2186` (`-0.0082`) | `5,992 → 14,862` (`+148.03%`) | `486.84M` (`-0.17%`) / `2,049,490` (`-281`) | `319.5 s` (`448.4 s`) |
+| **`厦门室内`**（`878` / 玻璃、`LasDriftWarp` 激活） | `878/878` / `187,453` (`+5`) | `1.0111 / 2.2321` | `7.42 / 48.06` | `cols` / `1.2432` | `T` / `0.0736` (`+0.0000`) | `2,418,403 → 2,726,995` (`+12.76%`) | `564.14M` (`-0.02%`) / `1,495,583` (`-190`) | `515.1 s` (`753.3 s`) |
+
+  - **核心行为核验**：① 动态 LAS 同步过滤修复（`ALG-P1-4`）在 5 景全线召回提升 `+7.32%` 至 `+148.03%`，`ply` 点数净剔除动态鬼影 `68–281` 点；② 天空边缘回退修复使 `篮球场` `sky_edge_to_static` 下降 `2,053` px、`小场景` 下降 `17` px；③ `厦门室内` `LasDriftWarp`（`142.8 mm` 漂移）`p2p_p90` 由 `45.15 → 20.66 mm` 进一步收敛至 **`44.03 → 20.25 mm`**（`nn_p90` 由 `67.41 → 37.36 mm` 收敛至 **`65.82 → 37.06 mm`**）；④ 光度 holdout 在 `篮球场`（`-0.0011 EV`）与 `涵洞`（`-0.0082 EV`）同步微降，`篮球场` 卷帘平面 `p90` 由 `16.4035 → 16.3995 mm`；⑤ 全景重投影/平面精度与基线高度一致无回退。
+
+- **提交前双路独立 Diff 审查与全门禁复验**：
+  - 派出 2 名只读审查员分别对核心/IO/SDK/打包/文档与几何/SfM/CUDA/单测全量 diff 逐行审计，检出 **4 项 Critical、15 项 Important、11 项 Minor** 并全部修复闭环：包括 6 处 libjpeg RAII 守卫内置 `JpegError` 消除 `jpeg_destroy_*` 悬空指针、`LaunchTask` 同步失败通过 `RecordSyncErrorLocked` 记录错误并清 `launching`、卷帘 CUDA 投影 `ProjectNearestSurfels` 对 `pz <= 0` 夹紧 `s ∈ [-0.5, 0.5]`、`device_cuda.cpp` 文件作用域 `thread_local` 设备缓存同步与 `TryQueryDeviceMemory` 兜底、`LasDriftWarp` 快速路径门限收紧至 `r^2 <= 16.0`（截断误差 `<= 0.25%`）、`photometric.cpp` 双镜循环边界回退、`solvers.cpp` Cardano 重根输出、`shutter.cpp` 无穷减法 `NaN` 保护与 `polish_inputs.imu` 刷新、`package.ps1 -Delivery` 独立二进制/版本审计与 UTF-16LE 扫描等。
+  - **最终实证验证**：
+    - `tools\windows\build.ps1 -Tests`（常规 Release）：`/W4` 零新增告警，CTest **`2/2` PASS**（`geosunpre_unit_tests` `107` 项 `9.55 s` + `geosun_sdk_unit_tests` `1.73 s`）。
+    - `tools\windows\build.ps1 -Delivery -Tests`（OEM 交付态）：`/W4` 零新增告警，CTest **`2/2` PASS**（`geosunpre_unit_tests` `107` 项 `9.75 s` + `geosun_sdk_unit_tests` 含交付态跨实例锁与 `GetResult()` 校验 `1.71 s`）。
+    - 交付二进制脱敏与版本审计：`gs_pre.exe` 与 `geosun_sdk.dll` 均 `ProductVersion = 2.0.0`、`FileVersion = 2.0.0`，ASCII 与 UTF-16LE 禁用正则命中均为 **`0`**。
+    - 脚本与 Python 门禁：`package.ps1` / `tools/windows/{build,package-sdk,prepare-models}.ps1` PowerShell AST 解析 `4/4` OK；`tools/models/test_ssnet_export.py`（`-B`）`3/3` OK；`geosunpre.exe check` 回读 `work/review-regression-20261226/{小场景,厦门室内}/pre` 均 `passed: true`。
+  - **未验证项**：① 尚未针对本次 5 景回归产物跑下游 `GeosunSplat` 训练视觉对照；② 尚未实际执行 `package.ps1 -Delivery` 完整交付包生成（仅通过脚本 AST 解析及对 `gs_pre.exe` / `geosun_sdk.dll` 执行同口径脱敏与版本门禁验证）。

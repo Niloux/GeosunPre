@@ -75,7 +75,7 @@ DirectionalSeamPnP RunDirectionalSeamPnP(
     const Reconstruction& model, uint32_t source_id, uint32_t target_id,
     const std::vector<Eigen::Vector3d>& pts_src, const std::vector<uint32_t>& feats_tgt,
     const Eigen::Matrix3d& R_pred_tgt, size_t curr_inliers, size_t curr_tight_inliers,
-    double curr_median_px, double max_median_px) {
+    double curr_median_px, double max_median_px, const ShutterMotion* motion) {
   DirectionalSeamPnP out;
   if (pts_src.size() < 24 || pts_src.size() != feats_tgt.size())
     return out;
@@ -85,9 +85,47 @@ DirectionalSeamPnP RunDirectionalSeamPnP(
   const auto& tgt_cam = model.cameras[tgt_img.camera];
   Pose est;
   size_t inl = 0, cells = 0;
-  if (!SolvePnPKnownRotation(tgt_cam, tgt_img, pts_src, feats_tgt, R_pred_tgt, nullptr, target_id,
-                             est, &inl, &cells))
-    return out;
+  if (motion) {
+    ModelImage comp_img;
+    comp_img.camera = tgt_img.camera;
+    comp_img.pixels.reserve(pts_src.size());
+    std::vector<Eigen::Vector3d> comp_pts;
+    std::vector<uint32_t> comp_feats;
+    comp_pts.reserve(pts_src.size());
+    comp_feats.reserve(pts_src.size());
+    const Eigen::Matrix3d R_pred_t = R_pred_tgt.transpose();
+    const double dt = motion->readout[tgt_img.camera];
+    const Eigen::Vector3d vel = motion->velocity[target_id];
+    for (size_t k = 0; k < pts_src.size(); ++k) {
+      const Eigen::Vector2d px = tgt_img.pixels[feats_tgt[k]];
+      const double s = motion->Fraction(tgt_cam, px);
+      Eigen::Vector3d ray_obs;
+      try {
+        ray_obs = tgt_cam.Ray(px);
+      } catch (const std::runtime_error&) {
+        continue;
+      }
+      const Eigen::Vector3d ray_ref =
+          RodriguesMatrix(-s * motion->rotation[target_id]) * ray_obs;
+      if (ray_ref.z() <= 1e-4)
+        continue;
+      const Eigen::Vector2d comp_px = tgt_cam.Project(ray_ref);
+      if (!comp_px.allFinite())
+        continue;
+      comp_feats.push_back(uint32_t(comp_img.pixels.size()));
+      comp_img.pixels.push_back(comp_px);
+      comp_pts.push_back(pts_src[k] - R_pred_t * (s * dt * vel));
+    }
+    if (comp_pts.size() < 24)
+      return out;
+    if (!SolvePnPKnownRotation(tgt_cam, comp_img, comp_pts, comp_feats, R_pred_tgt, nullptr,
+                               target_id, est, &inl, &cells))
+      return out;
+  } else {
+    if (!SolvePnPKnownRotation(tgt_cam, tgt_img, pts_src, feats_tgt, R_pred_tgt, nullptr, target_id,
+                               est, &inl, &cells))
+      return out;
+  }
   if (inl < 40 || cells < MinimumImageCells || double(inl) < double(pts_src.size()) * 0.25)
     return out;
 
@@ -99,7 +137,11 @@ DirectionalSeamPnP RunDirectionalSeamPnP(
   errs.reserve(inl);
   size_t est_tight_inliers = 0;
   for (size_t k = 0; k < pts_src.size(); ++k) {
-    const Eigen::Vector3d v = est.Apply(pts_src[k]);
+    Eigen::Vector3d v = est.Apply(pts_src[k]);
+    if (motion) {
+      const double s = motion->Fraction(tgt_cam, tgt_img.pixels[feats_tgt[k]]);
+      v = motion->Apply(target_id, tgt_img.camera, s, v);
+    }
     if (v.z() <= 1e-4)
       continue;
     const double e = (tgt_cam.Project(v) - tgt_img.pixels[feats_tgt[k]]).norm();
@@ -174,7 +216,8 @@ bool EvaluateBidirectionalSeamPair(const Reconstruction& model, uint32_t a, uint
     if (va) {
       pts_a.push_back(xa);
       feats_b_for_a.push_back(fb);
-      const Eigen::Vector3d v = img_b.pose.Apply(xa);
+      const Eigen::Vector3d v =
+          motion ? Exposed(model, *motion, {b, fb}, xa) : img_b.pose.Apply(xa);
       if (v.z() > 1e-4) {
         const double e = (cam_b.Project(v) - img_b.pixels[fb]).norm();
         curr_errs_ba.push_back(std::isfinite(e) ? e : 1e4);
@@ -190,7 +233,8 @@ bool EvaluateBidirectionalSeamPair(const Reconstruction& model, uint32_t a, uint
     if (vb) {
       pts_b.push_back(xb);
       feats_a_for_b.push_back(fa);
-      const Eigen::Vector3d v = img_a.pose.Apply(xb);
+      const Eigen::Vector3d v =
+          motion ? Exposed(model, *motion, {a, fa}, xb) : img_a.pose.Apply(xb);
       if (v.z() > 1e-4) {
         const double e = (cam_a.Project(v) - img_a.pixels[fa]).norm();
         curr_errs_ab.push_back(std::isfinite(e) ? e : 1e4);
@@ -214,9 +258,11 @@ bool EvaluateBidirectionalSeamPair(const Reconstruction& model, uint32_t a, uint
     return false;
 
   const auto res_ba = RunDirectionalSeamPnP(model, a, b, pts_a, feats_b_for_a, R_pred_b,
-                                            curr_inl_ba, curr_tight_ba, curr_med_ba, max_median_px);
+                                            curr_inl_ba, curr_tight_ba, curr_med_ba, max_median_px,
+                                            motion);
   const auto res_ab = RunDirectionalSeamPnP(model, b, a, pts_b, feats_a_for_b, R_pred_a,
-                                            curr_inl_ab, curr_tight_ab, curr_med_ab, max_median_px);
+                                            curr_inl_ab, curr_tight_ab, curr_med_ab, max_median_px,
+                                            motion);
   if (!res_ba.ok && !res_ab.ok)
     return false;
   if (pts_a.size() >= 24 && pts_b.size() >= 24 && !(res_ba.ok && res_ab.ok))

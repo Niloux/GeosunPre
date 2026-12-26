@@ -5,7 +5,6 @@
 #include "io/scene.h"
 #include <Eigen/Core>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace geosun {
@@ -91,18 +90,6 @@ class LasDriftWarp {
     Eigen::Vector3d nav_center = Eigen::Vector3d::Zero();
     Eigen::Vector3d drift = Eigen::Vector3d::Zero();
   };
-  struct CellKey {
-    int32_t x = 0, y = 0, z = 0;
-    bool operator==(const CellKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
-  };
-  struct CellHash {
-    size_t operator()(const CellKey& k) const noexcept {
-      uint64_t h = uint64_t(uint32_t(k.x)) * 73856093ULL ^
-                   uint64_t(uint32_t(k.y)) * 19349663ULL ^
-                   uint64_t(uint32_t(k.z)) * 83492791ULL;
-      return size_t(h ^ (h >> 33));
-    }
-  };
   struct CellSpan {
     uint32_t offset = 0;
     uint32_t count = 0;
@@ -112,7 +99,9 @@ class LasDriftWarp {
   Eigen::Vector3d InterpolateScannerNav(double gps_time) const noexcept;
   bool EvaluateAnchorSlice(const Eigen::Vector3d& p, const Eigen::Vector3d& u_hat, bool has_u,
                            const uint32_t* indices, size_t count,
-                           Eigen::Vector3d& out_gated, Eigen::Vector3d& out_iso) const noexcept;
+                           Eigen::Vector3d& out_gated, Eigen::Vector3d& out_iso,
+                           double* out_d2_pos = nullptr,
+                           double* out_d2_all = nullptr) const noexcept;
 
   static constexpr double kGridCellM = 8.0;
   LasDriftWarpStats stats_;

@@ -141,7 +141,10 @@ std::vector<Eigen::Matrix3d> FivePoint(const std::array<Eigen::Vector3d, 5>& a,
     for (int r = 0; r < 3; ++r)
       for (int c = 0; c < 3; ++c)
         candidate(r, c) = flat[3 * r + c];
-    solutions.push_back(candidate / candidate.norm());
+    const double cnorm = candidate.norm();
+    if (!std::isfinite(cnorm) || cnorm <= 1e-12)
+      continue;
+    solutions.push_back(candidate / cnorm);
   }
   return solutions;
 }
@@ -914,7 +917,7 @@ std::vector<Pair> VerifyPairs(const Scene& scene, const Reconstruction& model, c
   const auto archive_path = MatchesPath(work);
   const auto index = IndexMatchArchive(archive_path, false);
   std::atomic<size_t> next{0}, done{0};
-  const int threads = std::min<int>(workers, int(candidates.size()));
+  const int threads = std::clamp(workers, 1, int(candidates.size()));
   ParallelFor(size_t(threads), threads, 1, [&](size_t) {
     std::ifstream stream(archive_path, std::ios::binary);
     if (!stream)

@@ -11,6 +11,17 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+  if(GEOSUN_DELIVERY_MODE)
+    # Strip absolute developer source/build paths from __FILE__ macros (including Ceres CHECKs).
+    file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}/_deps/ceres-src" GEOSUN_CERES_SRC_NATIVE)
+    file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" GEOSUN_BINARY_NATIVE)
+    file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}" GEOSUN_SOURCE_NATIVE)
+    add_compile_options(
+      $<$<COMPILE_LANGUAGE:CXX>:/experimental:deterministic>
+      $<$<COMPILE_LANGUAGE:CXX>:/pathmap:${GEOSUN_CERES_SRC_NATIVE}=c>
+      $<$<COMPILE_LANGUAGE:CXX>:/pathmap:${GEOSUN_BINARY_NATIVE}=b>
+      $<$<COMPILE_LANGUAGE:CXX>:/pathmap:${GEOSUN_SOURCE_NATIVE}=s>)
+  endif()
 endif()
 include(dependencies/dependencies.cmake)
 find_package(CUDAToolkit REQUIRED)
@@ -37,6 +48,7 @@ set(GEOSUN_BUILD_INFO "${CMAKE_BINARY_DIR}/generated/build_info.cpp")
 add_custom_command(OUTPUT "${GEOSUN_BUILD_INFO}"
   COMMAND "${CMAKE_COMMAND}" "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}"
     "-DOUTPUT=${GEOSUN_BUILD_INFO}" "-DVERSION=${PROJECT_VERSION}"
+    "-DDELIVERY=${GEOSUN_DELIVERY_MODE}"
     -P "${CMAKE_SOURCE_DIR}/cmake/build-info.cmake"
   DEPENDS ${GEOSUN_BUILD_INPUTS} VERBATIM)
 # configs/default.json is the only copy of the default settings; editing it reconfigures.
@@ -121,7 +133,26 @@ foreach(geosun_layer geosunpre_base geosunpre_model geosunpre_io geosunpre_stage
   geosun_configure_warnings(${geosun_layer})
 endforeach()
 
-add_executable(geosunpre src/app/main.cpp)
+set(GEOSUN_PRE_SOURCES src/app/main.cpp)
+if(WIN32)
+  set(GEOSUN_RC_FILETYPE "VFT_APP")
+  if(GEOSUN_DELIVERY_MODE)
+    set(GEOSUN_RC_DESCRIPTION "Geosun Preprocess Engine")
+    set(GEOSUN_RC_INTERNAL_NAME "gs_pre")
+    set(GEOSUN_RC_FILENAME "gs_pre.exe")
+    set(GEOSUN_RC_PRODUCT "Geosun 3DGS SDK")
+  else()
+    set(GEOSUN_RC_DESCRIPTION "GeosunPre")
+    set(GEOSUN_RC_INTERNAL_NAME "geosunpre")
+    set(GEOSUN_RC_FILENAME "geosunpre.exe")
+    set(GEOSUN_RC_PRODUCT "GeosunPre")
+  endif()
+  set(GEOSUN_PRE_RC "${CMAKE_BINARY_DIR}/generated/geosunpre_version.rc")
+  configure_file("${CMAKE_SOURCE_DIR}/cmake/version.rc.in" "${GEOSUN_PRE_RC}" @ONLY)
+  list(APPEND GEOSUN_PRE_SOURCES "${GEOSUN_PRE_RC}")
+endif()
+
+add_executable(geosunpre ${GEOSUN_PRE_SOURCES})
 target_link_libraries(geosunpre PRIVATE geosunpre_app)
 geosun_configure_warnings(geosunpre)
 if(MSVC AND GEOSUN_DELIVERY_MODE)
@@ -133,7 +164,15 @@ if(GEOSUN_DELIVERY_MODE)
 endif()
 
 if(WIN32)
-  add_library(geosun_sdk SHARED sdk/src/geosun_sdk.cpp)
+  set(GEOSUN_RC_FILETYPE "VFT_DLL")
+  set(GEOSUN_RC_DESCRIPTION "Geosun 3DGS SDK")
+  set(GEOSUN_RC_INTERNAL_NAME "geosun_sdk")
+  set(GEOSUN_RC_FILENAME "geosun_sdk.dll")
+  set(GEOSUN_RC_PRODUCT "Geosun 3DGS SDK")
+  set(GEOSUN_SDK_RC "${CMAKE_BINARY_DIR}/generated/geosun_sdk_version.rc")
+  configure_file("${CMAKE_SOURCE_DIR}/cmake/version.rc.in" "${GEOSUN_SDK_RC}" @ONLY)
+
+  add_library(geosun_sdk SHARED sdk/src/geosun_sdk.cpp "${GEOSUN_SDK_RC}")
   target_include_directories(geosun_sdk
     PUBLIC "${CMAKE_SOURCE_DIR}/sdk/include"
     PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -161,7 +200,13 @@ if(WIN32)
 endif()
 
 enable_testing()
-add_executable(geosunpre_tests tests/unit_tests.cpp)
+add_executable(geosunpre_tests
+  tests/test_main.cpp
+  tests/test_core_io.cpp
+  tests/test_geometry_supervision.cpp
+  tests/test_sfm_alignment.cpp
+  tests/test_gpu_ba_and_regressions.cpp)
+target_include_directories(geosunpre_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_link_libraries(geosunpre_tests PRIVATE geosunpre_app)
 geosun_configure_warnings(geosunpre_tests)
 if(MSVC)
@@ -171,7 +216,18 @@ set_target_properties(geosunpre_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMA
 add_test(NAME geosunpre_unit_tests COMMAND geosunpre_tests WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 if(WIN32)
+  add_executable(geosun_sdk_mock_worker sdk/tests/mock_worker.cpp)
+  target_include_directories(geosun_sdk_mock_worker PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_link_libraries(geosun_sdk_mock_worker PRIVATE nlohmann_json::nlohmann_json)
+  if(MSVC)
+    target_compile_options(geosun_sdk_mock_worker PRIVATE /utf-8 /W4)
+  endif()
+  set_target_properties(geosun_sdk_mock_worker PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk/bin")
+
   add_executable(geosun_sdk_tests sdk/tests/sdk_tests.cpp)
+  add_dependencies(geosun_sdk_tests geosun_sdk_mock_worker)
   target_link_libraries(geosun_sdk_tests PRIVATE geosun_sdk)
   target_compile_definitions(geosun_sdk_tests PRIVATE GEOSUN_SDK_VERSION="${PROJECT_VERSION}")
   if(GEOSUN_DELIVERY_MODE)
