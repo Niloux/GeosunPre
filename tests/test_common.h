@@ -340,5 +340,6 @@ void TestBatch4P2EdgeCasesAndRegressions();
 void TestShutterSelectBaTracksCoversReadoutBands();
 void TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention();
 void TestPhotometricActiveLightInverseSquareDecoupling();
+void TestLasDriftWarpLocalSe3AndChordBoresight();
 
 }  // namespace geosun

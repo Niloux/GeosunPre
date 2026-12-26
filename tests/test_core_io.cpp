@@ -1984,6 +1984,146 @@ void TestLasDriftWarpHalfSpaceSeparationAndGates() {
           "Acceptance gate must reject warp when nav drifted but LAS already matches SfM");
 }
 
+void TestLasDriftWarpLocalSe3AndChordBoresight() {
+  using Anchor = LasDriftWarp::FrameAnchor;
+
+  // 1. Bent 3D street with smooth 4.0 deg yaw + 2.5 deg roll SLAM rotation bend along a 30 m walk
+  //    and building facades 6.0 m to the left/right of the scanner:
+  //    Translation-only leaves >250 mm lever-arm error on the facades; SE(3) collapses p2p_p90
+  //    and nn_p90 to millimeter accuracy and preserves >= 90% planar validity.
+  {
+    auto bend_at = [](double s) -> Eigen::Matrix3d {
+      // s in [0, 1]: smooth rotation from 0 up to (roll=2.5 deg, pitch=1.0 deg, yaw=4.0 deg).
+      const Eigen::Vector3d w =
+          s * Eigen::Vector3d(2.5 * Pi / 180.0, 1.0 * Pi / 180.0, 4.0 * Pi / 180.0);
+      return RodriguesMatrix(w);
+    };
+    std::vector<Anchor> frames;
+    constexpr int kN = 36;
+    for (int i = 0; i < kN; ++i) {
+      const double s = double(i) / double(kN - 1);
+      const double x_sfm = 30.0 * s;
+      const Eigen::Vector3d c_sfm(x_sfm, 0.0, 1.5);
+      const Eigen::Matrix3d dR = bend_at(s);  // LAS/SLAM -> SfM
+      // Simulate smooth translational + rotational SLAM drift along the street.
+      const Eigen::Vector3d drift(0.05 * s, 0.25 * s * s, 0.08 * s);
+      Anchor a;
+      a.week_sec = a.full_gps = a.sort_time = 100.0 + double(i) * 0.8;
+      a.nav_center = c_sfm - drift;
+      a.drift = drift;
+      a.delta_rot = dR;
+      a.has_rot = true;
+      frames.push_back(a);
+    }
+
+    std::vector<Eigen::Vector3d> las_bent, las_aligned, sfm_pts;
+    std::vector<double> las_times;
+    for (int side : {-1, 1}) {
+      const double y_sfm = 6.0 * double(side);
+      for (int ix = 0; ix <= 300; ++ix) {
+        const double x_sfm = 0.10 * double(ix);
+        const double s = x_sfm / 30.0;
+        const Eigen::Vector3d c_sfm(x_sfm, 0.0, 1.5);
+        const Eigen::Vector3d drift(0.05 * s, 0.25 * s * s, 0.08 * s);
+        const Eigen::Vector3d c_nav = c_sfm - drift;
+        const Eigen::Matrix3d dR = bend_at(s);
+        const double t = 100.0 + s * double(kN - 1) * 0.8;
+        for (int iz = 0; iz <= 30; ++iz) {
+          const double z_sfm = 0.5 + 0.10 * double(iz);
+          const Eigen::Vector3d p_sfm(x_sfm, y_sfm, z_sfm);
+          const Eigen::Vector3d p_nav = c_nav + dR.transpose() * (p_sfm - c_sfm);
+          las_bent.push_back(p_nav);
+          las_aligned.push_back(p_sfm);
+          las_times.push_back(t);
+        }
+      }
+      for (int ix = 4; ix <= 26; ++ix) {
+        for (int iz = 1; iz <= 5; ++iz)
+          sfm_pts.emplace_back(double(ix), y_sfm, 0.7 + 0.45 * double(iz));
+      }
+    }
+    // Add road/ground strip (y in [-5.5, 5.5], z = 0) so roll bend around X also creates >200 mm normal error.
+    for (int ix = 0; ix <= 300; ++ix) {
+      const double x_sfm = 0.10 * double(ix);
+      const double s = x_sfm / 30.0;
+      const Eigen::Vector3d c_sfm(x_sfm, 0.0, 1.5);
+      const Eigen::Vector3d drift(0.05 * s, 0.25 * s * s, 0.08 * s);
+      const Eigen::Vector3d c_nav = c_sfm - drift;
+      const Eigen::Matrix3d dR = bend_at(s);
+      const double t = 100.0 + s * double(kN - 1) * 0.8;
+      for (int iy = -22; iy <= 22; ++iy) {
+        const double y_sfm = 0.25 * double(iy);
+        const Eigen::Vector3d p_sfm(x_sfm, y_sfm, 0.0);
+        const Eigen::Vector3d p_nav = c_nav + dR.transpose() * (p_sfm - c_sfm);
+        las_bent.push_back(p_nav);
+        las_aligned.push_back(p_sfm);
+        las_times.push_back(t);
+      }
+    }
+    for (int ix = 4; ix <= 26; ++ix) {
+      for (int iy = -4; iy <= 4; ++iy)
+        sfm_pts.emplace_back(double(ix), 1.2 * double(iy), 0.0);
+    }
+
+    const auto warp = LasDriftWarp::BuildFromAnchors(frames, &las_bent, &las_times, &sfm_pts);
+    Require(warp.Active() && warp.Stats().mode == "se3",
+            "Bent 3D street must activate SE(3) warp, got active=" +
+                std::to_string(warp.Active()) + " mode=" + warp.Stats().mode +
+                " reason=" + warp.Stats().reason);
+    Require(warp.Stats().p2p_p90_before_m > 0.12 && warp.Stats().p2p_p90_after_m < 0.020,
+            "SE(3) warp must collapse bent-street p2p P90 from >120 mm to <20 mm, got " +
+                std::to_string(warp.Stats().p2p_p90_before_m * 1e3) + " -> " +
+                std::to_string(warp.Stats().p2p_p90_after_m * 1e3) + " mm");
+    Require(warp.Stats().se3_candidate_evaluated &&
+                warp.Stats().se3_p2p_p90_after_m < warp.Stats().trans_p2p_p90_after_m * 0.25,
+            "SE(3) must beat translation-only by >4x on rotated facades");
+    Require(warp.MaxDisplacementBoundM(20.0) > warp.Stats().smooth_drift_max_m + 1.0,
+            "MaxDisplacementBoundM must include SE(3) rotational lever-arm padding");
+
+    // Bad POS-only drift guard: if LAS already matches SfM, SE(3) must strictly reject.
+    const auto rejected =
+        LasDriftWarp::BuildFromAnchors(frames, &las_aligned, &las_times, &sfm_pts);
+    Require(!rejected.Active() && rejected.Stats().mode == "none",
+            "SE(3) warp must reject POS-only drift when LAS already matches SfM");
+  }
+
+  // 2. Motion-chord 3-DOF body-frame boresight refinement eliminates asymmetric-bend Markley bias
+  //    even with 10% outlier chords, while leaving unbiased chords untouched.
+  {
+    const Eigen::Vector3d true_bias_rad(0.45 * Pi / 180.0, -0.55 * Pi / 180.0, 0.48 * Pi / 180.0);
+    const Eigen::Matrix3d r_bias = RodriguesMatrix(true_bias_rad);
+    std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> biased_chords, clean_chords;
+    for (int i = 0; i < 90; ++i) {
+      const double a = double(i) * 0.23;
+      const double el = 0.25 * std::sin(double(i) * 0.17);
+      const Eigen::Vector3d u =
+          Eigen::Vector3d(std::cos(a) * std::cos(el), std::sin(a) * std::cos(el), std::sin(el))
+              .normalized();
+      Eigen::Vector3d v = (r_bias * u).normalized();
+      if (i % 10 == 0)
+        v = (RodriguesMatrix(Eigen::Vector3d(0.15, -0.10, 0.08)) * v).normalized();  // outlier
+      biased_chords.emplace_back(u, v);
+      clean_chords.emplace_back(u, u);
+    }
+    double refine_deg = 0.0, before_deg = 0.0, after_deg = 0.0;
+    const Eigen::Matrix3d est = LasDriftWarp::RefineSharedBoresightFromChords(
+        biased_chords, &refine_deg, &before_deg, &after_deg);
+    const double err_deg =
+        Eigen::AngleAxisd(est.transpose() * r_bias).angle() * 180.0 / Pi;
+    Require(refine_deg > 0.70 && refine_deg < 1.00 && err_deg < 0.06,
+            "Chord boresight refinement failed to recover 0.85 deg bias (refine=" +
+                std::to_string(refine_deg) + ", err=" + std::to_string(err_deg) + " deg)");
+    Require(after_deg < 0.08 && before_deg > 0.50,
+            "Chord median error did not collapse after boresight refinement");
+
+    double clean_refine = -1.0;
+    const Eigen::Matrix3d est_clean =
+        LasDriftWarp::RefineSharedBoresightFromChords(clean_chords, &clean_refine);
+    Require(clean_refine == 0.0 && (est_clean - Eigen::Matrix3d::Identity()).norm() < 1e-12,
+            "Unbiased chords must return exact Identity");
+  }
+}
+
 
 void TestExportLasPlyCoverageFirstAndOrientationInvariance() {
   TempDirGuard tmp("las_ply_coverage_first");

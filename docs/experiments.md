@@ -867,3 +867,31 @@
 | Overall SSIM / Diffuse SSIM | `0.4406 / 0.4396` | **`0.4433 / 0.4410`** | **`+0.0027 / +0.0014`** |
 | 前景 `R-B` 色偏 / `depth_std_p90` | `+0.0251 / 0.2099 m` | **`-0.0014 / 0.2066 m`** | **`18×` 去色偏 / `-3.3 mm`** |
 | 分域 PSNR（`Tunnel L` / `Tunnel R` / `Outdoor L`） | `13.189 / 13.398 / 15.100 dB` | **`14.143 / 13.508 / 15.558 dB`** | **`+0.955 / +0.110 (+0.644 align) / +0.458 dB`** |
+
+### A3. `LasDriftWarp` v2 局部 `SE(3)` 半空间刚体纠偏（消除长弯曲轨迹切向旋转残差）
+
+- **根因诊断**：
+  1. 原 `LasDriftWarp` v1 仅沿轨迹锚点施加纯平移位移 `drift_k = c_sfm - c_nav`。在 `日本`（1018 机架帧、弯曲漂移 `1.01 m P90 / 1.74 m max`、实测 3 轴 SLAM 弯曲角达 `4.9°`）等长户外弯曲场景中，距轨线 $5\text{–}15\text{ m}$ 的建筑立面与竹林地面仍存在 `r · sin(δθ)` 量级（`10–40 cm`）的纯旋转杠杆臂残差，导致纯平移纠偏后 `p2p_p90` 滞留在 `67.95 mm`、`nn_p90` 滞留在 `123.87 mm`。
+  2. 直接从 `EvaluateLensImuConsistency` 的全轨 Markley 均值取 boresight 在不对称弯曲轨迹上存在约 `0.85°–1.0°` 全局偏置（将直行段引入虚假偏航），必须用对 SLAM 弯曲旋转完全不变的短窗运动弦 `d_nav → d_sfm` 剥离该偏置。
+- **根因改造**：
+  - [src/geometry/las_warp.h](../src/geometry/las_warp.h) / [src/geometry/las_warp.cpp](../src/geometry/las_warp.cpp)（`kVersion = 2`）：
+    1. 新增 `RefineSharedBoresightFromChords`：利用短窗（`dt ∈ [0.3, 6.0] s`、弦长 `>= 0.8 m`）局部运动弦在体坐标系下对 SLAM 漂移旋转不敏感的几何特性，以 3-DOF `SO(3)` 切空间红降 Cauchy IRLS（`σ = 1.5°` + 弱先验正则稳住直行滚转轴）精修共享 boresight。
+    2. 在 `SmoothAndIndex` 中对双镜验真局部旋转漂移 `δR = R_cam^T · B · R_body^T` 执行本征 `SO(3)` 测地 Huber-IRLS 时间平滑并按距离/位移/转角抽稀锚点；`EvaluateAnchorSlice` 在正半空间门控高斯权重下评估局部刚体位移 `dk = drift_k - (δR_k - I)(c_nav_k - p)`。
+    3. `BuildFromAnchors` 执行**纯平移 vs 局部 `SE(3)` 双候选自验证**：仅当 `SE(3)` 通过全部防撕裂/P90 护栏且相比纯平移在 `p2p P90` 或 `NN P90` 净改善 `>= 3%`（另一项退化 `<= 2 mm`）或挽救纯平移失败时激活 `mode = "se3"`，否则自动退回 `translation` 或拒绝（POS-only 漂移仍被严拒）。
+  - [src/geometry/supervision.cpp](../src/geometry/supervision.cpp) / [src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：`LasPointCache` 可达域扩展改用 `MaxDisplacementBoundM(MaxDepth)` 覆盖旋转杠杆臂；日志与 `las_drift_warp` 报告新增 `mode`、`boresight_chord_refined`、`boresight_refine_deg`、`smooth_rot_{med,p90,max}_deg` 与双候选评测统计；更新 [docs/supervision.md](supervision.md)。
+  - [tests/test_core_io.cpp](../tests/test_core_io.cpp)：新增 `LasDriftWarp_LocalSe3AndChordBoresight`（3D 弯曲街道立面+路面 `SE(3)` 验证、POS-only 拒收、含 10% 单向 `11.5°` 离群弦的 boresight 精修，总单测 `111` 项）。
+- **验证与实景回归（[work/a3-20261227](../work/a3-20261227)，Dev & Delivery `/W4` 零新增告警、CTest 2/2 PASS）**：
+  - `厦门室内`（纯平移弯曲对照，`rot_p90 = 0.224°`）：双候选均评测（`se3 20.69/37.25 mm` vs `translation 20.25/37.06 mm`），门控自动保持 `mode = "translation"`（`p2p_p90 44.03 → 20.25 mm`、`nn_p90 65.82 → 37.06 mm`），`check = PASS`。
+  - `友好医院`（POS-only 漂移对照，`smooth_p90 = 540.1 mm`、`rot_p90 = 0.124°`）：正确拒绝（`active = false`, `p90_regressed`），`check = PASS`。
+  - `日本`（[work/a3-20261227/日本/pre](../work/a3-20261227/日本/pre)，2035/2035 全注册、`check = PASS`）：
+    - `boresight_chord_refined = true`（`0.856°`），直行段假偏航由 `+1.0°` 清洗至 `+0.07°`，弯曲峰值段 `δR` 与独立轨迹弦角一致到 `~0.1°`。
+    - `mode = "se3"` 胜出：`p2p_med 23.16 → 15.87 mm`（对比基线 `19.20 mm` 降 **`-17.3%`**）、`p2p_p90 211.25 → 61.04 mm`（较同模型纯平移 `67.81 mm` 降 **`-10.0%`**）、`nn_p90 249.83 → 118.20 mm`（降 **`-4.4%`**），平面留存率由 `96.0%` 升至 **`99.4%`**（`2475 → 2460`）。
+    - 平面 LAS 法向融合净增 **`+11.2M`**（`277.5M → 288.7M`, **`+4.04%`**），单目/LAS 法向中位夹角 `17.436° → 16.894°`（峰值弯曲帧如 `id=1268` 单帧融合法向 `+57%`、夹角 `31.59° → 23.03°`）。
+  - **下游 `GeosunSplat 10k --eval` A/B**（RTX 4090，seed=42，`--test-every 8 --eval-photo-align`，255 留出视图，[splat-ab-base](../work/a3-20261227/splat-ab-base) vs [splat-ab-a3](../work/a3-20261227/splat-ab-a3)）：
+
+| 分段（`日本` 255 留出视图） | PSNR (`base → A3`) | Aligned PSNR (`base → A3`) | Photo-Aligned PSNR | SSIM / Aligned SSIM | `align_disp_p95` (px) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **全场景（255 视图）** | `14.6913 → 14.7223` (**`+0.0310`**) | `14.8004 → 14.8324` (**`+0.0320`**) | `15.1106 → 15.1455` (**`+0.0349`**) | `+0.0030 / +0.0033` | `2.581 → 2.532` (`-0.049`) |
+| 低弯曲段（`<550`, `n=131`） | `14.6800 → 14.6717` (`-0.0083`) | `14.8178 → 14.8070` (`-0.0108`) | `14.9668 → 14.9786` (`+0.0118`) | `+0.0007 / +0.0008` | `3.431 → 3.374` (`-0.058`) |
+| **高弯曲段（`550..950`, `n=100`）** | `14.9166 → 14.9906` (**`+0.0740`**) | `14.9999 → 15.0786` (**`+0.0787`**) | `15.4052 → 15.4753` (**`+0.0701`**) | **`+0.0060 / +0.0064`** | `1.647 → 1.574` (`-0.074`) |
+| **峰值弯曲段（`580..680`, `n=26`）** | `14.2840 → 14.3914` (**`+0.1074`**) | `14.3488 → 14.4636` (**`+0.1148`**) | `14.6479 → 14.7886` (**`+0.1407`**) | **`+0.0083 / +0.0091`** | **`1.543 → 1.344` (`-12.9%`)** |

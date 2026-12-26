@@ -116,6 +116,7 @@ int main(int argc, char** argv) {
       {"Shutter_SelectBaTracksCoversReadoutBands", geosun::TestShutterSelectBaTracksCoversReadoutBands},
       {"Cleanup_RangeScaledSigmaAndTwoViewPlaneRetention", geosun::TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention},
       {"Photometric_ActiveLightInverseSquareDecoupling", geosun::TestPhotometricActiveLightInverseSquareDecoupling},
+      {"LasDriftWarp_LocalSe3AndChordBoresight", geosun::TestLasDriftWarpLocalSe3AndChordBoresight},
   };
 
   std::string filter;

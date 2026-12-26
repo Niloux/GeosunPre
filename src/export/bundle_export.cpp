@@ -146,10 +146,18 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (options.enabled) {
     las_drift_warp.emplace(
         LasDriftWarp::Build(scene, selected, ReadSceneLas(scene), imu_time_offset));
-    const auto& ws = las_drift_warp->Stats();
+    [[maybe_unused]] const auto& ws = las_drift_warp->Stats();
     Log("LAS drift warp (" + ws.reason + "): active=" + std::string(ws.active ? "true" : "false") +
-        " clock=" + ws.clock_mode + " smooth_p90=" + std::to_string(ws.smooth_drift_p90_m * 1e3) +
-        "mm max=" + std::to_string(ws.smooth_drift_max_m * 1e3) + "mm" +
+        " mode=" + ws.mode + " clock=" + ws.clock_mode +
+        " smooth_p90=" + std::to_string(ws.smooth_drift_p90_m * 1e3) + "mm max=" +
+        std::to_string(ws.smooth_drift_max_m * 1e3) + "mm" +
+        (ws.rotation_available
+             ? (" rot_p90=" + std::to_string(ws.smooth_rot_p90_deg) + "deg max=" +
+                std::to_string(ws.smooth_rot_max_deg) + "deg" +
+                (ws.boresight_chord_refined
+                     ? (" boresight_refine=" + std::to_string(ws.boresight_refine_deg) + "deg")
+                     : std::string()))
+             : std::string()) +
         (ws.planar_valid_before > 0
              ? (" p2p_p90=" + std::to_string(ws.p2p_p90_before_m * 1e3) + "->" +
                 std::to_string(ws.p2p_p90_after_m * 1e3) + "mm nn_p90=" +

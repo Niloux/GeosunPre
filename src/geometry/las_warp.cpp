@@ -1,5 +1,6 @@
 #include "geometry/las_warp.h"
 #include "io/las.h"
+#include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,33 @@ constexpr double kEvalMaxNnDistM = 0.50;
 constexpr double kEvalMaxPlanarity = 0.04;
 constexpr size_t kEvalKnn = 12;
 constexpr int32_t kMaxDenseGridCells = 65536;
+constexpr size_t kMinChordPairs = 20;
+constexpr double kChordMinDtS = 0.3;
+constexpr double kChordMaxDtS = 6.0;
+constexpr double kChordMinLenM = 0.8;
+constexpr double kChordMaxRelLenDiff = 0.15;
+constexpr double kChordCauchyRad = 1.5 * Pi / 180.0;
+constexpr double kChordPriorWeight = 1.0;
+constexpr double kChordMaxRefineRad = 6.0 * Pi / 180.0;
+constexpr double kChordMinGainDeg = 0.05;
+constexpr double kPairRotMaxDisagreeRad = 2.0 * Pi / 180.0;
+
+Eigen::Vector3d LogSO3(const Eigen::Matrix3d& r) noexcept {
+  Eigen::Quaterniond q(r);
+  q.normalize();
+  if (q.w() < 0.0)
+    q.coeffs() = -q.coeffs();
+  const Eigen::Vector3d v = q.vec();
+  const double sin_half = v.norm();
+  if (sin_half < 1e-12)
+    return 2.0 * v;
+  const double half = std::atan2(sin_half, std::clamp(q.w(), -1.0, 1.0));
+  return (2.0 * half / sin_half) * v;
+}
+
+double RotationAngleRad(const Eigen::Matrix3d& a, const Eigen::Matrix3d& b) noexcept {
+  return LogSO3(a.transpose() * b).norm();
+}
 
 template <typename T>
 T ReadLe(const uint8_t* data, size_t offset) noexcept {
@@ -268,26 +296,110 @@ bool DetectClockModeForFrames(const std::vector<double>& sample_times,
 }  // namespace
 
 Json LasDriftWarpStats::ToJson() const {
-  return {{"version", LasDriftWarp::kVersion},
-          {"enabled", enabled},
-          {"active", active},
-          {"reason", reason},
-          {"clock_mode", clock_mode},
-          {"rig_frames", rig_frames},
-          {"spatial_anchors", spatial_anchors},
-          {"smooth_drift_med_m", smooth_drift_med_m},
-          {"smooth_drift_p90_m", smooth_drift_p90_m},
-          {"smooth_drift_max_m", smooth_drift_max_m},
-          {"eval_sfm_points", eval_sfm_points},
-          {"planar_valid_before", planar_valid_before},
-          {"planar_valid_after", planar_valid_after},
-          {"p2p_med_before_m", p2p_med_before_m},
-          {"p2p_med_after_m", p2p_med_after_m},
-          {"p2p_p90_before_m", p2p_p90_before_m},
-          {"p2p_p90_after_m", p2p_p90_after_m},
-          {"nn_p90_before_m", nn_p90_before_m},
-          {"nn_p90_after_m", nn_p90_after_m},
-          {"seconds", seconds}};
+  Json out = {{"version", LasDriftWarp::kVersion},
+              {"enabled", enabled},
+              {"active", active},
+              {"mode", mode},
+              {"reason", reason},
+              {"clock_mode", clock_mode},
+              {"rotation_available", rotation_available},
+              {"boresight_chord_refined", boresight_chord_refined},
+              {"boresight_refine_deg", boresight_refine_deg},
+              {"rig_frames", rig_frames},
+              {"spatial_anchors", spatial_anchors},
+              {"smooth_drift_med_m", smooth_drift_med_m},
+              {"smooth_drift_p90_m", smooth_drift_p90_m},
+              {"smooth_drift_max_m", smooth_drift_max_m},
+              {"smooth_rot_med_deg", smooth_rot_med_deg},
+              {"smooth_rot_p90_deg", smooth_rot_p90_deg},
+              {"smooth_rot_max_deg", smooth_rot_max_deg},
+              {"eval_sfm_points", eval_sfm_points},
+              {"planar_valid_before", planar_valid_before},
+              {"planar_valid_after", planar_valid_after},
+              {"p2p_med_before_m", p2p_med_before_m},
+              {"p2p_med_after_m", p2p_med_after_m},
+              {"p2p_p90_before_m", p2p_p90_before_m},
+              {"p2p_p90_after_m", p2p_p90_after_m},
+              {"nn_p90_before_m", nn_p90_before_m},
+              {"nn_p90_after_m", nn_p90_after_m},
+              {"seconds", seconds}};
+  if (se3_candidate_evaluated) {
+    out["translation_eval"] = {{"passed", trans_candidate_passed},
+                               {"p2p_p90_after_m", trans_p2p_p90_after_m},
+                               {"nn_p90_after_m", trans_nn_p90_after_m}};
+    out["se3_eval"] = {{"passed", se3_candidate_passed},
+                       {"p2p_p90_after_m", se3_p2p_p90_after_m},
+                       {"nn_p90_after_m", se3_nn_p90_after_m}};
+  }
+  return out;
+}
+
+Eigen::Matrix3d LasDriftWarp::RefineSharedBoresightFromChords(
+    const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>>& u_body_to_v_body,
+    double* out_refine_deg, double* out_before_med_deg, double* out_after_med_deg) {
+  if (out_refine_deg)
+    *out_refine_deg = 0.0;
+  if (out_before_med_deg)
+    *out_before_med_deg = 0.0;
+  if (out_after_med_deg)
+    *out_after_med_deg = 0.0;
+  if (u_body_to_v_body.size() < kMinChordPairs)
+    return Eigen::Matrix3d::Identity();
+
+  auto median_chord_deg = [&](const Eigen::Matrix3d& rot) {
+    std::vector<double> errs;
+    errs.reserve(u_body_to_v_body.size());
+    for (const auto& [u, v] : u_body_to_v_body) {
+      const double c = std::clamp((rot * u).dot(v), -1.0, 1.0);
+      errs.push_back(std::acos(c) * 180.0 / Pi);
+    }
+    return Quantile(std::move(errs), 0.50);
+  };
+
+  const double before_med = median_chord_deg(Eigen::Matrix3d::Identity());
+  if (out_before_med_deg)
+    *out_before_med_deg = before_med;
+
+  Eigen::Matrix3d rot = Eigen::Matrix3d::Identity();
+  for (int iter = 0; iter < 12; ++iter) {
+    const Eigen::Vector3d omega = LogSO3(rot);
+    Eigen::Matrix3d h = kChordPriorWeight * Eigen::Matrix3d::Identity();
+    Eigen::Vector3d g = -kChordPriorWeight * omega;
+    for (const auto& [u, v] : u_body_to_v_body) {
+      const Eigen::Vector3d ru = rot * u;
+      const double err = (ru - v).norm();
+      const double r = err / kChordCauchyRad;
+      const double w = 1.0 / (1.0 + r * r);
+      // J_m = -[ru]_x => J_m^T J_m = I - ru ru^T, -J_m^T (ru - v) = ru x v.
+      h.noalias() += w * (Eigen::Matrix3d::Identity() - ru * ru.transpose());
+      g.noalias() += w * ru.cross(v);
+    }
+    const Eigen::LDLT<Eigen::Matrix3d> ldlt(h);
+    if (ldlt.info() != Eigen::Success)
+      return Eigen::Matrix3d::Identity();
+    const Eigen::Vector3d step = ldlt.solve(g);
+    if (!step.allFinite())
+      return Eigen::Matrix3d::Identity();
+    rot = RodriguesMatrix(step) * rot;
+    // Re-orthonormalize via quaternion to eliminate drift across iterations.
+    rot = Eigen::Quaterniond(rot).normalized().toRotationMatrix();
+    if (step.norm() < 1e-7)
+      break;
+  }
+
+  const double refine_rad = LogSO3(rot).norm();
+  const double after_med = median_chord_deg(rot);
+  if (out_after_med_deg)
+    *out_after_med_deg = after_med;
+  if (!std::isfinite(refine_rad) || refine_rad > kChordMaxRefineRad ||
+      after_med > before_med - kChordMinGainDeg) {
+    if (out_after_med_deg)
+      *out_after_med_deg = before_med;
+    return Eigen::Matrix3d::Identity();
+  }
+  if (out_refine_deg)
+    *out_refine_deg = refine_rad * 180.0 / Pi;
+  return rot;
 }
 
 void LasDriftWarp::SmoothAndIndex(std::vector<FrameAnchor>& frames) {
@@ -318,30 +430,106 @@ void LasDriftWarp::SmoothAndIndex(std::vector<FrameAnchor>& frames) {
     }
   }
 
-  std::vector<double> norms;
+  size_t rot_count = 0;
+  for (const auto& f : frames)
+    if (f.has_rot)
+      ++rot_count;
+  const bool have_rot = (rot_count >= kMinFrames && rot_count * 2 >= n);
+  stats_.rotation_available = have_rot;
+  std::vector<Eigen::Matrix3d> smooth_rot(n, Eigen::Matrix3d::Identity());
+  if (have_rot) {
+    // Initialize every frame from nearest valid rotation anchor, then run intrinsic SO(3)
+    // geodesic Gaussian Huber IRLS so smooth multi-axis SLAM bends never suffer Euler wrap.
+    for (size_t i = 0; i < n; ++i) {
+      if (frames[i].has_rot) {
+        smooth_rot[i] = frames[i].delta_rot;
+      } else {
+        double best_dt = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < n; ++j) {
+          if (!frames[j].has_rot)
+            continue;
+          const double dt = std::abs(frames[i].sort_time - frames[j].sort_time);
+          if (dt < best_dt) {
+            best_dt = dt;
+            smooth_rot[i] = frames[j].delta_rot;
+          }
+        }
+      }
+    }
+    std::vector<double> rot_w(n, 1.0);
+    for (int iter = 0; iter < 5; ++iter) {
+      for (size_t i = 0; i < n; ++i) {
+        Eigen::Vector3d tan_sum = Eigen::Vector3d::Zero();
+        double den = 0.0;
+        const double ti = frames[i].sort_time;
+        const Eigen::Matrix3d r_ref_t = smooth_rot[i].transpose();
+        for (size_t j = 0; j < n; ++j) {
+          if (!frames[j].has_rot)
+            continue;
+          const double dt = ti - frames[j].sort_time;
+          if (std::abs(dt) > 5.0 * kTemporalSigmaS)
+            continue;
+          const double w = std::exp(-dt * dt * inv_2st2) * rot_w[j];
+          tan_sum.noalias() += w * LogSO3(r_ref_t * frames[j].delta_rot);
+          den += w;
+        }
+        if (den > 1e-12) {
+          smooth_rot[i] =
+              Eigen::Quaterniond(smooth_rot[i] * RodriguesMatrix(tan_sum / den))
+                  .normalized()
+                  .toRotationMatrix();
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (!frames[i].has_rot)
+          continue;
+        const double err = RotationAngleRad(frames[i].delta_rot, smooth_rot[i]);
+        rot_w[i] = std::min(1.0, kTemporalRotHuberRad / std::max(err, 1e-6));
+      }
+    }
+  }
+
+  std::vector<double> norms, rot_degs;
   norms.reserve(n);
+  rot_degs.reserve(n);
   frame_times_.resize(n);
   frame_nav_centers_.resize(n);
   for (size_t i = 0; i < n; ++i) {
     frames[i].drift = smooth[i];
+    frames[i].delta_rot = smooth_rot[i];
+    frames[i].has_rot = have_rot;
     frame_times_[i] = frames[i].sort_time;
     frame_nav_centers_[i] = frames[i].nav_center;
     norms.push_back(smooth[i].norm());
+    rot_degs.push_back(have_rot ? LogSO3(smooth_rot[i]).norm() * 180.0 / Pi : 0.0);
   }
   stats_.rig_frames = n;
   stats_.smooth_drift_med_m = Quantile(norms, 0.50);
   stats_.smooth_drift_p90_m = Quantile(norms, 0.90);
   stats_.smooth_drift_max_m = *std::max_element(norms.begin(), norms.end());
+  stats_.smooth_rot_med_deg = have_rot ? Quantile(rot_degs, 0.50) : 0.0;
+  stats_.smooth_rot_p90_deg = have_rot ? Quantile(rot_degs, 0.90) : 0.0;
+  stats_.smooth_rot_max_deg = have_rot ? *std::max_element(rot_degs.begin(), rot_degs.end()) : 0.0;
+  use_rotation_ = have_rot;
 
   // Arc-length decimation prevents stationary dwell periods from biasing RBF weights.
   anchors_.clear();
   anchors_.reserve(n);
+  std::vector<Eigen::Matrix3d> kept_rots;
+  kept_rots.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    const bool keep = anchors_.empty() || i + 1 == n ||
-                      (frames[i].nav_center - anchors_.back().nav_center).norm() >= kAnchorMinSpacingM ||
-                      (frames[i].drift - anchors_.back().drift).norm() >= kAnchorMinDriftDeltaM;
-    if (keep)
-      anchors_.push_back({frames[i].nav_center, frames[i].drift});
+    const bool keep =
+        anchors_.empty() || i + 1 == n ||
+        (frames[i].nav_center - anchors_.back().nav_center).norm() >= kAnchorMinSpacingM ||
+        (frames[i].drift - anchors_.back().drift).norm() >= kAnchorMinDriftDeltaM ||
+        (have_rot && RotationAngleRad(frames[i].delta_rot, kept_rots.back()) >= kAnchorMinRotDeltaRad);
+    if (keep) {
+      const Eigen::Matrix3d dr_minus_i =
+          have_rot ? Eigen::Matrix3d(frames[i].delta_rot - Eigen::Matrix3d::Identity())
+                   : Eigen::Matrix3d::Zero();
+      anchors_.push_back({frames[i].nav_center, frames[i].drift, dr_minus_i});
+      kept_rots.push_back(frames[i].delta_rot);
+    }
   }
   stats_.spatial_anchors = anchors_.size();
   all_anchor_indices_.resize(anchors_.size());
@@ -461,17 +649,20 @@ bool LasDriftWarp::EvaluateAnchorSlice(const Eigen::Vector3d& p, const Eigen::Ve
     const auto& a = anchors_[indices[i]];
     const Eigen::Vector3d diff = a.nav_center - p;
     const double d2 = diff.squaredNorm();
+    // Local SE(3) rigid displacement: drift_k + (delta_R_k - I) * (p - c_nav_k) = drift_k - (delta_R_k - I) * diff.
+    const Eigen::Vector3d dk =
+        use_rotation_ ? Eigen::Vector3d(a.drift - a.delta_rot_minus_i * diff) : a.drift;
     if (any_pos) {
       const double dot = diff.dot(u_hat);
       if (dot > 0.0) {
         const double gate = std::min(1.0, dot * inv_ramp);
         const double w = std::exp(-(d2 - d2_min_pos) * inv_2s2) * gate;
-        disp_gated.noalias() += w * a.drift;
+        disp_gated.noalias() += w * dk;
         w_gated_sum += w;
       }
     }
     const double w_iso = std::exp(-(d2 - d2_min_all) * inv_2s2);
-    disp_iso.noalias() += w_iso * a.drift;
+    disp_iso.noalias() += w_iso * dk;
     w_iso_sum += w_iso;
   }
 
@@ -581,13 +772,16 @@ LasDriftWarp LasDriftWarp::BuildFromAnchors(std::vector<FrameAnchor> frames,
 
   warp.SmoothAndIndex(frames);
 
-  if (warp.stats_.smooth_drift_med_m > kMaxSaneMedDriftM) {
+  if (warp.stats_.smooth_drift_med_m > kMaxSaneMedDriftM ||
+      warp.stats_.smooth_rot_med_deg * Pi / 180.0 > kMaxSaneMedRotRad) {
     warp.stats_.reason = "excessive_median_drift";
     warp.stats_.seconds = Seconds(started);
     return warp;
   }
+  const double smooth_rot_p90_rad = warp.stats_.smooth_rot_p90_deg * Pi / 180.0;
   if (warp.stats_.smooth_drift_p90_m < kTriggerP90M &&
-      warp.stats_.smooth_drift_max_m < kTriggerMaxM) {
+      warp.stats_.smooth_drift_max_m < kTriggerMaxM &&
+      smooth_rot_p90_rad < kTriggerRotP90Rad) {
     warp.stats_.reason = "below_drift_threshold";
     warp.stats_.seconds = Seconds(started);
     return warp;
@@ -595,6 +789,8 @@ LasDriftWarp LasDriftWarp::BuildFromAnchors(std::vector<FrameAnchor> frames,
 
   if (!sample_las_world || !sample_las_time || !eval_sfm_points ||
       sample_las_world->size() != sample_las_time->size()) {
+    warp.use_rotation_ = warp.stats_.rotation_available && smooth_rot_p90_rad >= kSe3MinRotP90Rad;
+    warp.stats_.mode = warp.use_rotation_ ? "se3" : "translation";
     warp.stats_.active = true;
     warp.stats_.reason = "active_unvalidated";
     warp.stats_.seconds = Seconds(started);
@@ -613,37 +809,104 @@ LasDriftWarp LasDriftWarp::BuildFromAnchors(std::vector<FrameAnchor> frames,
     return warp;
   }
 
-  std::vector<Eigen::Vector3d> warped_sample(sample_las_world->size());
   const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
-  ParallelFor(sample_las_world->size(), workers, 4096, [&](size_t i) {
-    warped_sample[i] =
-        (*sample_las_world)[i] + warp.Displacement((*sample_las_world)[i], (*sample_las_time)[i]);
-  });
+  auto eval_candidate = [&](bool use_rot, EvalMetrics& out_metrics, std::string& out_reason) {
+    warp.use_rotation_ = use_rot;
+    std::vector<Eigen::Vector3d> warped_sample(sample_las_world->size());
+    ParallelFor(sample_las_world->size(), workers, 4096, [&](size_t i) {
+      warped_sample[i] =
+          (*sample_las_world)[i] + warp.Displacement((*sample_las_world)[i], (*sample_las_time)[i]);
+    });
+    out_metrics = EvaluateSfMToCloud(warped_sample, *eval_sfm_points);
+    const bool no_smearing =
+        double(out_metrics.planar_valid) >= kMinPlanarRetention * double(before.planar_valid);
+    const bool no_med_regress = out_metrics.p2p_med <= before.p2p_med + kMaxMedRegressM;
+    const bool no_p90_regress =
+        out_metrics.p2p_p90 <= before.p2p_p90 && out_metrics.nn_p90 <= before.nn_p90;
+    const bool gained_p90 =
+        out_metrics.p2p_p90 <= before.p2p_p90 * (1.0 - kMinP90GainRatio) ||
+        out_metrics.nn_p90 <= before.nn_p90 * (1.0 - kMinP90GainRatio);
+    if (!no_smearing) {
+      out_reason = "planar_retention_failed";
+      return false;
+    }
+    if (!no_med_regress) {
+      out_reason = "median_regressed";
+      return false;
+    }
+    if (!no_p90_regress) {
+      out_reason = "p90_regressed";
+      return false;
+    }
+    if (!gained_p90) {
+      out_reason = "p90_gain_insufficient";
+      return false;
+    }
+    out_reason = "active";
+    return true;
+  };
 
-  const EvalMetrics after = EvaluateSfMToCloud(warped_sample, *eval_sfm_points);
-  warp.stats_.planar_valid_after = after.planar_valid;
-  warp.stats_.p2p_med_after_m = after.p2p_med;
-  warp.stats_.p2p_p90_after_m = after.p2p_p90;
-  warp.stats_.nn_p90_after_m = after.nn_p90;
+  EvalMetrics trans_m{};
+  std::string trans_reason;
+  const bool trans_ok = eval_candidate(false, trans_m, trans_reason);
+  warp.stats_.trans_candidate_passed = trans_ok;
+  warp.stats_.trans_p2p_p90_after_m = trans_m.p2p_p90;
+  warp.stats_.trans_nn_p90_after_m = trans_m.nn_p90;
 
-  const bool no_smearing =
-      double(after.planar_valid) >= kMinPlanarRetention * double(before.planar_valid);
-  const bool no_med_regress = after.p2p_med <= before.p2p_med + kMaxMedRegressM;
-  const bool no_p90_regress = after.p2p_p90 <= before.p2p_p90 && after.nn_p90 <= before.nn_p90;
-  const bool gained_p90 = after.p2p_p90 <= before.p2p_p90 * (1.0 - kMinP90GainRatio) ||
-                          after.nn_p90 <= before.nn_p90 * (1.0 - kMinP90GainRatio);
+  EvalMetrics se3_m{};
+  std::string se3_reason;
+  bool se3_ok = false;
+  const bool try_se3 = warp.stats_.rotation_available && smooth_rot_p90_rad >= kSe3MinRotP90Rad;
+  if (try_se3) {
+    warp.stats_.se3_candidate_evaluated = true;
+    se3_ok = eval_candidate(true, se3_m, se3_reason);
+    warp.stats_.se3_candidate_passed = se3_ok;
+    warp.stats_.se3_p2p_p90_after_m = se3_m.p2p_p90;
+    warp.stats_.se3_nn_p90_after_m = se3_m.nn_p90;
+  }
 
-  if (!no_smearing) {
-    warp.stats_.reason = "planar_retention_failed";
-  } else if (!no_med_regress) {
-    warp.stats_.reason = "median_regressed";
-  } else if (!no_p90_regress) {
-    warp.stats_.reason = "p90_regressed";
-  } else if (!gained_p90) {
-    warp.stats_.reason = "p90_gain_insufficient";
-  } else {
+  // Prefer SE(3) when it passes all anti-smearing/P90 gates and either rescues a failed
+  // translation warp or strictly beats translation-only by >= 3% on p2p_p90 or nn_p90 without
+  // regressing the other metric by more than 2 mm.
+  const bool se3_beats_trans =
+      se3_ok &&
+      (!trans_ok ||
+       ((se3_m.p2p_p90 <= trans_m.p2p_p90 * (1.0 - kSe3MinBeatRatio) &&
+         se3_m.nn_p90 <= trans_m.nn_p90 + 0.002) ||
+        (se3_m.nn_p90 <= trans_m.nn_p90 * (1.0 - kSe3MinBeatRatio) &&
+         se3_m.p2p_p90 <= trans_m.p2p_p90 + 0.002)));
+
+  if (se3_beats_trans) {
+    warp.use_rotation_ = true;
     warp.stats_.active = true;
+    warp.stats_.mode = "se3";
     warp.stats_.reason = "active";
+    warp.stats_.planar_valid_after = se3_m.planar_valid;
+    warp.stats_.p2p_med_after_m = se3_m.p2p_med;
+    warp.stats_.p2p_p90_after_m = se3_m.p2p_p90;
+    warp.stats_.nn_p90_after_m = se3_m.nn_p90;
+  } else if (trans_ok) {
+    warp.use_rotation_ = false;
+    for (auto& a : warp.anchors_)
+      a.delta_rot_minus_i.setZero();
+    warp.stats_.active = true;
+    warp.stats_.mode = "translation";
+    warp.stats_.reason = "active";
+    warp.stats_.planar_valid_after = trans_m.planar_valid;
+    warp.stats_.p2p_med_after_m = trans_m.p2p_med;
+    warp.stats_.p2p_p90_after_m = trans_m.p2p_p90;
+    warp.stats_.nn_p90_after_m = trans_m.nn_p90;
+  } else {
+    warp.use_rotation_ = false;
+    warp.stats_.active = false;
+    warp.stats_.mode = "none";
+    const bool report_se3 = try_se3 && se3_m.p2p_p90 < trans_m.p2p_p90;
+    const EvalMetrics& best_fail = report_se3 ? se3_m : trans_m;
+    warp.stats_.reason = report_se3 ? se3_reason : trans_reason;
+    warp.stats_.planar_valid_after = best_fail.planar_valid;
+    warp.stats_.p2p_med_after_m = best_fail.p2p_med;
+    warp.stats_.p2p_p90_after_m = best_fail.p2p_p90;
+    warp.stats_.nn_p90_after_m = best_fail.nn_p90;
   }
   warp.stats_.seconds = Seconds(started);
   return warp;
@@ -667,12 +930,95 @@ LasDriftWarp LasDriftWarp::Build(const Scene& scene, const Reconstruction& uncro
     return warp;
   }
 
+  // Extract verified 200 Hz IMU attitude and lens boresights, then refine a shared 3-DOF
+  // body-frame boresight offset via local motion chords to eliminate asymmetric-bend Markley bias.
+  std::array<bool, 2> lens_imu_ok{false, false};
+  std::array<Eigen::Matrix3d, 2> boresight{Eigen::Matrix3d::Identity(),
+                                           Eigen::Matrix3d::Identity()};
+  std::vector<Eigen::Quaterniond> body_rot;
+  bool boresight_chord_refined = false;
+  double boresight_refine_deg = 0.0;
+  const ExposureKinematics kin = ReadExposureKinematics(scene, time_offset_s);
+  if (kin.has_attitude && kin.body_rotation.size() == scene.images.size()) {
+    body_rot = kin.body_rotation;
+    for (uint32_t c = 0; c < 2; ++c) {
+      const ImuLensConsistency ic =
+          EvaluateLensImuConsistency(scene, uncropped_model, body_rot, c);
+      if (ic.verified) {
+        lens_imu_ok[c] = true;
+        boresight[c] = ic.boresight.normalized().toRotationMatrix();
+      }
+    }
+    if (lens_imu_ok[0] || lens_imu_ok[1]) {
+      std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> chords;
+      for (uint32_t c = 0; c < 2; ++c) {
+        if (!lens_imu_ok[c])
+          continue;
+        std::vector<uint32_t> seq;
+        for (const auto& exp : scene.images) {
+          if (exp.camera != c || exp.id >= uncropped_model.images.size() ||
+              !uncropped_model.images[exp.id].registered ||
+              !body_rot[exp.id].coeffs().allFinite() || !nav_positions[exp.id].allFinite())
+            continue;
+          seq.push_back(exp.id);
+        }
+        std::sort(seq.begin(), seq.end(), [&](uint32_t a, uint32_t b) {
+          const double ta = ExposureTime(scene.images[a]);
+          const double tb = ExposureTime(scene.images[b]);
+          return ta != tb ? ta < tb : a < b;
+        });
+        constexpr std::array<size_t, 3> kSteps{1, 2, 4};
+        for (size_t k = 0; k < seq.size(); ++k) {
+          const uint32_t a = seq[k];
+          const Eigen::Vector3d ca_sfm = uncropped_model.images[a].pose.Center();
+          const Eigen::Vector3d ca_nav = nav_positions[a];
+          const Eigen::Matrix3d r_cam_a = uncropped_model.images[a].pose.Rotation().toRotationMatrix();
+          const Eigen::Matrix3d r_body_a_t = body_rot[a].normalized().toRotationMatrix().transpose();
+          for (const size_t step : kSteps) {
+            if (k + step >= seq.size())
+              break;
+            const uint32_t b = seq[k + step];
+            const double dt = ExposureTime(scene.images[b]) - ExposureTime(scene.images[a]);
+            if (dt < kChordMinDtS)
+              continue;
+            if (dt > kChordMaxDtS)
+              break;
+            const Eigen::Vector3d d_sfm = uncropped_model.images[b].pose.Center() - ca_sfm;
+            const Eigen::Vector3d d_nav = nav_positions[b] - ca_nav;
+            const double l_sfm = d_sfm.norm();
+            const double l_nav = d_nav.norm();
+            if (l_sfm < kChordMinLenM || l_nav < kChordMinLenM)
+              continue;
+            if (std::abs(l_sfm - l_nav) > kChordMaxRelLenDiff * l_sfm)
+              break;
+            const Eigen::Vector3d u_body = (r_body_a_t * (d_nav / l_nav)).normalized();
+            const Eigen::Vector3d u_cam = (r_cam_a * (d_sfm / l_sfm)).normalized();
+            const Eigen::Vector3d v_body = (boresight[c].transpose() * u_cam).normalized();
+            chords.emplace_back(u_body, v_body);
+            break;
+          }
+        }
+      }
+      const Eigen::Matrix3d delta_b =
+          RefineSharedBoresightFromChords(chords, &boresight_refine_deg);
+      if (boresight_refine_deg > 0.0) {
+        boresight_chord_refined = true;
+        for (uint32_t c = 0; c < 2; ++c)
+          if (lens_imu_ok[c])
+            boresight[c] =
+                Eigen::Quaterniond(boresight[c] * delta_b).normalized().toRotationMatrix();
+      }
+    }
+  }
+
   struct FrameAccum {
     Eigen::Vector3d nav = Eigen::Vector3d::Zero();
     Eigen::Vector3d sfm = Eigen::Vector3d::Zero();
     double week_sec = 0.0;
     double full_gps = 0.0;
     int count = 0;
+    std::array<Eigen::Matrix3d, 2> rots{Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
+    int rot_count = 0;
   };
   std::map<int, FrameAccum> by_frame;
   Eigen::Vector3d cam_lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
@@ -690,6 +1036,17 @@ LasDriftWarp LasDriftWarp::Build(const Scene& scene, const Reconstruction& uncro
     acc.week_sec += exp.seconds + time_offset_s;
     acc.full_gps += ExposureTime(exp) + time_offset_s;
     ++acc.count;
+    if (exp.camera < 2 && lens_imu_ok[exp.camera] && exp.id < body_rot.size() &&
+        body_rot[exp.id].coeffs().allFinite() && acc.rot_count < 2) {
+      const Eigen::Matrix3d r_cam_t =
+          uncropped_model.images[exp.id].pose.Rotation().toRotationMatrix().transpose();
+      const Eigen::Matrix3d r_body_t =
+          body_rot[exp.id].normalized().toRotationMatrix().transpose();
+      acc.rots[size_t(acc.rot_count++)] =
+          Eigen::Quaterniond(r_cam_t * boresight[exp.camera] * r_body_t)
+              .normalized()
+              .toRotationMatrix();
+    }
     cam_lo = cam_lo.cwiseMin(c_nav);
     cam_hi = cam_hi.cwiseMax(c_nav);
   }
@@ -707,6 +1064,19 @@ LasDriftWarp LasDriftWarp::Build(const Scene& scene, const Reconstruction& uncro
     a.sort_time = a.full_gps;
     a.nav_center = acc.nav * inv;
     a.drift = (acc.sfm - acc.nav) * inv;
+    if (acc.rot_count == 1) {
+      a.delta_rot = acc.rots[0];
+      a.has_rot = true;
+    } else if (acc.rot_count == 2) {
+      const Eigen::Vector3d diff = LogSO3(acc.rots[0].transpose() * acc.rots[1]);
+      if (diff.norm() <= kPairRotMaxDisagreeRad) {
+        a.delta_rot =
+            Eigen::Quaterniond(acc.rots[0] * RodriguesMatrix(0.5 * diff))
+                .normalized()
+                .toRotationMatrix();
+        a.has_rot = true;
+      }
+    }
     frames.push_back(a);
   }
   if (frames.size() < kMinFrames) {
@@ -719,13 +1089,17 @@ LasDriftWarp LasDriftWarp::Build(const Scene& scene, const Reconstruction& uncro
   {
     std::vector<FrameAnchor> probe_frames = frames;
     warp.SmoothAndIndex(probe_frames);
-    if (warp.stats_.smooth_drift_med_m > kMaxSaneMedDriftM) {
+    warp.stats_.boresight_chord_refined = boresight_chord_refined;
+    warp.stats_.boresight_refine_deg = boresight_refine_deg;
+    if (warp.stats_.smooth_drift_med_m > kMaxSaneMedDriftM ||
+        warp.stats_.smooth_rot_med_deg * Pi / 180.0 > kMaxSaneMedRotRad) {
       warp.stats_.reason = "excessive_median_drift";
       warp.stats_.seconds = Seconds(started);
       return warp;
     }
     if (warp.stats_.smooth_drift_p90_m < kTriggerP90M &&
-        warp.stats_.smooth_drift_max_m < kTriggerMaxM) {
+        warp.stats_.smooth_drift_max_m < kTriggerMaxM &&
+        warp.stats_.smooth_rot_p90_deg * Pi / 180.0 < kTriggerRotP90Rad) {
       warp.stats_.reason = "below_drift_threshold";
       warp.stats_.seconds = Seconds(started);
       return warp;
@@ -767,6 +1141,8 @@ LasDriftWarp LasDriftWarp::Build(const Scene& scene, const Reconstruction& uncro
   }
 
   warp = BuildFromAnchors(std::move(frames), &sample_xyz, &sample_time, &eval_sfm, clock_mode);
+  warp.stats_.boresight_chord_refined = boresight_chord_refined;
+  warp.stats_.boresight_refine_deg = boresight_refine_deg;
   warp.stats_.seconds = Seconds(started);
   return warp;
 }

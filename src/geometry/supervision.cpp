@@ -216,7 +216,7 @@ class LasPointCache {
                              header.scale[axis]);
     const bool apply_warp = drift_warp && drift_warp->Active();
     const double warp_pad_m =
-        apply_warp ? std::max(1.0, drift_warp->Stats().smooth_drift_max_m + 0.5) : 0.0;
+        apply_warp ? std::max(1.0, drift_warp->MaxDisplacementBoundM(MaxDepth) + 0.5) : 0.0;
     const double reach_margin = MaxDepth + 2.5 + warp_pad_m;
     const auto reach_bounds = model ? ModelReachBounds(header, *model, reach_margin)
                                     : std::nullopt;
