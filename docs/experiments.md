@@ -841,3 +841,29 @@
 | **`友好医院`** | `594 → 594` | `F → T` (`89.47% → 93.80%`) | `1.1563/3.1795 → 1.0174/2.2281` (**`-12.0% / -29.9%`**) | `5.3/32.5 → 5.3/32.4` | `polish=T`，`check=PASS` |
 | **`电力`** | `740 → 740` | `F → T` (`88.93% → 96.08%`) | `0.7005/2.1153 → 0.5577/1.5891` (**`-20.4% / -24.9%`**) | `28.1/102.0 → 6.7/70.7` (**`-76.2% / -30.7%`**) | `00237-R` 稳定，`00249-L` 主解 `2.54→1.99 px`；`polish` 仍由 `00249-L/00250-L`（高角加速 `330°/s²` + 重复绝缘子）健康护栏拦截 |
 | **`展厅`**（对照） | `588 → 588` | `T → T` (`98.42%`) | `0.842/2.013 → 0.843/2.015` | 持平 | 零回退，`polish=T`，`check=PASS` |
+
+### A2. 主动光源反平方律光度标定 + 运动模糊权重解耦（`photometric_version = 8`）
+
+- **根因诊断**：
+  1. **静态环境光假设在机载主动补光/手电筒隧道（`涵洞`）崩溃**：同一点随相机逼近/远离产生 $I \propto (d / \sqrt{\cos\alpha})^{-\gamma}$ 的距离衰减，静态反照率模型将其全部吸收为留出残差（`holdout p50 = 0.2186 EV > 0.18 EV`），导致整景 `calibrated = false`，连带关闭了 `points3D.ply` 漫反射重着色（`0%`）与 `blur_weights` 运动模糊降权。
+  2. **加性镜片耀斑与室外-隧道双照度域耦合**：实景逐图与 `GeosunSplat` A/B 诊断表明，`涵洞` 机载 LED 补光灯在右镜头上角形成恒定加性耀斑（`CameraVeilingGlare`），直接对主动光交付图执行乘性 `1/vig` / `EV` / `WB` 烘焙会放大镜片耀斑、不可逆裁切室外树冠高光（`Outdoor` `photoAlign -0.92 dB`、`SSIM -0.02`），并与下游 `CameraLightGrid` 产生 `+0.35 EV` 全局增益冲突。
+  3. **运动模糊权重误绑定 `photometric.calibrated`**：`ComputeMotionBlurWeights` 仅依赖静态锐度与角速度，却在 `calibrated == false` 时被整体跳过。
+- **根因改造**：
+  - [src/geometry/photometric.h](../src/geometry/photometric.h) / [src/geometry/photometric_internal.h](../src/geometry/photometric_internal.h) / [src/geometry/photometric_tracks.cpp](../src/geometry/photometric_tracks.cpp) / [src/geometry/photometric_solver.cpp](../src/geometry/photometric_solver.cpp) / [src/geometry/photometric.cpp](../src/geometry/photometric.cpp)：
+    1. 轨迹观测记录有效光学距离 `log2_eff_dist = log2(d / sqrt(cos_inc))`；常规环境光解算后执行 `< 1 ms` 未裁剪轨迹距-亮斜率物理探针 `ProbeActiveLightSlope`（环境光场景零额外开销）。
+    2. 命中主动光源后，经 `SolveActiveLightLuminanceSchur` 联合求解 `[e, vig, gamma >= 0]`（混合室外+隧道场景二次与方向光束锥 `a_rig * beam` 联合精修以防伪 `gamma` 漏入室外帧），并在 `SolveChannelSchur` 中启用**双镜共享光学暗角 + 零盘均值左右灯具/耀斑非对称项 `asym`** 及混合照度域平滑解耦（`delta_ev / delta_rg / delta_bg`，保持成对 L/R 严格一致），仅当留出集误差下降 `>= 0.015 EV` 且 `>= 5%` 时激活。
+    3. 主动光交付走物理保真的 `active_light_passthrough`（无损 DCT 裁剪直通交付原图给下游 `CameraLightGrid` + `CameraVeilingGlare`，消除耀斑放大与高光裁切并使照片导出提速 `3.1×`），同时用校准后的 `(d / ref_d)^gamma` 距离补偿驱动 `srgb_cal` 完成 `points3D.ply` 去反光漫反射重着色；常规环境光场景（`active_light == false`）保持 100% 逐位一致。
+  - [src/geometry/static_masks_detectors.cpp](../src/geometry/static_masks_detectors.cpp) / [src/geometry/static_masks.cpp](../src/geometry/static_masks.cpp) / [src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：将 `ComputeMotionBlurWeights` 与 `kFlagHasBlurWeights` 彻底与 `photometric.calibrated` 解耦；同步升级 `CheckBundle` 区分 `images_normalized` 与 `has_blur_weights`；更新 [docs/output.md](output.md) 与 [docs/cache.md](cache.md)。
+  - [tests/test_geometry_supervision.cpp](../tests/test_geometry_supervision.cpp)：新增 `Photometric_ActiveLightInverseSquareDecoupling`（覆盖纯主动光隧道、纯环境光对照、混合室外+隧道非对称光束与日光/LED 色温跃迁，总单测 `110` 项）。
+- **验证与 `GeosunSplat 10k --eval` A/B（[work/a2-20261227](../work/a2-20261227)，Dev & Delivery `/W4` 零新增告警、CTest 2/2 PASS）**：
+  - `小场景`（环境光对照，[work/a2-20261227/小场景-v4-ctrl](../work/a2-20261227/小场景-v4-ctrl)）：`active_light=false`、`holdout_p50=0.045285 EV`、`new_clip=0.3538%`、`depth_pixels=181,071,084`、`diffuse=87.52%`、`check=PASS`（与基线逐位一致）。
+  - `涵洞`（[work/a2-20261227/涵洞-v4](../work/a2-20261227/涵洞-v4)，`check=PASS`）：`calibrated: F → T`，`holdout p50 0.2186 → 0.1403 EV`（**`-35.8%`**）、`p90 1.1745 → 0.7046 EV`（**`-40.0%`**），`gamma p10/p50/p90 = 0.132/0.919/1.410`，`regime_decoupled=true (ambient=104, active=502, delta_ev=+1.374 EV)`，`diffuse_recoloring: 0.0% → 80.16%`（`1,642,773/2,049,490` pts，`med_views=15`），`blur_atten=14`，照片导出 `38.2 s → 12.2 s`。
+  - **下游 `GeosunSplat 10k --eval` A/B**（RTX 4090，seed=42，`--test-every 8 --eval-photo-align`，104 留出视图，[splat-ab-base](../work/a2-20261227/splat-ab-base) vs [splat-ab-a2v4](../work/a2-20261227/splat-ab-a2v4)）：
+
+| 指标（`涵洞` 104 留出视图） | 基线 (`base`) | A2 终版 (`a2v4`) | 变化 |
+| --- | :---: | :---: | :---: |
+| Overall PSNR / Photo-Aligned PSNR | `13.5710 / 14.2422 dB` | **`14.0195 / 14.5990 dB`** | **`+0.4485 / +0.3568 dB`** |
+| Diffuse PSNR / Photo-Aligned PSNR | `13.6760 / 14.2911 dB` | **`14.0360 / 14.6568 dB`** | **`+0.3600 / +0.3657 dB`** |
+| Overall SSIM / Diffuse SSIM | `0.4406 / 0.4396` | **`0.4433 / 0.4410`** | **`+0.0027 / +0.0014`** |
+| 前景 `R-B` 色偏 / `depth_std_p90` | `+0.0251 / 0.2099 m` | **`-0.0014 / 0.2066 m`** | **`18×` 去色偏 / `-3.3 mm`** |
+| 分域 PSNR（`Tunnel L` / `Tunnel R` / `Outdoor L`） | `13.189 / 13.398 / 15.100 dB` | **`14.143 / 13.508 / 15.558 dB`** | **`+0.955 / +0.110 (+0.644 align) / +0.458 dB`** |

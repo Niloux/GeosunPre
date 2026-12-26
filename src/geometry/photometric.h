@@ -30,6 +30,8 @@ struct PhotometricViewData {
 struct PhotometricCalibration {
   bool calibrated = false;
   bool wb_calibrated = false;
+  bool active_light = false;
+  double active_light_ref_dist_m = 2.0;
   // [camera 0..1][channel R/G/B][r^2, r^4, r^6] log2 vignetting polynomial coefficients:
   // V_{c,k}(rho) = exp2(c0*rho^2 + c1*rho^4 + c2*rho^6).
   std::array<std::array<std::array<double, 3>, 3>, 2> vig_coeffs_rgb{};
@@ -38,6 +40,7 @@ struct PhotometricCalibration {
   std::vector<double> exposure_ev;
   std::vector<double> pixel_ev_shift;
   std::vector<double> residual_ev;
+  std::vector<double> active_light_gamma;  // per-image inverse-square attenuation exponent [0, 2.5]
   std::vector<uint8_t> exposure_valid;
   std::vector<std::array<double, 3>> wb_gains;  // RGB gains normalized to unit luminance
   Json report;

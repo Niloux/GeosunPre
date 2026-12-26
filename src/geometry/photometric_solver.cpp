@@ -133,11 +133,35 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
                        const std::array<int, 2>& vig_order, bool exif_prior_active,
                        const std::vector<double>& exif_rel,
                        const std::vector<uint8_t>& exif_valid, int iters, double huber_delta,
-                       ChannelSolution& sol) {
-  const std::array<int, 2> v_base{int(n_imgs), int(n_imgs) + vig_order[0]};
-  const int p_dim = int(n_imgs) + vig_order[0] + vig_order[1];
+                       ChannelSolution& sol, const std::vector<double>* active_gamma,
+                       const std::vector<double>* active_weight, double ref_log2_dist) {
+  const bool use_active_gamma = active_gamma && active_gamma->size() == n_imgs;
+  const bool use_active_beam = active_weight && active_weight->size() == n_imgs;
+  // Under active illumination, tie optical vignetting identically across the two identical
+  // fisheye lenses and absorb any L/R directional lamp or lens-flare asymmetry into an
+  // orthogonal zero-disk-mean nuisance term that is never inverted on delivered JPEGs.
+  const bool shared_active_vig = use_active_gamma && vig_order[0] > 0 && vig_order[1] > 0;
+  const int shared_ord = shared_active_vig ? std::min(vig_order[0], vig_order[1]) : 0;
+  const std::array<int, 2> v_base =
+      shared_active_vig ? std::array<int, 2>{int(n_imgs), int(n_imgs)}
+                        : std::array<int, 2>{int(n_imgs), int(n_imgs) + vig_order[0]};
+  const int asym_base =
+      shared_active_vig ? int(n_imgs) + shared_ord : int(n_imgs) + vig_order[0] + vig_order[1];
+  const int asym_dim = shared_active_vig ? 2 : 0;
+  const std::array<int, 2> b_order{
+      (use_active_beam && vig_order[0] > 0) ? 2 : 0,
+      (use_active_beam && vig_order[1] > 0) ? 2 : 0};
+  const std::array<int, 2> b_base{asym_base + asym_dim, asym_base + asym_dim + b_order[0]};
+  const int p_dim = b_base[1] + b_order[1];
   if (sol.e.size() != n_imgs)
     sol.e.assign(n_imgs, 0.0);
+
+  auto obs_y = [&](const TrackObs& o) -> double {
+    double y = double(o.log2_rgb[ch]);
+    if (use_active_gamma)
+      y += (*active_gamma)[o.slot] * (double(o.log2_eff_dist) - ref_log2_dist);
+    return y;
+  };
 
   const bool use_dense = (p_dim <= 1200);
   Eigen::MatrixXd H_dense;
@@ -148,14 +172,23 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
     obs_weights[ti].assign(tracks[ti].obs.size(), 1.0);
   std::vector<double> temp_weights(temporal_edges.size(), 1.0);
 
-  auto vig_eval = [&](uint8_t cam, float rho) -> double {
-    const int ord = vig_order[cam];
+  auto rad_eval = [&](uint8_t cam, uint32_t slot, float rho) -> double {
+    const int ord = shared_active_vig ? shared_ord : vig_order[cam];
     if (ord == 0)
       return 0.0;
     const double r2 = double(rho) * double(rho);
-    double v = sol.vig[cam][0] * r2 + sol.vig[cam][1] * r2 * r2;
+    const double r4 = r2 * r2;
+    const double p0 = r2 - kDiskMeanR2;
+    const double p1 = r4 - kDiskMeanR4;
+    double v = sol.vig[cam][0] * r2 + sol.vig[cam][1] * r4;
     if (ord >= 3)
-      v += sol.vig[cam][2] * r2 * r2 * r2;
+      v += sol.vig[cam][2] * r4 * r2;
+    if (shared_active_vig) {
+      const double sc = (cam == 0) ? -1.0 : 1.0;
+      v += sc * (sol.asym[0] * p0 + sol.asym[1] * p1);
+    }
+    if (b_order[cam] > 0)
+      v += (*active_weight)[slot] * (sol.beam[cam][0] * p0 + sol.beam[cam][1] * p1);
     return v;
   };
 
@@ -177,7 +210,7 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
           continue;
         const double w = obs_weights[ti][oi];
         sum_w += w;
-        sum_wy += w * (double(o.log2_rgb[ch]) - sol.e[o.slot] - vig_eval(o.cam, o.rho));
+        sum_wy += w * (obs_y(o) - sol.e[o.slot] - rad_eval(o.cam, o.slot, o.rho));
       }
       if (sum_w <= 1e-12)
         continue;
@@ -187,7 +220,7 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
         if (!o.active)
           continue;
         const double res =
-            std::abs(double(o.log2_rgb[ch]) - sol.e[o.slot] - vig_eval(o.cam, o.rho) - L_t);
+            std::abs(obs_y(o) - sol.e[o.slot] - rad_eval(o.cam, o.slot, o.rho) - L_t);
         obs_weights[ti][oi] = res < huber_delta ? 1.0 : huber_delta / std::max(res, 1e-6);
       }
     }
@@ -239,7 +272,7 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
         ++active_cnt;
         const double w = obs_weights[ti][oi];
         W_t += w;
-        Y_t += w * double(o.log2_rgb[ch]);
+        Y_t += w * obs_y(o);
       }
       if (active_cnt < 2 || W_t <= 1e-12)
         continue;
@@ -260,16 +293,42 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
         if (!o.active)
           continue;
         const double w = obs_weights[ti][oi];
-        const double y = double(o.log2_rgb[ch]);
-        const int ord = vig_order[o.cam];
+        const double y = obs_y(o);
+        const int ord = shared_active_vig ? shared_ord : vig_order[o.cam];
         const double r2 = double(o.rho) * double(o.rho);
         const double r4 = r2 * r2;
         const double r6 = r4 * r2;
-        int cols[4] = {int(o.slot), 0, 0, 0};
-        double vals[4] = {1.0, r2, r4, r6};
-        const int k_dim = 1 + ord;
-        for (int a = 0; a < ord; ++a)
-          cols[1 + a] = v_base[o.cam] + a;
+        const double p0 = r2 - kDiskMeanR2;
+        const double p1 = r4 - kDiskMeanR4;
+        int cols[8] = {int(o.slot), 0, 0, 0, 0, 0, 0, 0};
+        double vals[8] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        int k_dim = 1;
+        if (ord >= 1) {
+          cols[k_dim] = v_base[o.cam] + 0;
+          vals[k_dim++] = r2;
+        }
+        if (ord >= 2) {
+          cols[k_dim] = v_base[o.cam] + 1;
+          vals[k_dim++] = r4;
+        }
+        if (ord >= 3) {
+          cols[k_dim] = v_base[o.cam] + 2;
+          vals[k_dim++] = r6;
+        }
+        if (shared_active_vig) {
+          const double sc = (o.cam == 0) ? -1.0 : 1.0;
+          cols[k_dim] = asym_base + 0;
+          vals[k_dim++] = sc * p0;
+          cols[k_dim] = asym_base + 1;
+          vals[k_dim++] = sc * p1;
+        }
+        if (b_order[o.cam] > 0) {
+          const double aw = (*active_weight)[o.slot];
+          cols[k_dim] = b_base[o.cam] + 0;
+          vals[k_dim++] = aw * p0;
+          cols[k_dim] = b_base[o.cam] + 1;
+          vals[k_dim++] = aw * p1;
+        }
 
         for (int a = 0; a < k_dim; ++a) {
           add_g(cols[a], w * vals[a]);
@@ -326,11 +385,26 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
     }
     for (int d = 0; d < p_dim; ++d)
       add_diag(d, 1e-6);
+    if (shared_active_vig) {
+      if (shared_ord >= 2)
+        add_diag(v_base[0] + 1, kVigRegOrder2);
+      if (shared_ord >= 3)
+        add_diag(v_base[0] + 2, kVigRegOrder3);
+      add_diag(asym_base + 0, kActiveLightBeamReg0);
+      add_diag(asym_base + 1, kActiveLightBeamReg1);
+    } else {
+      for (int c = 0; c < 2; ++c) {
+        if (vig_order[c] >= 2)
+          add_diag(v_base[c] + 1, kVigRegOrder2);
+        if (vig_order[c] >= 3)
+          add_diag(v_base[c] + 2, kVigRegOrder3);
+      }
+    }
     for (int c = 0; c < 2; ++c) {
-      if (vig_order[c] >= 2)
-        add_diag(v_base[c] + 1, kVigRegOrder2);
-      if (vig_order[c] >= 3)
-        add_diag(v_base[c] + 2, kVigRegOrder3);
+      if (b_order[c] > 0) {
+        add_diag(b_base[c] + 0, kActiveLightBeamReg0);
+        add_diag(b_base[c] + 1, kActiveLightBeamReg1);
+      }
     }
 
     if (use_dense) {
@@ -359,15 +433,398 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
     const double med = MedianOf(std::move(lc_vals));
     for (size_t s = 0; s < n_imgs; ++s)
       sol.e[s] = std::clamp(theta[int(s)] - med, -12.0, 12.0);
+    sol.asym = {0.0, 0.0};
+    if (shared_active_vig) {
+      sol.asym[0] = theta[asym_base + 0];
+      sol.asym[1] = theta[asym_base + 1];
+    }
     for (int c = 0; c < 2; ++c) {
       sol.vig[c] = {0.0, 0.0, 0.0};
-      for (int a = 0; a < vig_order[c]; ++a)
+      const int ord = shared_active_vig ? shared_ord : vig_order[c];
+      for (int a = 0; a < ord; ++a)
         sol.vig[c][size_t(a)] = theta[v_base[c] + a];
+      sol.beam[c] = {0.0, 0.0};
+      for (int a = 0; a < b_order[c]; ++a)
+        sol.beam[c][size_t(a)] = theta[b_base[c] + a];
     }
 
     if (iter + 1 < iters)
       init_weights_from_state();
   }
+  return true;
+}
+
+void ProbeActiveLightSlope(const std::vector<PhotometricTrack>& tracks,
+                           const std::array<ChannelSolution, 3>& ch_sol,
+                           const std::array<int, 2>& vig_order, size_t& out_probe_tracks,
+                           double& out_median_gamma, double& out_p75_gamma) {
+  out_probe_tracks = 0;
+  out_median_gamma = 0.0;
+  out_p75_gamma = 0.0;
+  auto vig_log2 = [&](uint8_t cam, int ch, float rho) -> double {
+    const int ord = vig_order[cam];
+    if (ord == 0)
+      return 0.0;
+    const double r2 = double(rho) * double(rho);
+    double v = ch_sol[ch].vig[cam][0] * r2 + ch_sol[ch].vig[cam][1] * r2 * r2;
+    if (ord >= 3)
+      v += ch_sol[ch].vig[cam][2] * r2 * r2 * r2;
+    return v;
+  };
+  std::vector<double> slopes_post, slopes_pre;
+  slopes_post.reserve(tracks.size() / 2);
+  slopes_pre.reserve(tracks.size() / 2);
+  std::vector<double> us, rs_post, rs_pre;
+  for (const auto& tr : tracks) {
+    if (tr.holdout || tr.obs.size() < 2)
+      continue;
+    us.clear();
+    rs_post.clear();
+    rs_pre.clear();
+    double u_min = 1e30, u_max = -1e30;
+    for (const auto& o : tr.obs) {
+      // Probe raw untrimmed observations: ambient Pass 1 trimming discards high-leverage near/far
+      // observations precisely when inverse-square active lighting is present.
+      const double u = double(o.log2_eff_dist);
+      if (!std::isfinite(u))
+        continue;
+      const double y0 = double(o.log2_rgb[0]) - ch_sol[0].e[o.slot];
+      const double y1 = double(o.log2_rgb[1]) - ch_sol[1].e[o.slot];
+      const double y2 = double(o.log2_rgb[2]) - ch_sol[2].e[o.slot];
+      const double r0 = y0 - vig_log2(o.cam, 0, o.rho);
+      const double r1 = y1 - vig_log2(o.cam, 1, o.rho);
+      const double r2 = y2 - vig_log2(o.cam, 2, o.rho);
+      us.push_back(u);
+      rs_pre.push_back(0.2126 * y0 + 0.7152 * y1 + 0.0722 * y2);
+      rs_post.push_back(0.2126 * r0 + 0.7152 * r1 + 0.0722 * r2);
+      u_min = std::min(u_min, u);
+      u_max = std::max(u_max, u);
+    }
+    if (us.size() < 2 || u_max - u_min < kActiveLightMinDistSpanLog2)
+      continue;
+    double mean_u = 0.0, mean_post = 0.0, mean_pre = 0.0;
+    for (size_t k = 0; k < us.size(); ++k) {
+      mean_u += us[k];
+      mean_post += rs_post[k];
+      mean_pre += rs_pre[k];
+    }
+    const double inv_k = 1.0 / double(us.size());
+    mean_u *= inv_k;
+    mean_post *= inv_k;
+    mean_pre *= inv_k;
+    double cov_post = 0.0, cov_pre = 0.0, var = 0.0;
+    for (size_t k = 0; k < us.size(); ++k) {
+      const double du = us[k] - mean_u;
+      cov_post += du * (rs_post[k] - mean_post);
+      cov_pre += du * (rs_pre[k] - mean_pre);
+      var += du * du;
+    }
+    if (var > 1e-4) {
+      slopes_post.push_back(std::clamp(-cov_post / var, -4.0, 4.0));
+      slopes_pre.push_back(std::clamp(-cov_pre / var, -4.0, 4.0));
+    }
+  }
+  out_probe_tracks = slopes_post.size();
+  if (!slopes_post.empty()) {
+    out_median_gamma =
+        std::max(PercentileOf(slopes_post, 0.50), PercentileOf(slopes_pre, 0.50));
+    out_p75_gamma =
+        std::max(PercentileOf(slopes_post, 0.75), PercentileOf(slopes_pre, 0.75));
+  }
+}
+
+bool SolveActiveLightLuminanceSchur(size_t n_imgs, const std::vector<PhotometricTrack>& tracks,
+                                    const std::vector<std::pair<int, int>>& temporal_edges,
+                                    const std::vector<int>& comp_anchors,
+                                    const std::vector<int>& largest_comp,
+                                    const std::array<int, 2>& vig_order, double ref_log2_dist,
+                                    int iters, double huber_delta,
+                                    std::vector<double>& out_gamma,
+                                    const std::vector<double>* active_weight) {
+  const bool use_active_beam = active_weight && active_weight->size() == n_imgs;
+  const std::array<int, 2> v_base{int(n_imgs), int(n_imgs) + vig_order[0]};
+  const int g_base = int(n_imgs) + vig_order[0] + vig_order[1];
+  const std::array<int, 2> b_order{
+      (use_active_beam && vig_order[0] > 0) ? 2 : 0,
+      (use_active_beam && vig_order[1] > 0) ? 2 : 0};
+  const std::array<int, 2> b_base{g_base + int(n_imgs), g_base + int(n_imgs) + b_order[0]};
+  const int p_dim = b_base[1] + b_order[1];
+  if (n_imgs < 2 || iters <= 0)
+    return false;
+
+  std::vector<double> e(n_imgs, 0.0);
+  std::array<std::array<double, 3>, 2> vig{};
+  std::array<std::array<double, 2>, 2> beam{};
+  std::vector<double> gamma(n_imgs, 0.0);
+  std::vector<uint8_t> pinned_zero(n_imgs, 0);
+
+  const bool use_dense = (p_dim <= 1200);
+  Eigen::MatrixXd H_dense;
+  Eigen::VectorXd rhs_dense;
+  std::vector<Eigen::Triplet<double>> triplets;
+
+  // Precompute track luminances once.
+  std::vector<std::vector<double>> track_lum(tracks.size());
+  std::vector<std::vector<double>> obs_weights(tracks.size());
+  for (size_t ti = 0; ti < tracks.size(); ++ti) {
+    const auto& tr = tracks[ti];
+    track_lum[ti].resize(tr.obs.size(), 0.0);
+    obs_weights[ti].assign(tr.obs.size(), 1.0);
+    for (size_t oi = 0; oi < tr.obs.size(); ++oi) {
+      const auto& o = tr.obs[oi];
+      const double lr = std::exp2(double(o.log2_rgb[0]));
+      const double lg = std::exp2(double(o.log2_rgb[1]));
+      const double lb = std::exp2(double(o.log2_rgb[2]));
+      track_lum[ti][oi] = std::log2(std::max(0.2126 * lr + 0.7152 * lg + 0.0722 * lb, 1e-6));
+    }
+  }
+  std::vector<double> temp_weights(temporal_edges.size(), 1.0);
+  std::vector<double> gamma_temp_weights(temporal_edges.size(), 1.0);
+
+  auto rad_eval = [&](uint8_t cam, uint32_t slot, float rho) -> double {
+    const int ord = vig_order[cam];
+    if (ord == 0)
+      return 0.0;
+    const double r2 = double(rho) * double(rho);
+    const double r4 = r2 * r2;
+    double v = vig[cam][0] * r2 + vig[cam][1] * r4;
+    if (ord >= 3)
+      v += vig[cam][2] * r4 * r2;
+    if (b_order[cam] > 0)
+      v += (*active_weight)[slot] *
+           (beam[cam][0] * (r2 - kDiskMeanR2) + beam[cam][1] * (r4 - kDiskMeanR4));
+    return v;
+  };
+
+  struct Entry {
+    int col = 0;
+    double val = 0.0;
+  };
+  std::vector<Entry> g_vec;
+  g_vec.reserve(96);
+  Eigen::VectorXd theta = Eigen::VectorXd::Zero(p_dim);
+  const int pin_start_iter = std::max(2, iters / 2);
+
+  for (int iter = 0; iter < iters; ++iter) {
+    if (use_dense) {
+      H_dense.setZero(p_dim, p_dim);
+      rhs_dense.setZero(p_dim);
+    } else {
+      triplets.clear();
+      triplets.reserve(tracks.size() * 96 + temporal_edges.size() * 8 + n_imgs * 4);
+      rhs_dense.setZero(p_dim);
+    }
+
+    for (size_t ti = 0; ti < tracks.size(); ++ti) {
+      const auto& tr = tracks[ti];
+      if (tr.holdout)
+        continue;
+      double W_t = 0.0, Y_t = 0.0;
+      int active_cnt = 0;
+      for (size_t oi = 0; oi < tr.obs.size(); ++oi) {
+        if (!tr.obs[oi].active)
+          continue;
+        ++active_cnt;
+        const double w = obs_weights[ti][oi];
+        W_t += w;
+        Y_t += w * track_lum[ti][oi];
+      }
+      if (active_cnt < 2 || W_t <= 1e-12)
+        continue;
+
+      g_vec.clear();
+      auto add_g = [&](int col, double v) {
+        for (auto& ent : g_vec) {
+          if (ent.col == col) {
+            ent.val += v;
+            return;
+          }
+        }
+        g_vec.push_back({col, v});
+      };
+
+      for (size_t oi = 0; oi < tr.obs.size(); ++oi) {
+        const auto& o = tr.obs[oi];
+        if (!o.active)
+          continue;
+        const double w = obs_weights[ti][oi];
+        const double y = track_lum[ti][oi];
+        const int ord = vig_order[o.cam];
+        const double r2 = double(o.rho) * double(o.rho);
+        const double r4 = r2 * r2;
+        const double r6 = r4 * r2;
+        const double neg_du = -(double(o.log2_eff_dist) - ref_log2_dist);
+        int cols[7] = {int(o.slot), g_base + int(o.slot), 0, 0, 0, 0, 0};
+        double vals[7] = {1.0, neg_du, 0.0, 0.0, 0.0, 0.0, 0.0};
+        int k_dim = 2;
+        if (ord >= 1) {
+          cols[k_dim] = v_base[o.cam] + 0;
+          vals[k_dim++] = r2;
+        }
+        if (ord >= 2) {
+          cols[k_dim] = v_base[o.cam] + 1;
+          vals[k_dim++] = r4;
+        }
+        if (ord >= 3) {
+          cols[k_dim] = v_base[o.cam] + 2;
+          vals[k_dim++] = r6;
+        }
+        if (b_order[o.cam] > 0) {
+          const double aw = (*active_weight)[o.slot];
+          cols[k_dim] = b_base[o.cam] + 0;
+          vals[k_dim++] = aw * (r2 - kDiskMeanR2);
+          cols[k_dim] = b_base[o.cam] + 1;
+          vals[k_dim++] = aw * (r4 - kDiskMeanR4);
+        }
+
+        for (int a = 0; a < k_dim; ++a) {
+          add_g(cols[a], w * vals[a]);
+          rhs_dense[cols[a]] += w * vals[a] * y;
+          for (int b = 0; b < k_dim; ++b) {
+            const double vv = w * vals[a] * vals[b];
+            if (use_dense)
+              H_dense(cols[a], cols[b]) += vv;
+            else
+              triplets.emplace_back(cols[a], cols[b], vv);
+          }
+        }
+      }
+
+      const double inv_W = 1.0 / W_t;
+      const double y_over_w = Y_t * inv_W;
+      for (const auto& ga : g_vec) {
+        rhs_dense[ga.col] -= ga.val * y_over_w;
+        for (const auto& gb : g_vec) {
+          const double vv = -inv_W * ga.val * gb.val;
+          if (use_dense)
+            H_dense(ga.col, gb.col) += vv;
+          else
+            triplets.emplace_back(ga.col, gb.col, vv);
+        }
+      }
+    }
+
+    auto add_entry = [&](int r, int c, double v) {
+      if (use_dense)
+        H_dense(r, c) += v;
+      else
+        triplets.emplace_back(r, c, v);
+    };
+    auto add_diag = [&](int col, double v) { add_entry(col, col, v); };
+    for (size_t ei = 0; ei < temporal_edges.size(); ++ei) {
+      const int u = temporal_edges[ei].first;
+      const int v = temporal_edges[ei].second;
+      const double sw = kExpSmoothWeight * temp_weights[ei];
+      add_entry(u, u, sw);
+      add_entry(v, v, sw);
+      add_entry(u, v, -sw);
+      add_entry(v, u, -sw);
+      const double gw = kActiveLightSmoothWeight * gamma_temp_weights[ei];
+      add_entry(g_base + u, g_base + u, gw);
+      add_entry(g_base + v, g_base + v, gw);
+      add_entry(g_base + u, g_base + v, -gw);
+      add_entry(g_base + v, g_base + u, -gw);
+    }
+    for (const int anchor : comp_anchors)
+      add_diag(anchor, 1.0);
+    for (size_t s = 0; s < n_imgs; ++s) {
+      add_diag(int(s), kExpGlobalPrior);
+      add_diag(g_base + int(s), pinned_zero[s] ? 1e4 : kActiveLightZeroPrior);
+    }
+    for (int d = 0; d < p_dim; ++d)
+      add_diag(d, 1e-6);
+    for (int c = 0; c < 2; ++c) {
+      if (vig_order[c] >= 2)
+        add_diag(v_base[c] + 1, kVigRegOrder2);
+      if (vig_order[c] >= 3)
+        add_diag(v_base[c] + 2, kVigRegOrder3);
+      if (b_order[c] > 0) {
+        add_diag(b_base[c] + 0, kActiveLightBeamReg0);
+        add_diag(b_base[c] + 1, kActiveLightBeamReg1);
+      }
+    }
+
+    if (use_dense) {
+      Eigen::LDLT<Eigen::MatrixXd> ldlt(H_dense);
+      if (ldlt.info() != Eigen::Success)
+        return false;
+      theta = ldlt.solve(rhs_dense);
+      if (!theta.allFinite())
+        return false;
+    } else {
+      Eigen::SparseMatrix<double> mat(p_dim, p_dim);
+      mat.setFromTriplets(triplets.begin(), triplets.end());
+      Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+      solver.compute(mat);
+      if (solver.info() != Eigen::Success)
+        return false;
+      theta = solver.solve(rhs_dense);
+      if (solver.info() != Eigen::Success || !theta.allFinite())
+        return false;
+    }
+
+    std::vector<double> lc_vals;
+    lc_vals.reserve(largest_comp.size());
+    for (const int s : largest_comp)
+      lc_vals.push_back(theta[s]);
+    const double med = MedianOf(std::move(lc_vals));
+    for (size_t s = 0; s < n_imgs; ++s) {
+      e[s] = std::clamp(theta[int(s)] - med, -12.0, 12.0);
+      const double g_raw = theta[g_base + int(s)];
+      if (iter + 1 >= pin_start_iter && g_raw <= 0.0)
+        pinned_zero[s] = 1;
+      gamma[s] = std::clamp(g_raw, 0.0, kActiveLightMaxGamma);
+    }
+    for (int c = 0; c < 2; ++c) {
+      vig[c] = {0.0, 0.0, 0.0};
+      for (int a = 0; a < vig_order[c]; ++a)
+        vig[c][size_t(a)] = theta[v_base[c] + a];
+      beam[c] = {0.0, 0.0};
+      for (int a = 0; a < b_order[c]; ++a)
+        beam[c][size_t(a)] = theta[b_base[c] + a];
+    }
+
+    if (iter + 1 < iters) {
+      for (size_t ti = 0; ti < tracks.size(); ++ti) {
+        const auto& tr = tracks[ti];
+        if (tr.holdout)
+          continue;
+        double sum_w = 0.0, sum_wy = 0.0;
+        int active_cnt = 0;
+        for (size_t oi = 0; oi < tr.obs.size(); ++oi) {
+          const auto& o = tr.obs[oi];
+          if (!o.active)
+            continue;
+          ++active_cnt;
+          const double w = obs_weights[ti][oi];
+          const double du = double(o.log2_eff_dist) - ref_log2_dist;
+          sum_w += w;
+          sum_wy += w * (track_lum[ti][oi] - e[o.slot] - rad_eval(o.cam, o.slot, o.rho) +
+                         gamma[o.slot] * du);
+        }
+        if (active_cnt < 2 || sum_w <= 1e-12)
+          continue;
+        const double L_t = sum_wy / sum_w;
+        for (size_t oi = 0; oi < tr.obs.size(); ++oi) {
+          const auto& o = tr.obs[oi];
+          if (!o.active)
+            continue;
+          const double du = double(o.log2_eff_dist) - ref_log2_dist;
+          const double res = std::abs(track_lum[ti][oi] - e[o.slot] -
+                                      rad_eval(o.cam, o.slot, o.rho) + gamma[o.slot] * du - L_t);
+          obs_weights[ti][oi] = res < huber_delta ? 1.0 : huber_delta / std::max(res, 1e-6);
+        }
+      }
+      for (size_t ei = 0; ei < temporal_edges.size(); ++ei) {
+        const auto [u, v] = temporal_edges[ei];
+        const double de = std::abs(e[size_t(u)] - e[size_t(v)]);
+        temp_weights[ei] = de < kExpSmoothHuberEv ? 1.0 : kExpSmoothHuberEv / std::max(de, 1e-6);
+        const double dg = std::abs(gamma[size_t(u)] - gamma[size_t(v)]);
+        gamma_temp_weights[ei] = dg < 0.35 ? 1.0 : 0.35 / std::max(dg, 1e-6);
+      }
+    }
+  }
+  out_gamma = std::move(gamma);
   return true;
 }
 
@@ -391,8 +848,14 @@ HoldoutMetrics EvaluateHoldout(const std::vector<PhotometricTrack>& tracks,
                                const std::array<ChannelSolution, 3>& ch_sol,
                                const std::vector<double>& ev_slot,
                                const std::vector<std::array<double, 3>>& wb_slot,
-                               const std::array<int, 2>& vig_order) {
+                               const std::array<int, 2>& vig_order,
+                               const std::vector<double>* active_gamma,
+                               const std::vector<double>* active_weight,
+                               double ref_log2_dist) {
   std::vector<double> lum_b, lum_a, edge_a, cross_rg, cross_bg;
+  const bool use_active_gamma = active_gamma && active_gamma->size() == ev_slot.size();
+  const bool use_active_beam = active_weight && active_weight->size() == ev_slot.size();
+  const bool shared_active_vig = use_active_gamma && vig_order[0] > 0 && vig_order[1] > 0;
   auto vig_log2 = [&](uint8_t cam, int ch, float rho) {
     const int ord = vig_order[cam];
     if (ord == 0)
@@ -402,6 +865,23 @@ HoldoutMetrics EvaluateHoldout(const std::vector<PhotometricTrack>& tracks,
     if (ord >= 3)
       v += ch_sol[ch].vig[cam][2] * r2 * r2 * r2;
     return v;
+  };
+  auto nuisance_rad_log2 = [&](uint8_t cam, int ch, uint32_t slot, float rho) {
+    if (vig_order[cam] <= 0)
+      return 0.0;
+    const double r2 = double(rho) * double(rho);
+    const double p0 = r2 - kDiskMeanR2;
+    const double p1 = r2 * r2 - kDiskMeanR4;
+    double lg = 0.0;
+    if (shared_active_vig) {
+      const double sc = (cam == 0) ? -1.0 : 1.0;
+      lg += sc * (ch_sol[ch].asym[0] * p0 + ch_sol[ch].asym[1] * p1);
+    }
+    if (use_active_beam) {
+      lg += (*active_weight)[slot] *
+            (ch_sol[ch].beam[cam][0] * p0 + ch_sol[ch].beam[cam][1] * p1);
+    }
+    return std::clamp(lg, -2.0, 2.0);
   };
   for (const auto& tr : tracks) {
     if (!tr.holdout || tr.obs.size() < 2)
@@ -416,24 +896,34 @@ HoldoutMetrics EvaluateHoldout(const std::vector<PhotometricTrack>& tracks,
       const double raw_lum = std::log2(std::max(0.2126 * lr + 0.7152 * lg + 0.0722 * lb, 1e-6));
       raw_y.push_back(raw_lum);
 
-      const double cr = lr / EvaluateVignettingGain(ch_sol[0].vig[o.cam], vig_order[o.cam], o.rho) *
+      const double b0 = nuisance_rad_log2(o.cam, 0, o.slot, o.rho);
+      const double b1 = nuisance_rad_log2(o.cam, 1, o.slot, o.rho);
+      const double b2 = nuisance_rad_log2(o.cam, 2, o.slot, o.rho);
+      const double cr = lr / (EvaluateVignettingGain(ch_sol[0].vig[o.cam], vig_order[o.cam], o.rho) *
+                              std::exp2(b0)) *
                         wb_slot[o.slot][0];
-      const double cg = lg / EvaluateVignettingGain(ch_sol[1].vig[o.cam], vig_order[o.cam], o.rho) *
+      const double cg = lg / (EvaluateVignettingGain(ch_sol[1].vig[o.cam], vig_order[o.cam], o.rho) *
+                              std::exp2(b1)) *
                         wb_slot[o.slot][1];
-      const double cb = lb / EvaluateVignettingGain(ch_sol[2].vig[o.cam], vig_order[o.cam], o.rho) *
+      const double cb = lb / (EvaluateVignettingGain(ch_sol[2].vig[o.cam], vig_order[o.cam], o.rho) *
+                              std::exp2(b2)) *
                         wb_slot[o.slot][2];
+      const double active_ev =
+          use_active_gamma ? (*active_gamma)[o.slot] * (double(o.log2_eff_dist) - ref_log2_dist)
+                           : 0.0;
       const double cor_lum =
-          std::log2(std::max(0.2126 * cr + 0.7152 * cg + 0.0722 * cb, 1e-6)) - ev_slot[o.slot];
+          std::log2(std::max(0.2126 * cr + 0.7152 * cg + 0.0722 * cb, 1e-6)) - ev_slot[o.slot] +
+          active_ev;
       cor_y.push_back(cor_lum);
       rhos.push_back(o.rho);
 
       const double log_rg =
-          (double(o.log2_rgb[0]) - vig_log2(o.cam, 0, o.rho)) -
-          (double(o.log2_rgb[1]) - vig_log2(o.cam, 1, o.rho)) +
+          (double(o.log2_rgb[0]) - vig_log2(o.cam, 0, o.rho) - b0) -
+          (double(o.log2_rgb[1]) - vig_log2(o.cam, 1, o.rho) - b1) +
           std::log2(std::max(wb_slot[o.slot][0] / wb_slot[o.slot][1], 1e-6));
       const double log_bg =
-          (double(o.log2_rgb[2]) - vig_log2(o.cam, 2, o.rho)) -
-          (double(o.log2_rgb[1]) - vig_log2(o.cam, 1, o.rho)) +
+          (double(o.log2_rgb[2]) - vig_log2(o.cam, 2, o.rho) - b2) -
+          (double(o.log2_rgb[1]) - vig_log2(o.cam, 1, o.rho) - b1) +
           std::log2(std::max(wb_slot[o.slot][2] / wb_slot[o.slot][1], 1e-6));
       rg_cam[o.cam].push_back(log_rg);
       bg_cam[o.cam].push_back(log_bg);

@@ -535,11 +535,15 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       context.translations, context.centers, context.seconds, context.photo_grids,
       context.photo_data, workers);
 
-  if (context.photo_cal.calibrated) {
+  // Motion-blur weights depend solely on per-frame static-edge sharpness and angular velocity,
+  // independent of whether ambient/active photometric calibration passed holdout gates.
+  {
     Json blur_report;
     ComputeMotionBlurWeights(context, written, blur_report);
     context.photo_cal.report["motion_blur"] = std::move(blur_report);
+  }
 
+  if (context.photo_cal.calibrated) {
     PlanSafeHomogenization(context.model, written, context.photo_grids, context.photo_data,
                            context.photo_cal);
 
@@ -548,6 +552,8 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
       return uint8_t(std::clamp(int(std::lround(s * 255.0f)), 0, 255));
     };
+    const bool comp_active_light = context.photo_cal.active_light;
+    const double ref_dist_m = std::max(0.25, context.photo_cal.active_light_ref_dist_m);
     ParallelFor(written.size(), workers, 1, [&](size_t idx) {
       const uint32_t id = written[idx];
       const uint32_t cid = context.model.images[id].camera;
@@ -561,6 +567,11 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           context.photo_cal.exposure_valid[id]
               ? std::exp2(context.photo_cal.reference_ev - context.photo_cal.exposure_ev[id])
               : 1.0;
+      const double gamma_i =
+          (comp_active_light && id < context.photo_cal.active_light_gamma.size())
+              ? context.photo_cal.active_light_gamma[id]
+              : 0.0;
+      const bool apply_dist_comp = comp_active_light && gamma_i > 0.01 && !data.depth.Empty();
 
       view.srgb_cal = Image::Create(grid.width, grid.height, 3, PixelType::U8, false);
       view.diffuse_weight = Image::Create(grid.width, grid.height, 1, PixelType::U8, false);
@@ -570,6 +581,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
 
       for (int y = 0; y < grid.height; ++y) {
         const float* rp = data.rgb_lin.Row<float>(y);
+        const float* drow = apply_dist_comp ? data.depth.Row<float>(y) : nullptr;
         const uint8_t* dp = grid.domain.Row<uint8_t>(y);
         const uint8_t* sp = data.static_mask.Row<uint8_t>(y);
         uint8_t* calp = view.srgb_cal.Row<uint8_t>(y);
@@ -579,9 +591,13 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           const double vr = EvaluateVignettingGain(vc[0], ord, rho);
           const double vg = EvaluateVignettingGain(vc[1], ord, rho);
           const double vb = EvaluateVignettingGain(vc[2], ord, rho);
-          const float cr = float(double(rp[3 * x]) / vr * wb[0] * ev_scale);
-          const float cg = float(double(rp[3 * x + 1]) / vg * wb[1] * ev_scale);
-          const float cb = float(double(rp[3 * x + 2]) / vb * wb[2] * ev_scale);
+          double dist_gain = 1.0;
+          if (drow && drow[x] > 0.25f)
+            dist_gain = std::clamp(std::pow(double(drow[x]) / ref_dist_m, gamma_i), 0.5, 2.0);
+          const double scale = ev_scale * dist_gain;
+          const float cr = float(double(rp[3 * x]) / vr * wb[0] * scale);
+          const float cg = float(double(rp[3 * x + 1]) / vg * wb[1] * scale);
+          const float cb = float(double(rp[3 * x + 2]) / vb * wb[2] * scale);
           calp[3 * x] = lin_to_srgb_u8(cr);
           calp[3 * x + 1] = lin_to_srgb_u8(cg);
           calp[3 * x + 2] = lin_to_srgb_u8(cb);

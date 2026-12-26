@@ -387,6 +387,410 @@ void TestPhotometricCalibrationUntiedAndPerLensExif() {
 }
 
 
+void TestPhotometricActiveLightInverseSquareDecoupling() {
+  // Build a box-tunnel fixture where rays hit walls at x=+-1.6m or y=+-1.6m, giving real depth
+  // variation (1.6 m..10 m) correlated with radial angle rho.
+  auto make_tunnel_fixture = [](double true_gamma) {
+    constexpr int n_frames = 24;
+    constexpr double kVigC0 = -0.30;  // edge gain = 2^-0.30 ~= 0.8123
+    std::vector<double> ev_l(n_frames), ev_r(n_frames), times(n_frames);
+    for (int f = 0; f < n_frames; ++f) {
+      ev_l[size_t(f)] = -0.5 + 1.0 * (double(f) / double(n_frames - 1));
+      ev_r[size_t(f)] = ev_l[size_t(f)] + 0.15;
+      times[size_t(f)] = double(f) * 0.4;
+    }
+    auto fx = BuildPhotometricFixture(n_frames, ev_l, ev_r, times);
+    fx.model.points.clear();
+    for (auto& im : fx.model.images) {
+      im.pixels.clear();
+      im.points.clear();
+    }
+    const int kGrid = fx.grids[0].width;
+    const double scale = fx.grids[0].scale_x;
+    const double wall_r = 2.0;
+    const double ref_d = 3.0;
+    // Add realistic dual-fisheye corridor walk: L faces +Z and R faces -Z (back-to-back 180 deg)
+    // with lateral sway and front/back end walls so distance d is decoupled from both rho and
+    // per-frame exposure (matching real handheld dual-fisheye tunnel captures).
+    const Eigen::Matrix3d R_back =
+        Eigen::AngleAxisd(Pi, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const double z_end_front = double(n_frames) * 1.1 + 3.0;
+    const double z_end_back = -3.0;
+    for (int f = 0; f < n_frames; ++f) {
+      const double z_pos = double(f) * 1.1;
+      const double sx = 0.65 * std::sin(double(f) * 0.65);
+      const double sy = 0.45 * std::cos(double(f) * 0.50);
+      for (int side = 0; side < 2; ++side) {
+        const uint32_t id = uint32_t(2 * f + side);
+        const Eigen::Vector3d cpos(sx, sy, z_pos + (side == 1 ? -0.1 : 0.0));
+        const Eigen::Matrix3d R = (side == 0) ? Eigen::Matrix3d::Identity() : R_back;
+        fx.centers[id] = cpos;
+        fx.rotations[id] = R;
+        fx.translations[id] = -(R * cpos);
+        fx.model.images[id].pose.Set(Eigen::Quaterniond(R), -(R * cpos));
+      }
+    }
+    auto intersect_tunnel = [&](const Eigen::Vector3d& c, const Eigen::Vector3d& ray_world,
+                                double& out_d, double& out_cos) -> bool {
+      double best_d = 1e9;
+      Eigen::Vector3d best_n = Eigen::Vector3d::UnitX();
+      auto check_plane = [&](double coord_c, double coord_r, double limit,
+                             const Eigen::Vector3d& n) {
+        if (std::abs(coord_r) < 1e-6)
+          return;
+        const double t = (limit - coord_c) / coord_r;
+        if (t > 0.5 && t < 12.0 && t < best_d) {
+          best_d = t;
+          best_n = n;
+        }
+      };
+      check_plane(c.x(), ray_world.x(), -wall_r, Eigen::Vector3d::UnitX());
+      check_plane(c.x(), ray_world.x(), wall_r, -Eigen::Vector3d::UnitX());
+      check_plane(c.y(), ray_world.y(), -wall_r, Eigen::Vector3d::UnitY());
+      check_plane(c.y(), ray_world.y(), wall_r, -Eigen::Vector3d::UnitY());
+      check_plane(c.z(), ray_world.z(), z_end_front, -Eigen::Vector3d::UnitZ());
+      check_plane(c.z(), ray_world.z(), z_end_back, Eigen::Vector3d::UnitZ());
+      if (best_d > 11.5)
+        return false;
+      out_d = best_d;
+      out_cos = std::clamp(-ray_world.dot(best_n), 0.1, 1.0);
+      return true;
+    };
+
+    for (uint32_t id = 0; id < fx.written.size(); ++id) {
+      const uint32_t cid = fx.model.images[id].camera;
+      const auto& g = fx.grids[cid];
+      const double ev = (cid == 0) ? ev_l[id / 2] : ev_r[id / 2];
+      const Eigen::Matrix3d rt = fx.rotations[id].transpose();
+      auto& v = fx.views[id];
+      for (int y = 0; y < kGrid; ++y) {
+        float* rp = v.rgb_lin.Row<float>(y);
+        float* lp = v.lum_srgb.Row<float>(y);
+        float* mp = v.max_srgb.Row<float>(y);
+        float* dp = v.depth.Row<float>(y);
+        uint8_t* sp = v.depth_smooth.Row<uint8_t>(y);
+        for (int x = 0; x < kGrid; ++x) {
+          const size_t idx = size_t(y) * size_t(kGrid) + size_t(x);
+          dp[x] = 0.f;
+          sp[x] = 0;
+          if (!g.domain.bytes[idx])
+            continue;
+          double d = 0.0, cos_inc = 1.0;
+          if (!intersect_tunnel(fx.centers[id], rt * g.rays[idx], d, cos_inc))
+            continue;
+          dp[x] = float(d);
+          const double rho = double(g.rho[idx]);
+          const double vig = std::exp2(kVigC0 * rho * rho);
+          const double d_eff = d / std::sqrt(std::max(cos_inc, 0.4226));
+          const double active_scale =
+              true_gamma > 0.0 ? std::pow(d_eff / ref_d, -true_gamma) : 1.0;
+          const float val =
+              float(std::clamp(0.16 * std::exp2(0.5 * ev) * vig * active_scale, 0.005, 0.85));
+          rp[3 * x + 0] = val;
+          rp[3 * x + 1] = val;
+          rp[3 * x + 2] = val;
+          const float sr = std::clamp(std::pow(val, 1.0f / 2.2f), 0.0f, 1.0f);
+          lp[x] = sr;
+          mp[x] = sr;
+        }
+      }
+      // Mark smooth interior depth pixels for LAS track extraction.
+      for (int y = 2; y < kGrid - 2; ++y) {
+        for (int x = 2; x < kGrid - 2; ++x) {
+          const float d0 = v.depth.At<float>(y, x);
+          if (d0 <= 0.5f)
+            continue;
+          const float dl = v.depth.At<float>(y, x - 1), dr = v.depth.At<float>(y, x + 1);
+          const float du = v.depth.At<float>(y - 1, x), dd = v.depth.At<float>(y + 1, x);
+          if (dl > 0.5f && dr > 0.5f && du > 0.5f && dd > 0.5f &&
+              std::max({std::abs(dl - d0), std::abs(dr - d0), std::abs(du - d0),
+                        std::abs(dd - d0)}) < 0.25f * d0) {
+            v.depth_smooth.At<uint8_t>(y, x) = 255;
+          }
+        }
+      }
+    }
+
+    // Add SfM points strictly on the 4 tunnel walls so SfM tracks share the exact same law.
+    std::mt19937 rng(456);
+    std::uniform_real_distribution<double> u_pos(-1.4, 1.4);
+    for (int f = 0; f < n_frames; ++f) {
+      for (int k = 0; k < 20; ++k) {
+        ModelPoint pt;
+        const int wall = k % 4;
+        const double z = double(f) * 1.2 + 1.5 + 0.35 * double(k % 8);
+        if (wall == 0)
+          pt.xyz = {-wall_r, u_pos(rng), z};
+        else if (wall == 1)
+          pt.xyz = {wall_r, u_pos(rng), z};
+        else if (wall == 2)
+          pt.xyz = {u_pos(rng), -wall_r, z};
+        else
+          pt.xyz = {u_pos(rng), wall_r, z};
+        pt.error = 0.2;
+        for (uint32_t id = 0; id < fx.written.size(); ++id) {
+          const Eigen::Vector3d pc = fx.rotations[id] * pt.xyz + fx.translations[id];
+          if (pc.z() <= 0.6 || pc.norm() >= 10.5)
+            continue;
+          const auto& cam = fx.model.cameras[fx.model.images[id].camera];
+          const Eigen::Vector2d px = cam.Project(pc);
+          const double u = px.x() * scale - 0.5, v_c = px.y() * scale - 0.5;
+          if (u < 2.0 || u >= kGrid - 3.0 || v_c < 2.0 || v_c >= kGrid - 3.0)
+            continue;
+          const uint32_t fid = uint32_t(fx.model.images[id].pixels.size());
+          fx.model.images[id].pixels.push_back(px);
+          fx.model.images[id].points.push_back(fx.model.points.size());
+          pt.track.push_back({id, fid});
+        }
+        if (pt.track.size() >= 3)
+          fx.model.points.push_back(std::move(pt));
+        else
+          for (const auto& o : pt.track)
+            fx.model.images[o.image].pixels.pop_back(), fx.model.images[o.image].points.pop_back();
+      }
+    }
+    return fx;
+  };
+
+    // 1. Active-light tunnel (gamma=1.8): detects active light, recovers gamma and true vignetting.
+  {
+    auto fx = make_tunnel_fixture(1.8);
+    PhotometricCalibration cal = SolvePhotometricCalibration(
+        fx.scene, fx.model, nullptr, fx.written, fx.rotations, fx.translations, fx.centers,
+        fx.seconds, fx.grids, fx.views, 2);
+    Require(cal.calibrated, "Active-light tunnel should pass photometric calibration: " +
+                                cal.report.dump());
+    Require(cal.active_light, "Active-light tunnel must activate inverse-square mode: " +
+                                  cal.report.at("active_light").dump());
+    PlanSafeHomogenization(fx.model, fx.written, fx.grids, fx.views, cal);
+    Require(cal.report.at("homogenization").at("mode").get<std::string>() ==
+                "active_light_passthrough",
+            "Active-light homogenization must use active_light_passthrough mode");
+    for (double sh : cal.pixel_ev_shift)
+      RequireNearScalar(sh, 0.0, 1e-12,
+                        "Active-light passthrough must leave pixel_ev_shift at zero");
+    const auto& al = cal.report.at("active_light");
+    Require(al.at("active").get<bool>(), "active_light report must be active");
+    const double g_p50 = al.at("gamma_p50").get<double>();
+    Require(g_p50 >= 1.2 && g_p50 <= 2.3, "Recovered median gamma out of expected range: " +
+                                              std::to_string(g_p50));
+    const double amb_h = al.at("ambient_holdout_p50_ev").get<double>();
+    const double act_h = al.at("active_holdout_p50_ev").get<double>();
+    Require(act_h < amb_h - 0.05 && act_h < 0.08,
+            "Active-light holdout failed to drop sharply (amb=" + std::to_string(amb_h) +
+                ", act=" + std::to_string(act_h) + ")");
+    for (int c = 0; c < 2; ++c) {
+      const double edge =
+          EvaluateVignettingGain(cal.vig_coeffs_rgb[size_t(c)][1], cal.vig_order[size_t(c)], 1.0);
+      RequireNearScalar(edge, std::exp2(-0.30), 0.08,
+                        "Active-light vignetting corrupted by distance-angle correlation");
+    }
+  }
+
+  // 2. Pure ambient tunnel (gamma=0.0): active-light mode stays OFF (zero false positives).
+  {
+    auto fx = make_tunnel_fixture(0.0);
+    const PhotometricCalibration cal = SolvePhotometricCalibration(
+        fx.scene, fx.model, nullptr, fx.written, fx.rotations, fx.translations, fx.centers,
+        fx.seconds, fx.grids, fx.views, 2);
+    Require(cal.calibrated, "Ambient tunnel control should pass photometric calibration");
+    Require(!cal.active_light, "Ambient tunnel control must NOT trigger active-light mode");
+    for (double g : cal.active_light_gamma)
+      RequireNearScalar(g, 0.0, 1e-9, "Ambient tunnel gamma must stay zero");
+  }
+
+  // 3. Mixed outdoor-daylight + active-LED tunnel with asymmetric directional flashlight beam on R
+  //    and daylight-to-LED illuminant color/exposure jump (models real tunnel entrances like 涵洞).
+  {
+    constexpr int n_frames = 24;
+    constexpr int n_outdoor = 10;
+    constexpr double kVigC0 = -0.30;   // shared true optical lens vignetting (edge gain 0.8123)
+    constexpr double kBeamRC0 = -0.65; // strong directional flashlight cone ONLY on camera R
+    std::vector<double> ev_l(n_frames), ev_r(n_frames), times(n_frames);
+    for (int f = 0; f < n_frames; ++f) {
+      const double base_ev = (f < n_outdoor) ? 0.60 : -0.70;
+      ev_l[size_t(f)] = base_ev + 0.10 * std::sin(double(f) * 0.5);
+      ev_r[size_t(f)] = ev_l[size_t(f)] + 0.15;
+      times[size_t(f)] = double(f) * 0.4;
+    }
+    auto fx = BuildPhotometricFixture(n_frames, ev_l, ev_r, times);
+    fx.model.points.clear();
+    for (auto& im : fx.model.images) {
+      im.pixels.clear();
+      im.points.clear();
+    }
+    const int kGrid = fx.grids[0].width;
+    const double wall_r = 2.0;
+    const double ref_d = 3.0;
+    const Eigen::Matrix3d R_back =
+        Eigen::AngleAxisd(Pi, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const double z_end_front = double(n_frames) * 1.1 + 3.0;
+    const double z_end_back = -3.0;
+    for (int f = 0; f < n_frames; ++f) {
+      const double z_pos = double(f) * 1.1;
+      const double sx = 0.65 * std::sin(double(f) * 0.65);
+      const double sy = 0.45 * std::cos(double(f) * 0.50);
+      for (int side = 0; side < 2; ++side) {
+        const uint32_t id = uint32_t(2 * f + side);
+        const Eigen::Vector3d cpos(sx, sy, z_pos + (side == 1 ? -0.1 : 0.0));
+        const Eigen::Matrix3d R = (side == 0) ? Eigen::Matrix3d::Identity() : R_back;
+        fx.centers[id] = cpos;
+        fx.rotations[id] = R;
+        fx.translations[id] = -(R * cpos);
+        fx.model.images[id].pose.Set(Eigen::Quaterniond(R), -(R * cpos));
+      }
+    }
+    auto intersect_tunnel = [&](const Eigen::Vector3d& c, const Eigen::Vector3d& ray_world,
+                                double& out_d, double& out_cos) -> bool {
+      double best_d = 1e9;
+      Eigen::Vector3d best_n = Eigen::Vector3d::UnitX();
+      auto check_plane = [&](double coord_c, double coord_r, double limit,
+                             const Eigen::Vector3d& n) {
+        if (std::abs(coord_r) < 1e-6)
+          return;
+        const double t = (limit - coord_c) / coord_r;
+        if (t > 0.5 && t < 12.0 && t < best_d) {
+          best_d = t;
+          best_n = n;
+        }
+      };
+      check_plane(c.x(), ray_world.x(), -wall_r, Eigen::Vector3d::UnitX());
+      check_plane(c.x(), ray_world.x(), wall_r, -Eigen::Vector3d::UnitX());
+      check_plane(c.y(), ray_world.y(), -wall_r, Eigen::Vector3d::UnitY());
+      check_plane(c.y(), ray_world.y(), wall_r, -Eigen::Vector3d::UnitY());
+      check_plane(c.z(), ray_world.z(), z_end_front, -Eigen::Vector3d::UnitZ());
+      check_plane(c.z(), ray_world.z(), z_end_back, Eigen::Vector3d::UnitZ());
+      if (best_d > 11.5)
+        return false;
+      out_d = best_d;
+      out_cos = std::clamp(-ray_world.dot(best_n), 0.1, 1.0);
+      return true;
+    };
+
+    for (uint32_t id = 0; id < fx.written.size(); ++id) {
+      const int f = int(id / 2);
+      const uint32_t cid = fx.model.images[id].camera;
+      const bool in_tunnel = (f >= n_outdoor);
+      const double true_gamma = in_tunnel ? 1.6 : 0.0;
+      // Warm LED shift inside tunnel: R +0.35 EV, B -0.50 EV relative to daylight G.
+      const std::array<double, 3> illum_rgb =
+          in_tunnel ? std::array<double, 3>{std::exp2(0.35), 1.0, std::exp2(-0.50)}
+                    : std::array<double, 3>{1.0, 1.0, 1.0};
+      const auto& g = fx.grids[cid];
+      const double ev = (cid == 0) ? ev_l[size_t(f)] : ev_r[size_t(f)];
+      const Eigen::Matrix3d rt = fx.rotations[id].transpose();
+      auto& v = fx.views[id];
+      for (int y = 0; y < kGrid; ++y) {
+        float* rp = v.rgb_lin.Row<float>(y);
+        float* lp = v.lum_srgb.Row<float>(y);
+        float* mp = v.max_srgb.Row<float>(y);
+        float* dp = v.depth.Row<float>(y);
+        uint8_t* sp = v.depth_smooth.Row<uint8_t>(y);
+        for (int x = 0; x < kGrid; ++x) {
+          const size_t idx = size_t(y) * size_t(kGrid) + size_t(x);
+          dp[x] = 0.f;
+          sp[x] = 0;
+          if (!g.domain.bytes[idx])
+            continue;
+          double d = 0.0, cos_inc = 1.0;
+          if (!intersect_tunnel(fx.centers[id], rt * g.rays[idx], d, cos_inc))
+            continue;
+          dp[x] = float(d);
+          const double rho = double(g.rho[idx]);
+          const double vig = std::exp2(kVigC0 * rho * rho);
+          const double beam = (in_tunnel && cid == 1) ? std::exp2(kBeamRC0 * rho * rho) : 1.0;
+          const double d_eff = d / std::sqrt(std::max(cos_inc, 0.4226));
+          const double active_scale =
+              true_gamma > 0.0 ? std::pow(d_eff / ref_d, -true_gamma) : 1.0;
+          const double base = 0.18 * std::exp2(0.5 * ev) * vig * beam * active_scale;
+          const float r_v = float(std::clamp(base * illum_rgb[0], 0.005, 0.85));
+          const float g_v = float(std::clamp(base * illum_rgb[1], 0.005, 0.85));
+          const float b_v = float(std::clamp(base * illum_rgb[2], 0.005, 0.85));
+          rp[3 * x + 0] = r_v;
+          rp[3 * x + 1] = g_v;
+          rp[3 * x + 2] = b_v;
+          const float lum = 0.2126f * r_v + 0.7152f * g_v + 0.0722f * b_v;
+          lp[x] = std::clamp(std::pow(lum, 1.0f / 2.2f), 0.0f, 1.0f);
+          mp[x] = std::clamp(std::pow(std::max({r_v, g_v, b_v}), 1.0f / 2.2f), 0.0f, 1.0f);
+        }
+      }
+      for (int y = 2; y < kGrid - 2; ++y) {
+        for (int x = 2; x < kGrid - 2; ++x) {
+          const float d0 = v.depth.At<float>(y, x);
+          if (d0 <= 0.5f)
+            continue;
+          const float dl = v.depth.At<float>(y, x - 1), dr = v.depth.At<float>(y, x + 1);
+          const float du = v.depth.At<float>(y - 1, x), dd = v.depth.At<float>(y + 1, x);
+          if (dl > 0.5f && dr > 0.5f && du > 0.5f && dd > 0.5f &&
+              std::max({std::abs(dl - d0), std::abs(dr - d0), std::abs(du - d0),
+                        std::abs(dd - d0)}) < 0.25f * d0) {
+            v.depth_smooth.At<uint8_t>(y, x) = 255;
+          }
+        }
+      }
+    }
+
+    const PhotometricCalibration cal = SolvePhotometricCalibration(
+        fx.scene, fx.model, nullptr, fx.written, fx.rotations, fx.translations, fx.centers,
+        fx.seconds, fx.grids, fx.views, 2);
+    Require(cal.calibrated && cal.active_light,
+            "Mixed outdoor+tunnel active-light scene must calibrate in active_light mode: " +
+                cal.report.dump());
+    const auto& al = cal.report.at("active_light");
+    Require(al.value("regime_decoupled", false),
+            "Mixed outdoor+tunnel scene must activate illuminant regime decoupling: " + al.dump());
+    // Optical vignetting is shared identically across L and R under active illumination, and
+    // must NOT absorb the -0.65 EV directional flashlight beam on R.
+    const double edge_l =
+        EvaluateVignettingGain(cal.vig_coeffs_rgb[0][1], cal.vig_order[0], 1.0);
+    const double edge_r =
+        EvaluateVignettingGain(cal.vig_coeffs_rgb[1][1], cal.vig_order[1], 1.0);
+    RequireNearScalar(edge_l, std::exp2(kVigC0), 0.08,
+                      "Mixed scene lens L optical vignetting drifted");
+    RequireNearScalar(edge_r, std::exp2(kVigC0), 0.08,
+                      "Mixed scene lens R optical vignetting absorbed flashlight beam cone: " +
+                          cal.report.dump());
+    RequireNearScalar(edge_l, edge_r, 1e-9,
+                      "Active-light shared optical vignetting must match exactly across L and R");
+    // Beam edge gain on R should be strongly negative (< 0.78), while L stays near 1.0.
+    const double beam_r = al.at("beam_edge_gain")[1][1].get<double>();
+    Require(beam_r < 0.80,
+            "Directional flashlight beam on lens R was not separated into beam_edge_gain: " +
+                std::to_string(beam_r));
+    // Outdoor daylight frames (f=0..7) must keep neutral WB (not pulled blue by tunnel LED).
+    for (int f = 0; f < 8; ++f) {
+      for (int side = 0; side < 2; ++side) {
+        const uint32_t id = uint32_t(2 * f + side);
+        const double rg_ratio = cal.wb_gains[id][0] / cal.wb_gains[id][1];
+        const double bg_ratio = cal.wb_gains[id][2] / cal.wb_gains[id][1];
+        Require(std::abs(rg_ratio - 1.0) < 0.12 && std::abs(bg_ratio - 1.0) < 0.12,
+                "Outdoor daylight WB was corrupted by tunnel LED regime shift on id=" +
+                    std::to_string(id) + " rg=" + std::to_string(rg_ratio) +
+                    " bg=" + std::to_string(bg_ratio));
+      }
+    }
+    // Outdoor vs tunnel macro exposure jump is decoupled, while true disk-mean L/R differences
+    // (+0.075 EV outdoors; +0.075 + 0.5*kBeamRC0 = -0.250 EV inside tunnel since zero-mean beam
+    // leaves true disk-mean attenuation in exposure_ev) are preserved accurately.
+    double sum_amb_ev = 0.0, sum_act_ev = 0.0, sum_amb_lr = 0.0, sum_act_lr = 0.0;
+    for (int f = 0; f < 8; ++f) {
+      sum_amb_ev += 0.5 * (cal.exposure_ev[size_t(2 * f)] + cal.exposure_ev[size_t(2 * f + 1)]);
+      sum_amb_lr += cal.exposure_ev[size_t(2 * f + 1)] - cal.exposure_ev[size_t(2 * f)];
+    }
+    for (int f = 14; f < 22; ++f) {
+      sum_act_ev += 0.5 * (cal.exposure_ev[size_t(2 * f)] + cal.exposure_ev[size_t(2 * f + 1)]);
+      sum_act_lr += cal.exposure_ev[size_t(2 * f + 1)] - cal.exposure_ev[size_t(2 * f)];
+    }
+    Require(std::abs(sum_amb_ev / 8.0 - sum_act_ev / 8.0) < 0.15,
+            "Outdoor vs tunnel macro exposure jump was not decoupled from delivered exposure_ev");
+    RequireNearScalar(sum_amb_lr / 8.0, 0.075, 0.05,
+                      "Outdoor cross-lens L/R exposure consistency was distorted");
+    RequireNearScalar(sum_act_lr / 8.0, 0.075 + 0.5 * kBeamRC0, 0.08,
+                      "Tunnel disk-mean cross-lens L/R exposure did not reflect zero-mean beam");
+  }
+}
+
+
 void TestMonocularLasNormalFusionAndDepthAlignment() {
   auto encode_oct = [](Eigen::Vector3f n) -> uint32_t {
     n.normalize();

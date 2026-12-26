@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
       {"Batch4_P2EdgeCasesAndRegressions", geosun::TestBatch4P2EdgeCasesAndRegressions},
       {"Shutter_SelectBaTracksCoversReadoutBands", geosun::TestShutterSelectBaTracksCoversReadoutBands},
       {"Cleanup_RangeScaledSigmaAndTwoViewPlaneRetention", geosun::TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention},
+      {"Photometric_ActiveLightInverseSquareDecoupling", geosun::TestPhotometricActiveLightInverseSquareDecoupling},
   };
 
   std::string filter;

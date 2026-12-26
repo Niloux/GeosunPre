@@ -67,6 +67,23 @@ inline constexpr double kSafeSatLoShare = 0.005;
 inline constexpr double kSafeSatHiShare = 0.020;
 inline constexpr double kPostClipLinThresh = 0.985;
 inline constexpr double kPostDarkSatShiftEv = 0.25;
+inline constexpr size_t kActiveLightMinProbeTracks = 100;
+inline constexpr double kActiveLightMinDistSpanLog2 = 0.35;
+inline constexpr double kActiveLightProbeMinMedianGamma = 0.15;
+inline constexpr double kActiveLightProbeMinP75Gamma = 0.40;
+inline constexpr double kActiveLightMaxGamma = 2.5;
+inline constexpr double kActiveLightSmoothWeight = 4.0;
+inline constexpr double kActiveLightZeroPrior = 0.05;
+inline constexpr double kActiveLightBeamReg0 = 0.05;
+inline constexpr double kActiveLightBeamReg1 = 0.10;
+inline constexpr double kActiveLightAmbientMaxWeight = 0.18;
+inline constexpr double kActiveLightActiveMinWeight = 0.65;
+inline constexpr size_t kActiveLightRegimeMinFrames = 10;
+inline constexpr double kActiveLightRegimeMinSpan = 0.40;
+inline constexpr double kActiveLightMinHoldoutDropEv = 0.015;
+inline constexpr double kActiveLightMinHoldoutRelDrop = 0.05;
+inline constexpr double kDiskMeanR2 = 0.5;
+inline constexpr double kDiskMeanR4 = 1.0 / 3.0;
 
 inline double MedianOf(std::vector<double> v) {
   if (v.empty())
@@ -120,6 +137,7 @@ struct TrackObs {
   uint32_t slot = 0;  // index into written (0..N-1)
   uint8_t cam = 0;    // 0 or 1
   float rho = 0.f;
+  float log2_eff_dist = 0.f;  // log2(d / sqrt(cos_inc)) for LAS, log2(d) for SfM
   std::array<float, 3> log2_rgb{};
   bool active = true;
 };
@@ -147,6 +165,8 @@ struct ViewCellHash {
 struct ChannelSolution {
   std::vector<double> e;
   std::array<std::array<double, 3>, 2> vig{};
+  std::array<double, 2> asym{};                 // zero-mean L/R radial lamp/flare asymmetry s_c*(d0*(r^2-0.5)+d1*(r^4-1/3))
+  std::array<std::array<double, 2>, 2> beam{};  // zero-mean active-light angular beam a_s*(b0*(r^2-0.5)+b1*(r^4-1/3))
 };
 
 struct HoldoutMetrics {
@@ -187,7 +207,24 @@ bool SolveChannelSchur(int ch, size_t n_imgs, const std::vector<PhotometricTrack
                        const std::array<int, 2>& vig_order, bool exif_prior_active,
                        const std::vector<double>& exif_rel,
                        const std::vector<uint8_t>& exif_valid, int iters, double huber_delta,
-                       ChannelSolution& sol);
+                       ChannelSolution& sol,
+                       const std::vector<double>* active_gamma = nullptr,
+                       const std::vector<double>* active_weight = nullptr,
+                       double ref_log2_dist = 0.0);
+
+void ProbeActiveLightSlope(const std::vector<PhotometricTrack>& tracks,
+                           const std::array<ChannelSolution, 3>& ch_sol,
+                           const std::array<int, 2>& vig_order, size_t& out_probe_tracks,
+                           double& out_median_gamma, double& out_p75_gamma);
+
+bool SolveActiveLightLuminanceSchur(size_t n_imgs, const std::vector<PhotometricTrack>& tracks,
+                                    const std::vector<std::pair<int, int>>& temporal_edges,
+                                    const std::vector<int>& comp_anchors,
+                                    const std::vector<int>& largest_comp,
+                                    const std::array<int, 2>& vig_order, double ref_log2_dist,
+                                    int iters, double huber_delta,
+                                    std::vector<double>& out_gamma,
+                                    const std::vector<double>* active_weight = nullptr);
 
 bool VignettingInBounds(const std::array<double, 3>& coeffs, int order);
 
@@ -195,7 +232,10 @@ HoldoutMetrics EvaluateHoldout(const std::vector<PhotometricTrack>& tracks,
                                const std::array<ChannelSolution, 3>& ch_sol,
                                const std::vector<double>& ev_slot,
                                const std::vector<std::array<double, 3>>& wb_slot,
-                               const std::array<int, 2>& vig_order);
+                               const std::array<int, 2>& vig_order,
+                               const std::vector<double>* active_gamma = nullptr,
+                               const std::vector<double>* active_weight = nullptr,
+                               double ref_log2_dist = 0.0);
 
 std::vector<double> SmoothWbChannel(const Reconstruction& model, const std::vector<uint32_t>& written,
                                     const std::vector<double>& seconds,

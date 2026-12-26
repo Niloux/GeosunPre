@@ -126,6 +126,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     double blur_weight = 1.0;
   };
   bool photometric_calibrated = false;
+  bool active_light_scene = false;
   bool wb_calibrated = false;
   double exposure_ref_ev = 0.0;
   std::string homog_mode = "safe_bounded";
@@ -167,12 +168,19 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     static_request = {{"rules", StaticMaskRules()},
                       {"file", FileMetadata(masks / "static_masks.json")}};
     static_summary = ReadJson(masks / "static_masks.json").at("result");
+    if (static_summary.contains("blur_weights")) {
+      for (const auto& bw_item : static_summary.at("blur_weights")) {
+        blur_weights.emplace(bw_item.at("image_index").get<uint32_t>(),
+                             bw_item.at("blur_weight").get<double>());
+      }
+    }
     if (static_summary.contains("photometric") &&
         static_summary.at("photometric").contains("exposure") &&
         static_summary.at("photometric").at("exposure").value("calibrated", false) &&
         static_summary.contains("exposure_ev")) {
       const auto& pm = static_summary.at("photometric");
       photometric_calibrated = true;
+      active_light_scene = pm.contains("active_light") && pm.at("active_light").value("active", false);
       exposure_ref_ev = pm.at("exposure").value("reference_ev", 0.0);
       if (pm.contains("white_balance"))
         wb_calibrated = pm.at("white_balance").value("calibrated", false);
@@ -183,12 +191,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           for (size_t ch = 0; ch < 3; ++ch)
             for (size_t k = 0; k < 3; ++k)
               vig_coeffs_rgb[c][ch][k] = pm.at("vignetting_coeffs_rgb")[c][ch][k].get<double>();
-      }
-      if (static_summary.contains("blur_weights")) {
-        for (const auto& bw_item : static_summary.at("blur_weights")) {
-          blur_weights.emplace(bw_item.at("image_index").get<uint32_t>(),
-                               bw_item.at("blur_weight").get<double>());
-        }
       }
       for (const auto& item : static_summary.at("exposure_ev")) {
         CalibratedPhoto cp;
@@ -245,16 +247,20 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (windows)
     request["crop"] = {{"mode", "valid_domain"},
                        {"windows", {(*windows)[0].ToJson(), (*windows)[1].ToJson()}}};
+  const bool normalize_delivered_jpegs = photometric_calibrated && !active_light_scene;
   if (photometric_calibrated)
     request["photometric_normalization"] = {{"enabled", true},
-                                            {"version", 7},
+                                            {"version", 8},
                                             {"mode", homog_mode},
+                                            {"images_normalized", normalize_delivered_jpegs},
+                                            {"active_light_passthrough", active_light_scene},
                                             {"jpeg_quality", 97},
-                                            {"vignetting_corrected", true},
-                                            {"vignetting_rgb", true},
+                                            {"vignetting_corrected", normalize_delivered_jpegs},
+                                            {"vignetting_rgb", normalize_delivered_jpegs},
                                             {"soft_highlight_knee", 0.92},
-                                            {"highlight_safe_wb", true},
-                                            {"white_balance_corrected", wb_calibrated},
+                                            {"highlight_safe_wb", normalize_delivered_jpegs},
+                                            {"white_balance_corrected",
+                                             normalize_delivered_jpegs && wb_calibrated},
                                             {"reference_ev", exposure_ref_ev},
                                             {"photometric_weights",
                                              {{"enabled", true},
@@ -412,7 +418,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   }
   std::array<VignettingLut, 2> vig_luts;
   std::array<VignettingMap, 2> vig_maps;
-  if (photometric_calibrated) {
+  if (normalize_delivered_jpegs) {
     for (int c = 0; c < 2; ++c) {
       vig_luts[size_t(c)] = BuildVignettingLut(selected.cameras[c], vig_coeffs_rgb[size_t(c)]);
       const std::optional<CropWindow> win =
@@ -430,7 +436,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     const auto mask = pending / kBundleMaskDir / fs::u8path(e.name + ".png");
     const auto source_mask = masks / (std::to_string(e.id) + ".png");
     const auto cal_it = calibrated_photos.find(e.id);
-    if (cal_it != calibrated_photos.end() || photometric_calibrated) {
+    if (normalize_delivered_jpegs) {
       PhotometricCorrection corr;
       corr.source_camera = selected.cameras[e.camera];
       corr.vig_coeffs_rgb = vig_coeffs_rgb[e.camera];
@@ -472,7 +478,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                {"camera", e.camera},
                {"mask_size", supervision_writes_masks ? uint64_t(0) : fs::file_size(mask)},
                {"image_size", fs::file_size(destination)}};
-    if (photometric_calibrated) {
+    const bool has_blur_weights = !blur_weights.empty();
+    if (has_blur_weights || photometric_calibrated) {
       double bw = 1.0;
       if (const auto bw_it = blur_weights.find(e.id); bw_it != blur_weights.end())
         bw = bw_it->second;
@@ -500,7 +507,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
         [roi_future]() { return roi_future.get(); }, &*precomputed_las);
-    supervision["photometric_weights"] = {{"enabled", photometric_calibrated},
+    supervision["photometric_weights"] = {{"enabled", !blur_weights.empty() || photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
     if (!precomputed_las->dynamic_las_filter.is_null())
       supervision["dynamic_las_filter"] = precomputed_las->dynamic_las_filter;
@@ -567,7 +574,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       }
     }
   }
-  if (photometric_calibrated)
+  const bool emit_blur_weights = !blur_weights.empty() || photometric_calibrated;
+  if (emit_blur_weights)
     bundle.flags |= SceneBundle::kFlagHasBlurWeights;
   if (rolling) {
     bundle.flags |= SceneBundle::kFlagHasRollingShutter;
@@ -582,7 +590,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     rec.name = e.name;
     rec.camera_id = static_cast<int32_t>(e.camera + 1);
     rec.image_id = static_cast<uint32_t>(i + 1);
-    rec.blur_weight = photometric_calibrated
+    rec.blur_weight = emit_blur_weights
                           ? static_cast<float>(photos[i].at("blur_weight").get<double>())
                           : 1.0f;
     if (const auto dit = depth_ranges.find(e.id); dit != depth_ranges.end()) {
@@ -666,7 +674,11 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
 
   const bool rolling = (bundle.flags & SceneBundle::kFlagHasRollingShutter) != 0;
   const bool has_supervision = (bundle.flags & SceneBundle::kFlagHasSupervision) != 0;
-  const bool photometric_calibrated = (bundle.flags & SceneBundle::kFlagHasBlurWeights) != 0;
+  const bool has_blur_weights = (bundle.flags & SceneBundle::kFlagHasBlurWeights) != 0;
+  const bool photometric_images_normalized =
+      has_manifest && manifest.contains("request") &&
+      manifest.at("request").contains("photometric_normalization") &&
+      manifest.at("request").at("photometric_normalization").value("images_normalized", true);
 
   if ((bundle.flags & SceneBundle::kFlagHasCropboxRotation) != 0 &&
       (bundle.flags & SceneBundle::kFlagHasCropbox) == 0)
@@ -760,12 +772,12 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
         ih.at("orientation") != 1 || mh.at("width") != camera.width ||
         mh.at("height") != camera.height || mh.at("mode") != "L")
       throw std::runtime_error("Image/mask geometry differs");
-    if (photometric_calibrated) {
+    if (has_blur_weights) {
       if (!std::isfinite(rec.blur_weight) || rec.blur_weight <= 0.0f || rec.blur_weight > 1.0f)
         throw std::runtime_error("Photometric blur_weight out of range for " + e.name);
-      if (ReadJpegExifEv(image).has_value())
-        throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);
     }
+    if (photometric_images_normalized && ReadJpegExifEv(image).has_value())
+      throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);
     if (has_supervision && !(has_manifest && fs::is_regular_file(output / "supervision.json"))) {
       const auto dp = output / depth_dir / fs::u8path(e.name + ".png");
       const auto np = output / normal_dir / fs::u8path(e.name + ".png");

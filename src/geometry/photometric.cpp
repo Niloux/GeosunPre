@@ -26,12 +26,14 @@ PhotometricCalibration SolvePhotometricCalibration(
   cal.exposure_ev.assign(n_total, 0.0);
   cal.pixel_ev_shift.assign(n_total, 0.0);
   cal.residual_ev.assign(n_total, 0.0);
+  cal.active_light_gamma.assign(n_total, 0.0);
   cal.exposure_valid.assign(n_total, 0);
   cal.wb_gains.assign(n_total, {1.0, 1.0, 1.0});
   cal.report = {{"calibrated", false},
                 {"vignetting_order", {0, 0}},
                 {"vignetting_coeffs_rgb", Json::array()},
                 {"vignetting_edge_gain", Json::array()},
+                {"active_light", {{"detected", false}, {"active", false}}},
                 {"exposure", {{"calibrated", false}}},
                 {"white_balance", {{"calibrated", false}}},
                 {"holdout", Json::object()},
@@ -97,6 +99,20 @@ PhotometricCalibration SolvePhotometricCalibration(
       vig_order[c] = 3;
   }
 
+  const std::array<int, 2> base_vig_order = vig_order;
+
+  std::vector<double> train_log2_dists;
+  train_log2_dists.reserve(train_track_count * 4);
+  for (const auto& tr : tracks) {
+    if (tr.holdout)
+      continue;
+    for (const auto& o : tr.obs)
+      if (std::isfinite(o.log2_eff_dist))
+        train_log2_dists.push_back(double(o.log2_eff_dist));
+  }
+  const double ref_log2_dist =
+      train_log2_dists.empty() ? 1.0 : MedianOf(std::move(train_log2_dists));
+
   std::vector<uint8_t> cam_of_slot(n, 0);
   for (size_t s = 0; s < n; ++s)
     cam_of_slot[s] = uint8_t(model.images[written[s]].camera);
@@ -121,335 +137,678 @@ PhotometricCalibration SolvePhotometricCalibration(
       valid_exif_cnt >= 2 ? PercentileOf(valid_exif_vals, 0.95) - PercentileOf(valid_exif_vals, 0.05)
                           : 0.0;
 
-  // Verify EXIF independently per lens so a copied/uncalibrated second-lens EXIF never vetoes or
-  // corrupts a valid primary lens, and estimate linear-brightness vs EXIF slope per lens.
-  std::array<bool, 2> exif_prior_cam{false, false};
-  std::array<double, 2> exif_med_cam{0.0, 0.0};
-  std::array<double, 2> exif_alpha_cam{1.0, 1.0};
-  std::array<size_t, 2> exif_verify_tracks_cam{0, 0};
-  std::array<double, 2> exif_raw_p50_cam{0.0, 0.0};
-  std::array<double, 2> exif_cor_p50_cam{0.0, 0.0};
-  std::vector<double> all_raw_errs, all_exif_errs;
-  for (int c = 0; c < 2; ++c) {
-    size_t total_c = 0;
-    std::vector<double> vals_c;
-    for (size_t s = 0; s < n; ++s) {
-      if (cam_of_slot[s] != uint8_t(c))
-        continue;
-      ++total_c;
-      if (exif_valid[s])
-        vals_c.push_back(exif_ev[s]);
-    }
-    if (total_c == 0 || vals_c.size() < size_t(std::ceil(kExifMinValidShare * double(total_c))))
-      continue;
-    const double span_c =
-        vals_c.size() >= 2 ? PercentileOf(vals_c, 0.95) - PercentileOf(vals_c, 0.05) : 0.0;
-    if (span_c < kExifMinSpanEv)
-      continue;
-    exif_med_cam[c] = MedianOf(vals_c);
-
-    std::vector<double> pair_slopes;
-    struct CamVerifySample {
-      std::vector<double> ry;
-      std::vector<double> ex;
-    };
-    std::vector<CamVerifySample> samples_c;
-    for (const auto& tr : tracks) {
-      if (tr.holdout || tr.obs.size() < 2)
-        continue;
-      CamVerifySample smp;
-      double mn = 1e30, mx = -1e30;
-      for (const auto& o : tr.obs) {
-        if (o.cam != uint8_t(c) || !exif_valid[o.slot])
-          continue;
-        const double lr = std::exp2(double(o.log2_rgb[0]));
-        const double lg = std::exp2(double(o.log2_rgb[1]));
-        const double lb = std::exp2(double(o.log2_rgb[2]));
-        const double ry = std::log2(std::max(0.2126 * lr + 0.7152 * lg + 0.0722 * lb, 1e-6));
-        const double ex = exif_ev[o.slot] - exif_med_cam[c];
-        smp.ry.push_back(ry);
-        smp.ex.push_back(ex);
-        mn = std::min(mn, ex);
-        mx = std::max(mx, ex);
-      }
-      if (smp.ry.size() < 2 || mx - mn < kExifVerifyTrackMinSpanEv)
-        continue;
-      for (size_t a = 0; a < smp.ry.size(); ++a) {
-        for (size_t b = a + 1; b < smp.ry.size(); ++b) {
-          const double dex = smp.ex[b] - smp.ex[a];
-          if (std::abs(dex) >= kExifVerifyTrackMinSpanEv)
-            pair_slopes.push_back((smp.ry[b] - smp.ry[a]) / dex);
-        }
-      }
-      samples_c.push_back(std::move(smp));
-    }
-    if (!pair_slopes.empty()) {
-      exif_alpha_cam[c] =
-          std::clamp(MedianOf(std::move(pair_slopes)), kExifResponseAlphaMin, kExifResponseAlphaMax);
-    }
-    exif_verify_tracks_cam[c] = samples_c.size();
-    if (samples_c.empty())
-      continue;
-    std::vector<double> raw_errs_c, exif_errs_c;
-    for (const auto& smp : samples_c) {
-      std::vector<double> exif_y(smp.ry.size());
-      for (size_t k = 0; k < smp.ry.size(); ++k)
-        exif_y[k] = smp.ry[k] - exif_alpha_cam[c] * smp.ex[k];
-      const double rm = MedianOf(smp.ry), em = MedianOf(exif_y);
-      for (size_t k = 0; k < smp.ry.size(); ++k) {
-        const double re = std::abs(smp.ry[k] - rm);
-        const double ee = std::abs(exif_y[k] - em);
-        raw_errs_c.push_back(re);
-        exif_errs_c.push_back(ee);
-        all_raw_errs.push_back(re);
-        all_exif_errs.push_back(ee);
-      }
-    }
-    exif_raw_p50_cam[c] = PercentileOf(raw_errs_c, 0.50);
-    exif_cor_p50_cam[c] = PercentileOf(exif_errs_c, 0.50);
-    exif_prior_cam[c] = (exif_verify_tracks_cam[c] >= kExifVerifyMinTracks &&
-                         exif_cor_p50_cam[c] < kExifPriorMinImproveRatio * exif_raw_p50_cam[c]);
-  }
-
-  std::vector<double> exif_prior_rel(n, 0.0);
-  std::vector<uint8_t> exif_prior_valid(n, 0);
-  for (size_t s = 0; s < n; ++s) {
-    const uint8_t c = cam_of_slot[s];
-    if (c < 2 && exif_valid[s] && exif_prior_cam[c]) {
-      exif_prior_rel[s] = exif_alpha_cam[c] * (exif_ev[s] - exif_med_cam[c]);
-      exif_prior_valid[s] = 1;
-    }
-  }
-  const bool exif_prior_active = exif_prior_cam[0] || exif_prior_cam[1];
-  const size_t exif_verify_tracks = exif_verify_tracks_cam[0] + exif_verify_tracks_cam[1];
-  const double exif_raw_p50 = all_raw_errs.empty() ? 0.0 : PercentileOf(all_raw_errs, 0.50);
-  const double exif_cor_p50 = all_exif_errs.empty() ? 0.0 : PercentileOf(all_exif_errs, 0.50);
-
-  // Include temporal edges in solver connectivity so Pass 1/2 match the actual graph.
+  // Include temporal edges in initial solver connectivity so Pass 1 matches the actual graph.
   std::vector<int> pass_obs_per_img, pass_comp_id, pass_comp_anchors;
   std::vector<std::vector<int>> pass_components;
   size_t pass_largest_idx = 0;
   ComputeExposureComponents(n, tracks, &temporal_edges, pass_obs_per_img, pass_comp_id,
                             pass_components, pass_largest_idx, pass_comp_anchors);
-  std::vector<int> active_comp_anchors = FilterComponentAnchorsForExif(
-      pass_components, pass_comp_anchors, exif_prior_active, exif_prior_valid);
-  cal.report["exif_prior"] = {
-      {"valid_images", valid_exif_cnt},
-      {"span_p5_p95_ev", exif_span},
-      {"verify_tracks", exif_verify_tracks},
-      {"raw_p50_ev", exif_raw_p50},
-      {"exif_p50_ev", exif_cor_p50},
-      {"active", exif_prior_active},
-      {"weight", kExifPriorWeight},
-      {"per_camera_active", {exif_prior_cam[0], exif_prior_cam[1]}},
-      {"per_camera_alpha", {exif_alpha_cam[0], exif_alpha_cam[1]}},
-      {"per_camera_verify_tracks", {exif_verify_tracks_cam[0], exif_verify_tracks_cam[1]}},
-      {"per_camera_raw_p50_ev", {exif_raw_p50_cam[0], exif_raw_p50_cam[1]}},
-      {"per_camera_exif_p50_ev", {exif_cor_p50_cam[0], exif_cor_p50_cam[1]}}};
 
-  std::array<ChannelSolution, 3> ch_sol;
-  for (int ch = 0; ch < 3; ++ch) {
-    if (!SolveChannelSchur(ch, n, tracks, temporal_edges, active_comp_anchors,
-                           pass_components[pass_largest_idx], vig_order, exif_prior_active,
-                           exif_prior_rel, exif_prior_valid, kPass1Iters, kPass1HuberEv,
-                           ch_sol[ch])) {
-      Log("Photometric calibration Pass 1 failed on channel " + std::to_string(ch));
-      return cal;
-    }
-  }
-
-  // Pass 1 outlier trimming across all 3 channels jointly.
-  size_t trimmed_obs = 0;
-  for (auto& tr : tracks) {
-    if (tr.holdout)
-      continue;
-    for (int ch = 0; ch < 3; ++ch) {
-      double sum_y = 0.0;
-      int cnt = 0;
-      for (const auto& o : tr.obs) {
-        if (!o.active)
-          continue;
-        double v_lg = 0.0;
-        if (vig_order[o.cam] > 0) {
-          const double r2 = double(o.rho) * double(o.rho);
-          v_lg = ch_sol[ch].vig[o.cam][0] * r2 + ch_sol[ch].vig[o.cam][1] * r2 * r2 +
-                 (vig_order[o.cam] >= 3 ? ch_sol[ch].vig[o.cam][2] * r2 * r2 * r2 : 0.0);
-        }
-        sum_y += double(o.log2_rgb[ch]) - ch_sol[ch].e[o.slot] - v_lg;
-        ++cnt;
-      }
-      if (cnt < 2)
-        continue;
-      const double L_t = sum_y / double(cnt);
-      for (auto& o : tr.obs) {
-        if (!o.active)
-          continue;
-        double v_lg = 0.0;
-        if (vig_order[o.cam] > 0) {
-          const double r2 = double(o.rho) * double(o.rho);
-          v_lg = ch_sol[ch].vig[o.cam][0] * r2 + ch_sol[ch].vig[o.cam][1] * r2 * r2 +
-                 (vig_order[o.cam] >= 3 ? ch_sol[ch].vig[o.cam][2] * r2 * r2 * r2 : 0.0);
-        }
-        const double res = std::abs(double(o.log2_rgb[ch]) - ch_sol[ch].e[o.slot] - v_lg - L_t);
-        if (res > kOutlierTrimEv) {
-          o.active = false;
-          ++trimmed_obs;
-        }
-      }
-    }
-  }
-
-  std::vector<int> post_obs_per_img, post_comp_id, post_comp_anchors;
-  std::vector<std::vector<int>> post_components;
-  size_t post_largest_idx = 0;
-  ComputeExposureComponents(n, tracks, &temporal_edges, post_obs_per_img, post_comp_id,
-                            post_components, post_largest_idx, post_comp_anchors);
-  const std::vector<int> post_active_anchors = FilterComponentAnchorsForExif(
-      post_components, post_comp_anchors, exif_prior_active, exif_prior_valid);
-
-  auto run_pass2 = [&](const std::array<int, 2>& orders, std::array<ChannelSolution, 3>& out_sol) {
-    for (int ch = 0; ch < 3; ++ch) {
-      if (!SolveChannelSchur(ch, n, tracks, temporal_edges, post_active_anchors,
-                             post_components[post_largest_idx], orders, exif_prior_active,
-                             exif_prior_rel, exif_prior_valid, kPass2Iters, kPass2HuberEv,
-                             out_sol[ch]))
-        return false;
-    }
-    return true;
+  struct PipelineResult {
+    bool ok = false;
+    std::array<int, 2> vig_order{0, 0};
+    std::array<ChannelSolution, 3> ch_sol;
+    std::vector<double> ev_slot, rg_slot, bg_slot;
+    std::vector<std::array<double, 3>> wb_slot;
+    std::vector<int> post_obs_per_img;
+    std::vector<int> post_comp_id;
+    size_t post_largest_idx = 0;
+    std::vector<uint8_t> exif_prior_valid;
+    size_t trimmed_obs = 0;
+    HoldoutMetrics holdout;
+    Json exif_report;
   };
 
-  if (!run_pass2(vig_order, ch_sol)) {
-    Log("Photometric calibration Pass 2 failed");
-    return cal;
-  }
+  auto run_pipeline = [&](const std::vector<double>* active_gamma,
+                          const std::vector<double>* active_weight) -> PipelineResult {
+    PipelineResult res;
+    res.vig_order = base_vig_order;
+    const bool use_gamma = active_gamma && active_gamma->size() == n;
+    const bool use_beam = active_weight && active_weight->size() == n;
+    for (auto& tr : tracks)
+      for (auto& o : tr.obs)
+        o.active = true;
 
-  auto build_ev_wb = [&](const std::array<ChannelSolution, 3>& sol,
-                         std::vector<double>& out_ev_slot,
-                         std::vector<std::array<double, 3>>& out_wb_slot,
-                         std::vector<double>& out_rg_slot,
-                         std::vector<double>& out_bg_slot) {
-    out_ev_slot.assign(n, 0.0);
-    std::vector<double> raw_rg(n, 0.0), raw_bg(n, 0.0);
-    for (size_t s = 0; s < n; ++s) {
-      out_ev_slot[s] =
-          0.2126 * sol[0].e[s] + 0.7152 * sol[1].e[s] + 0.0722 * sol[2].e[s];
-      raw_rg[s] = sol[0].e[s] - sol[1].e[s];
-      raw_bg[s] = sol[2].e[s] - sol[1].e[s];
-    }
-    const double med_ev = MedianOf(out_ev_slot);
-    const double med_rg = MedianOf(raw_rg);
-    const double med_bg = MedianOf(raw_bg);
-    for (size_t s = 0; s < n; ++s) {
-      out_ev_slot[s] -= med_ev;
-      raw_rg[s] -= med_rg;
-      raw_bg[s] -= med_bg;
-    }
-    out_rg_slot = SmoothWbChannel(model, written, seconds, raw_rg, post_obs_per_img);
-    out_bg_slot = SmoothWbChannel(model, written, seconds, raw_bg, post_obs_per_img);
-    out_wb_slot.assign(n, {1.0, 1.0, 1.0});
-    for (size_t s = 0; s < n; ++s) {
-      const double gr = std::exp2(-out_rg_slot[s]);
-      const double gg = 1.0;
-      const double gb = std::exp2(-out_bg_slot[s]);
-      const double norm = 0.2126 * gr + 0.7152 * gg + 0.0722 * gb;
-      out_wb_slot[s] = {gr / norm, gg / norm, gb / norm};
-    }
-  };
-
-  std::vector<double> ev_slot, rg_slot, bg_slot;
-  std::vector<std::array<double, 3>> wb_slot;
-  build_ev_wb(ch_sol, ev_slot, wb_slot, rg_slot, bg_slot);
-
-  HoldoutMetrics holdout = EvaluateHoldout(tracks, ch_sol, ev_slot, wb_slot, vig_order);
-
-  // Check physical vignetting bounds and holdout-guided downgrade from order 3 -> 2 if needed.
-  std::array<bool, 2> bad_vig{false, false};
-  for (int c = 0; c < 2; ++c) {
-    for (int ch = 0; ch < 3; ++ch) {
-      if (!VignettingInBounds(ch_sol[ch].vig[c], vig_order[c]))
-        bad_vig[c] = true;
-    }
-  }
-  if (vig_order[0] == 3 || vig_order[1] == 3) {
-    std::array<int, 2> test_order = vig_order;
-    bool try_downgrade = false;
+    // Verify EXIF independently per lens so a copied/uncalibrated second-lens EXIF never vetoes or
+    // corrupts a valid primary lens, and estimate linear-brightness vs EXIF slope per lens.
+    std::array<bool, 2> exif_prior_cam{false, false};
+    std::array<double, 2> exif_med_cam{0.0, 0.0};
+    std::array<double, 2> exif_alpha_cam{1.0, 1.0};
+    std::array<size_t, 2> exif_verify_tracks_cam{0, 0};
+    std::array<double, 2> exif_raw_p50_cam{0.0, 0.0};
+    std::array<double, 2> exif_cor_p50_cam{0.0, 0.0};
+    std::vector<double> all_raw_errs, all_exif_errs;
     for (int c = 0; c < 2; ++c) {
-      if (vig_order[c] == 3 && bad_vig[c]) {
-        test_order[c] = 2;
-        try_downgrade = true;
+      size_t total_c = 0;
+      std::vector<double> vals_c;
+      for (size_t s = 0; s < n; ++s) {
+        if (cam_of_slot[s] != uint8_t(c))
+          continue;
+        ++total_c;
+        if (exif_valid[s])
+          vals_c.push_back(exif_ev[s]);
+      }
+      if (total_c == 0 || vals_c.size() < size_t(std::ceil(kExifMinValidShare * double(total_c))))
+        continue;
+      const double span_c =
+          vals_c.size() >= 2 ? PercentileOf(vals_c, 0.95) - PercentileOf(vals_c, 0.05) : 0.0;
+      if (span_c < kExifMinSpanEv)
+        continue;
+      exif_med_cam[c] = MedianOf(vals_c);
+
+      std::vector<double> pair_slopes;
+      struct CamVerifySample {
+        std::vector<double> ry;
+        std::vector<double> ex;
+      };
+      std::vector<CamVerifySample> samples_c;
+      for (const auto& tr : tracks) {
+        if (tr.holdout || tr.obs.size() < 2)
+          continue;
+        CamVerifySample smp;
+        double mn = 1e30, mx = -1e30;
+        for (const auto& o : tr.obs) {
+          if (o.cam != uint8_t(c) || !exif_valid[o.slot])
+            continue;
+          const double lr = std::exp2(double(o.log2_rgb[0]));
+          const double lg = std::exp2(double(o.log2_rgb[1]));
+          const double lb = std::exp2(double(o.log2_rgb[2]));
+          double ry = std::log2(std::max(0.2126 * lr + 0.7152 * lg + 0.0722 * lb, 1e-6));
+          if (use_gamma)
+            ry += (*active_gamma)[o.slot] * (double(o.log2_eff_dist) - ref_log2_dist);
+          const double ex = exif_ev[o.slot] - exif_med_cam[c];
+          smp.ry.push_back(ry);
+          smp.ex.push_back(ex);
+          mn = std::min(mn, ex);
+          mx = std::max(mx, ex);
+        }
+        if (smp.ry.size() < 2 || mx - mn < kExifVerifyTrackMinSpanEv)
+          continue;
+        for (size_t a = 0; a < smp.ry.size(); ++a) {
+          for (size_t b = a + 1; b < smp.ry.size(); ++b) {
+            const double dex = smp.ex[b] - smp.ex[a];
+            if (std::abs(dex) >= kExifVerifyTrackMinSpanEv)
+              pair_slopes.push_back((smp.ry[b] - smp.ry[a]) / dex);
+          }
+        }
+        samples_c.push_back(std::move(smp));
+      }
+      if (!pair_slopes.empty()) {
+        exif_alpha_cam[c] = std::clamp(MedianOf(std::move(pair_slopes)), kExifResponseAlphaMin,
+                                       kExifResponseAlphaMax);
+      }
+      exif_verify_tracks_cam[c] = samples_c.size();
+      if (samples_c.empty())
+        continue;
+      std::vector<double> raw_errs_c, exif_errs_c;
+      for (const auto& smp : samples_c) {
+        std::vector<double> exif_y(smp.ry.size());
+        for (size_t k = 0; k < smp.ry.size(); ++k)
+          exif_y[k] = smp.ry[k] - exif_alpha_cam[c] * smp.ex[k];
+        const double rm = MedianOf(smp.ry), em = MedianOf(exif_y);
+        for (size_t k = 0; k < smp.ry.size(); ++k) {
+          const double re = std::abs(smp.ry[k] - rm);
+          const double ee = std::abs(exif_y[k] - em);
+          raw_errs_c.push_back(re);
+          exif_errs_c.push_back(ee);
+          all_raw_errs.push_back(re);
+          all_exif_errs.push_back(ee);
+        }
+      }
+      exif_raw_p50_cam[c] = PercentileOf(raw_errs_c, 0.50);
+      exif_cor_p50_cam[c] = PercentileOf(exif_errs_c, 0.50);
+      exif_prior_cam[c] = (exif_verify_tracks_cam[c] >= kExifVerifyMinTracks &&
+                           exif_cor_p50_cam[c] < kExifPriorMinImproveRatio * exif_raw_p50_cam[c]);
+    }
+
+    std::vector<double> exif_prior_rel(n, 0.0);
+    res.exif_prior_valid.assign(n, 0);
+    for (size_t s = 0; s < n; ++s) {
+      const uint8_t c = cam_of_slot[s];
+      if (c < 2 && exif_valid[s] && exif_prior_cam[c]) {
+        exif_prior_rel[s] = exif_alpha_cam[c] * (exif_ev[s] - exif_med_cam[c]);
+        res.exif_prior_valid[s] = 1;
       }
     }
-    if (!try_downgrade) {
-      // Also test order-2 globally on holdout to ensure 6th-order terms actually help or don't hurt.
-      test_order = {vig_order[0] == 3 ? 2 : vig_order[0], vig_order[1] == 3 ? 2 : vig_order[1]};
-      try_downgrade = (test_order != vig_order);
+    const bool exif_prior_active = exif_prior_cam[0] || exif_prior_cam[1];
+    const size_t exif_verify_tracks = exif_verify_tracks_cam[0] + exif_verify_tracks_cam[1];
+    const double exif_raw_p50 = all_raw_errs.empty() ? 0.0 : PercentileOf(all_raw_errs, 0.50);
+    const double exif_cor_p50 = all_exif_errs.empty() ? 0.0 : PercentileOf(all_exif_errs, 0.50);
+    const std::vector<int> active_comp_anchors = FilterComponentAnchorsForExif(
+        pass_components, pass_comp_anchors, exif_prior_active, res.exif_prior_valid);
+    res.exif_report = {
+        {"valid_images", valid_exif_cnt},
+        {"span_p5_p95_ev", exif_span},
+        {"verify_tracks", exif_verify_tracks},
+        {"raw_p50_ev", exif_raw_p50},
+        {"exif_p50_ev", exif_cor_p50},
+        {"active", exif_prior_active},
+        {"weight", kExifPriorWeight},
+        {"per_camera_active", {exif_prior_cam[0], exif_prior_cam[1]}},
+        {"per_camera_alpha", {exif_alpha_cam[0], exif_alpha_cam[1]}},
+        {"per_camera_verify_tracks", {exif_verify_tracks_cam[0], exif_verify_tracks_cam[1]}},
+        {"per_camera_raw_p50_ev", {exif_raw_p50_cam[0], exif_raw_p50_cam[1]}},
+        {"per_camera_exif_p50_ev", {exif_cor_p50_cam[0], exif_cor_p50_cam[1]}}};
+
+    for (int ch = 0; ch < 3; ++ch) {
+      if (!SolveChannelSchur(ch, n, tracks, temporal_edges, active_comp_anchors,
+                             pass_components[pass_largest_idx], res.vig_order, exif_prior_active,
+                             exif_prior_rel, res.exif_prior_valid, kPass1Iters, kPass1HuberEv,
+                             res.ch_sol[ch], active_gamma, active_weight, ref_log2_dist)) {
+        Log("Photometric calibration Pass 1 failed on channel " + std::to_string(ch));
+        return res;
+      }
     }
-    if (try_downgrade) {
-      std::array<ChannelSolution, 3> sol_o2 = ch_sol;
-      if (run_pass2(test_order, sol_o2)) {
-        std::vector<double> ev2, rg2, bg2;
-        std::vector<std::array<double, 3>> wb2_slot;
-        build_ev_wb(sol_o2, ev2, wb2_slot, rg2, bg2);
-        const HoldoutMetrics h2 = EvaluateHoldout(tracks, sol_o2, ev2, wb2_slot, test_order);
-        const bool any_bad_now = bad_vig[0] || bad_vig[1];
-        if (any_bad_now || (h2.lum_samples > 0 &&
-                            h2.lum_after_p50 <= holdout.lum_after_p50 + kHoldoutOrderMarginEv)) {
-          // Only keep order 3 if it improved holdout by more than margin and stayed in bounds.
-          if (any_bad_now || holdout.lum_after_p50 + kHoldoutOrderMarginEv > h2.lum_after_p50) {
-            vig_order = test_order;
-            ch_sol = std::move(sol_o2);
-            ev_slot = std::move(ev2);
-            wb_slot = std::move(wb2_slot);
-            rg_slot = std::move(rg2);
-            bg_slot = std::move(bg2);
-            holdout = h2;
+
+    // Pass 1 outlier trimming across all 3 channels jointly.
+    const bool shared_active_vig = use_gamma && res.vig_order[0] > 0 && res.vig_order[1] > 0;
+    auto trim_rad_lg = [&](int ch, const TrackObs& o) -> double {
+      if (res.vig_order[o.cam] <= 0)
+        return 0.0;
+      const double r2 = double(o.rho) * double(o.rho);
+      const double r4 = r2 * r2;
+      const double p0 = r2 - kDiskMeanR2;
+      const double p1 = r4 - kDiskMeanR4;
+      const int ord =
+          shared_active_vig ? std::min(res.vig_order[0], res.vig_order[1]) : res.vig_order[o.cam];
+      double v_lg = res.ch_sol[ch].vig[o.cam][0] * r2 + res.ch_sol[ch].vig[o.cam][1] * r4 +
+                    (ord >= 3 ? res.ch_sol[ch].vig[o.cam][2] * r4 * r2 : 0.0);
+      if (shared_active_vig) {
+        const double sc = (o.cam == 0) ? -1.0 : 1.0;
+        v_lg += sc * (res.ch_sol[ch].asym[0] * p0 + res.ch_sol[ch].asym[1] * p1);
+      }
+      if (use_beam) {
+        v_lg += (*active_weight)[o.slot] *
+                (res.ch_sol[ch].beam[o.cam][0] * p0 + res.ch_sol[ch].beam[o.cam][1] * p1);
+      }
+      return v_lg;
+    };
+    size_t trimmed_obs = 0;
+    for (auto& tr : tracks) {
+      if (tr.holdout)
+        continue;
+      for (int ch = 0; ch < 3; ++ch) {
+        double sum_y = 0.0;
+        int cnt = 0;
+        for (const auto& o : tr.obs) {
+          if (!o.active)
+            continue;
+          const double v_lg = trim_rad_lg(ch, o);
+          double y = double(o.log2_rgb[ch]);
+          if (use_gamma)
+            y += (*active_gamma)[o.slot] * (double(o.log2_eff_dist) - ref_log2_dist);
+          sum_y += y - res.ch_sol[ch].e[o.slot] - v_lg;
+          ++cnt;
+        }
+        if (cnt < 2)
+          continue;
+        const double L_t = sum_y / double(cnt);
+        for (auto& o : tr.obs) {
+          if (!o.active)
+            continue;
+          const double v_lg = trim_rad_lg(ch, o);
+          double y = double(o.log2_rgb[ch]);
+          if (use_gamma)
+            y += (*active_gamma)[o.slot] * (double(o.log2_eff_dist) - ref_log2_dist);
+          const double r_abs = std::abs(y - res.ch_sol[ch].e[o.slot] - v_lg - L_t);
+          if (r_abs > kOutlierTrimEv) {
+            o.active = false;
+            ++trimmed_obs;
           }
         }
       }
     }
-  }
+    res.trimmed_obs = trimmed_obs;
 
-  // If any lens still has out-of-bounds vignetting after order-2 downgrade, disable vignetting on
-  // that lens and re-solve Pass 2 + EV/WB + holdout (up to 2 passes in case zeroing one lens
-  // pushes the companion lens out of bounds via shared cross-lens tracks).
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    std::array<int, 2> safe_order = vig_order;
-    bool zeroed_any = false;
-    for (int c = 0; c < 2; ++c) {
-      if (safe_order[c] <= 0)
-        continue;
+    std::vector<int> post_comp_anchors;
+    std::vector<std::vector<int>> post_components;
+    ComputeExposureComponents(n, tracks, &temporal_edges, res.post_obs_per_img, res.post_comp_id,
+                              post_components, res.post_largest_idx, post_comp_anchors);
+    const std::vector<int> post_active_anchors = FilterComponentAnchorsForExif(
+        post_components, post_comp_anchors, exif_prior_active, res.exif_prior_valid);
+
+    auto run_pass2 = [&](const std::array<int, 2>& orders,
+                         std::array<ChannelSolution, 3>& out_sol) {
       for (int ch = 0; ch < 3; ++ch) {
-        if (!VignettingInBounds(ch_sol[ch].vig[c], safe_order[c])) {
-          safe_order[c] = 0;
-          zeroed_any = true;
-          break;
+        if (!SolveChannelSchur(ch, n, tracks, temporal_edges, post_active_anchors,
+                               post_components[res.post_largest_idx], orders, exif_prior_active,
+                               exif_prior_rel, res.exif_prior_valid, kPass2Iters, kPass2HuberEv,
+                               out_sol[ch], active_gamma, active_weight, ref_log2_dist))
+          return false;
+      }
+      return true;
+    };
+
+    if (!run_pass2(res.vig_order, res.ch_sol)) {
+      Log("Photometric calibration Pass 2 failed");
+      return res;
+    }
+
+    auto build_ev_wb = [&](const std::array<ChannelSolution, 3>& sol,
+                           std::vector<double>& out_ev_slot,
+                           std::vector<std::array<double, 3>>& out_wb_slot,
+                           std::vector<double>& out_rg_slot, std::vector<double>& out_bg_slot) {
+      out_ev_slot.assign(n, 0.0);
+      std::vector<double> raw_rg(n, 0.0), raw_bg(n, 0.0);
+      for (size_t s = 0; s < n; ++s) {
+        out_ev_slot[s] = 0.2126 * sol[0].e[s] + 0.7152 * sol[1].e[s] + 0.0722 * sol[2].e[s];
+        raw_rg[s] = sol[0].e[s] - sol[1].e[s];
+        raw_bg[s] = sol[2].e[s] - sol[1].e[s];
+      }
+      const double med_ev = MedianOf(out_ev_slot);
+      const double med_rg = MedianOf(raw_rg);
+      const double med_bg = MedianOf(raw_bg);
+      for (size_t s = 0; s < n; ++s) {
+        out_ev_slot[s] -= med_ev;
+        raw_rg[s] -= med_rg;
+        raw_bg[s] -= med_bg;
+      }
+      out_rg_slot = SmoothWbChannel(model, written, seconds, raw_rg, res.post_obs_per_img);
+      out_bg_slot = SmoothWbChannel(model, written, seconds, raw_bg, res.post_obs_per_img);
+      out_wb_slot.assign(n, {1.0, 1.0, 1.0});
+      for (size_t s = 0; s < n; ++s) {
+        const double gr = std::exp2(-out_rg_slot[s]);
+        const double gg = 1.0;
+        const double gb = std::exp2(-out_bg_slot[s]);
+        const double norm = 0.2126 * gr + 0.7152 * gg + 0.0722 * gb;
+        out_wb_slot[s] = {gr / norm, gg / norm, gb / norm};
+      }
+    };
+
+    build_ev_wb(res.ch_sol, res.ev_slot, res.wb_slot, res.rg_slot, res.bg_slot);
+    res.holdout = EvaluateHoldout(tracks, res.ch_sol, res.ev_slot, res.wb_slot, res.vig_order,
+                                  active_gamma, active_weight, ref_log2_dist);
+
+    // Check physical vignetting bounds and holdout-guided downgrade from order 3 -> 2 if needed.
+    std::array<bool, 2> bad_vig{false, false};
+    for (int c = 0; c < 2; ++c)
+      for (int ch = 0; ch < 3; ++ch)
+        if (!VignettingInBounds(res.ch_sol[ch].vig[c], res.vig_order[c]))
+          bad_vig[c] = true;
+    if (res.vig_order[0] == 3 || res.vig_order[1] == 3) {
+      std::array<int, 2> test_order = res.vig_order;
+      bool try_downgrade = false;
+      for (int c = 0; c < 2; ++c) {
+        if (res.vig_order[c] == 3 && bad_vig[c]) {
+          test_order[c] = 2;
+          try_downgrade = true;
+        }
+      }
+      if (!try_downgrade) {
+        test_order = {res.vig_order[0] == 3 ? 2 : res.vig_order[0],
+                      res.vig_order[1] == 3 ? 2 : res.vig_order[1]};
+        try_downgrade = (test_order != res.vig_order);
+      }
+      if (try_downgrade) {
+        std::array<ChannelSolution, 3> sol_o2 = res.ch_sol;
+        if (run_pass2(test_order, sol_o2)) {
+          std::vector<double> ev2, rg2, bg2;
+          std::vector<std::array<double, 3>> wb2_slot;
+          build_ev_wb(sol_o2, ev2, wb2_slot, rg2, bg2);
+          const HoldoutMetrics h2 = EvaluateHoldout(tracks, sol_o2, ev2, wb2_slot, test_order,
+                                                    active_gamma, active_weight, ref_log2_dist);
+          const bool any_bad_now = bad_vig[0] || bad_vig[1];
+          if (any_bad_now || (h2.lum_samples > 0 &&
+                              h2.lum_after_p50 <= res.holdout.lum_after_p50 + kHoldoutOrderMarginEv)) {
+            if (any_bad_now ||
+                res.holdout.lum_after_p50 + kHoldoutOrderMarginEv > h2.lum_after_p50) {
+              res.vig_order = test_order;
+              res.ch_sol = std::move(sol_o2);
+              res.ev_slot = std::move(ev2);
+              res.wb_slot = std::move(wb2_slot);
+              res.rg_slot = std::move(rg2);
+              res.bg_slot = std::move(bg2);
+              res.holdout = h2;
+            }
+          }
         }
       }
     }
-    if (!zeroed_any)
-      break;
-    std::array<ChannelSolution, 3> sol_safe = ch_sol;
-    if (!run_pass2(safe_order, sol_safe)) {
-      Log("Photometric calibration Pass 2 failed after vignetting bounds fallback");
-      return cal;
+
+    // If any lens still has out-of-bounds vignetting after order-2 downgrade, disable vignetting
+    // on that lens and re-solve Pass 2 + EV/WB + holdout (up to 2 passes).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      std::array<int, 2> safe_order = res.vig_order;
+      bool zeroed_any = false;
+      for (int c = 0; c < 2; ++c) {
+        if (safe_order[c] <= 0)
+          continue;
+        for (int ch = 0; ch < 3; ++ch) {
+          if (!VignettingInBounds(res.ch_sol[ch].vig[c], safe_order[c])) {
+            safe_order[c] = 0;
+            zeroed_any = true;
+            break;
+          }
+        }
+      }
+      if (!zeroed_any)
+        break;
+      std::array<ChannelSolution, 3> sol_safe = res.ch_sol;
+      if (!run_pass2(safe_order, sol_safe)) {
+        Log("Photometric calibration Pass 2 failed after vignetting bounds fallback");
+        return res;
+      }
+      for (int c = 0; c < 2; ++c) {
+        if (safe_order[c] == 0) {
+          for (int ch = 0; ch < 3; ++ch) {
+            sol_safe[ch].vig[c] = {0.0, 0.0, 0.0};
+            sol_safe[ch].asym = {0.0, 0.0};
+            sol_safe[ch].beam[c] = {0.0, 0.0};
+          }
+        }
+      }
+      std::vector<double> ev_s, rg_s, bg_s;
+      std::vector<std::array<double, 3>> wb_s;
+      build_ev_wb(sol_safe, ev_s, wb_s, rg_s, bg_s);
+      res.holdout = EvaluateHoldout(tracks, sol_safe, ev_s, wb_s, safe_order, active_gamma,
+                                    active_weight, ref_log2_dist);
+      res.vig_order = safe_order;
+      res.ch_sol = std::move(sol_safe);
+      res.ev_slot = std::move(ev_s);
+      res.wb_slot = std::move(wb_s);
+      res.rg_slot = std::move(rg_s);
+      res.bg_slot = std::move(bg_s);
     }
-    for (int c = 0; c < 2; ++c) {
-      if (safe_order[c] == 0) {
+
+    res.ok = true;
+    return res;
+  };
+
+  PipelineResult sol = run_pipeline(nullptr, nullptr);
+  if (!sol.ok)
+    return cal;
+
+  // Physics probe for camera-mounted active illumination (inverse-square falloff I ~ d^-gamma).
+  // Zero cost on ambient scenes where within-track residuals are uncorrelated with log2(d).
+  size_t probe_tracks = 0;
+  double probe_med_gamma = 0.0, probe_p75_gamma = 0.0;
+  ProbeActiveLightSlope(tracks, sol.ch_sol, sol.vig_order, probe_tracks, probe_med_gamma,
+                        probe_p75_gamma);
+  const bool active_light_detected = probe_tracks >= kActiveLightMinProbeTracks &&
+                                     probe_med_gamma >= kActiveLightProbeMinMedianGamma &&
+                                     probe_p75_gamma >= kActiveLightProbeMinP75Gamma;
+  Json active_light_report = {{"detected", active_light_detected},
+                              {"active", false},
+                              {"probe_tracks", probe_tracks},
+                              {"probe_median_gamma", probe_med_gamma},
+                              {"probe_p75_gamma", probe_p75_gamma},
+                              {"ref_dist_m", std::exp2(ref_log2_dist)},
+                              {"ambient_holdout_p50_ev", sol.holdout.lum_after_p50}};
+  std::vector<double> active_gamma_slot;
+  std::vector<double> active_rig_weight_slot;
+  bool active_mixed_regime = false;
+  if (active_light_detected) {
+    for (auto& tr : tracks)
+      for (auto& o : tr.obs)
+        o.active = true;
+    std::vector<double> cand_gamma;
+    const std::array<int, 2> gamma_vig_order{std::min(base_vig_order[0], 2),
+                                             std::min(base_vig_order[1], 2)};
+    if (SolveActiveLightLuminanceSchur(n, tracks, temporal_edges, pass_comp_anchors,
+                                       pass_components[pass_largest_idx], gamma_vig_order,
+                                       ref_log2_dist, kPass2Iters, kPass1HuberEv, cand_gamma)) {
+      // Compute a shared rig-level active-light fraction a_rig(t) in [0, 1] by pairing opposite
+      // lenses at the same timestamp. Using a single rig-level state guarantees:
+      // 1) directional beam separation a_rig * b_c(rho) is only enabled when both ambient (a~0)
+      //    and active (a~1) frames exist (well-conditioned, zero collinearity on pure tunnels);
+      // 2) macro daylight-vs-LED EV/WB regime decoupling subtracts the exact same shift from
+      //    paired L/R frames, keeping cross-lens (L vs R) consistency strictly invariant.
+      // Precompute nearest opposite-lens partner index within 0.5 s so both a_rig and ev_rig
+      // are strictly symmetric across paired L/R frames.
+      std::array<std::vector<std::pair<double, size_t>>, 2> by_time;
+      for (size_t s = 0; s < n; ++s)
+        by_time[cam_of_slot[s]].emplace_back(seconds[written[s]], s);
+      for (int c = 0; c < 2; ++c)
+        std::sort(by_time[c].begin(), by_time[c].end());
+      std::vector<size_t> paired_other(n, n);
+      for (size_t s = 0; s < n; ++s) {
+        const int other = 1 - int(cam_of_slot[s]);
+        const double t = seconds[written[s]];
+        const auto& vec = by_time[size_t(other)];
+        if (vec.empty())
+          continue;
+        auto it = std::lower_bound(
+            vec.begin(), vec.end(), std::make_pair(t, size_t(0)),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        double best_dt = 0.500001;
+        size_t best_s = n;
+        if (it != vec.end() && std::abs(it->first - t) < best_dt) {
+          best_dt = std::abs(it->first - t);
+          best_s = it->second;
+        }
+        if (it != vec.begin()) {
+          const auto prev = std::prev(it);
+          if (std::abs(prev->first - t) < best_dt) {
+            best_dt = std::abs(prev->first - t);
+            best_s = prev->second;
+          }
+        }
+        paired_other[s] = best_s;
+      }
+
+      auto compute_rig_weight = [&](const std::vector<double>& g_vec,
+                                    std::vector<double>& out_rig, bool& out_mixed) {
+        std::array<std::vector<double>, 2> gamma_by_cam;
+        for (size_t s = 0; s < n; ++s)
+          gamma_by_cam[cam_of_slot[s]].push_back(g_vec[s]);
+        std::array<double, 2> gamma_scale{0.5, 0.5};
+        for (int c = 0; c < 2; ++c)
+          if (!gamma_by_cam[c].empty())
+            gamma_scale[c] = std::max(0.5, PercentileOf(gamma_by_cam[c], 0.90));
+        std::vector<double> a_cam(n, 0.0);
+        for (size_t s = 0; s < n; ++s)
+          a_cam[s] = std::clamp(g_vec[s] / gamma_scale[cam_of_slot[s]], 0.0, 1.0);
+
+        std::vector<double> raw_rig(n, 0.0);
+        for (size_t s = 0; s < n; ++s) {
+          const double aw_other = paired_other[s] < n ? a_cam[paired_other[s]] : a_cam[s];
+          raw_rig[s] = 0.5 * (a_cam[s] + aw_other);
+        }
+        const double rig_scale = std::max(0.35, PercentileOf(raw_rig, 0.90));
+        out_rig.assign(n, 0.0);
+        size_t amb_cnt = 0, act_cnt = 0;
+        for (size_t s = 0; s < n; ++s) {
+          out_rig[s] = std::clamp(raw_rig[s] / rig_scale, 0.0, 1.0);
+          if (out_rig[s] <= kActiveLightAmbientMaxWeight)
+            ++amb_cnt;
+          else if (out_rig[s] >= kActiveLightActiveMinWeight)
+            ++act_cnt;
+        }
+        const double rig_span = PercentileOf(out_rig, 0.90) - PercentileOf(out_rig, 0.10);
+        out_mixed = amb_cnt >= kActiveLightRegimeMinFrames &&
+                    act_cnt >= kActiveLightRegimeMinFrames &&
+                    rig_span >= kActiveLightRegimeMinSpan;
+      };
+
+      std::vector<double> cand_rig_weight;
+      bool cand_mixed_regime = false;
+      compute_rig_weight(cand_gamma, cand_rig_weight, cand_mixed_regime);
+      // In mixed ambient+active scenes, an asymmetric directional flashlight beam biases Pass 1
+      // vignetting and leaks false positive gamma into ambient frames. Re-solving gamma jointly
+      // with the directional beam a_rig * b_c(rho) removes this coupling completely.
+      if (cand_mixed_regime) {
+        std::vector<double> refined_gamma;
+        if (SolveActiveLightLuminanceSchur(n, tracks, temporal_edges, pass_comp_anchors,
+                                           pass_components[pass_largest_idx], gamma_vig_order,
+                                           ref_log2_dist, kPass2Iters, kPass1HuberEv,
+                                           refined_gamma, &cand_rig_weight)) {
+          cand_gamma = std::move(refined_gamma);
+          compute_rig_weight(cand_gamma, cand_rig_weight, cand_mixed_regime);
+        }
+      }
+
+      PipelineResult active_sol =
+          run_pipeline(&cand_gamma, cand_mixed_regime ? &cand_rig_weight : nullptr);
+      const double amb_p50 = sol.holdout.lum_after_p50;
+      const double act_p50 = active_sol.holdout.lum_after_p50;
+      active_light_report["active_holdout_p50_ev"] = act_p50;
+      active_light_report["active_holdout_p90_ev"] = active_sol.holdout.lum_after_p90;
+      active_light_report["gamma_p10"] = PercentileOf(cand_gamma, 0.10);
+      active_light_report["gamma_p50"] = PercentileOf(cand_gamma, 0.50);
+      active_light_report["gamma_p90"] = PercentileOf(cand_gamma, 0.90);
+      if (active_sol.ok && active_sol.holdout.lum_samples > 0 &&
+          act_p50 <= amb_p50 - kActiveLightMinHoldoutDropEv &&
+          act_p50 <= amb_p50 * (1.0 - kActiveLightMinHoldoutRelDrop)) {
+        sol = std::move(active_sol);
+        active_gamma_slot = std::move(cand_gamma);
+        active_rig_weight_slot = std::move(cand_rig_weight);
+        active_mixed_regime = cand_mixed_regime;
+        cal.active_light = true;
+        cal.active_light_ref_dist_m = std::exp2(ref_log2_dist);
+        active_light_report["active"] = true;
+        Json asym_edge = Json::array();
         for (int ch = 0; ch < 3; ++ch)
-          sol_safe[ch].vig[c] = {0.0, 0.0, 0.0};
+          asym_edge.push_back(std::exp2(sol.ch_sol[ch].asym[0] + sol.ch_sol[ch].asym[1]));
+        active_light_report["asym_edge_gain"] = std::move(asym_edge);
+        if (active_mixed_regime) {
+          Json beam_edge = Json::array();
+          for (int c = 0; c < 2; ++c) {
+            Json cam_edge = Json::array();
+            for (int ch = 0; ch < 3; ++ch)
+              cam_edge.push_back(std::exp2(sol.ch_sol[ch].beam[c][0] + sol.ch_sol[ch].beam[c][1]));
+            beam_edge.push_back(std::move(cam_edge));
+          }
+          active_light_report["beam_edge_gain"] = std::move(beam_edge);
+        }
+        Log("Photometric calibration: active-light inverse-square mode enabled (gamma p50=" +
+            std::to_string(active_light_report.at("gamma_p50").get<double>()) + ", holdout p50 " +
+            std::to_string(amb_p50) + " -> " + std::to_string(act_p50) + " EV)");
       }
     }
-    std::vector<double> ev_s, rg_s, bg_s;
-    std::vector<std::array<double, 3>> wb_s;
-    build_ev_wb(sol_safe, ev_s, wb_s, rg_s, bg_s);
-    holdout = EvaluateHoldout(tracks, sol_safe, ev_s, wb_s, safe_order);
-    vig_order = safe_order;
-    ch_sol = std::move(sol_safe);
-    ev_slot = std::move(ev_s);
-    wb_slot = std::move(wb_s);
-    rg_slot = std::move(rg_s);
-    bg_slot = std::move(bg_s);
   }
+  cal.report["exif_prior"] = std::move(sol.exif_report);
+
+  vig_order = sol.vig_order;
+  auto& ch_sol = sol.ch_sol;
+  auto& ev_slot = sol.ev_slot;
+  auto& wb_slot = sol.wb_slot;
+  auto& rg_slot = sol.rg_slot;
+  auto& bg_slot = sol.bg_slot;
+  const auto& post_obs_per_img = sol.post_obs_per_img;
+  const auto& post_comp_id = sol.post_comp_id;
+  const size_t post_largest_idx = sol.post_largest_idx;
+  const auto& exif_prior_valid = sol.exif_prior_valid;
+  const size_t trimmed_obs = sol.trimmed_obs;
+  const HoldoutMetrics holdout = sol.holdout;
+
+  // Mixed ambient + active-light illuminant regime decoupling:
+  // When a scene spans both ambient daylight (a_rig <= 0.18) and active-lit interior/tunnel
+  // (a_rig >= 0.65), separate the macro illuminant step from delivered EV/WB normalization.
+  // WB transitions smoothly with active-light mixing fraction a_rig, while EV tracks the symmetric
+  // rig-average exposure across the narrow transition band to avoid phase-lag overshoot at tunnel
+  // entrances. Holdout above already evaluated the full radiometric forward model.
+  if (cal.active_light && active_mixed_regime && active_rig_weight_slot.size() == n) {
+    const auto& a_rig = active_rig_weight_slot;
+    std::array<std::vector<std::pair<double, size_t>>, 2> by_time;
+    for (size_t s = 0; s < n; ++s)
+      by_time[cam_of_slot[s]].emplace_back(seconds[written[s]], s);
+    for (int c = 0; c < 2; ++c)
+      std::sort(by_time[c].begin(), by_time[c].end());
+    std::vector<double> ev_rig(n, 0.0);
+    for (size_t s = 0; s < n; ++s) {
+      const int other = 1 - int(cam_of_slot[s]);
+      const double t = seconds[written[s]];
+      const auto& vec = by_time[size_t(other)];
+      double ev_other = ev_slot[s];
+      if (!vec.empty()) {
+        auto it = std::lower_bound(
+            vec.begin(), vec.end(), std::make_pair(t, size_t(0)),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        double best_dt = 0.500001;
+        size_t best_s = n;
+        if (it != vec.end() && std::abs(it->first - t) < best_dt) {
+          best_dt = std::abs(it->first - t);
+          best_s = it->second;
+        }
+        if (it != vec.begin()) {
+          const auto prev = std::prev(it);
+          if (std::abs(prev->first - t) < best_dt) {
+            best_dt = std::abs(prev->first - t);
+            best_s = prev->second;
+          }
+        }
+        if (best_s < n)
+          ev_other = ev_slot[best_s];
+      }
+      ev_rig[s] = 0.5 * (ev_slot[s] + ev_other);
+    }
+
+    std::vector<double> amb_a, act_a, amb_ev, act_ev, amb_rg, act_rg, amb_bg, act_bg;
+    for (size_t s = 0; s < n; ++s) {
+      const bool tied =
+          (post_comp_id[s] == int(post_largest_idx)) || (exif_prior_valid[s] != 0);
+      if (!tied)
+        continue;
+      const double raw_rg = ch_sol[0].e[s] - ch_sol[1].e[s];
+      const double raw_bg = ch_sol[2].e[s] - ch_sol[1].e[s];
+      if (a_rig[s] <= kActiveLightAmbientMaxWeight) {
+        amb_a.push_back(a_rig[s]);
+        amb_ev.push_back(ev_slot[s]);
+        amb_rg.push_back(raw_rg);
+        amb_bg.push_back(raw_bg);
+      } else if (a_rig[s] >= kActiveLightActiveMinWeight) {
+        act_a.push_back(a_rig[s]);
+        act_ev.push_back(ev_slot[s]);
+        act_rg.push_back(raw_rg);
+        act_bg.push_back(raw_bg);
+      }
+    }
+    const double a_amb_med = MedianOf(amb_a);
+    const double a_act_med = MedianOf(act_a);
+    const double a_span = a_act_med - a_amb_med;
+    const bool regime_decoupled = amb_a.size() >= kActiveLightRegimeMinFrames &&
+                                  act_a.size() >= kActiveLightRegimeMinFrames &&
+                                  a_span >= kActiveLightRegimeMinSpan;
+    active_light_report["regime_decoupled"] = regime_decoupled;
+    active_light_report["regime_ambient_images"] = amb_a.size();
+    active_light_report["regime_active_images"] = act_a.size();
+    if (regime_decoupled) {
+      const double med_amb_ev = MedianOf(amb_ev);
+      const double med_act_ev = MedianOf(act_ev);
+      const double step_ev = med_act_ev - med_amb_ev;
+      const double delta_rg = (MedianOf(act_rg) - MedianOf(amb_rg)) / a_span;
+      const double delta_bg = (MedianOf(act_bg) - MedianOf(amb_bg)) / a_span;
+      std::vector<double> raw_rg_deliv(n, 0.0), raw_bg_deliv(n, 0.0);
+      for (size_t s = 0; s < n; ++s) {
+        double w_ev = 0.0;
+        if (a_rig[s] <= kActiveLightAmbientMaxWeight) {
+          w_ev = 0.0;
+        } else if (a_rig[s] >= kActiveLightActiveMinWeight) {
+          w_ev = 1.0;
+        } else if (std::abs(step_ev) >= 0.35) {
+          w_ev = std::clamp((ev_rig[s] - med_amb_ev) / step_ev, 0.0, 1.0);
+        } else {
+          w_ev = std::clamp((a_rig[s] - a_amb_med) / a_span, 0.0, 1.0);
+        }
+        ev_slot[s] -= step_ev * w_ev;
+        raw_rg_deliv[s] = (ch_sol[0].e[s] - ch_sol[1].e[s]) - delta_rg * a_rig[s];
+        raw_bg_deliv[s] = (ch_sol[2].e[s] - ch_sol[1].e[s]) - delta_bg * a_rig[s];
+      }
+      const double med_rg_d = MedianOf(raw_rg_deliv);
+      const double med_bg_d = MedianOf(raw_bg_deliv);
+      for (size_t s = 0; s < n; ++s) {
+        raw_rg_deliv[s] -= med_rg_d;
+        raw_bg_deliv[s] -= med_bg_d;
+      }
+      rg_slot = SmoothWbChannel(model, written, seconds, raw_rg_deliv, post_obs_per_img);
+      bg_slot = SmoothWbChannel(model, written, seconds, raw_bg_deliv, post_obs_per_img);
+      for (size_t s = 0; s < n; ++s) {
+        const double gr = std::exp2(-rg_slot[s]);
+        const double gg = 1.0;
+        const double gb = std::exp2(-bg_slot[s]);
+        const double norm = 0.2126 * gr + 0.7152 * gg + 0.0722 * gb;
+        wb_slot[s] = {gr / norm, gg / norm, gb / norm};
+      }
+      active_light_report["regime_delta_ev"] = step_ev;
+      active_light_report["regime_delta_rg_ev"] = delta_rg;
+      active_light_report["regime_delta_bg_ev"] = delta_bg;
+      Log("Photometric calibration: decoupled ambient/active illuminant regimes (ambient=" +
+          std::to_string(amb_a.size()) + ", active=" + std::to_string(act_a.size()) +
+          ", delta_ev=" + std::to_string(step_ev) + ", delta_rg=" + std::to_string(delta_rg) +
+          ", delta_bg=" + std::to_string(delta_bg) + " EV)");
+    }
+  }
+  cal.report["active_light"] = std::move(active_light_report);
 
   // Bridge any post-trim untied slots from same-lens temporal neighbors rather than keeping unanchored 0-med.
   std::vector<uint8_t> slot_tied(n, 0), slot_valid(n, 0);
@@ -555,6 +914,8 @@ PhotometricCalibration SolvePhotometricCalibration(
   std::array<std::vector<double>, 2> rg_by_cam, bg_by_cam;
   for (size_t s = 0; s < n; ++s) {
     const uint32_t img_id = written[s];
+    if (cal.active_light && s < active_gamma_slot.size())
+      cal.active_light_gamma[img_id] = active_gamma_slot[s];
     if (!slot_valid[s])
       continue;
     cal.exposure_ev[img_id] = ev_slot[s];
@@ -629,6 +990,44 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
                             PhotometricCalibration& cal) {
   if (!cal.calibrated)
     return;
+
+  // Under camera-mounted active illumination (I_obs = V(rho) * L_scene(d, rho) + G_glare),
+  // delivered JPEGs are passed through without destructive multiplicative 1/V / EV / WB baking
+  // so additive veiling glare is never amplified and outdoor highlights are never clipped;
+  // downstream CameraLightGrid + CameraVeilingGlare model the active field natively while
+  // GeosunPre's calibrated radiometry drives inverse-square diffuse points3D.ply recoloring.
+  if (cal.active_light) {
+    size_t homog_cnt = 0;
+    double res_min = 0.0, res_max = 0.0;
+    bool first = true;
+    for (const uint32_t id : written) {
+      if (!cal.exposure_valid[id])
+        continue;
+      const double residual = cal.exposure_ev[id] - cal.reference_ev;
+      cal.pixel_ev_shift[id] = 0.0;
+      cal.residual_ev[id] = residual;
+      ++homog_cnt;
+      if (first) {
+        res_min = res_max = residual;
+        first = false;
+      } else {
+        res_min = std::min(res_min, residual);
+        res_max = std::max(res_max, residual);
+      }
+    }
+    cal.report["exposure"]["homogenized_images"] = homog_cnt;
+    cal.report["exposure"]["exact_zero_residual_images"] = 0;
+    cal.report["exposure"]["residual_ev_min"] = res_min;
+    cal.report["exposure"]["residual_ev_max"] = res_max;
+    cal.report["exposure"]["pixel_shift_min"] = 0.0;
+    cal.report["exposure"]["pixel_shift_max"] = 0.0;
+    cal.report["homogenization"] = {{"mode", "active_light_passthrough"},
+                                    {"new_clip_rate", 0.0},
+                                    {"worst_frame_new_clip_rate", 0.0},
+                                    {"worst_frame_id", ""},
+                                    {"darkened_sat_rate", 0.0}};
+    return;
+  }
 
   // Precompute per-camera RGB inverse vignetting maps on the 256 grid.
   std::array<std::array<Image, 3>, 2> inv_vig_maps;
@@ -800,7 +1199,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
 }
 
 Json PhotometricRules() {
-  return {{"photometric_version", 7},
+  return {{"photometric_version", 8},
           {"min_srgb", kMinSrgb},
           {"max_srgb", kMaxSrgb},
           {"max_seed_grad", kMaxSeedGrad},
@@ -818,6 +1217,21 @@ Json PhotometricRules() {
           {"pass1_huber_ev", kPass1HuberEv},
           {"pass2_huber_ev", kPass2HuberEv},
           {"outlier_trim_ev", kOutlierTrimEv},
+          {"active_light_min_probe_tracks", kActiveLightMinProbeTracks},
+          {"active_light_min_dist_span_log2", kActiveLightMinDistSpanLog2},
+          {"active_light_probe_min_median_gamma", kActiveLightProbeMinMedianGamma},
+          {"active_light_probe_min_p75_gamma", kActiveLightProbeMinP75Gamma},
+          {"active_light_max_gamma", kActiveLightMaxGamma},
+          {"active_light_smooth_weight", kActiveLightSmoothWeight},
+          {"active_light_zero_prior", kActiveLightZeroPrior},
+          {"active_light_beam_reg0", kActiveLightBeamReg0},
+          {"active_light_beam_reg1", kActiveLightBeamReg1},
+          {"active_light_ambient_max_weight", kActiveLightAmbientMaxWeight},
+          {"active_light_active_min_weight", kActiveLightActiveMinWeight},
+          {"active_light_regime_min_frames", kActiveLightRegimeMinFrames},
+          {"active_light_regime_min_span", kActiveLightRegimeMinSpan},
+          {"active_light_min_holdout_drop_ev", kActiveLightMinHoldoutDropEv},
+          {"active_light_min_holdout_rel_drop", kActiveLightMinHoldoutRelDrop},
           {"exif_prior_weight", kExifPriorWeight},
           {"exif_min_valid_share", kExifMinValidShare},
           {"exif_min_span_ev", kExifMinSpanEv},

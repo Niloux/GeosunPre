@@ -185,6 +185,7 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
     const auto& seed = all_seeds[si];
     struct CandFrame {
       double dist = 0.0;
+      double cos_inc = 1.0;
       uint32_t slot = 0;
     };
     std::vector<CandFrame> cands;
@@ -203,9 +204,10 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
             const double dist = to_cam.norm();
             if (dist <= 0.35 || dist >= kLasMaxProjectDistM)
               continue;
-            if ((to_cam / dist).dot(seed.normal) < kLasMaxViewAngleCos)
+            const double cos_inc = (to_cam / dist).dot(seed.normal);
+            if (cos_inc < kLasMaxViewAngleCos)
               continue;
-            cands.push_back({dist, slot_j});
+            cands.push_back({dist, cos_inc, slot_j});
           }
         }
     if (cands.size() < 2)
@@ -238,8 +240,10 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
       if (std::min({c_lin[0], c_lin[1], c_lin[2]}) <= lin_min ||
           std::max({c_lin[0], c_lin[1], c_lin[2]}) >= lin_max)
         continue;
+      const float log2_eff_dist =
+          float(std::log2(d_proj) - 0.5 * std::log2(std::clamp(cf.cos_inc, kLasMaxViewAngleCos, 1.0)));
       valid_obs.push_back(
-          {cf.slot, cam_j, rho_j,
+          {cf.slot, cam_j, rho_j, log2_eff_dist,
            {std::log2(c_lin[0]), std::log2(c_lin[1]), std::log2(c_lin[2])}, true});
     }
     if (valid_obs.size() < 2)
@@ -323,12 +327,15 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
         const float rho = grid.rho[size_t(vi) * size_t(grid.width) + size_t(ui)];
         if (rho <= 0.f || rho >= float(kMaxProjRho))
           continue;
+        const double dist = (pt.xyz - centers[o.image]).norm();
+        if (!(dist > 0.25) || !std::isfinite(dist))
+          continue;
         const auto c_lin = SampleBilinearRgb(view.rgb_lin, u, v);
         if (std::min({c_lin[0], c_lin[1], c_lin[2]}) <= lin_min ||
             std::max({c_lin[0], c_lin[1], c_lin[2]}) >= lin_max)
           continue;
         tr.obs.push_back(
-            {uint32_t(slot), cid, rho,
+            {uint32_t(slot), cid, rho, float(std::log2(dist)),
              {std::log2(c_lin[0]), std::log2(c_lin[1]), std::log2(c_lin[2])}, true});
       }
       if (tr.obs.size() >= 2) {
