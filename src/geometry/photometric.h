@@ -71,7 +71,7 @@ Json PhotometricRules();
 struct DiffuseViewRecord {
   uint32_t image_id = 0;
   uint32_t camera_id = 0;
-  Image depth;           // PixelType::F32, 1ch, cleaned LAS ray depth (m)
+  Image depth_mm;        // PixelType::U16, 1ch, cleaned LAS ray depth in millimeters (0 = invalid)
   Image diffuse_weight;  // PixelType::U8, 1ch, 0..255
   Image srgb_cal;        // PixelType::U8, 3ch, RGB order, reference-EV calibrated sRGB
 };
@@ -79,8 +79,8 @@ struct DiffuseViewRecord {
 void WriteDiffuseViewsArchive(const fs::path& path, const std::array<PhotometricCamGrid, 2>& grids,
                               const std::vector<DiffuseViewRecord>& views);
 
-// Stream-recolors points3D.ply vertices in-place using calibrated multi-view trimmed-mean
-// [25%, 65%] diffuse sRGB from up to 24 directionally-stratified neighboring views.
+// Stream-recolors points3D.ply vertices in-place using visibility-first calibrated multi-view
+// trimmed-mean [25%, 65%] diffuse sRGB (25 m Tier-1 + 50 m Tier-2 fallback, consistent 2-view).
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
                        const ShutterMotion* motion, const fs::path& diffuse_views_path,
                        int workers);

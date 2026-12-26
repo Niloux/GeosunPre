@@ -65,6 +65,8 @@ inline constexpr double SkyCanopyFoliageBorderShare = .65;
 inline constexpr uint8_t LasGuardValid = 0x01;
 inline constexpr uint8_t LasGuardInterior = 0x02;
 inline constexpr int PhotoGridSize = 320;
+inline constexpr int DiffuseGridSize = 480;
+inline constexpr uint32_t DiffuseViewsVersion = 2;
 inline constexpr double PhotoMinDepthM = 0.35;
 inline constexpr double PhotoMaxDepthM = 12.0;
 inline constexpr double PhotoMaxDepthGrad = 0.35;
@@ -118,6 +120,9 @@ struct SkyImage {
 };
 
 struct PhotoView {
+  Image diffuse_depth_mm;  // PixelType::U16, 1ch, millimeters on diffuse_grids
+  Image diffuse_bimodal;   // PixelType::U8, 1ch, freed after Pass 2.5
+  Image diffuse_bgr;       // PixelType::U8, 3ch, unblurred Area BGR on diffuse_grids, freed after Pass 2.5
   Image diffuse_weight;
   Image srgb_cal;
   Image raw_sky_small;
@@ -149,6 +154,7 @@ struct Context {
   std::array<int, 2> full_domain_grid_pixels{0, 0};
   std::vector<SkyImage> skies;
   std::array<PhotometricCamGrid, 2> photo_grids;
+  std::array<PhotometricCamGrid, 2> diffuse_grids;
   std::vector<PhotometricViewData> photo_data;
   std::vector<PhotoView> photo_views;
   PhotometricCalibration photo_cal;
@@ -299,6 +305,8 @@ int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h);
 Image BuildLasSkyGuard(ImageView depth);
 uint64_t RescueLasInteriorSky(ImageView las_sky_guard, Image& mask);
 
+void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_out,
+                       Image& bimodal_out);
 void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                     const Image& depth_1024);
 void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& written);

@@ -278,16 +278,130 @@ void ComputeMotionBlurWeights(Context& context, const std::vector<uint32_t>& wri
 }
 }  // namespace
 
+void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_out,
+                       Image& bimodal_out) {
+  const int h1024 = depth_1024.height, w1024 = depth_1024.width;
+  Image las_inf = Image::Create(w1024, h1024, 1, PixelType::F32, false);
+  for (int y = 0; y < h1024; ++y) {
+    const float* src = depth_1024.Row<float>(y);
+    float* dst = las_inf.Row<float>(y);
+    for (int x = 0; x < w1024; ++x) {
+      const float d = src[x];
+      dst[x] = (std::isfinite(d) && d >= 0.20f && d <= 60.0f) ? d : 1e9f;
+    }
+  }
+  // 3x3 foreground guard cleans 1-px sparse-LAS poke-through leaks without 5x5 halo bloat.
+  const Image las_min = Erode(las_inf, 3, 3, MorphShape::Rect, BorderMode::Replicate, 1e9);
+  Image clean = Image::Create(w1024, h1024, 1, PixelType::F32, true);
+  for (int y = 0; y < h1024; ++y) {
+    const float* src = las_inf.Row<float>(y);
+    const float* mmin = las_min.Row<float>(y);
+    float* dst = clean.Row<float>(y);
+    for (int x = 0; x < w1024; ++x) {
+      const float d = src[x];
+      if (d < 1e8f && d <= mmin[x] * 1.08f + 0.08f)
+        dst[x] = d;
+    }
+  }
+
+  Image pooled = Image::Create(dw, dh, 1, PixelType::F32, true);
+  Image bimodal = Image::Create(dw, dh, 1, PixelType::U8, true);
+  std::vector<float> block_vals;
+  block_vals.reserve(16);
+  for (int gy = 0; gy < dh; ++gy) {
+    const int y0 = (gy * h1024) / dh;
+    const int y1 = std::max(y0 + 1, ((gy + 1) * h1024) / dh);
+    float* dst = pooled.Row<float>(gy);
+    uint8_t* bm = bimodal.Row<uint8_t>(gy);
+    for (int gx = 0; gx < dw; ++gx) {
+      const int x0 = (gx * w1024) / dw;
+      const int x1 = std::max(x0 + 1, ((gx + 1) * w1024) / dw);
+      block_vals.clear();
+      float d_min = 1e9f, d_max = 0.f;
+      for (int sy = y0; sy < y1; ++sy) {
+        const float* row = clean.Row<float>(sy);
+        for (int sx = x0; sx < x1; ++sx) {
+          const float v = row[sx];
+          if (v > 0.f) {
+            block_vals.push_back(v);
+            d_min = std::min(d_min, v);
+            d_max = std::max(d_max, v);
+          }
+        }
+      }
+      if (block_vals.empty())
+        continue;
+      if (d_max - d_min > std::max(0.30f, 0.15f * d_min))
+        bm[gx] = 1;
+      // Majority median eliminates nearest-corner oblique-surface bias and matches the
+      // dominant surface contributing to the Area-downsampled pixel RGB.
+      const size_t mid = block_vals.size() / 2;
+      std::nth_element(block_vals.begin(), block_vals.begin() + std::ptrdiff_t(mid),
+                       block_vals.end());
+      dst[gx] = block_vals[mid];
+    }
+  }
+
+  // Conservative 1-pixel hole fill where >= 5 neighbors agree smoothly.
+  Image depth_m = pooled;
+  float nbrs[8];
+  for (int y = 1; y < dh - 1; ++y) {
+    const float* r_prev = pooled.Row<float>(y - 1);
+    const float* r_cur = pooled.Row<float>(y);
+    const float* r_next = pooled.Row<float>(y + 1);
+    float* dst = depth_m.Row<float>(y);
+    for (int x = 1; x < dw - 1; ++x) {
+      if (r_cur[x] > 0.f)
+        continue;
+      int cnt = 0;
+      float d_min = 1e9f, d_max = 0.f;
+      const float vals[8] = {r_prev[x - 1], r_prev[x], r_prev[x + 1], r_cur[x - 1],
+                             r_cur[x + 1],  r_next[x - 1], r_next[x], r_next[x + 1]};
+      for (float v : vals) {
+        if (v > 0.f) {
+          nbrs[cnt++] = v;
+          d_min = std::min(d_min, v);
+          d_max = std::max(d_max, v);
+        }
+      }
+      if (cnt >= 5 && d_max - d_min <= std::max(0.10f, 0.06f * d_min)) {
+        std::nth_element(nbrs, nbrs + cnt / 2, nbrs + cnt);
+        dst[x] = nbrs[cnt / 2];
+      }
+    }
+  }
+
+  Image depth_mm = Image::Create(dw, dh, 1, PixelType::U16, true);
+  for (int y = 0; y < dh; ++y) {
+    const float* src = depth_m.Row<float>(y);
+    uint16_t* dst = depth_mm.Row<uint16_t>(y);
+    for (int x = 0; x < dw; ++x) {
+      const float d = src[x];
+      if (d > 0.f && std::isfinite(d)) {
+        const long mm = std::lround(double(d) * 1000.0);
+        dst[x] = uint16_t(std::clamp<long>(mm, 1L, 65535L));
+      }
+    }
+  }
+  depth_mm_out = std::move(depth_mm);
+  bimodal_out = std::move(bimodal);
+}
+
 void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                     const Image& depth_1024) {
   const uint32_t cid = context.model.images[id].camera;
   const auto& grid = context.photo_grids[cid];
+  const auto& dgrid = context.diffuse_grids[cid];
   PhotometricViewData data;
   PhotoView view;
   CleanAndDownsampleLasDepth(depth_1024, grid.width, grid.height, data.depth, data.depth_smooth);
+  BuildDiffuseDepth(depth_1024, dgrid.width, dgrid.height, view.diffuse_depth_mm,
+                    view.diffuse_bimodal);
 
+  const int min_w = std::max(grid.width, dgrid.width);
+  const int min_h = std::max(grid.height, dgrid.height);
   Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::ColorQuarter);
-  if (bgr.Empty() || bgr.channels != 3 || bgr.width < grid.width || bgr.height < grid.height)
+  if (bgr.Empty() || bgr.channels != 3 || bgr.width < min_w || bgr.height < min_h)
     bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
   if (bgr.Empty() || bgr.channels != 3)
     throw std::runtime_error("Invalid photo channels for photometric mask: " +
@@ -331,6 +445,7 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
     }
   }
 
+  view.diffuse_bgr = Resize(bgr, dgrid.width, dgrid.height, ResizeMode::Area);
   const Image small_bgr = Resize(bgr, grid.width, grid.height, ResizeMode::Area);
   data.max_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
   Image rgb_f = Image::Create(grid.width, grid.height, 3, PixelType::F32, false);
@@ -558,6 +673,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const uint32_t id = written[idx];
       const uint32_t cid = context.model.images[id].camera;
       const auto& grid = context.photo_grids[cid];
+      const auto& dgrid = context.diffuse_grids[cid];
       const auto& data = context.photo_data[id];
       auto& view = context.photo_views[id];
       const auto& wb = context.photo_cal.wb_gains[id];
@@ -571,44 +687,59 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           (comp_active_light && id < context.photo_cal.active_light_gamma.size())
               ? context.photo_cal.active_light_gamma[id]
               : 0.0;
-      const bool apply_dist_comp = comp_active_light && gamma_i > 0.01 && !data.depth.Empty();
+      const bool apply_dist_comp =
+          comp_active_light && gamma_i > 0.01 && !view.diffuse_depth_mm.Empty();
 
-      view.srgb_cal = Image::Create(grid.width, grid.height, 3, PixelType::U8, false);
-      view.diffuse_weight = Image::Create(grid.width, grid.height, 1, PixelType::U8, false);
       const uint8_t frame_w = uint8_t(std::clamp(
           int(std::lround(std::clamp(view.blur_weight, 0.0f, 1.0f) * 255.0f)), 0, 255));
       const double frame_w_norm = double(frame_w) / 255.0;
-
       for (int y = 0; y < grid.height; ++y) {
-        const float* rp = data.rgb_lin.Row<float>(y);
-        const float* drow = apply_dist_comp ? data.depth.Row<float>(y) : nullptr;
         const uint8_t* dp = grid.domain.Row<uint8_t>(y);
         const uint8_t* sp = data.static_mask.Row<uint8_t>(y);
+        for (int x = 0; x < grid.width; ++x) {
+          if (dp[x] && sp[x]) {
+            ++view.static_grid_px;
+            view.weight_sum += frame_w_norm;
+          }
+        }
+      }
+
+      view.srgb_cal = Image::Create(dgrid.width, dgrid.height, 3, PixelType::U8, false);
+      view.diffuse_weight = Image::Create(dgrid.width, dgrid.height, 1, PixelType::U8, false);
+      const uint8_t bimodal_w = uint8_t(frame_w / 2);
+
+      for (int y = 0; y < dgrid.height; ++y) {
+        const uint8_t* bp = view.diffuse_bgr.Row<uint8_t>(y);
+        const uint16_t* drow = apply_dist_comp ? view.diffuse_depth_mm.Row<uint16_t>(y) : nullptr;
+        const uint8_t* dp = dgrid.domain.Row<uint8_t>(y);
+        const uint8_t* bmp =
+            view.diffuse_bimodal.Empty() ? nullptr : view.diffuse_bimodal.Row<uint8_t>(y);
         uint8_t* calp = view.srgb_cal.Row<uint8_t>(y);
         uint8_t* wp = view.diffuse_weight.Row<uint8_t>(y);
-        for (int x = 0; x < grid.width; ++x) {
-          const float rho = grid.rho[size_t(y) * size_t(grid.width) + size_t(x)];
+        for (int x = 0; x < dgrid.width; ++x) {
+          const float rho = dgrid.rho[size_t(y) * size_t(dgrid.width) + size_t(x)];
           const double vr = EvaluateVignettingGain(vc[0], ord, rho);
           const double vg = EvaluateVignettingGain(vc[1], ord, rho);
           const double vb = EvaluateVignettingGain(vc[2], ord, rho);
           double dist_gain = 1.0;
-          if (drow && drow[x] > 0.25f)
-            dist_gain = std::clamp(std::pow(double(drow[x]) / ref_dist_m, gamma_i), 0.5, 2.0);
+          if (drow && drow[x] > 250u) {
+            const double dm = double(drow[x]) * 0.001;
+            dist_gain = std::clamp(std::pow(dm / ref_dist_m, gamma_i), 0.5, 2.0);
+          }
           const double scale = ev_scale * dist_gain;
-          const float cr = float(double(rp[3 * x]) / vr * wb[0] * scale);
-          const float cg = float(double(rp[3 * x + 1]) / vg * wb[1] * scale);
-          const float cb = float(double(rp[3 * x + 2]) / vb * wb[2] * scale);
+          const float bl = SrgbToLin(float(bp[3 * x]) * (1.0f / 255.0f));
+          const float gl = SrgbToLin(float(bp[3 * x + 1]) * (1.0f / 255.0f));
+          const float rl = SrgbToLin(float(bp[3 * x + 2]) * (1.0f / 255.0f));
+          const float cr = float(double(rl) / vr * wb[0] * scale);
+          const float cg = float(double(gl) / vg * wb[1] * scale);
+          const float cb = float(double(bl) / vb * wb[2] * scale);
           calp[3 * x] = lin_to_srgb_u8(cr);
           calp[3 * x + 1] = lin_to_srgb_u8(cg);
           calp[3 * x + 2] = lin_to_srgb_u8(cb);
           if (!dp[x]) {
             wp[x] = 0;
           } else {
-            wp[x] = frame_w;
-            if (sp[x]) {
-              ++view.static_grid_px;
-              view.weight_sum += frame_w_norm;
-            }
+            wp[x] = (bmp && bmp[x]) ? bimodal_w : frame_w;
           }
         }
       }
@@ -617,12 +748,17 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
 
   for (const uint32_t id : written) {
     auto& data = context.photo_data[id];
+    auto& view = context.photo_views[id];
     data.rgb_lin = {};
     data.lum_srgb = {};
     data.max_srgb = {};
     data.grad_srgb = {};
     data.depth_smooth = {};
     data.static_mask = {};
+    view.diffuse_bgr = {};
+    view.diffuse_bimodal = {};
+    if (!context.photo_cal.calibrated)
+      view.diffuse_depth_mm = {};
   }
   context.photo_seconds = Seconds(started);
 }

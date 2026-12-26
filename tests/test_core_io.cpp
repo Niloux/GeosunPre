@@ -495,12 +495,12 @@ void TestRecolorPlyDiffuseRejectsSkyCorner() {
     DiffuseViewRecord rec;
     rec.image_id = i;
     rec.camera_id = 0;
-    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.depth_mm = Image::Create(32, 32, 1, PixelType::U16, false);
     rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
     rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
     for (int y = 0; y < 32; ++y) {
       for (int x = 0; x < 32; ++x) {
-        rec.depth.At<float>(y, x) = 5.0f;
+        rec.depth_mm.At<uint16_t>(y, x) = 5000u;
         rec.diffuse_weight.At<uint8_t>(y, x) = 255;
         uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
         rgb[0] = 20;
@@ -557,15 +557,205 @@ void TestRecolorPlyDiffuseRejectsSkyCorner() {
               std::abs(int(rgb_out[2]) - 40) <= 2,
           "Sky corner cell must not bleed into RecolorPlyDiffuse color");
 
-  // Now taint one more view so only 2 clean views remain -> point must keep fallback color instead of blending sky.
+  // Taint one more view so 2 clean agreeing views remain -> accepted cleanly without sky bleed.
   records[0].diffuse_weight.At<uint8_t>(15, 16) = 0;
   records[0].srgb_cal.At<uint8_t>(15, 16, 0) = 255;
   records[0].srgb_cal.At<uint8_t>(15, 16, 1) = 255;
   records[0].srgb_cal.At<uint8_t>(15, 16, 2) = 255;
   WriteDiffuseViewsArchive(views_path, grids, records);
   const Json report2 = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
-  Require(report2.at("recolored_points").get<uint64_t>() == 0,
-          "Point should not be recolored when <3 views have 4 valid bilinear corners");
+  Require(report2.at("recolored_points").get<uint64_t>() == 1 &&
+              report2.at("recolored_two_view").get<uint64_t>() == 1,
+          "2 clean photometrically agreeing views should recolor cleanly");
+  {
+    std::ifstream in2(ply_path, std::ios::binary);
+    std::string l2;
+    while (std::getline(in2, l2))
+      if (l2 == "end_header")
+        break;
+    in2.seekg(24, std::ios::cur);
+    uint8_t rgb2[3]{};
+    in2.read(reinterpret_cast<char*>(rgb2), 3);
+    Require(std::abs(int(rgb2[0]) - 20) <= 2 && std::abs(int(rgb2[1]) - 160) <= 2 &&
+                std::abs(int(rgb2[2]) - 40) <= 2,
+            "2-view recolor must not bleed sky corner");
+  }
+
+  // If the 2 clean views disagree strongly in brightness/color -> must reject and keep fallback.
+  for (int y = 0; y < 32; ++y)
+    for (int x = 0; x < 32; ++x) {
+      uint8_t* rgb = &records[2].srgb_cal.At<uint8_t>(y, x, 0);
+      rgb[0] = 220;
+      rgb[1] = 30;
+      rgb[2] = 30;
+    }
+  WriteDiffuseViewsArchive(views_path, grids, records);
+  const Json report3 = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
+  Require(report3.at("recolored_points").get<uint64_t>() == 0,
+          "Disagreeing 2-view observations must be rejected");
+
+  // Only 1 clean view remaining -> must reject.
+  records[1].diffuse_weight.At<uint8_t>(15, 16) = 0;
+  WriteDiffuseViewsArchive(views_path, grids, records);
+  const Json report4 = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 1);
+  Require(report4.at("recolored_points").get<uint64_t>() == 0,
+          "Single clean view must not be recolored");
+}
+
+void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth() {
+  TempDirGuard tmp_guard("a5_recolor_vis");
+  const fs::path& tmp_dir = tmp_guard.path;
+
+  // Part 1: BuildDiffuseDepth cleans 1-px poke-through without 5x5 halo bloat, preserves oblique
+  // median (not d_min), and marks strongly bimodal edges.
+  {
+    Image d1024 = Image::Create(128, 128, 1, PixelType::F32, true);
+    for (int y = 0; y < 128; ++y)
+      for (int x = 0; x < 128; ++x)
+        d1024.At<float>(y, x) = 4.0f + 0.01f * float(x);
+    for (int y = 20; y < 80; ++y)
+      d1024.At<float>(y, 30) = 1.5f;
+    for (int y = 90; y <= 100; ++y)
+      for (int x = 90; x <= 100; ++x)
+        d1024.At<float>(y, x) = 2.0f;
+    d1024.At<float>(95, 95) = 12.0f;  // 1-px poke-through leak
+
+    Image depth_mm, bimodal;
+    static_masks_internal::BuildDiffuseDepth(d1024, 64, 64, depth_mm, bimodal);
+    Require(depth_mm.width == 64 && depth_mm.height == 64 && depth_mm.type == PixelType::U16,
+            "BuildDiffuseDepth output shape/type mismatch");
+    const uint16_t fg_mm = depth_mm.At<uint16_t>(47, 47);
+    Require(fg_mm >= 1950u && fg_mm <= 2050u,
+            "3x3 guard in BuildDiffuseDepth must remove 1-px background poke-through");
+    const uint16_t near_stalk_mm = depth_mm.At<uint16_t>(25, 16);
+    Require(near_stalk_mm >= 4250u && near_stalk_mm <= 4400u,
+            "Background 2 px from 1-px stalk must survive 3x3 guard without 5x5 halo wipeout");
+    const uint16_t obl_mm = depth_mm.At<uint16_t>(10, 32);
+    Require(obl_mm >= 4640u && obl_mm <= 4655u && bimodal.At<uint8_t>(10, 32) == 0,
+            "Oblique continuous surface must preserve cell median and not flag bimodal");
+
+    Image d_bm = Image::Create(16, 16, 1, PixelType::F32, true);
+    for (int y = 0; y < 16; ++y)
+      for (int x = 0; x < 16; ++x)
+        d_bm.At<float>(y, x) = (x < 6) ? 2.0f : 6.0f;
+    Image bm_mm, bm_flag;
+    static_masks_internal::BuildDiffuseDepth(d_bm, 4, 4, bm_mm, bm_flag);
+    Require(bm_flag.At<uint8_t>(2, 1) == 1,
+            "Depth-discontinuity cell must be marked bimodal");
+  }
+
+  // Part 2: Visibility-first search recovers vertex occluded in nearest 30 views (+ Tier-2 35 m
+  // recovery + depth-consistent bilinear RGB zero cross-depth bleed).
+  Reconstruction model;
+  for (int c = 0; c < 2; ++c) {
+    Camera cam;
+    cam.label = c == 0 ? "L" : "R";
+    cam.width = 64;
+    cam.height = 64;
+    cam.params = {40.0, 40.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+    cam.principal_offset = {0.0, 0.0};
+    model.cameras[c] = cam;
+  }
+  std::array<PhotometricCamGrid, 2> grids{};
+  for (int c = 0; c < 2; ++c) {
+    grids[c].width = 32;
+    grids[c].height = 32;
+    grids[c].scale_x = 0.5;
+    grids[c].scale_y = 0.5;
+  }
+
+  std::vector<DiffuseViewRecord> records;
+  const uint32_t n_occ = 30;
+  const uint32_t n_vis0 = 4;
+  const uint32_t n_vis1 = 3;
+  model.images.resize(n_occ + n_vis0 + n_vis1);
+  auto make_rec = [&](uint32_t id, const Eigen::Vector3d& C, uint16_t d_mm,
+                      std::array<uint8_t, 3> rgb, bool add_far_corner) {
+    model.images[id].camera = 0;
+    model.images[id].registered = true;
+    model.images[id].pose.Set(Eigen::Quaterniond::Identity(), -C);
+    DiffuseViewRecord rec;
+    rec.image_id = id;
+    rec.camera_id = 0;
+    rec.depth_mm = Image::Create(32, 32, 1, PixelType::U16, false);
+    rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
+    rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 32; ++x) {
+        rec.depth_mm.At<uint16_t>(y, x) = d_mm;
+        rec.diffuse_weight.At<uint8_t>(y, x) = 255;
+        uint8_t* p = &rec.srgb_cal.At<uint8_t>(y, x, 0);
+        p[0] = rgb[0];
+        p[1] = rgb[1];
+        p[2] = rgb[2];
+      }
+    }
+    if (add_far_corner) {
+      rec.depth_mm.At<uint16_t>(15, 16) = 12000u;
+      uint8_t* p = &rec.srgb_cal.At<uint8_t>(15, 16, 0);
+      p[0] = 10;
+      p[1] = 20;
+      p[2] = 250;
+    }
+    return rec;
+  };
+
+  for (uint32_t i = 0; i < n_occ; ++i) {
+    const double x = -0.3 + 0.02 * double(i);
+    const double z = 2.0 + 0.05 * double(i);
+    records.push_back(make_rec(i, Eigen::Vector3d(x, 0.0, z), 1000u, {250, 10, 10}, false));
+  }
+  for (uint32_t i = 0; i < n_vis0; ++i) {
+    const double z = -0.1 * double(i);
+    const uint16_t d_mm = uint16_t(std::lround((5.0 - z) * 1000.0));
+    records.push_back(
+        make_rec(n_occ + i, Eigen::Vector3d(-0.05, 0.0, z), d_mm, {25, 185, 45}, true));
+  }
+  for (uint32_t i = 0; i < n_vis1; ++i) {
+    const double x = -0.2 + 0.2 * double(i);
+    records.push_back(make_rec(n_occ + n_vis0 + i, Eigen::Vector3d(x, 0.0, 5.0), 35000u,
+                               {210, 110, 20}, false));
+  }
+
+  const fs::path views_path = tmp_dir / "diffuse_views.bin";
+  WriteDiffuseViewsArchive(views_path, grids, records);
+  const fs::path ply_path = tmp_dir / "points3D.ply";
+  {
+    std::ofstream out(ply_path, std::ios::binary);
+    out << "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+           "property float x\nproperty float y\nproperty float z\n"
+           "property float nx\nproperty float ny\nproperty float nz\n"
+           "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+           "end_header\n";
+    const float v0[6]{0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f};
+    const float v1[6]{0.0f, 0.0f, 40.0f, 0.0f, 0.0f, 0.0f};
+    const uint8_t init_rgb[3]{9, 9, 9};
+    out.write(reinterpret_cast<const char*>(v0), sizeof(v0));
+    out.write(reinterpret_cast<const char*>(init_rgb), sizeof(init_rgb));
+    out.write(reinterpret_cast<const char*>(v1), sizeof(v1));
+    out.write(reinterpret_cast<const char*>(init_rgb), sizeof(init_rgb));
+  }
+
+  const Json report = RecolorPlyDiffuse(ply_path, model, nullptr, views_path, 2);
+  Require(report.at("recolored_points").get<uint64_t>() == 2,
+          "Visibility-first + Tier-2 search must recolor both occluded-nearest and 35 m vertices");
+
+  std::ifstream in(ply_path, std::ios::binary);
+  std::string line;
+  while (std::getline(in, line))
+    if (line == "end_header")
+      break;
+  uint8_t rgb0[3]{}, rgb1[3]{};
+  in.seekg(24, std::ios::cur);
+  in.read(reinterpret_cast<char*>(rgb0), 3);
+  in.seekg(24, std::ios::cur);
+  in.read(reinterpret_cast<char*>(rgb1), 3);
+  Require(std::abs(int(rgb0[0]) - 25) <= 3 && std::abs(int(rgb0[1]) - 185) <= 3 &&
+              std::abs(int(rgb0[2]) - 45) <= 3,
+          "Vertex 0 must recover pure green without bleed from 12 m blue corner");
+  Require(std::abs(int(rgb1[0]) - 210) <= 3 && std::abs(int(rgb1[1]) - 110) <= 3 &&
+              std::abs(int(rgb1[2]) - 20) <= 3,
+          "Vertex 1 at 35 m must recover Tier-2 orange color");
 }
 
 
@@ -613,12 +803,12 @@ void TestRecolorPlyDiffuseThinWallSingleSideHemisphere() {
     DiffuseViewRecord rec;
     rec.image_id = i;
     rec.camera_id = 0;
-    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.depth_mm = Image::Create(32, 32, 1, PixelType::U16, false);
     rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
     rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
     for (int y = 0; y < 32; ++y) {
       for (int x = 0; x < 32; ++x) {
-        rec.depth.At<float>(y, x) = 2.985f;
+        rec.depth_mm.At<uint16_t>(y, x) = 2985u;
         rec.diffuse_weight.At<uint8_t>(y, x) = 255;
         uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
         if (is_front) {
@@ -1429,12 +1619,12 @@ void TestLasPlyParallelAndInMemoryRecolorParity() {
     DiffuseViewRecord rec;
     rec.image_id = i;
     rec.camera_id = 0;
-    rec.depth = Image::Create(32, 32, 1, PixelType::F32, false);
+    rec.depth_mm = Image::Create(32, 32, 1, PixelType::U16, false);
     rec.diffuse_weight = Image::Create(32, 32, 1, PixelType::U8, false);
     rec.srgb_cal = Image::Create(32, 32, 3, PixelType::U8, false);
     for (int y = 0; y < 32; ++y) {
       for (int x = 0; x < 32; ++x) {
-        rec.depth.At<float>(y, x) = 5.0f;
+        rec.depth_mm.At<uint16_t>(y, x) = 5000u;
         rec.diffuse_weight.At<uint8_t>(y, x) = 255;
         uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
         rgb[0] = 35;

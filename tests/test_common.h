@@ -343,5 +343,6 @@ void TestPhotometricActiveLightInverseSquareDecoupling();
 void TestLasDriftWarpLocalSe3AndChordBoresight();
 void TestA4GroundingMovableMirrorAndStaticMotionJudge();
 void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque();
+void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth();
 
 }  // namespace geosun

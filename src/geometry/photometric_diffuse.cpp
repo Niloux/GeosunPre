@@ -11,7 +11,7 @@ using photometric_internal::ViewCellHash;
 using photometric_internal::ViewCellKey;
 
 constexpr char kDiffuseMagic[4] = {'G', 'S', 'D', 'V'};
-constexpr uint32_t kDiffuseVersion = 1;
+constexpr uint32_t kDiffuseVersion = 2;
 
 struct LoadedDiffuseGrid {
   int32_t width = 0, height = 0;
@@ -25,10 +25,12 @@ struct LoadedDiffuseView {
   Eigen::Vector3d trans = Eigen::Vector3d::Zero();
   Eigen::Vector3d center = Eigen::Vector3d::Zero();
   Eigen::Vector3d fwd = Eigen::Vector3d::UnitZ();
-  std::vector<float> depth;
+  std::vector<uint16_t> depth_mm;
   std::vector<uint8_t> weight;
   std::vector<uint8_t> srgb;
 };
+
+inline float DepthMeters(uint16_t mm) { return float(mm) * 0.001f; }
 
 const std::array<float, 256>& SrgbLut() {
   static const std::array<float, 256> lut = []() {
@@ -79,7 +81,7 @@ bool ProjectPointToDiffuseView(const Reconstruction& model, const ShutterMotion*
     p = motion->Apply(view.image_id, cid, s, v);
   }
   const double dist = p.norm();
-  if (dist <= 0.25 || dist > 26.0)
+  if (dist <= 0.25 || dist > 51.0)
     return false;
   const double cos_theta = p.z() / dist;
   const double theta = std::acos(std::clamp(cos_theta, -1.0, 1.0));
@@ -118,8 +120,9 @@ Eigen::Vector3d ComputeObsNormalWorld(const DiffuseContext& ctx, const LoadedDif
   const size_t iu = idx - size_t(v.width), id = idx + size_t(v.width);
   if (!valid[idx] || !valid[il] || !valid[ir] || !valid[iu] || !valid[id])
     return Eigen::Vector3d::Zero();
-  const float d0 = v.depth[idx];
-  const float dl = v.depth[il], dr = v.depth[ir], du = v.depth[iu], dd = v.depth[id];
+  const float d0 = DepthMeters(v.depth_mm[idx]);
+  const float dl = DepthMeters(v.depth_mm[il]), dr = DepthMeters(v.depth_mm[ir]),
+              du = DepthMeters(v.depth_mm[iu]), dd = DepthMeters(v.depth_mm[id]);
   if (d0 <= 0.25f || dl <= 0.25f || dr <= 0.25f || du <= 0.25f || dd <= 0.25f)
     return Eigen::Vector3d::Zero();
   const float jump_tol = 0.08f * d0 + 0.04f;
@@ -174,10 +177,10 @@ DiffuseContext BuildDiffuseContext(const Reconstruction& model, const fs::path& 
         throw std::runtime_error("Invalid view entry in diffuse_views.bin");
       }
       const size_t n_px = size_t(v.width) * size_t(v.height);
-      v.depth.resize(n_px);
+      v.depth_mm.resize(n_px);
       v.weight.resize(n_px);
       v.srgb.resize(n_px * 3);
-      in.Bytes(v.depth.data(), n_px * sizeof(float));
+      in.Bytes(v.depth_mm.data(), n_px * sizeof(uint16_t));
       in.Bytes(v.weight.data(), n_px);
       in.Bytes(v.srgb.data(), n_px * 3);
       const auto& pose = model.images[v.image_id].pose;
@@ -241,12 +244,20 @@ DiffuseContext BuildDiffuseContext(const Reconstruction& model, const fs::path& 
 void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
                         const ShutterMotion* motion, uint8_t* verts, size_t count, int workers,
                         uint64_t& recolored_points, uint64_t& fallback_points,
-                        std::vector<uint32_t>& view_hist) {
-  constexpr double kMaxDistM = 25.0;
-  constexpr double kMaxDistSq = kMaxDistM * kMaxDistM;
-  constexpr double kMinDirSepCos = 0.965;  // ~15 deg
-  constexpr size_t kMaxSelectedViews = 24;
+                        uint64_t& recolored_two_view, std::vector<uint32_t>& view_hist) {
+  constexpr double kTier1MaxDistM = 25.0;
+  constexpr double kTier1MaxDistSq = kTier1MaxDistM * kTier1MaxDistM;
+  constexpr double kTier2MaxDistM = 50.0;
+  constexpr double kTier2MaxDistSq = kTier2MaxDistM * kTier2MaxDistM;
+  constexpr double kPreFilterFwdCos = 0.18;  // ~79.6 deg, aligns with 79 deg FOV gate
+  constexpr double kSweepMinSepCos = 0.985;  // ~10 deg angular sweep spacing
   constexpr size_t kNearestQuota = 8;
+  constexpr size_t kMaxVisibleObs = 24;
+  constexpr size_t kGapFillTargetObs = 12;
+  constexpr size_t kTier2TriggerObs = 6;
+  constexpr size_t kMaxTestedViews = 256;
+  constexpr double kTwoViewMaxLumEv = 0.35;
+  constexpr double kTwoViewMaxSrgbL1 = 0.10;
 
   struct CandView {
     double dist_sq = 0.0;
@@ -263,9 +274,9 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
   };
   struct WorkerScratch {
     std::vector<CandView> cands;
-    std::vector<uint32_t> selected;
-    std::vector<Eigen::Vector3d> selected_dirs;
-    std::vector<uint8_t> used;
+    std::vector<CandView> tier2_cands;
+    std::vector<Eigen::Vector3d> sweep_dirs;
+    std::vector<uint8_t> tested_flag;
     std::vector<ColorObs> obs;
     std::vector<ColorObs> side_a;
     std::vector<ColorObs> side_b;
@@ -274,6 +285,7 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
 
   const auto& srgb_lut = SrgbLut();
   std::vector<uint8_t> recolored(count, 0);
+  std::vector<uint8_t> used_two_view(count, 0);
   std::vector<uint16_t> valid_views(count, 0);
 
   ParallelFor(count, workers, 256, [&](size_t idx) {
@@ -297,121 +309,202 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
           for (const uint32_t k : it->second) {
             const Eigen::Vector3d diff = ctx.views[k].center - X;
             const double d2 = diff.squaredNorm();
-            if (d2 > kMaxDistSq || d2 < 0.0625)
+            if (d2 > kTier1MaxDistSq || d2 < 0.0625)
               continue;
-            if ((-diff).dot(ctx.views[k].fwd) <= 0.1 * std::sqrt(d2))
+            if ((-diff).dot(ctx.views[k].fwd) <= kPreFilterFwdCos * std::sqrt(d2))
               continue;
             cands.push_back({d2, k});
           }
         }
       }
     }
-    if (cands.size() < 3)
-      return;
     std::sort(cands.begin(), cands.end(), [](const CandView& a, const CandView& b) {
       return a.dist_sq != b.dist_sq ? a.dist_sq < b.dist_sq : a.k < b.k;
     });
 
-    auto& selected = scratch.selected;
-    auto& selected_dirs = scratch.selected_dirs;
-    auto& used = scratch.used;
-    selected.clear();
-    selected_dirs.clear();
-    used.assign(cands.size(), 0);
-
-    const size_t nearest_limit = std::min(kNearestQuota, cands.size());
-    for (size_t i = 0; i < nearest_limit; ++i) {
-      selected.push_back(cands[i].k);
-      selected_dirs.push_back((ctx.views[cands[i].k].center - X).normalized());
-      used[i] = 1;
-    }
-    for (size_t i = nearest_limit; i < cands.size() && selected.size() < kMaxSelectedViews; ++i) {
-      const Eigen::Vector3d dir = (ctx.views[cands[i].k].center - X).normalized();
-      bool diverse = true;
-      for (const auto& sd : selected_dirs) {
-        if (dir.dot(sd) >= kMinDirSepCos) {
-          diverse = false;
-          break;
-        }
-      }
-      if (diverse) {
-        selected.push_back(cands[i].k);
-        selected_dirs.push_back(dir);
-        used[i] = 1;
-      }
-    }
-    for (size_t i = nearest_limit; i < cands.size() && selected.size() < kMaxSelectedViews; ++i) {
-      if (!used[i])
-        selected.push_back(cands[i].k);
-    }
-
     auto& obs = scratch.obs;
+    auto& sweep_dirs = scratch.sweep_dirs;
+    auto& tested_flag = scratch.tested_flag;
     obs.clear();
-    for (const uint32_t k : selected) {
+    sweep_dirs.clear();
+    size_t tested_count = 0;
+
+    auto test_view = [&](uint32_t k) {
+      ++tested_count;
       const auto& v = ctx.views[k];
       const auto& grid = ctx.grids[v.camera_id];
       double u = 0.0, v_coord = 0.0, d_proj = 0.0, cos_theta = 0.0;
       if (!ProjectPointToDiffuseView(model, motion, grid, v, X, u, v_coord, d_proj, cos_theta))
-        continue;
-      const int ui = int(std::lround(u));
-      const int vi = int(std::lround(v_coord));
-      const size_t nidx = size_t(vi) * size_t(v.width) + size_t(ui);
-      const float d_j = v.depth[nidx];
-      if (d_j <= 0.25f)
-        continue;
-      const double signed_err = d_proj - double(d_j);
-      float step_d = 0.0f;
-      if (ui > 0 && ui + 1 < v.width && vi > 0 && vi + 1 < v.height) {
-        const float dl = v.depth[nidx - 1], dr = v.depth[nidx + 1];
-        const float du = v.depth[nidx - size_t(v.width)], dd = v.depth[nidx + size_t(v.width)];
-        if (dl > 0.25f && dr > 0.25f && du > 0.25f && dd > 0.25f) {
-          const float local_step = std::max(0.5f * std::abs(dr - dl), 0.5f * std::abs(dd - du));
-          if (local_step <= 0.12f * d_j + 0.05f)
-            step_d = std::min(local_step, 0.04f);
-        }
-      }
-      const double occ_tol = std::max(0.05, 0.03 * d_proj) + 0.5 * double(step_d);
-      const double fg_tol = std::max(0.10, 0.05 * d_proj) + 0.5 * double(step_d);
-      if (signed_err > occ_tol || -signed_err > fg_tol)
-        continue;
-      const uint8_t w_u8 = v.weight[nidx];
-      if (w_u8 < 64)
-        continue;
+        return;
 
       const int x0 = int(std::floor(u));
       const int y0 = int(std::floor(v_coord));
       if (x0 < 0 || y0 < 0 || x0 + 1 >= v.width || y0 + 1 >= v.height)
-        continue;
+        return;
       const size_t w00_idx = size_t(y0) * size_t(v.width) + size_t(x0);
       const size_t w10_idx = w00_idx + 1;
       const size_t w01_idx = w00_idx + size_t(v.width);
       const size_t w11_idx = w01_idx + 1;
+      // Strict 4-corner static-mask guard prevents sky/person/rig bleed.
       if (v.weight[w00_idx] < 64 || v.weight[w10_idx] < 64 || v.weight[w01_idx] < 64 ||
           v.weight[w11_idx] < 64)
-        continue;
+        return;
+
+      const int ui = int(std::lround(u));
+      const int vi = int(std::lround(v_coord));
+      const size_t nidx = size_t(vi) * size_t(v.width) + size_t(ui);
+      const uint8_t w_u8 = v.weight[nidx];
+      if (w_u8 < 64)
+        return;
 
       const float fx = float(u - x0), fy = float(v_coord - y0);
-      const size_t i00 = w00_idx * 3;
-      const size_t i10 = w10_idx * 3;
-      const size_t i01 = w01_idx * 3;
-      const size_t i11 = w11_idx * 3;
       const float w00 = (1.0f - fx) * (1.0f - fy);
       const float w10 = fx * (1.0f - fy);
       const float w01 = (1.0f - fx) * fy;
       const float w11 = fx * fy;
 
-      const float r_lin = w00 * srgb_lut[v.srgb[i00 + 0]] + w10 * srgb_lut[v.srgb[i10 + 0]] +
-                          w01 * srgb_lut[v.srgb[i01 + 0]] + w11 * srgb_lut[v.srgb[i11 + 0]];
-      const float g_lin = w00 * srgb_lut[v.srgb[i00 + 1]] + w10 * srgb_lut[v.srgb[i10 + 1]] +
-                          w01 * srgb_lut[v.srgb[i01 + 1]] + w11 * srgb_lut[v.srgb[i11 + 1]];
-      const float b_lin = w00 * srgb_lut[v.srgb[i00 + 2]] + w10 * srgb_lut[v.srgb[i10 + 2]] +
-                          w01 * srgb_lut[v.srgb[i01 + 2]] + w11 * srgb_lut[v.srgb[i11 + 2]];
+      const float d00 = DepthMeters(v.depth_mm[w00_idx]);
+      const float d10 = DepthMeters(v.depth_mm[w10_idx]);
+      const float d01 = DepthMeters(v.depth_mm[w01_idx]);
+      const float d11 = DepthMeters(v.depth_mm[w11_idx]);
+
+      float d_j = 0.0f;
+      float step_d = 0.0f;
+      const float c_min = std::min({d00, d10, d01, d11});
+      const float c_max = std::max({d00, d10, d01, d11});
+      if (c_min > 0.25f && (c_max - c_min) <= std::max(0.15f, 0.08f * c_min)) {
+        // Continuous local surface: bilinear depth eliminates nearest-pixel oblique bias.
+        d_j = w00 * d00 + w10 * d10 + w01 * d01 + w11 * d11;
+      } else {
+        d_j = DepthMeters(v.depth_mm[nidx]);
+        if (d_j <= 0.25f)
+          return;
+        if (ui > 0 && ui + 1 < v.width && vi > 0 && vi + 1 < v.height) {
+          const float dl = DepthMeters(v.depth_mm[nidx - 1]);
+          const float dr = DepthMeters(v.depth_mm[nidx + 1]);
+          const float du = DepthMeters(v.depth_mm[nidx - size_t(v.width)]);
+          const float dd = DepthMeters(v.depth_mm[nidx + size_t(v.width)]);
+          if (dl > 0.25f && dr > 0.25f && du > 0.25f && dd > 0.25f) {
+            const float local_step = std::max(0.5f * std::abs(dr - dl), 0.5f * std::abs(dd - du));
+            if (local_step <= 0.12f * d_j + 0.05f)
+              step_d = std::min(local_step, 0.08f);
+          }
+        }
+      }
+
+      const double signed_err = d_proj - double(d_j);
+      const double occ_tol = std::max(0.05, 0.03 * d_proj) + 0.5 * double(step_d);
+      const double fg_tol = std::max(0.10, 0.05 * d_proj) + 0.5 * double(step_d);
+      if (signed_err > occ_tol || -signed_err > fg_tol)
+        return;
+
+      // Depth-consistent bilinear RGB sampling prevents foreground/background color bleed.
+      const float rgb_depth_tol = std::max(0.15f, 0.08f * float(d_proj));
+      const size_t c_idx[4] = {w00_idx, w10_idx, w01_idx, w11_idx};
+      const float c_d[4] = {d00, d10, d01, d11};
+      const float c_w[4] = {w00, w10, w01, w11};
+      float r_lin = 0.0f, g_lin = 0.0f, b_lin = 0.0f, w_sum = 0.0f;
+      for (int q = 0; q < 4; ++q) {
+        if (c_d[q] > 0.25f && std::abs(c_d[q] - float(d_proj)) <= rgb_depth_tol) {
+          const size_t p3 = c_idx[q] * 3;
+          r_lin += c_w[q] * srgb_lut[v.srgb[p3 + 0]];
+          g_lin += c_w[q] * srgb_lut[v.srgb[p3 + 1]];
+          b_lin += c_w[q] * srgb_lut[v.srgb[p3 + 2]];
+          w_sum += c_w[q];
+        }
+      }
+      if (w_sum > 1e-5f) {
+        const float inv = 1.0f / w_sum;
+        r_lin *= inv;
+        g_lin *= inv;
+        b_lin *= inv;
+      } else {
+        const size_t p3 = nidx * 3;
+        r_lin = srgb_lut[v.srgb[p3 + 0]];
+        g_lin = srgb_lut[v.srgb[p3 + 1]];
+        b_lin = srgb_lut[v.srgb[p3 + 2]];
+      }
+
       const float lum = 0.2126f * r_lin + 0.7152f * g_lin + 0.0722f * b_lin;
       const float w_obs =
           (float(w_u8) / 255.0f) * float(cos_theta) / float(std::max(1.0, d_proj * d_proj));
       if (w_obs > 0.0f) {
         const Eigen::Vector3d dir = (v.center - X).normalized();
         obs.push_back({lum, r_lin, g_lin, b_lin, w_obs, k, ui, vi, dir, signed_err});
+      }
+    };
+
+    auto scan_tier = [&](const std::vector<CandView>& list, size_t nearest_quota, size_t max_obs,
+                         size_t fill_target) {
+      if (list.empty())
+        return;
+      tested_flag.assign(list.size(), 0);
+      const size_t n_near = std::min(nearest_quota, list.size());
+      for (size_t i = 0; i < n_near && obs.size() < max_obs && tested_count < kMaxTestedViews;
+           ++i) {
+        tested_flag[i] = 1;
+        sweep_dirs.push_back((ctx.views[list[i].k].center - X).normalized());
+        test_view(list[i].k);
+      }
+      // Phase 2: angularly diverse sweep across all remaining candidates so views behind a wall
+      // never starve unoccluded viewpoints on the visible side.
+      for (size_t i = n_near;
+           i < list.size() && obs.size() < max_obs && tested_count < kMaxTestedViews; ++i) {
+        const Eigen::Vector3d dir = (ctx.views[list[i].k].center - X).normalized();
+        bool diverse = true;
+        for (const auto& sd : sweep_dirs) {
+          if (dir.dot(sd) >= kSweepMinSepCos) {
+            diverse = false;
+            break;
+          }
+        }
+        if (diverse) {
+          tested_flag[i] = 1;
+          sweep_dirs.push_back(dir);
+          test_view(list[i].k);
+        }
+      }
+      // Phase 3: dense gap fill in distance order if narrow visibility corridors remain underfilled.
+      if (obs.size() < fill_target) {
+        for (size_t i = n_near;
+             i < list.size() && obs.size() < fill_target && tested_count < kMaxTestedViews; ++i) {
+          if (!tested_flag[i]) {
+            tested_flag[i] = 1;
+            test_view(list[i].k);
+          }
+        }
+      }
+    };
+
+    scan_tier(cands, kNearestQuota, kMaxVisibleObs, kGapFillTargetObs);
+
+    // Phase 4: Tier-2 (25..50 m) outer shell, queried only when Tier-1 yields < kTier2TriggerObs.
+    if (obs.size() < kTier2TriggerObs && tested_count < kMaxTestedViews) {
+      auto& tier2 = scratch.tier2_cands;
+      tier2.clear();
+      for (int64_t dz = -2; dz <= 2; ++dz) {
+        for (int64_t dy = -2; dy <= 2; ++dy) {
+          for (int64_t dx = -2; dx <= 2; ++dx) {
+            const auto it = ctx.view_grid.find({gx + dx, gy + dy, gz + dz});
+            if (it == ctx.view_grid.end())
+              continue;
+            for (const uint32_t k : it->second) {
+              const Eigen::Vector3d diff = ctx.views[k].center - X;
+              const double d2 = diff.squaredNorm();
+              if (d2 <= kTier1MaxDistSq || d2 > kTier2MaxDistSq)
+                continue;
+              if ((-diff).dot(ctx.views[k].fwd) <= kPreFilterFwdCos * std::sqrt(d2))
+                continue;
+              tier2.push_back({d2, k});
+            }
+          }
+        }
+      }
+      if (!tier2.empty()) {
+        std::sort(tier2.begin(), tier2.end(), [](const CandView& a, const CandView& b) {
+          return a.dist_sq != b.dist_sq ? a.dist_sq < b.dist_sq : a.k < b.k;
+        });
+        scan_tier(tier2, 0, kGapFillTargetObs, kGapFillTargetObs);
       }
     }
 
@@ -487,8 +580,33 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
       split_applied = true;
     }
 
-    if (obs.size() < (split_applied ? 2u : 3u))
+    if (obs.size() < 2)
       return;
+
+    if (!split_applied && obs.size() == 2) {
+      const double l0 = std::max(double(obs[0].lum), 1e-4);
+      const double l1 = std::max(double(obs[1].lum), 1e-4);
+      if (std::abs(std::log2(l0 / l1)) > kTwoViewMaxLumEv)
+        return;
+      const double dr = std::abs(double(LinToSrgbU8(obs[0].r)) - double(LinToSrgbU8(obs[1].r)));
+      const double dg = std::abs(double(LinToSrgbU8(obs[0].g)) - double(LinToSrgbU8(obs[1].g)));
+      const double db = std::abs(double(LinToSrgbU8(obs[0].b)) - double(LinToSrgbU8(obs[1].b)));
+      if ((dr + dg + db) / (3.0 * 255.0) > kTwoViewMaxSrgbL1)
+        return;
+      const double tw = double(obs[0].w) + double(obs[1].w);
+      if (tw <= 0.0)
+        return;
+      const double sr = (double(obs[0].w) * double(obs[0].r) + double(obs[1].w) * double(obs[1].r)) / tw;
+      const double sg = (double(obs[0].w) * double(obs[0].g) + double(obs[1].w) * double(obs[1].g)) / tw;
+      const double sb = (double(obs[0].w) * double(obs[0].b) + double(obs[1].w) * double(obs[1].b)) / tw;
+      verts[idx * 27 + 24] = LinToSrgbU8(float(sr));
+      verts[idx * 27 + 25] = LinToSrgbU8(float(sg));
+      verts[idx * 27 + 26] = LinToSrgbU8(float(sb));
+      recolored[idx] = 1;
+      used_two_view[idx] = 1;
+      valid_views[idx] = 2;
+      return;
+    }
 
     std::sort(obs.begin(), obs.end(), [](const ColorObs& a, const ColorObs& b) {
       if (a.lum != b.lum)
@@ -529,6 +647,8 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
   for (size_t idx = 0; idx < count; ++idx) {
     if (recolored[idx]) {
       ++recolored_points;
+      if (used_two_view[idx])
+        ++recolored_two_view;
       ++view_hist[valid_views[idx]];
     } else {
       ++fallback_points;
@@ -537,7 +657,7 @@ void RecolorVertexRange(const DiffuseContext& ctx, const Reconstruction& model,
 }
 
 Json BuildRecolorSummary(uint64_t vertex_count, uint64_t recolored_points, uint64_t fallback_points,
-                         const std::vector<uint32_t>& view_hist) {
+                         uint64_t recolored_two_view, const std::vector<uint32_t>& view_hist) {
   uint32_t median_valid_views = 0;
   if (recolored_points > 0) {
     const uint64_t target = (recolored_points + 1) / 2;
@@ -554,10 +674,12 @@ Json BuildRecolorSummary(uint64_t vertex_count, uint64_t recolored_points, uint6
   const double ratio = vertex_count > 0 ? double(recolored_points) / double(vertex_count) : 0.0;
   Log("Diffuse PLY recolor: recolored " + std::to_string(recolored_points) + "/" +
       std::to_string(vertex_count) + " vertices (" + std::to_string(100.0 * ratio) +
-      "%, median_valid_views=" + std::to_string(median_valid_views) + ")");
+      "%, two_view=" + std::to_string(recolored_two_view) +
+      ", median_valid_views=" + std::to_string(median_valid_views) + ")");
   return {{"enabled", true},
           {"total_points", vertex_count},
           {"recolored_points", recolored_points},
+          {"recolored_two_view", recolored_two_view},
           {"fallback_points", fallback_points},
           {"recolored_ratio", ratio},
           {"median_valid_views", median_valid_views}};
@@ -580,8 +702,8 @@ void WriteDiffuseViewsArchive(const fs::path& path, const std::array<Photometric
     if (v.camera_id >= 2)
       throw std::runtime_error("Invalid camera id in diffuse views archive");
     const auto& grid = grids[v.camera_id];
-    if (v.depth.width != grid.width || v.depth.height != grid.height ||
-        v.depth.type != PixelType::F32 || v.depth.channels != 1 ||
+    if (v.depth_mm.width != grid.width || v.depth_mm.height != grid.height ||
+        v.depth_mm.type != PixelType::U16 || v.depth_mm.channels != 1 ||
         v.diffuse_weight.width != grid.width || v.diffuse_weight.height != grid.height ||
         v.diffuse_weight.type != PixelType::U8 || v.diffuse_weight.channels != 1 ||
         v.srgb_cal.width != grid.width || v.srgb_cal.height != grid.height ||
@@ -593,7 +715,7 @@ void WriteDiffuseViewsArchive(const fs::path& path, const std::array<Photometric
     out.Value(int32_t(grid.width));
     out.Value(int32_t(grid.height));
     for (int y = 0; y < grid.height; ++y)
-      out.Bytes(v.depth.Row<float>(y), size_t(grid.width) * sizeof(float));
+      out.Bytes(v.depth_mm.Row<uint16_t>(y), size_t(grid.width) * sizeof(uint16_t));
     for (int y = 0; y < grid.height; ++y)
       out.Bytes(v.diffuse_weight.Row<uint8_t>(y), size_t(grid.width));
     for (int y = 0; y < grid.height; ++y)
@@ -611,10 +733,11 @@ Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex
   const DiffuseContext ctx = BuildDiffuseContext(model, diffuse_views_path);
   uint64_t recolored_points = 0;
   uint64_t fallback_points = 0;
+  uint64_t recolored_two_view = 0;
   std::vector<uint32_t> view_hist(65, 0);
   if (vertex_count > 0)
     RecolorVertexRange(ctx, model, motion, vertices_buf.data(), size_t(vertex_count), workers,
-                       recolored_points, fallback_points, view_hist);
+                       recolored_points, fallback_points, recolored_two_view, view_hist);
 
   fs::create_directories(ply_path.parent_path());
   auto pending = ply_path;
@@ -641,7 +764,8 @@ Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex
   }
   VerifyInitializationPly(pending, vertex_count);
   PublishFile(pending, ply_path);
-  return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, view_hist);
+  return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, recolored_two_view,
+                             view_hist);
 }
 
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
@@ -683,6 +807,7 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
 
   uint64_t recolored_points = 0;
   uint64_t fallback_points = 0;
+  uint64_t recolored_two_view = 0;
   std::vector<uint32_t> view_hist(65, 0);
 
   constexpr uint64_t kChunkVertices = 262144;
@@ -697,7 +822,7 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
       throw std::runtime_error("Failed to read PLY chunk in RecolorPlyDiffuse");
 
     RecolorVertexRange(ctx, model, motion, chunk_buf.data(), size_t(count), workers,
-                       recolored_points, fallback_points, view_hist);
+                       recolored_points, fallback_points, recolored_two_view, view_hist);
 
     ply.seekp(data_offset + std::streamoff(offset * 27ULL));
     ply.write(reinterpret_cast<const char*>(chunk_buf.data()), std::streamsize(chunk_buf.size()));
@@ -708,6 +833,7 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
   ply.flush();
   ply.close();
   VerifyInitializationPly(ply_path, vertex_count);
-  return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, view_hist);
+  return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, recolored_two_view,
+                             view_hist);
 }
 }  // namespace geosun

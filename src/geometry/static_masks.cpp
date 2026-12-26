@@ -656,10 +656,10 @@ bool SampleCalibratedRgbPixel(const Context& context, uint32_t img_id, const Eig
   if (srgb.Empty())
     return false;
   const uint32_t cid = context.model.images[img_id].camera;
-  const auto& pg = context.photo_grids[cid];
-  const int gx = int(std::floor(full_px.x() * pg.scale_x));
-  const int gy = int(std::floor(full_px.y() * pg.scale_y));
-  if (gx < 0 || gy < 0 || gx >= pg.width || gy >= pg.height || !pg.domain.At<uint8_t>(gy, gx))
+  const auto& dg = context.diffuse_grids[cid];
+  const int gx = int(std::floor(full_px.x() * dg.scale_x));
+  const int gy = int(std::floor(full_px.y() * dg.scale_y));
+  if (gx < 0 || gy < 0 || gx >= dg.width || gy >= dg.height || !dg.domain.At<uint8_t>(gy, gx))
     return false;
   const uint8_t* sp = srgb.Row<uint8_t>(gy) + size_t(gx) * 3;
   out_rgb = Eigen::Vector3d(double(sp[0]), double(sp[1]), double(sp[2])) * (1.0 / 255.0);
@@ -672,17 +672,18 @@ bool MinCalibratedRgbDiff3x3(const Context& context, uint32_t img_id, const Eige
   if (srgb.Empty())
     return false;
   const uint32_t cid = context.model.images[img_id].camera;
-  const auto& pg = context.photo_grids[cid];
-  const int gx = int(std::floor(full_px.x() * pg.scale_x));
-  const int gy = int(std::floor(full_px.y() * pg.scale_y));
-  if (gx < 0 || gy < 0 || gx >= pg.width || gy >= pg.height)
+  const auto& dg = context.diffuse_grids[cid];
+  const int gx = int(std::floor(full_px.x() * dg.scale_x));
+  const int gy = int(std::floor(full_px.y() * dg.scale_y));
+  if (gx < 0 || gy < 0 || gx >= dg.width || gy >= dg.height)
     return false;
+  const int rad = std::max(1, int(std::lround(double(dg.width) / double(PhotoGridSize))));
   double best = 1e9;
   bool found = false;
-  for (int y = std::max(0, gy - 1); y <= std::min(pg.height - 1, gy + 1); ++y) {
-    const uint8_t* dp = pg.domain.Row<uint8_t>(y);
+  for (int y = std::max(0, gy - rad); y <= std::min(dg.height - 1, gy + rad); ++y) {
+    const uint8_t* dp = dg.domain.Row<uint8_t>(y);
     const uint8_t* sp = srgb.Row<uint8_t>(y);
-    for (int x = std::max(0, gx - 1); x <= std::min(pg.width - 1, gx + 1); ++x) {
+    for (int x = std::max(0, gx - rad); x <= std::min(dg.width - 1, gx + rad); ++x) {
       if (!dp[x])
         continue;
       const Eigen::Vector3d rgb =
@@ -1100,6 +1101,8 @@ Json StaticMaskRules() {
           {"sky_canopy_pore_max_area_4k", SkyCanopyPoreMaxArea4k},
           {"sky_canopy_foliage_border_share", SkyCanopyFoliageBorderShare},
           {"photo_grid_size", PhotoGridSize},
+          {"diffuse_grid_size", DiffuseGridSize},
+          {"diffuse_views_version", DiffuseViewsVersion},
           {"photo_min_depth_m", PhotoMinDepthM},
           {"photo_max_depth_m", PhotoMaxDepthM},
           {"photo_max_depth_grad", PhotoMaxDepthGrad},
@@ -1172,6 +1175,27 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
         pg.rays[gidx] = ray;
         const double theta = std::acos(std::clamp(ray.z(), -1.0, 1.0));
         pg.rho[gidx] = float(theta / (80.0 * Pi / 180.0));
+      }
+    }
+
+    auto& dg = context.diffuse_grids[c];
+    dg.grid_cam = MapCamera(model.cameras[c], DiffuseGridSize);
+    dg.width = dg.grid_cam.width;
+    dg.height = dg.grid_cam.height;
+    dg.scale_x = double(dg.width) / double(model.cameras[c].width);
+    dg.scale_y = double(dg.height) / double(model.cameras[c].height);
+    dg.domain = dg.grid_cam.Mask();
+    dg.rho.resize(size_t(dg.width) * size_t(dg.height), 0.f);
+    for (int y = 0; y < dg.height; ++y) {
+      const uint8_t* dp = dg.domain.Row<uint8_t>(y);
+      for (int x = 0; x < dg.width; ++x) {
+        if (!dp[x])
+          continue;
+        const size_t gidx = size_t(y) * size_t(dg.width) + size_t(x);
+        const Eigen::Vector3d ray = model.cameras[c].Ray(
+            {(x + 0.5) / dg.scale_x, (y + 0.5) / dg.scale_y});
+        const double theta = std::acos(std::clamp(ray.z(), -1.0, 1.0));
+        dg.rho[gidx] = float(theta / (80.0 * Pi / 180.0));
       }
     }
   }
@@ -1295,16 +1319,17 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     std::vector<DiffuseViewRecord> records;
     records.reserve(written.size());
     for (const uint32_t id : written) {
-      auto& data = context.photo_data[id];
       auto& view = context.photo_views[id];
-      if (!data.depth.Empty() && !view.diffuse_weight.Empty() && !view.srgb_cal.Empty()) {
-        records.push_back({id, model.images[id].camera, std::move(data.depth),
+      if (!view.diffuse_depth_mm.Empty() && !view.diffuse_weight.Empty() &&
+          !view.srgb_cal.Empty()) {
+        records.push_back({id, model.images[id].camera, std::move(view.diffuse_depth_mm),
                            std::move(view.diffuse_weight), std::move(view.srgb_cal)});
       }
     }
     if (!records.empty()) {
-      WriteDiffuseViewsArchive(context.destination(written.front()).parent_path() / "diffuse_views.bin",
-                               context.photo_grids, records);
+      WriteDiffuseViewsArchive(
+          context.destination(written.front()).parent_path() / "diffuse_views.bin",
+          context.diffuse_grids, records);
     }
   }
   const double diffuse_write_seconds = Seconds(diffuse_started);

@@ -119,6 +119,7 @@ int main(int argc, char** argv) {
       {"LasDriftWarp_LocalSe3AndChordBoresight", geosun::TestLasDriftWarpLocalSe3AndChordBoresight},
       {"Grounding_MovableMirrorAndPositiveMotionJudge", geosun::TestA4GroundingMovableMirrorAndStaticMotionJudge},
       {"Supervision_SeeThroughBlocksThroughGlassLas", geosun::TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque},
+      {"RecolorPlyDiffuse_VisibilityFirstTier2AndDiffuseDepth", geosun::TestA5RecolorVisibilityFirstTier2AndDiffuseDepth},
   };
 
   std::string filter;
