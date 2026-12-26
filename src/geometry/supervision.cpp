@@ -45,7 +45,7 @@ constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
 constexpr uint16_t MinValidSsiDepth = 1311;
-constexpr int GeoSkyFusionVersion = 5;
+constexpr int GeoSkyFusionVersion = 6;
 constexpr double GeoSkyMinWorldRayZ = -0.02;
 constexpr int GeoSkyIgnoreMarginGridPx = 2;
 constexpr double FarHorizonMinWorldRayZ = -0.35;
@@ -1150,6 +1150,11 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
                                             uint32_t image, const Camera& camera,
                                             const SupervisionOptions& options) {
   Image raw = ReadImage(StaticMaskPath(masks, image), ImageReadMode::Gray);
+  if (!options.static_masks) {
+    for (uint8_t& v : raw.bytes)
+      if (v == 64 || v == 96)
+        v = 255;
+  }
   Image extra;
   if (!options.mask_dir.empty() && fs::exists(ExtraMask(options, scene.images[image].name))) {
     extra = ReadImage(ExtraMask(options, scene.images[image].name), ImageReadMode::Gray);
@@ -1365,6 +1370,7 @@ struct MaskFusionCounts {
   uint64_t oob_ignored = 0;
   uint64_t solid_keep = 0;
   uint64_t transition_keep = 0;
+  uint64_t see_through_transition = 0;
   uint64_t total_pixels = 0;
 };
 Image BuildUpperGeoNoLasGrid(const MonocularLens& lens, const Pose& pose,
@@ -1466,6 +1472,7 @@ bool IsDistantNoLasBelowHorizonLocal(const Eigen::Vector3d& c_loc,
 MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
                                 const Eigen::Vector3d* omega, int axis,
                                 const Image& geo_sky, const Image& geo_invalid,
+                                const Image& geo_see_through,
                                 const Image* las_depth, const Image* metric_depth,
                                 const RoiCropBox* roi_box, const Image* oob_grid,
                                 Image full_mask, const fs::path& dst_mask_path) {
@@ -1619,6 +1626,21 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
         solid_grid.bytes[i] = 0;
     }
   }
+  // Demote connected see-through transparent regions (glass curtain walls, windows, backboards)
+  // from Solid Keep (255) to Transition Keep (192) on outdoor scenes so 3DGS avoids forcing an
+  // opaque alpha>=0.98 barrier and full-weight normal loss across dual-layer reflections.
+  Image see_through_filtered;
+  if (!geo_see_through.Empty() && geo_see_through.width == w && geo_see_through.height == h &&
+      int(CountNonZero(geo_see_through)) >= OutOfBoxMinCompArea) {
+    const ConnectedComponents st_cc = ConnectedComponentsWithStats(geo_see_through, 8);
+    see_through_filtered = Image::Create(w, h, 1, PixelType::U8, true);
+    for (size_t i = 0; i < st_cc.labels.size(); ++i) {
+      const int32_t lbl = st_cc.labels[i];
+      if (lbl > 0 && st_cc.stats[size_t(lbl)].area >= OutOfBoxMinCompArea)
+        see_through_filtered.bytes[i] = 255;
+    }
+  }
+  const bool has_see_through = !see_through_filtered.Empty();
   // Compute a crisp full-resolution sky rim AFTER geometry sky promotion so newly promoted sky
   // pixels also keep a >=1 training-pixel Transition (192) border at 2x downsample without
   // stripping narrow pillars/frames via coarse supervision-grid dilation.
@@ -1634,16 +1656,24 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
     near_sx[size_t(x)] = std::min(int(std::floor(x * sx_scale)), w - 1);
   uint64_t solid_keep = 0;
   uint64_t transition_keep = 0;
+  uint64_t see_through_transition = 0;
   for (int y = 0; y < full_h; ++y) {
     const int sy = std::min(int(std::floor(y * sy_scale)), h - 1);
     const uint8_t* solid_row = solid_grid.Row<uint8_t>(sy);
+    const uint8_t* st_row = has_see_through ? see_through_filtered.Row<uint8_t>(sy) : nullptr;
     const uint8_t* rim_row = has_sky_rim ? sky_rim_full.Row<uint8_t>(y) : nullptr;
     uint8_t* row = full_mask.Row<uint8_t>(y);
     for (int x = 0; x < full_w; ++x) {
       if (row[x] == 255) {
-        if (solid_row[near_sx[size_t(x)]] == 0 || (rim_row && rim_row[x] != 0)) {
+        const int sx = near_sx[size_t(x)];
+        const bool non_solid = solid_row[sx] == 0;
+        const bool is_rim = rim_row && rim_row[x] != 0;
+        const bool is_st = st_row && st_row[sx] != 0;
+        if (non_solid || is_rim || is_st) {
           row[x] = 192;
           ++transition_keep;
+          if (!non_solid && !is_rim && is_st)
+            ++see_through_transition;
         } else {
           ++solid_keep;
         }
@@ -1652,7 +1682,8 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
   }
 
   WriteImage(dst_mask_path, full_mask, 1);
-  return {promoted, oob_ignored, solid_keep, transition_keep, uint64_t(full_n)};
+  return {promoted, oob_ignored, solid_keep, transition_keep, see_through_transition,
+          uint64_t(full_n)};
 }
 
 struct WrittenSupervision {
@@ -1662,6 +1693,7 @@ struct WrittenSupervision {
   uint64_t oob_ignored_pixels = 0;
   uint64_t solid_keep_pixels = 0;
   uint64_t transition_keep_pixels = 0;
+  uint64_t see_through_transition_pixels = 0;
   uint64_t sky_total_pixels = 0;
 };
 
@@ -2888,7 +2920,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   Json lenses = Json::array();
   uint64_t depth_pixels = 0, normal_pixels = 0;
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
-  uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0;
+  uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0, see_through_transition_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   size_t done = 0;
   size_t max_grid_pixels = 0;
@@ -2915,6 +2947,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     oob_ignored_pixels += written.oob_ignored_pixels;
     solid_keep_pixels += written.solid_keep_pixels;
     transition_keep_pixels += written.transition_keep_pixels;
+    see_through_transition_pixels += written.see_through_transition_pixels;
     sky_total_pixels += written.sky_total_pixels;
     if (written.sky_promoted_pixels > 0)
       ++sky_promoted_images;
@@ -3192,20 +3225,23 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                         {"normal_pixels", valid.second},
                         {"monocular", std::move(ssi.report)}};
             uint64_t sky_promoted = 0, oob_ignored = 0, solid_keep = 0, transition_keep = 0,
-                     sky_total = 0;
+                     see_through_transition = 0, sky_total = 0;
             if (fuse_sky) {
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
               const auto counts = FuseGeoSkyMask(
-                  *plan, pose, omega_ptr, axis, ssi.geo_sky, ssi.geo_invalid, las_ptr,
-                  &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
+                  *plan, pose, omega_ptr, axis, ssi.geo_sky, ssi.geo_invalid, ssi.geo_see_through,
+                  las_ptr, &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
               solid_keep = counts.solid_keep;
               transition_keep = counts.transition_keep;
+              see_through_transition = counts.see_through_transition;
               sky_total = counts.total_pixels;
               row["geo_sky_promoted_pixels"] = sky_promoted;
               row["solid_keep_pixels"] = solid_keep;
               row["transition_keep_pixels"] = transition_keep;
+              if (see_through_transition > 0)
+                row["see_through_transition_pixels"] = see_through_transition;
               if (row_apply_oob)
                 row["out_of_box_ignored_pixels"] = oob_ignored;
             } else if (write_mask) {
@@ -3222,8 +3258,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               WriteImage(dst_mask, full_mask, 1);
               row["out_of_box_ignored_pixels"] = oob_ignored;
             }
-            return WrittenSupervision{id,         std::move(row), sky_promoted,
-                                      oob_ignored, solid_keep,    transition_keep,
+            return WrittenSupervision{id,
+                                      std::move(row),
+                                      sky_promoted,
+                                      oob_ignored,
+                                      solid_keep,
+                                      transition_keep,
+                                      see_through_transition,
                                       sky_total};
           },
           consume_written);
@@ -3297,6 +3338,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         {"promoted_pixels", sky_promoted_pixels},
         {"solid_keep_pixels", solid_keep_pixels},
         {"transition_keep_pixels", transition_keep_pixels},
+        {"see_through_transition_pixels", see_through_transition_pixels},
         {"total_pixels", sky_total_pixels},
         {"promoted_ratio",
          sky_total_pixels ? double(sky_promoted_pixels) / double(sky_total_pixels) : 0.0}};

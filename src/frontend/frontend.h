@@ -12,10 +12,13 @@ struct GroundingMaskStats {
   size_t accessory_bridges = 0;
   size_t filled_pockets = 0;
   size_t sky_images = 0;
+  size_t movable_images = 0;
+  size_t mirror_images = 0;
 };
 
 struct GroundingMaskResult {
   Image person_core_full, sky_full;        // content_w x content_h U8 {0, 255}
+  Image movable_full, mirror_full;         // content_w x content_h U8 {0, 255}
   Image people_aux, rim_person, sem_weak;  // aux (aux_w x aux_h) U8 {0, 255}
 };
 

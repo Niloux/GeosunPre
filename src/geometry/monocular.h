@@ -63,6 +63,7 @@ struct MonocularSsiResult {
   Image normal_rgb;          // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
   Image geo_invalid;         // PixelType::U8, 1ch on supervision grid: 255 where min(valid, 1-sky) < 0.5 or nonfinite
   Image geo_sky;             // PixelType::U8, 1ch on supervision grid: 255 where p_sky >= 0.5
+  Image geo_see_through;     // PixelType::U8, 1ch on supervision grid: 255 where p_see_through >= 0.5
   Image metric_depth;        // PixelType::F32, 1ch: single-frame aligned ray distance (OOB/solid/gating only)
   Image verified_las_depth;  // PixelType::F32, 1ch: sparse verified raw LAS ray distance (m), 0 in holes/rejected
   double min_distance = 0.0;

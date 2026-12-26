@@ -12,6 +12,20 @@
 
 namespace geosun::static_masks_internal {
 
+inline constexpr uint8_t RawMaskMovable = 64;
+inline constexpr uint8_t RawMaskMirror = 96;
+inline constexpr double MovableMaxRangeM = 12.0;
+inline constexpr double MovableMinTimeSepS = 3.0;
+inline constexpr size_t MovableMinSeenTimeSep = 5;
+inline constexpr size_t MovableMinUnflagged = 5;
+inline constexpr double MovableMaxFlaggedRatio = 0.20;
+inline constexpr size_t MovableMinPhotoDiffCells = 4;
+inline constexpr double MovableMinPhotoDiffShare = 0.75;
+inline constexpr double MovablePhotoDiffL1 = 0.22;
+inline constexpr double MovableMaxDomainShare = 0.15;
+inline constexpr size_t MovableMaxSurfaceSamples = 7;
+inline constexpr size_t MovableMinSurfaceSamples = 3;
+inline constexpr int MovableMaskMarginPx = 4;
 inline constexpr int MapSize = 1024;
 inline constexpr int MinArea = 16;
 inline constexpr int MinSamples = 12;
@@ -77,6 +91,20 @@ struct Candidate {
   std::string reason;
 };
 
+struct MovableCandidate {
+  uint32_t image = 0;
+  int label = 0, area = 0;
+  double x = 0, y = 0;
+  bool located = false;
+  Eigen::Vector3d place = Eigen::Vector3d::Zero();
+  std::vector<Eigen::Vector3d> samples;  // actual LAS surface points near component median depth
+  size_t seen_time_sep = 0;
+  size_t flagged_time_sep = 0;
+  size_t unflagged_unoccluded = 0;
+  size_t photo_diff_cells = 0;
+  std::string reason;
+};
+
 struct SkyComponent {
   int label = 0, area = 0, core_area = 0, core_las = 0;
   bool surface = false;
@@ -114,8 +142,10 @@ struct Context {
   std::vector<Eigen::Vector3d> translations, centers;
   std::vector<double> seconds;
   std::vector<Image> thumbs;
+  std::vector<Image> movable_thumbs;
   std::vector<Image> las_sky_guard;
   std::vector<std::vector<Candidate>> candidates;
+  std::vector<std::vector<MovableCandidate>> movable_candidates;
   std::array<int, 2> full_domain_grid_pixels{0, 0};
   std::vector<SkyImage> skies;
   std::array<PhotometricCamGrid, 2> photo_grids;
@@ -128,6 +158,7 @@ struct Context {
 
 struct ApplyCounts {
   uint64_t person_unmasked = 0;
+  uint64_t movable_masked = 0;
   uint64_t rig_masked = 0;
   uint64_t sky_cleared = 0;
   uint64_t sky_edge_to_sky = 0;
@@ -262,6 +293,8 @@ Image DownsampleMaskPredicateArea(ImageView mask, const Image* optional_domain, 
                                   bool match_equal, int dst_w, int dst_h);
 std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_span,
                                     double total_seen_span, double flagged_spread_m);
+std::string ClassifyMovableCandidate(size_t seen_time_sep, size_t flagged_time_sep,
+                                     size_t unflagged_unoccluded, size_t photo_diff_cells);
 int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h);
 Image BuildLasSkyGuard(ImageView depth);
 uint64_t RescueLasInteriorSky(ImageView las_sky_guard, Image& mask);

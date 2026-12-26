@@ -127,8 +127,12 @@ class ImageReader {
       if (dsz[0] > 0 && dsz[1] > 0) {
         Image static_bin =
             Image::Create(image.mask.width, image.mask.height, 1, PixelType::U8, false);
-        for (size_t i = 0; i < static_bin.bytes.size(); ++i)
-          static_bin.bytes[i] = image.mask.bytes[i] == 255 ? 255 : 0;
+        for (size_t i = 0; i < static_bin.bytes.size(); ++i) {
+          const uint8_t mv = image.mask.bytes[i];
+          // Keep static (255) and movable candidates (64, e.g. parked cars/exhibits) for SfM
+          // features; exclude person/outside (0), mirror (96), and sky (128).
+          static_bin.bytes[i] = (mv == 255 || mv == 64) ? 255 : 0;
+        }
         image.det_mask = Resize(static_bin, dsz[0], dsz[1], ResizeMode::Area);
         for (uint8_t& v : image.det_mask.bytes)
           v = v > 0 ? 1 : 0;
@@ -530,12 +534,19 @@ class ArchiveWriterQueue {
   }
 };
 // Spirula masks-small 9-class semantic segmentation of the centered fisheye square ROI.
-// Only person (0) -> transient (0) and sky (3) -> sky (128) drive hard masks in Option C.
+// Internal cache/masks encoding: 0 = outside/person (default transient), 64 = movable candidate
+// (vehicle/animal, judged in StaticMasks via positive motion proof), 96 = high-confidence mirror
+// (excluded from SfM features), 128 = sky, 255 = static keep.
 constexpr int kGroundingNumClasses = 9;
 constexpr int kGroundingClassPerson = 0;
+constexpr int kGroundingClassVehicle = 1;
+constexpr int kGroundingClassAnimal = 2;
 constexpr int kGroundingClassSky = 3;
+constexpr int kGroundingClassMirror = 6;
 constexpr int kGroundingClassValid = 8;
 constexpr float kPersonCoreProb = 0.50f;
+constexpr float kMovableProb = 0.50f;
+constexpr float kMirrorProb = 0.70f;
 constexpr float kSkyProb = 0.50f;
 constexpr float kRimPersonSeedProb = 0.35f;
 constexpr float kRimPersonWeakProb = 0.25f;
@@ -628,17 +639,31 @@ void OrMaskInPlace(Image& dst, ImageView src) {
   for (size_t i = 0; i < dst.bytes.size(); ++i)
     dst.bytes[i] |= src.TypedData<uint8_t>()[i];
 }
-Image ComposeFullMask(ImageView transient_full, ImageView sky_full, const Image& domain,
-                      const Rect& roi) {
+Image ComposeFullMask(ImageView transient_full, ImageView sky_full, ImageView movable_full,
+                      ImageView mirror_full, const Image& domain, const Rect& roi) {
   const Image transient = Resize(transient_full, roi.width, roi.height, ResizeMode::Linear);
   const Image sky = Resize(sky_full, roi.width, roi.height, ResizeMode::Linear);
+  const Image movable =
+      !movable_full.Empty() ? Resize(movable_full, roi.width, roi.height, ResizeMode::Linear)
+                            : Image{};
+  const Image mirror =
+      !mirror_full.Empty() ? Resize(mirror_full, roi.width, roi.height, ResizeMode::Linear)
+                           : Image{};
   Image mask = domain;
   for (int y = 0; y < roi.height; ++y) {
     uint8_t* dp = mask.Row<uint8_t>(roi.y + y) + roi.x;
     const uint8_t* tp = transient.Row<uint8_t>(y);
     const uint8_t* sp = sky.Row<uint8_t>(y);
+    const uint8_t* mp = movable.Empty() ? nullptr : movable.Row<uint8_t>(y);
+    const uint8_t* rp = mirror.Empty() ? nullptr : mirror.Row<uint8_t>(y);
     for (int x = 0; x < roi.width; ++x) {
-      if (sp[x] >= 128 && dp[x] != 0)
+      if (dp[x] == 0)
+        continue;
+      if (mp && mp[x] >= 128)
+        dp[x] = 64;
+      if (rp && rp[x] >= 128)
+        dp[x] = 96;
+      if (sp[x] >= 128)
         dp[x] = 128;
       if (tp[x] >= 128)
         dp[x] = 0;
@@ -784,16 +809,25 @@ Json CheckModels(const fs::path& root, const fs::path& image) {
         throw std::runtime_error("Model verification: geometry probability out of [0, 1]");
     }
     size_t content_valid = 0;
+    size_t content_sky = 0;
+    size_t content_see_through = 0;
     const size_t content_px = size_t(geo_t.content_w) * size_t(geo_t.content_h);
     for (int y = 0; y < geo_t.content_h; ++y) {
       const size_t row = size_t(geo_t.pad_y + y) * size_t(size) + size_t(geo_t.pad_x);
-      for (int x = 0; x < geo_t.content_w; ++x)
-        content_valid += (valid[row + size_t(x)] >= 0.5f);
+      for (int x = 0; x < geo_t.content_w; ++x) {
+        const size_t idx = row + size_t(x);
+        content_valid += (valid[idx] >= 0.5f);
+        content_sky += (sky[idx] >= 0.5f);
+        content_see_through += (see_through[idx] >= 0.5f);
+      }
     }
     if (content_valid * 2 < content_px)
       throw std::runtime_error("Model verification: geometry valid map is mostly invalid");
     report["geometry_size"] = size;
     report["geometry_valid_pixels"] = content_valid;
+    report["geometry_sky_share"] = double(content_sky) / double(std::max<size_t>(1, content_px));
+    report["geometry_see_through_share"] =
+        double(content_see_through) / double(std::max<size_t>(1, content_px));
     report["geometry_log_scale"] = double(log_scale);
     report["inference"]["geometry"] = models.Profile().at("geometry");
   }
@@ -987,24 +1021,33 @@ GroundingMaskResult BuildGroundingMaskFromProbs(
 
   const size_t plane = size_t(size) * size_t(size);
   const float* person_plane = probs_chw + size_t(kGroundingClassPerson) * plane;
+  const float* vehicle_plane = probs_chw + size_t(kGroundingClassVehicle) * plane;
+  const float* animal_plane = probs_chw + size_t(kGroundingClassAnimal) * plane;
   const float* sky_plane = probs_chw + size_t(kGroundingClassSky) * plane;
+  const float* mirror_plane = probs_chw + size_t(kGroundingClassMirror) * plane;
 
-  // 1) Full-resolution content rect extraction: sharp sky (zero dilation) + person core >= 0.50,
-  //    plus max-pooled person probability onto the aux_w x aux_h grid.
+  // 1) Full-resolution content rect extraction: sharp sky, movable (vehicle|animal), high-conf
+  //    mirror, and person core >= 0.50, plus max-pooled person probability onto aux_w x aux_h.
   Image person_core_full = Image::Create(cw, ch, 1, PixelType::U8, true);
   Image sky_full = Image::Create(cw, ch, 1, PixelType::U8, true);
+  Image movable_full = Image::Create(cw, ch, 1, PixelType::U8, true);
+  Image mirror_full = Image::Create(cw, ch, 1, PixelType::U8, true);
   std::vector<float> person_prob_aux(size_t(aux_w) * size_t(aux_h), 0.f);
   std::vector<int> x_to_aux(static_cast<size_t>(cw));
   for (int x = 0; x < cw; ++x)
     x_to_aux[size_t(x)] = std::min(aux_w - 1, (x * aux_w) / cw);
 
   size_t sky_pixels = 0;
+  size_t movable_pixels = 0;
+  size_t mirror_pixels = 0;
   size_t core_full_pixels = 0;
   for (int y = 0; y < ch; ++y) {
     const int ay = std::min(aux_h - 1, (y * aux_h) / ch);
     const uint8_t* dom_row = roi_domain_full.Row<uint8_t>(y);
     uint8_t* core_row = person_core_full.Row<uint8_t>(y);
     uint8_t* sky_row = sky_full.Row<uint8_t>(y);
+    uint8_t* mov_row = movable_full.Row<uint8_t>(y);
+    uint8_t* mir_row = mirror_full.Row<uint8_t>(y);
     float* aux_row = person_prob_aux.data() + size_t(ay) * size_t(aux_w);
     const size_t src_row = size_t(transform.pad_y + y) * size_t(size) + size_t(transform.pad_x);
     for (int x = 0; x < cw; ++x) {
@@ -1015,6 +1058,18 @@ GroundingMaskResult BuildGroundingMaskFromProbs(
       if (std::isfinite(ps) && ps >= kSkyProb) {
         sky_row[x] = 255;
         ++sky_pixels;
+      }
+      const float pv = vehicle_plane[src_idx];
+      const float pa = animal_plane[src_idx];
+      if ((std::isfinite(pv) && pv >= kMovableProb) ||
+          (std::isfinite(pa) && pa >= kMovableProb)) {
+        mov_row[x] = 255;
+        ++movable_pixels;
+      }
+      const float pm = mirror_plane[src_idx];
+      if (std::isfinite(pm) && pm >= kMirrorProb) {
+        mir_row[x] = 255;
+        ++mirror_pixels;
       }
       const float pp = person_plane[src_idx];
       if (std::isfinite(pp)) {
@@ -1030,6 +1085,10 @@ GroundingMaskResult BuildGroundingMaskFromProbs(
   }
   if (sky_pixels > 0)
     ++stats.sky_images;
+  if (movable_pixels > 0)
+    ++stats.movable_images;
+  if (mirror_pixels > 0)
+    ++stats.mirror_images;
 
   // 2) Aux-grid post-processing: initialize core >= 0.50, rim growth, core-attached interior BFS,
   //    compact accessory bridge, and small pocket fill.
@@ -1185,8 +1244,9 @@ GroundingMaskResult BuildGroundingMaskFromProbs(
   if (core_full_pixels > 0 || people_area > 0)
     ++stats.person_frames;
 
-  return {std::move(person_core_full), std::move(sky_full), std::move(people_aux),
-          std::move(rim_person), std::move(sem_weak)};
+  return {std::move(person_core_full), std::move(sky_full), std::move(movable_full),
+          std::move(mirror_full),      std::move(people_aux), std::move(rim_person),
+          std::move(sem_weak)};
 }
 
 Image FinalizeTransientFull(ImageView person_core_full, ImageView people_aux, int margin_radius) {
@@ -1399,6 +1459,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     stats.accessory_bridges += d.accessory_bridges;
     stats.filled_pockets += d.filled_pockets;
     stats.sky_images += d.sky_images;
+    stats.movable_images += d.movable_images;
+    stats.mirror_images += d.mirror_images;
   };
 
   std::array<std::deque<std::future<PostTaskResult>>, 2> pending_post;
@@ -1445,10 +1507,13 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     const Rect roi = rois[cam_id];
     writer.Submit([path, person_core_full = std::move(curr.res.person_core_full),
                    people_aux = std::move(curr.res.people_aux),
-                   sky_full = std::move(curr.res.sky_full), domain, roi] {
+                   sky_full = std::move(curr.res.sky_full),
+                   movable_full = std::move(curr.res.movable_full),
+                   mirror_full = std::move(curr.res.mirror_full), domain, roi] {
       const Image transient_full =
           FinalizeTransientFull(person_core_full.View(), people_aux.View(), kTransientMarginRadius);
-      const Image mask = ComposeFullMask(transient_full.View(), sky_full.View(), *domain, roi);
+      const Image mask = ComposeFullMask(transient_full.View(), sky_full.View(),
+                                         movable_full.View(), mirror_full.View(), *domain, roi);
       const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
       WriteImage(temporary, mask, 1);
       PublishFile(temporary, path);
@@ -1540,6 +1605,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   report["grounding"] = {
       {"input_size", grounding_size},
       {"person_core_prob", kPersonCoreProb},
+      {"movable_prob", kMovableProb},
+      {"mirror_prob", kMirrorProb},
       {"sky_prob", kSkyProb},
       {"rim_person_seed_prob", kRimPersonSeedProb},
       {"rim_person_weak_prob", kRimPersonWeakProb},
@@ -1547,6 +1614,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
       {"transient_margin_px", kTransientMarginRadius},
       {"rois", roi_json},
       {"person_frames", stats.person_frames},
+      {"movable_images", stats.movable_images},
+      {"mirror_images", stats.mirror_images},
       {"rim_grown_pixels", stats.rim_grown_pixels},
       {"interior_grown_pixels", stats.interior_grown_pixels},
       {"rim_temporal_filled_frames", stats.rim_temporal_filled_frames},

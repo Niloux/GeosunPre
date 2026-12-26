@@ -1,4 +1,5 @@
 #include "export/bundle_export.h"
+#include "core/image_ops.h"
 #include "io/cache.h"
 #include "io/colmap.h"
 #include "io/crop.h"
@@ -435,6 +436,24 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                                &vig_luts[size_t(c)]);
     }
   }
+  const bool sanitize_raw_masks = !options.static_masks;
+  const auto write_raw_delivered_mask = [&](const fs::path& src, const fs::path& dst,
+                                            const std::optional<CropWindow>& win) {
+    if (!sanitize_raw_masks) {
+      if (win)
+        CropMask(src, dst, *win);
+      else
+        fs::copy_file(src, dst);
+      return;
+    }
+    Image m = ReadImage(src, ImageReadMode::Gray);
+    if (win)
+      m = Crop(m, {win->x, win->y, win->width, win->height});
+    for (uint8_t& v : m.bytes)
+      if (v == 64 || v == 96)
+        v = 255;
+    WriteImage(dst, m, 1);
+  };
   const int photo_workers =
       (include_ply || options.enabled) ? std::max(1, std::min(workers - 4, 10)) : workers;
   std::vector<Json> rows(registered.size());
@@ -460,18 +479,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
       ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera],
                            &vig_maps[e.camera]);
-      if (!supervision_writes_masks) {
-        if (win)
-          CropMask(source_mask, mask, *win);
-        else
-          fs::copy_file(source_mask, mask);
-      }
+      if (!supervision_writes_masks)
+        write_raw_delivered_mask(source_mask, mask, win);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while normalizing: " + e.name);
     } else if (windows) {
       CropJpeg(e.source, destination, (*windows)[e.camera]);
       if (!supervision_writes_masks)
-        CropMask(source_mask, mask, (*windows)[e.camera]);
+        write_raw_delivered_mask(source_mask, mask, (*windows)[e.camera]);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while cropping: " + e.name);
     } else {
@@ -479,7 +494,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       if (fs::file_size(destination) != e.source_file.at("size_bytes").get<uint64_t>())
         throw std::runtime_error("Source image changed while copying: " + e.name);
       if (!supervision_writes_masks)
-        fs::copy_file(source_mask, mask);
+        write_raw_delivered_mask(source_mask, mask, std::nullopt);
     }
     rows[i] = {{"image_index", e.id},
                {"name", e.name},

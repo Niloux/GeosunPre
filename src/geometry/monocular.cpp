@@ -24,6 +24,9 @@ constexpr float BlindOverMinChannel = 0.96f;
 constexpr float BlindOverMaxContrast = 0.030f;
 constexpr int BlindLasMinCoherentNeighbors = 6;
 constexpr float BlindLasMinIncidenceCos = 0.08f;
+constexpr float GeoSeeThroughThreshold = 0.50f;
+constexpr float SeeThroughNormalAgreeMinCos = 0.70f;
+constexpr float SeeThroughMaxAbsLogRatio = 0.25f;
 
 double QuantileInPlace(std::vector<double>& v, double f) {
   if (v.empty())
@@ -579,6 +582,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
   const ImageView nview = estimate.NormalView();
   const ImageView ldview = estimate.LogdView();
   const ImageView sview = estimate.SkyView();
+  const ImageView stview = estimate.SeeThroughView();
   const ImageView vview = estimate.ValidView();
   if (nview.Empty() || nview.type != PixelType::F32 || nview.channels != 3 ||
       nview.width != isize || nview.height != isize ||
@@ -586,6 +590,8 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       ldview.width != isize || ldview.height != isize ||
       sview.Empty() || sview.type != PixelType::F32 || sview.channels != 1 ||
       sview.width != isize || sview.height != isize ||
+      (!stview.Empty() && (stview.type != PixelType::F32 || stview.channels != 1 ||
+                           stview.width != isize || stview.height != isize)) ||
       vview.Empty() || vview.type != PixelType::F32 || vview.channels != 1 ||
       vview.width != isize || vview.height != isize)
     throw std::runtime_error("Monocular estimate differs from the lens plan");
@@ -602,6 +608,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
   const float* n_ptr = nview.TypedData<float>();
   const float* ld_ptr = ldview.TypedData<float>();
   const float* sky_ptr = sview.TypedData<float>();
+  const float* st_ptr = stview.Empty() ? nullptr : stview.TypedData<float>();
   const float* val_ptr = vview.TypedData<float>();
   const uint8_t* allowed_ptr = allowed.TypedData<uint8_t>();
   const uint8_t* rgb_blind_ptr = rgb_blind.Empty() ? nullptr : rgb_blind.TypedData<uint8_t>();
@@ -617,6 +624,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
   const size_t pixels = size_t(w) * size_t(h);
   Image geo_invalid = Image::Create(w, h, 1, PixelType::U8, true);
   Image geo_sky = Image::Create(w, h, 1, PixelType::U8, true);
+  Image geo_see_through = Image::Create(w, h, 1, PixelType::U8, true);
   std::vector<float> raw_dist(pixels, 0.f);
   std::vector<uint8_t> geo_valid_flag(pixels, 0);
   std::vector<Eigen::Vector3f> blended_normals(pixels, Eigen::Vector3f::Zero());
@@ -648,6 +656,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
 
   uint8_t* geo_invalid_ptr = geo_invalid.bytes.data();
   uint8_t* geo_sky_ptr = geo_sky.bytes.data();
+  uint8_t* geo_st_ptr = geo_see_through.bytes.data();
   for (int y = 0; y < h; ++y) {
     const auto& yt = y_taps[size_t(y)];
     for (int x = 0; x < w; ++x) {
@@ -660,6 +669,9 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       const auto& xt = x_taps[size_t(x)];
       const float p_sky = SampleBilinearF32(sky_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
                                             xt.w0, xt.w1, yt.w0, yt.w1);
+      const float p_st = st_ptr ? SampleBilinearF32(st_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
+                                                    xt.w0, xt.w1, yt.w0, yt.w1)
+                                : 0.f;
       const float p_val = SampleBilinearF32(val_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
                                             xt.w0, xt.w1, yt.w0, yt.w1);
       const float ld_val = SampleBilinearF32(ld_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
@@ -670,6 +682,8 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       const bool is_sky = std::isfinite(p_sky) && p_sky >= 0.5f;
       if (need_geo_masks && is_sky)
         geo_sky_ptr[i] = 255;
+      if (std::isfinite(p_st) && p_st >= GeoSeeThroughThreshold && !is_sky)
+        geo_st_ptr[i] = 255;
 
       const float n_norm = n.norm();
       const bool finite_probs = std::isfinite(p_sky) && std::isfinite(p_val);
@@ -729,8 +743,8 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
     std::vector<double> ratios;
     ratios.reserve(pixels / 4);
     for (size_t i = 0; i < pixels; ++i) {
-      if (!allowed_ptr[i] || (rgb_blind_ptr && rgb_blind_ptr[i]) || !geo_valid_flag[i] ||
-          !(raw_dist[i] > 0.05f))
+      if (!allowed_ptr[i] || geo_st_ptr[i] || (rgb_blind_ptr && rgb_blind_ptr[i]) ||
+          !geo_valid_flag[i] || !(raw_dist[i] > 0.05f))
         continue;
       const float d_las = las_clean_ptr[i];
       if (!(d_las > 0.f))
@@ -760,6 +774,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
   size_t candidate_las_pixels = 0;
   size_t verified_pixels = 0;
   size_t blind_bypass_pixels = 0;
+  size_t see_through_las_excluded = 0;
   Image verified_las = Image::Create(w, h, 1, PixelType::F32, true);
   if (las_clean_ptr) {
     float* ver_ptr = verified_las.Data<float>();
@@ -772,6 +787,32 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
         const float d_las = las_clean_ptr[i];
         if (!(d_las >= 0.20f && d_las <= 60.0f) || !std::isfinite(d_las))
           continue;
+        const bool is_see_through = geo_st_ptr[i] != 0;
+        if (is_see_through) {
+          // On transparent/see-through glass surfaces, block rgb_blind glare bypass and reject
+          // through-glass reflections/depth mismatches (excluding rejected glass returns from
+          // candidate_las_pixels), while preserving 3D parallax where LAS and monocular geometry
+          // strictly agree (clear glass looking straight through to real exterior/interior scenes).
+          const bool is_blind = rgb_blind_ptr && rgb_blind_ptr[i] != 0;
+          bool st_ok = false;
+          if (!is_blind && las_aligned && geo_valid_flag[i] && std::isfinite(merged[i]) &&
+              merged[i] > 0.05f) {
+            const bool norm_ok =
+                !(have_las_normals && decoded_las_n_valid[i] && has_normal[i]) ||
+                decoded_las_n[i].dot(blended_normals[i]) >= SeeThroughNormalAgreeMinCos;
+            const float log_r = std::log(d_las / merged[i]);
+            if (norm_ok && std::abs(log_r) <= SeeThroughMaxAbsLogRatio)
+              st_ok = true;
+          }
+          if (!st_ok) {
+            ++see_through_las_excluded;
+            continue;
+          }
+          ++candidate_las_pixels;
+          ver_ptr[i] = d_las;
+          ++verified_pixels;
+          continue;
+        }
         ++candidate_las_pixels;
         const bool is_blind = rgb_blind_ptr && rgb_blind_ptr[i] != 0;
         if (is_blind) {
@@ -838,6 +879,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
   out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
   out.geo_invalid = std::move(geo_invalid);
   out.geo_sky = std::move(geo_sky);
+  out.geo_see_through = std::move(geo_see_through);
   out.metric_depth = Image::Create(w, h, 1, PixelType::F32, true);
   for (int y = 0; y < h; ++y) {
     float* md_row = out.metric_depth.Row<float>(y);
@@ -908,6 +950,7 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
                  {{"candidate_las_pixels", candidate_las_pixels},
                   {"verified_las_pixels", verified_pixels},
                   {"blind_bypass_las_pixels", blind_bypass_pixels},
+                  {"see_through_las_excluded", see_through_las_excluded},
                   {"verified_ratio", verified_ratio},
                   {"las_aligned", las_aligned},
                   {"frame_depth_valid", frame_depth_valid}}},

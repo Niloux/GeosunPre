@@ -341,5 +341,7 @@ void TestShutterSelectBaTracksCoversReadoutBands();
 void TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention();
 void TestPhotometricActiveLightInverseSquareDecoupling();
 void TestLasDriftWarpLocalSe3AndChordBoresight();
+void TestA4GroundingMovableMirrorAndStaticMotionJudge();
+void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque();
 
 }  // namespace geosun

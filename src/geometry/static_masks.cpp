@@ -123,6 +123,24 @@ std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_
   return "dynamic";
 }
 
+// Positive-evidence motion test for vehicle/animal candidates (default static so parked cars,
+// scooters, display exhibits, buildings, and vehicle posters are never stripped). Requires strong
+// temporal absence (< 20% flagged across >= 5 time-separated views) AND consistent multi-point
+// calibrated RGB disappearance across >= 75% of unflagged unoccluded views.
+std::string ClassifyMovableCandidate(size_t seen_time_sep, size_t flagged_time_sep,
+                                     size_t unflagged_unoccluded, size_t photo_diff_cells) {
+  if (seen_time_sep < MovableMinSeenTimeSep)
+    return "few_views";
+  if (double(flagged_time_sep) / double(seen_time_sep) >= MovableMaxFlaggedRatio)
+    return "static_movable";
+  if (unflagged_unoccluded < MovableMinUnflagged)
+    return "static_movable";
+  if (photo_diff_cells >= MovableMinPhotoDiffCells &&
+      double(photo_diff_cells) >= MovableMinPhotoDiffShare * double(unflagged_unoccluded))
+    return "moving";
+  return "static_movable";
+}
+
 int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h) {
   const double sx = grid_w > 0 ? double(full_w) / double(grid_w) : 1.0;
   const double sy = grid_h > 0 ? double(full_h) / double(grid_h) : 1.0;
@@ -387,6 +405,92 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
     found.push_back(std::move(c));
   }
   context.candidates[id] = std::move(found);
+  if (std::memchr(labelled.mask.bytes.data(), RawMaskMovable, labelled.mask.bytes.size()) !=
+      nullptr) {
+    const Image mov_thumb = DownsampleMaskPredicateArea(
+        labelled.mask, &domain, RawMaskMovable, true, camera.width / ThumbScale,
+        camera.height / ThumbScale);
+    context.movable_thumbs[id] = GeU8(mov_thumb, 80);
+    const Image mov_grid = SampleMaskPredicateNearest(
+        labelled.mask, &domain, RawMaskMovable, true, depth.width, depth.height);
+    const ConnectedComponents mov_cc = ConnectedComponentsWithStats(mov_grid, 8);
+    std::vector<MovableCandidate> mov_found;
+    for (int k = 1; k < mov_cc.count; ++k) {
+      const auto& st = mov_cc.stats[size_t(k)];
+      if (st.area < MinArea)
+        continue;
+      MovableCandidate mc;
+      mc.image = id;
+      mc.label = k;
+      mc.area = st.area;
+      mc.x = st.cx;
+      mc.y = st.cy;
+      const uint32_t cid = model.images[id].camera;
+      if (double(mc.area) > MovableMaxDomainShare * double(context.full_domain_grid_pixels[cid])) {
+        mc.reason = "too_large";
+        mov_found.push_back(std::move(mc));
+        continue;
+      }
+      const Rect box{st.left, st.top, st.width, st.height};
+      const Image comp_patch = CropLabelEq(mov_cc, box, k);
+      const auto pixels = FindNonZero(comp_patch);
+      struct DepthSample {
+        double d = 0.0;
+        Eigen::Vector3d world = Eigen::Vector3d::Zero();
+      };
+      std::vector<DepthSample> dsamples;
+      dsamples.reserve(pixels.size());
+      for (const auto& p : pixels) {
+        const double d = depth.At<float>(p.y + box.y, p.x + box.x);
+        if (d <= 0.3 || d > MovableMaxRangeM)
+          continue;
+        const Eigen::Vector2d pixel{(p.x + box.x + .5) * scale_x, (p.y + box.y + .5) * scale_y};
+        const auto ray = camera.Ray(pixel);
+        const Eigen::Vector3d moved = ray * d;
+        const Eigen::Vector3d cam_point =
+            context.motion ? context.motion->Reference(
+                                 id, cid, context.motion->Fraction(camera, pixel), moved)
+                           : moved;
+        const Eigen::Vector3d world =
+            context.rotations[id].transpose() * (cam_point - context.translations[id]);
+        dsamples.push_back({d, world});
+      }
+      if (dsamples.size() < size_t(MinSamples) || dsamples.size() < pixels.size() * 3 / 10) {
+        mc.reason = "no_las";
+      } else {
+        std::vector<double> ds;
+        ds.reserve(dsamples.size());
+        for (const auto& s : dsamples)
+          ds.push_back(s.d);
+        std::nth_element(ds.begin(), ds.begin() + ds.size() / 2, ds.end());
+        const double d_med = ds[ds.size() / 2];
+        // Retain only actual measured LAS surface points near the component's dominant depth so
+        // non-convex silhouettes (scooters, merged rows) never synthesize empty-air centroids.
+        std::vector<Eigen::Vector3d> band;
+        band.reserve(dsamples.size());
+        for (const auto& s : dsamples) {
+          if (std::abs(s.d - d_med) <= std::max(0.25, 0.15 * d_med))
+            band.push_back(s.world);
+        }
+        if (band.size() < MovableMinSurfaceSamples) {
+          mc.reason = "no_las";
+        } else {
+          const size_t n_pick = std::min(MovableMaxSurfaceSamples, band.size());
+          mc.samples.reserve(n_pick);
+          Eigen::Vector3d mean_p = Eigen::Vector3d::Zero();
+          for (size_t s = 0; s < n_pick; ++s) {
+            const size_t idx_pick = (s * band.size() + band.size() / (2 * n_pick)) / n_pick;
+            mc.samples.push_back(band[std::min(idx_pick, band.size() - 1)]);
+            mean_p += mc.samples.back();
+          }
+          mc.place = mean_p / double(n_pick);
+          mc.located = true;
+        }
+      }
+      mov_found.push_back(std::move(mc));
+    }
+    context.movable_candidates[id] = std::move(mov_found);
+  }
   const bool has_raw_sky = std::memchr(labelled.mask.bytes.data(), 128, labelled.mask.bytes.size()) != nullptr;
   if (has_raw_sky) {
     SkyImage sky_info;
@@ -546,6 +650,217 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
   c.reason = ClassifyStaticCandidate(c.seen, c.flagged, c.span, c.total_seen_span, flagged_spread_m);
 }
 
+bool SampleCalibratedRgbPixel(const Context& context, uint32_t img_id, const Eigen::Vector2d& full_px,
+                              Eigen::Vector3d& out_rgb) {
+  const auto& srgb = context.photo_views[img_id].srgb_cal;
+  if (srgb.Empty())
+    return false;
+  const uint32_t cid = context.model.images[img_id].camera;
+  const auto& pg = context.photo_grids[cid];
+  const int gx = int(std::floor(full_px.x() * pg.scale_x));
+  const int gy = int(std::floor(full_px.y() * pg.scale_y));
+  if (gx < 0 || gy < 0 || gx >= pg.width || gy >= pg.height || !pg.domain.At<uint8_t>(gy, gx))
+    return false;
+  const uint8_t* sp = srgb.Row<uint8_t>(gy) + size_t(gx) * 3;
+  out_rgb = Eigen::Vector3d(double(sp[0]), double(sp[1]), double(sp[2])) * (1.0 / 255.0);
+  return true;
+}
+
+bool MinCalibratedRgbDiff3x3(const Context& context, uint32_t img_id, const Eigen::Vector2d& full_px,
+                             const Eigen::Vector3d& ref_rgb, double& out_min_l1) {
+  const auto& srgb = context.photo_views[img_id].srgb_cal;
+  if (srgb.Empty())
+    return false;
+  const uint32_t cid = context.model.images[img_id].camera;
+  const auto& pg = context.photo_grids[cid];
+  const int gx = int(std::floor(full_px.x() * pg.scale_x));
+  const int gy = int(std::floor(full_px.y() * pg.scale_y));
+  if (gx < 0 || gy < 0 || gx >= pg.width || gy >= pg.height)
+    return false;
+  double best = 1e9;
+  bool found = false;
+  for (int y = std::max(0, gy - 1); y <= std::min(pg.height - 1, gy + 1); ++y) {
+    const uint8_t* dp = pg.domain.Row<uint8_t>(y);
+    const uint8_t* sp = srgb.Row<uint8_t>(y);
+    for (int x = std::max(0, gx - 1); x <= std::min(pg.width - 1, gx + 1); ++x) {
+      if (!dp[x])
+        continue;
+      const Eigen::Vector3d rgb =
+          Eigen::Vector3d(double(sp[3 * x]), double(sp[3 * x + 1]), double(sp[3 * x + 2])) *
+          (1.0 / 255.0);
+      best = std::min(best, (rgb - ref_rgb).cwiseAbs().mean());
+      found = true;
+    }
+  }
+  if (!found)
+    return false;
+  out_min_l1 = best;
+  return true;
+}
+
+bool IsOccludedByForegroundLas(const Context& context, uint32_t img_id,
+                               const Eigen::Vector2d& full_px, double d_proj) {
+  const auto& depth = context.photo_data[img_id].depth;
+  if (depth.Empty())
+    return false;
+  const uint32_t cid = context.model.images[img_id].camera;
+  const auto& pg = context.photo_grids[cid];
+  const int gx = int(std::floor(full_px.x() * pg.scale_x));
+  const int gy = int(std::floor(full_px.y() * pg.scale_y));
+  if (gx < 0 || gy < 0 || gx >= pg.width || gy >= pg.height)
+    return false;
+  const double occ_margin = std::max(0.35, 0.08 * d_proj);
+  for (int y = std::max(0, gy - 1); y <= std::min(pg.height - 1, gy + 1); ++y) {
+    const float* dp = depth.Row<float>(y);
+    for (int x = std::max(0, gx - 1); x <= std::min(pg.width - 1, gx + 1); ++x) {
+      const float d = dp[x];
+      if (d > 0.20f && std::isfinite(d) && double(d) < d_proj - occ_margin)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Pass 2.75: judge movable (vehicle/animal) candidates via multi-point actual LAS surface samples
+// and 3x3 minimum calibrated RGB discrepancy, eliminating non-convex centroid & specular false hits.
+void JudgeMovable(const Context& context, const CameraSpatialGrid& cam_grid, MovableCandidate& c) {
+  const auto& model = context.model;
+  if (c.samples.size() < MovableMinSurfaceSamples ||
+      context.photo_views[c.image].srgb_cal.Empty()) {
+    c.reason = "static_movable";
+    return;
+  }
+  const uint32_t src_cam_id = model.images[c.image].camera;
+  std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> src_pts;
+  src_pts.reserve(c.samples.size());
+  for (const auto& p : c.samples) {
+    const Eigen::Vector3d pc = context.rotations[c.image] * p + context.translations[c.image];
+    if (pc.z() <= 0.2)
+      continue;
+    const Eigen::Vector2d px = model.cameras[src_cam_id].Project(pc);
+    Eigen::Vector3d rgb = Eigen::Vector3d::Zero();
+    if (SampleCalibratedRgbPixel(context, c.image, px, rgb))
+      src_pts.emplace_back(p, rgb);
+  }
+  if (src_pts.size() < MovableMinSurfaceSamples) {
+    c.reason = "static_movable";
+    return;
+  }
+
+  struct MovCellStat {
+    int total = 0;
+    int flagged = 0;
+    int unflagged_unoccluded = 0;
+    int photo_diff = 0;
+  };
+  std::map<std::tuple<int, int, int>, MovCellStat> cells;
+  const std::array<double, 2> max_valid_r2 = {
+      std::pow(model.cameras[0].Radius() * ValidShare, 2),
+      std::pow(model.cameras[1].Radius() * ValidShare, 2),
+  };
+  const auto ck = cam_grid.Key(c.place);
+  std::vector<double> l1_diffs;
+  l1_diffs.reserve(src_pts.size());
+  for (int dz = -1; dz <= 1; ++dz)
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dx = -1; dx <= 1; ++dx) {
+        const auto it = cam_grid.cells.find({ck.x + dx, ck.y + dy, ck.z + dz});
+        if (it == cam_grid.cells.end())
+          continue;
+        for (const uint32_t b : it->second) {
+          if (b == c.image || context.photo_views[b].srgb_cal.Empty())
+            continue;
+          if (std::abs(context.seconds[b] - context.seconds[c.image]) < MovableMinTimeSepS)
+            continue;
+          if ((context.centers[b] - context.centers[c.image]).norm() < JudgeMinSelfDistM)
+            continue;
+          const uint32_t other_cam_id = model.images[b].camera;
+          const auto& other = model.cameras[other_cam_id];
+          const Image& mthumb = context.movable_thumbs[b];
+
+          size_t visible = 0, flagged_pts = 0, occluded_pts = 0;
+          l1_diffs.clear();
+          for (const auto& [p_world, rgb_ref] : src_pts) {
+            const Eigen::Vector3d seen = context.rotations[b] * p_world + context.translations[b];
+            const double d_proj = seen.norm();
+            if (seen.z() <= 0.3 || d_proj < 0.8 || d_proj > MovableMaxRangeM)
+              continue;
+            const auto pixel = other.Project(seen);
+            const double dx_r = (pixel.x() - other.params[2]) / other.params[0],
+                         dy_r = (pixel.y() - other.params[3]) / other.params[1];
+            if (dx_r * dx_r + dy_r * dy_r > max_valid_r2[other_cam_id] ||
+                pixel.x() < 0 || pixel.y() < 0 || pixel.x() >= other.width ||
+                pixel.y() >= other.height)
+              continue;
+            ++visible;
+            bool pt_flagged = false;
+            if (!mthumb.Empty()) {
+              const int tx = int(pixel.x() / ThumbScale), ty = int(pixel.y() / ThumbScale);
+              for (int y = std::max(0, ty - 1);
+                   y <= std::min(mthumb.height - 1, ty + 1) && !pt_flagged; ++y)
+                for (int x = std::max(0, tx - 1); x <= std::min(mthumb.width - 1, tx + 1); ++x)
+                  if (mthumb.At<uint8_t>(y, x)) {
+                    pt_flagged = true;
+                    break;
+                  }
+            }
+            if (pt_flagged) {
+              ++flagged_pts;
+            } else if (IsOccludedByForegroundLas(context, b, pixel, d_proj)) {
+              ++occluded_pts;
+            } else {
+              double min_l1 = 0.0;
+              if (MinCalibratedRgbDiff3x3(context, b, pixel, rgb_ref, min_l1))
+                l1_diffs.push_back(min_l1);
+            }
+          }
+
+          if (visible < MovableMinSurfaceSamples)
+            continue;
+          const bool view_flagged = (flagged_pts > 0);
+          if (!view_flagged && (occluded_pts * 2 >= visible || l1_diffs.size() < MovableMinSurfaceSamples))
+            continue;
+          bool view_photo_diff = false;
+          if (!view_flagged) {
+            std::nth_element(l1_diffs.begin(), l1_diffs.begin() + l1_diffs.size() / 2,
+                             l1_diffs.end());
+            view_photo_diff = (l1_diffs[l1_diffs.size() / 2] >= MovablePhotoDiffL1);
+          }
+
+          const Eigen::Vector3d& cam_pos = context.centers[b];
+          const std::tuple<int, int, int> cell_key{int(std::floor(cam_pos.x() / JudgeCellSizeM)),
+                                                   int(std::floor(cam_pos.y() / JudgeCellSizeM)),
+                                                   int(std::floor(cam_pos.z() / JudgeCellSizeM))};
+          auto& stat = cells[cell_key];
+          ++stat.total;
+          if (view_flagged) {
+            ++stat.flagged;
+          } else {
+            ++stat.unflagged_unoccluded;
+            if (view_photo_diff)
+              ++stat.photo_diff;
+          }
+        }
+      }
+
+  c.seen_time_sep = cells.size();
+  c.flagged_time_sep = 0;
+  c.unflagged_unoccluded = 0;
+  c.photo_diff_cells = 0;
+  for (const auto& [key, stat] : cells) {
+    (void)key;
+    if (stat.flagged > 0 && 2 * stat.flagged >= stat.total) {
+      ++c.flagged_time_sep;
+    } else if (stat.unflagged_unoccluded > 0) {
+      ++c.unflagged_unoccluded;
+      if (stat.photo_diff > 0 && 2 * stat.photo_diff >= stat.unflagged_unoccluded)
+        ++c.photo_diff_cells;
+    }
+  }
+  c.reason = ClassifyMovableCandidate(c.seen_time_sep, c.flagged_time_sep, c.unflagged_unoccluded,
+                                      c.photo_diff_cells);
+}
+
 struct Pass3CpuTimingUs {
   std::atomic<uint64_t> read_us{0};
   std::atomic<uint64_t> sky_us{0};
@@ -613,6 +928,49 @@ ApplyCounts Apply(Context& context, const std::array<Image, 2>& rig_full_masks, 
                                context.scene.images[id].name);
   }
   pass3_timing.read_us.fetch_add(ElapsedUs(read_started), std::memory_order_relaxed);
+  // Apply moving vehicle/animal masks (64 -> 0) and promote remaining static movable (64) &
+  // mirror (96) cache labels back to 255 so cache/static_masks stays strictly {0, 128, 255}.
+  const auto& mov_found = context.movable_candidates[id];
+  const bool any_moving = std::any_of(mov_found.begin(), mov_found.end(),
+                                      [](const MovableCandidate& mc) { return mc.reason == "moving"; });
+  if (any_moving) {
+    const Image& dom = context.domains[model.images[id].camera];
+    const Image mov_grid = SampleMaskPredicateNearest(
+        mask, &dom, RawMaskMovable, true, grid.x, grid.y);
+    const ConnectedComponents mov_cc = ConnectedComponentsWithStats(mov_grid, 8);
+    Image moving_grid = Image::Create(grid.x, grid.y, 1, PixelType::U8, true);
+    for (const auto& mc : mov_found) {
+      if (mc.reason == "moving" && mc.label > 0 && mc.label < mov_cc.count)
+        SetMaskWhere(moving_grid, LabelEq(mov_cc, mc.label), 255);
+    }
+    if (CountNonZero(moving_grid) > 0) {
+      Image moving_full = Resize(moving_grid, camera.width, camera.height, ResizeMode::Nearest);
+      const int mov_r =
+          AdaptiveRestoreDilateRadius(camera.width, camera.height, grid.x, grid.y) +
+          MovableMaskMarginPx;
+      const int mov_k = 2 * mov_r + 1;
+      moving_full = Dilate(moving_full, mov_k, mov_k, MorphShape::Ellipse);
+      uint64_t masked = 0;
+      uint8_t* mp = mask.bytes.data();
+      const uint8_t* mv = moving_full.bytes.data();
+      const size_t n = mask.bytes.size();
+      for (size_t i = 0; i < n; ++i) {
+        if (mv[i] && (mp[i] == RawMaskMovable || mp[i] == 255)) {
+          mp[i] = 0;
+          ++masked;
+        }
+      }
+      counts.movable_masked = masked;
+    }
+  }
+  {
+    uint8_t* mp = mask.bytes.data();
+    const size_t n = mask.bytes.size();
+    for (size_t i = 0; i < n; ++i) {
+      if (mp[i] == RawMaskMovable || mp[i] == RawMaskMirror)
+        mp[i] = 255;
+    }
+  }
   const auto& sky_info = context.skies[id];
   if (sky_info.has_raw_sky) {
     if (!context.keep_sky) {
@@ -755,6 +1113,15 @@ Json StaticMaskRules() {
           {"blur_severe_start_rel", BlurSevereStartRel},
           {"blur_severe_full_rel", BlurSevereFullRel},
           {"blur_severe_min_weight", BlurSevereMinWeight},
+          {"movable_max_range_m", MovableMaxRangeM},
+          {"movable_min_time_sep_s", MovableMinTimeSepS},
+          {"movable_min_seen_time_sep", MovableMinSeenTimeSep},
+          {"movable_min_unflagged", MovableMinUnflagged},
+          {"movable_max_flagged_ratio", MovableMaxFlaggedRatio},
+          {"movable_min_photo_diff_cells", MovableMinPhotoDiffCells},
+          {"movable_min_photo_diff_share", MovableMinPhotoDiffShare},
+          {"movable_photo_diff_l1", MovablePhotoDiffL1},
+          {"movable_max_domain_share", MovableMaxDomainShare},
           {"photometric_calibration", PhotometricRules()}};
 }
 
@@ -765,8 +1132,10 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const auto started = Clock::now();
   Context context{scene, model, motion, source, destination};
   context.thumbs.resize(model.images.size());
+  context.movable_thumbs.resize(model.images.size());
   context.las_sky_guard.resize(model.images.size());
   context.candidates.resize(model.images.size());
+  context.movable_candidates.resize(model.images.size());
   context.skies.resize(model.images.size());
   context.photo_data.resize(model.images.size());
   context.photo_views.resize(model.images.size());
@@ -874,6 +1243,23 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const auto photo_det_started = Clock::now();
   DetectPhotometricTransients(context, written, workers);
   const double photo_det_seconds = Seconds(photo_det_started);
+  // Pass 2.75: judge movable (vehicle/animal) candidates using calibrated appearance + depth.
+  const auto mov_started = Clock::now();
+  std::vector<std::pair<uint32_t, size_t>> mov_work;
+  for (uint32_t i = 0; i < model.images.size(); ++i)
+    for (size_t k = 0; k < context.movable_candidates[i].size(); ++k)
+      if (context.movable_candidates[i][k].located)
+        mov_work.emplace_back(i, k);
+  if (!mov_work.empty()) {
+    CameraSpatialGrid mov_grid;
+    mov_grid.cell_size = MovableMaxRangeM;
+    mov_grid.Build(model, context.centers);
+    ParallelFor(mov_work.size(), workers, 4, [&](size_t i) {
+      JudgeMovable(context, mov_grid,
+                   context.movable_candidates[mov_work[i].first][mov_work[i].second]);
+    });
+  }
+  const double mov_seconds = Seconds(mov_started);
   // Pass 3: the new masks, on the same grid as pass 1.
   const auto pass3_started = Clock::now();
   std::array<Image, 2> rig_full_masks;
@@ -924,10 +1310,13 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const double diffuse_write_seconds = Seconds(diffuse_started);
   Json rows = Json::array();
   std::map<std::string, size_t> reasons;
-  uint64_t pixels = 0, rig_pixels = 0, sky_pixels = 0, sky_edge_to_sky = 0, sky_edge_to_static = 0;
+  std::map<std::string, size_t> movable_reasons;
+  uint64_t pixels = 0, movable_pixels = 0, rig_pixels = 0, sky_pixels = 0, sky_edge_to_sky = 0,
+           sky_edge_to_static = 0;
   uint64_t static_grid_px = 0;
   double weight_sum = 0.0;
-  size_t changed = 0, rig_changed = 0, sky_changed = 0, sky_edge_refined = 0;
+  size_t changed = 0, movable_changed = 0, movable_components = 0, movable_moving = 0,
+         rig_changed = 0, sky_changed = 0, sky_edge_refined = 0;
   std::array<std::array<int, 4>, 2> camera_extents{
       {{INT_MAX, INT_MAX, 0, 0}, {INT_MAX, INT_MAX, 0, 0}}};
   for (const auto id : written) {
@@ -940,6 +1329,14 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     }
     pixels += applied[id].person_unmasked;
     changed += applied[id].person_unmasked > 0;
+    movable_pixels += applied[id].movable_masked;
+    movable_changed += applied[id].movable_masked > 0;
+    for (const auto& mc : context.movable_candidates[id]) {
+      ++movable_components;
+      ++movable_reasons[mc.reason];
+      if (mc.reason == "moving")
+        ++movable_moving;
+    }
     rig_pixels += applied[id].rig_masked;
     rig_changed += applied[id].rig_masked > 0;
     sky_pixels += applied[id].sky_cleared;
@@ -998,7 +1395,10 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   (void)new_clip_pct;
   (void)blur_attenuated;
   Log("Static masks: unmasked " + std::to_string(pixels) + " person pixels (" +
-      std::to_string(changed) + " images), rig masked " + std::to_string(rig_pixels) + " px (" +
+      std::to_string(changed) + " images), moving vehicles masked " +
+      std::to_string(movable_pixels) + " px (" + std::to_string(movable_moving) + "/" +
+      std::to_string(movable_components) + " comps, " + std::to_string(movable_changed) +
+      " images), rig masked " + std::to_string(rig_pixels) + " px (" +
       std::to_string(rig_changed) + " images, shares=[" +
       std::to_string(100.0 * context.rig_mask_share[0]) + "%, " +
       std::to_string(100.0 * context.rig_mask_share[1]) + "%]), sky " +
@@ -1032,6 +1432,12 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
           {"images_changed", changed},
           {"components", rows.size()},
           {"unmasked_pixels", pixels},
+          {"movable",
+           {{"components", movable_components},
+            {"moving_components", movable_moving},
+            {"moving_images", movable_changed},
+            {"masked_pixels", movable_pixels},
+            {"reasons", movable_reasons}}},
           {"rig_occluder",
            {{"selected_frames", {context.rig_selected_frames[0], context.rig_selected_frames[1]}},
             {"mask_share", {context.rig_mask_share[0], context.rig_mask_share[1]}},
@@ -1055,6 +1461,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
             {"pass2_seconds", pass2_seconds},
             {"rig_seconds", rig_seconds},
             {"photometric_seconds", photo_det_seconds},
+            {"movable_seconds", mov_seconds},
             {"pass3_seconds", pass3_seconds},
             {"diffuse_write_seconds", diffuse_write_seconds}}},
           {"rules", StaticMaskRules()},

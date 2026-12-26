@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
       {"Cleanup_RangeScaledSigmaAndTwoViewPlaneRetention", geosun::TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention},
       {"Photometric_ActiveLightInverseSquareDecoupling", geosun::TestPhotometricActiveLightInverseSquareDecoupling},
       {"LasDriftWarp_LocalSe3AndChordBoresight", geosun::TestLasDriftWarpLocalSe3AndChordBoresight},
+      {"Grounding_MovableMirrorAndPositiveMotionJudge", geosun::TestA4GroundingMovableMirrorAndStaticMotionJudge},
+      {"Supervision_SeeThroughBlocksThroughGlassLas", geosun::TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque},
   };
 
   std::string filter;

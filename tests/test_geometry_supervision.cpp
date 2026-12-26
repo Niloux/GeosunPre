@@ -4536,5 +4536,154 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
   }
 }
 
+void TestA4GroundingMovableMirrorAndStaticMotionJudge() {
+  // 1) BuildGroundingMaskFromProbs extracts vehicle/animal -> movable_full and mirror >= 0.70 -> mirror_full,
+  //    without polluting transient_full or sky_full.
+  constexpr int S = 64;
+  constexpr size_t plane = size_t(S) * size_t(S);
+  std::vector<float> probs(9 * plane, 0.0f);
+  for (size_t i = 0; i < plane; ++i)
+    probs[8 * plane + i] = 1.0f;  // valid
+  auto set_box = [&](int cls, int x0, int y0, int x1, int y1, float val) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = x0; x < x1; ++x)
+        probs[size_t(cls) * plane + size_t(y) * S + size_t(x)] = val;
+  };
+  set_box(1, 8, 8, 20, 20, 0.85f);    // vehicle -> movable
+  set_box(2, 24, 8, 32, 16, 0.65f);   // animal  -> movable
+  set_box(6, 40, 8, 52, 20, 0.80f);   // mirror >= 0.70 -> mirror
+  set_box(6, 40, 24, 52, 32, 0.60f);  // weak mirror < 0.70 -> ignored
+  set_box(5, 8, 32, 20, 44, 0.95f);   // glass alone stays out of movable/mirror
+
+  Image dom_full = Image::Create(S, S, 1, PixelType::U8, false);
+  std::fill(dom_full.bytes.begin(), dom_full.bytes.end(), uint8_t(255));
+  Image dom_aux = Image::Create(S / 4, S / 4, 1, PixelType::U8, false);
+  std::fill(dom_aux.bytes.begin(), dom_aux.bytes.end(), uint8_t(255));
+  Image empty_aux = Image::Create(S / 4, S / 4, 1, PixelType::U8, true);
+
+  SquareInputTransform t{};
+  t.size = S;
+  t.content_w = S;
+  t.content_h = S;
+  GroundingMaskStats stats{};
+  const auto res = BuildGroundingMaskFromProbs(probs.data(), S, t, dom_full.View(), dom_aux.View(),
+                                               empty_aux.View(), empty_aux.View(), stats);
+  Require(stats.movable_images == 1 && stats.mirror_images == 1,
+          "Movable and mirror image counters must increment");
+  Require(res.movable_full.At<uint8_t>(12, 12) == 255 &&
+              res.movable_full.At<uint8_t>(12, 28) == 255,
+          "Vehicle and animal >= 0.50 must populate movable_full");
+  Require(res.movable_full.At<uint8_t>(38, 12) == 0 && res.mirror_full.At<uint8_t>(38, 12) == 0,
+          "Glass must not enter movable_full or mirror_full");
+  Require(res.mirror_full.At<uint8_t>(12, 46) == 255 && res.mirror_full.At<uint8_t>(28, 46) == 0,
+          "Mirror must require >= 0.70 probability");
+  Require(CountNonZero(res.person_core_full) == 0 && CountNonZero(res.sky_full) == 0,
+          "Movable and mirror channels must stay isolated from person and sky");
+
+  // 2) ClassifyMovableCandidate positive-evidence motion rules:
+  using static_masks_internal::ClassifyMovableCandidate;
+  Require(ClassifyMovableCandidate(4, 0, 4, 4) == "few_views",
+          "Too few time-separated views (< 5) must remain static (few_views)");
+  Require(ClassifyMovableCandidate(10, 2, 8, 8) == "static_movable",
+          "Parked car with flagged ratio >= 0.20 must remain static");
+  Require(ClassifyMovableCandidate(12, 1, 11, 2) == "static_movable",
+          "Static poster/exhibit/scooter with matching RGB across views must stay static");
+  Require(ClassifyMovableCandidate(10, 1, 8, 6) == "moving",
+          "Moving vehicle proven by >=75% multi-point calibrated RGB disappearance must be classified moving");
+  Require(ClassifyMovableCandidate(10, 1, 8, 5) == "static_movable",
+          "Partial RGB mismatch (< 75% of unflagged views) must stay static to protect glossy parked cars");
+
+  // 3) StaticMaskRules exports movable parameters for cache invalidation.
+  const Json rules = StaticMaskRules();
+  Require(rules.contains("movable_max_range_m") && rules.contains("movable_photo_diff_l1") &&
+              rules.contains("movable_min_photo_diff_share"),
+          "StaticMaskRules must export movable motion-judge parameters");
+}
+
+void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque() {
+  Camera cam;
+  cam.width = 96;
+  cam.height = 96;
+  cam.params = {70.0, 70.0, 48.0, 48.0, 0.0, 0.0, 0.0, 0.0};
+  const MonocularLens lens = PlanMonocularLens(cam, cam, 96);
+
+  MonocularEstimate est;
+  est.normal = Image::Create(96, 96, 3, PixelType::F32, false);
+  est.logd = Image::Create(96, 96, 1, PixelType::F32, false);
+  est.sky = Image::Create(96, 96, 1, PixelType::F32, true);
+  est.see_through = Image::Create(96, 96, 1, PixelType::F32, true);
+  est.valid = Image::Create(96, 96, 1, PixelType::F32, false);
+  est.log_scale = std::log(2.0f);
+  est.transform = {96, 0, 0, 96, 96, false};
+
+  Image allowed = Image::Create(96, 96, 1, PixelType::U8, false);
+  std::fill(allowed.bytes.begin(), allowed.bytes.end(), uint8_t(255));
+  Image las_depth = Image::Create(96, 96, 1, PixelType::F32, false);
+  Image rgb_blind = Image::Create(96, 96, 1, PixelType::U8, true);
+
+  // Encode front-facing normal (0, 0, -1) -> octahedral corner (hi=1, lo=1 -> x=-1,y=-1 -> z=-1).
+  const uint32_t code_front = (uint32_t(1u) << 16) | 1u;
+  std::vector<uint32_t> las_codes(size_t(96 * 96), code_front);
+
+  // Left half (x < 48): opaque wall at true 2.0 m matching monocular 2.0 m.
+  // Right-top (x >= 48, y < 48): backlit glass glare (see_through = 0.85, rgb_blind = 255, LAS 12 m) -> blocked.
+  // Right-mid (x >= 48, 48 <= y < 72): reflective glass mismatch (see_through = 0.85, LAS 12 m vs mono 2 m) -> blocked.
+  // Right-bot (x >= 48, y >= 72): clear transparent glass where LAS (2.1 m) and mono (2.0 m) strictly agree -> kept!
+  size_t expected_blocked_glass_las = 0;
+  for (int y = 0; y < 96; ++y) {
+    for (int x = 0; x < 96; ++x) {
+      float* np = &est.normal.At<float>(y, x, 0);
+      np[0] = 0.f;
+      np[1] = 0.f;
+      np[2] = -1.f;
+      est.logd.At<float>(y, x) = 0.f;
+      est.valid.At<float>(y, x) = 1.f;
+      const bool in_glass = (x >= 48);
+      if (in_glass) {
+        est.see_through.At<float>(y, x) = 0.85f;
+        if (y < 72) {
+          las_depth.At<float>(y, x) = 12.0f;
+          if (y < 48)
+            rgb_blind.At<uint8_t>(y, x) = 255;  // bright backlit window glare
+          ++expected_blocked_glass_las;
+        } else {
+          las_depth.At<float>(y, x) = 2.1f;  // agreeing clear-glass background (log_r = 0.049 <= 0.25)
+        }
+      } else {
+        las_depth.At<float>(y, x) = 2.0f;
+      }
+    }
+  }
+
+  const MonocularSsiResult res = EncodeSupervisionMaps(
+      lens, est, allowed, &las_depth, &las_codes, true, rgb_blind);
+  const auto& align = res.report.at("las_alignment");
+  Require(align.at("las_aligned").get<bool>() && align.at("frame_depth_valid").get<bool>(),
+          "Opaque half must remain aligned and valid when half the frame is see-through glass");
+  RequireNearScalar(res.aligned_scale, 1.0, 0.02,
+                    "Through-glass 12 m LAS returns must not bias per-frame aligned_scale");
+  Require(align.at("see_through_las_excluded").get<size_t>() >
+              expected_blocked_glass_las * 8 / 10,
+          "See-through exclusion counter must track blocked through-glass LAS pixels");
+  Require(align.at("verified_ratio").get<double>() > 0.95,
+          "Excluding mismatched see-through pixels from candidate_las_pixels must preserve opaque verified_ratio");
+  Require(align.at("blind_bypass_las_pixels").get<size_t>() == 0,
+          "See-through glare pixels must not trigger rgb_blind LAS bypass");
+
+  // Spot-check glass glare/mismatch (blocked) vs clear agreeing glass (kept) vs opaque wall (kept).
+  Require(res.geo_see_through.At<uint8_t>(24, 72) == 255 &&
+              res.geo_see_through.At<uint8_t>(60, 72) == 255 &&
+              res.geo_see_through.At<uint8_t>(84, 72) == 255 &&
+              res.geo_see_through.At<uint8_t>(48, 20) == 0,
+          "geo_see_through mask must isolate glass region");
+  Require(res.depth_u16.At<uint16_t>(24, 72) == 0 && res.depth_u16.At<uint16_t>(60, 72) == 0,
+          "Through-glass mismatch and rgb_blind glare pixels must have depth_u16 == 0");
+  Require(res.depth_u16.At<uint16_t>(84, 72) >= 1311 &&
+              std::abs(res.verified_las_depth.At<float>(84, 72) - 2.1f) < 1e-4f,
+          "Clear see-through glass where LAS and monocular strictly agree must preserve 3D parallax depth");
+  Require(res.depth_u16.At<uint16_t>(48, 20) >= 1311 &&
+              std::abs(res.verified_las_depth.At<float>(48, 20) - 2.0f) < 1e-4f,
+          "Opaque wall pixels must preserve exact 2.0 m verified LAS depth");
+}
 
 }  // namespace geosun
