@@ -986,3 +986,22 @@
 | | **B1 单遍复用** | **`101.76 s` (`1.59×`, `-59.7 s`)** | `3.02 s` | **`157.35 s` (`-20.1 s`)** | `-47` | **`-0.1336%`**（仅竹叶 PCA 破平） | **`+0.0102%`** |
 
   - 注：`cache-hit` 回退路径在 `篮球场` 与 `日本` 均实测与 A5/A6 基线 `100.0000%` 逐像素/逐毫米一致；`日本` 复用路径中所有刚性建筑/路面/护栏表面 `< 0.5 mm` 完全一致，`-0.1336%` 仅来源于 `Slab 0/1` 起点微移在各向同性竹叶上的零均值 PCA 破平。
+
+### B2. `RefineOutdoorSkyBoundary`（`pass3_sky`）全 CUDA 池化加速
+
+- **根因诊断**：
+  - `StaticMasks` Pass 3 期间 GPU 完全空闲，而 16 核 CPU 在每张室外图的半分辨率 ROI（`~2000×1400`）上串行执行 2 次 `DistanceTransformL2`、7 次 `BoxFilterF64`（`LocalColorStats`）、`p_prior`、`p0` 对数几率、17 次 `BoxFilterF32` + 3×3 双精度 Cramer 求逆（`GuidedFilterColor`）与树冠孔隙候选检测，产生 20+ 张临时图像反复抖动 DRAM 带宽，成为室外导出最重 CPU 热点（`篮球场` `pass3_sky = 416.9 s` CPU / `pass3 = 32.0 s` 墙钟；`日本` `pass3_sky = 943.6 s` CPU / `pass3 = 88.7 s` 墙钟）。
+- **架构改造**：
+  - [src/gpu/sky_refine_cuda.h](../src/gpu/sky_refine_cuda.h) / [src/gpu/sky_refine_cuda.cu](../src/gpu/sky_refine_cuda.cu) / [CMakeLists.txt](../CMakeLists.txt)：新增按显存预算自适应并发度（默认至多 3 流、按需懒扩容零逐图 `cudaMalloc`、零逐图额外 H2D/D2H）的 `SkyRefineGpuWorkspace` 与 `SkyRefineGpuPool`，在 GPU 单流内完成：① 二值列扫描 + 16×16 共享内存转置 + 100% 合并访存的精确 Felzenszwalb–Huttenlocher L2 距离变换（含 1-px 零边界与无边界两路）；② 融合掩码/种子分类与块归约早退判定；③ FP64 4× 块累加与可分离 `BoxFilterF64` 局部颜色统计；④ 融合输入乘法与尾项减法的共享内存可分离 `BoxFilterF32`（`Reflect101`）、`p0` 对数几率、支持 `allow_half_sub`（精确浮点 Area 降采样）与直推双路的 `GuidedFilterColor`（3×3 原地 FP64 Cramer 求逆）及融合 `alpha_sky` + 救回后 `mask_is_255` + `pore_cand` 计数核，仅回传紧凑 `alpha_sky` + 1 字节位标掩码供 CPU 执行极稀疏树冠孔隙连通域与全分辨率回填。
+  - [src/geometry/static_masks_internal.h](../src/geometry/static_masks_internal.h) / [src/geometry/static_masks.cpp](../src/geometry/static_masks.cpp) / [src/geometry/static_masks_sky.cpp](../src/geometry/static_masks_sky.cpp)：仅在 `context.keep_sky == true` 的 Pass 3 生命周期内创建并销毁 `SkyRefineGpuPool`（室内零显存占用），统一收口 `use_half` 与 `!use_half` 两条路径并彻底删除 550+ 行重复 CPU `LocalColorStats` / `GuidedFilterColor` 实现。
+  - [tests/test_geometry_supervision.cpp](../tests/test_geometry_supervision.cpp) / [tests/test_common.h](../tests/test_common.h) / [tests/test_main.cpp](../tests/test_main.cpp)：新增 `StaticMasks_SkyRefineCudaParityAndPoolConcurrency`，对照独立 CPU 参考实现校验奇数/偶数维度、直推/半采样引导滤波、备用前景种子回退、微小天空早退及 8 线程 `SkyRefineGpuPool` 并发位级确定性（总单测 `117` 项）。
+- **验证与双室外实景 A/B 回归（[work/b2-20261227](../work/b2-20261227)，Dev & Delivery `/W4` 与 NVCC 零新增告警、CTest 2/2 PASS）**：
+
+| 场景（图像数） | 方案 | `pass3_cpu(sky)` | `pass3` 墙钟 | `Export static masks` | `edge_to_sky` / `edge_to_static` | 抽样全分辨率掩码 PNG 差异 | 监督深度 / 法向像素差 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`篮球场`**（536 图） | B1（CPU 天空细化） | `416.92 s` | `32.04 s` | `60.50 s` | `958` / `1,899,375` | — | `246,086,987` / `336,527,453` |
+| | **B2（CUDA 池化）** | **`62.20 s` (`6.70×`)** | **`8.39 s` (`3.82×`)** | **`31.39 s` (`-29.1 s`)** | **`958` / `1,899,380`** (`+5 / 6.43B px`) | **`0 / 504M px (0.000000%)`** | **`0` / `0`**（`check = PASS`） |
+| **`日本`**（2035 图） | B1（CPU 天空细化） | `943.61 s` | `88.71 s` | `209.41 s` | `3,156` / `19,166,388` | — | — |
+| | **B2（CUDA 池化）** | **`193.65 s` (`4.87×`)** | **`38.06 s` (`2.33×`, `-50.6 s`)** | **`170.54 s` (`-38.9 s`)** | **`3,156` / `19,166,377`** (`-11 / 26.37B px`) | **`0 / 531M px (0.000000%)`** | `StaticMasks` 全量完结* |
+
+  - 注*：`日本` 在 `StaticMasks` 100% 完结并落盘后，于写交付 `images/` 阶段因 `D:` 盘剩余空间耗尽（仅剩 `1.31 GiB`）中断，中断残余 `pre.pending` 已清理；全 2035 帧 `static_masks` 产物与计时均完整留存于 [work/b2-20261227/日本/work](../work/b2-20261227/日本/work) 并实测 `99.99999996%` 像素一致。

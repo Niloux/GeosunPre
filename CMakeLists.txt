@@ -76,7 +76,7 @@ endfunction()
 add_library(geosunpre_base STATIC
   src/core/runtime.cpp src/core/image.cpp src/core/image_ops.cpp
   src/gpu/device_cuda.cpp src/gpu/inference_trt.cpp src/gpu/keypoints_cuda.cu
-  src/gpu/preprocessing_cuda.cu src/gpu/supervision_cuda.cu
+  src/gpu/preprocessing_cuda.cu src/gpu/sky_refine_cuda.cu src/gpu/supervision_cuda.cu
   "${GEOSUN_BUILD_INFO}"
   "${CMAKE_BINARY_DIR}/generated/default_settings.cpp")
 target_include_directories(geosunpre_base PUBLIC src ${tensorrt_SOURCE_DIR}/include)

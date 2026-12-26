@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace geosun {
+class SkyRefineGpuPool;
+}
+
 namespace geosun::static_masks_internal {
 
 inline constexpr uint8_t RawMaskMovable = 64;
@@ -160,6 +164,7 @@ struct Context {
   PhotometricCalibration photo_cal;
   double photo_seconds = 0.0;
   bool keep_sky = true;
+  SkyRefineGpuPool* sky_gpu = nullptr;
 };
 
 struct ApplyCounts {

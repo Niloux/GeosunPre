@@ -1,5 +1,6 @@
 #include "geometry/static_masks_internal.h"
 #include "geometry/supervision.h"
+#include "gpu/sky_refine_cuda.h"
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
@@ -1300,6 +1301,11 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     }
   }
   const auto map_camera = [&](uint32_t id) { return MapCamera(model.cameras[model.images[id].camera], MapSize); };
+  std::unique_ptr<SkyRefineGpuPool> sky_gpu_pool;
+  if (context.keep_sky) {
+    sky_gpu_pool = std::make_unique<SkyRefineGpuPool>(3);
+    context.sky_gpu = sky_gpu_pool.get();
+  }
   Pass3CpuTimingUs pass3_timing;
   std::vector<ApplyCounts> applied(model.images.size());
   ParallelFor(written.size(), workers, 1, [&](size_t i) {
@@ -1307,6 +1313,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     applied[written[i]] =
         Apply(context, rig_full_masks, written[i], {grid.width, grid.height}, pass3_timing);
   });
+  context.sky_gpu = nullptr;
+  sky_gpu_pool.reset();
   const double pass3_seconds = Seconds(pass3_started);
   const double pass3_read_cpu_s = double(pass3_timing.read_us.load()) * 1e-6;
   const double pass3_sky_cpu_s = double(pass3_timing.sky_us.load()) * 1e-6;

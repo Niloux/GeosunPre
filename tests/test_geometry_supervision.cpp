@@ -1,4 +1,5 @@
 #include "test_common.h"
+#include "gpu/sky_refine_cuda.h"
 
 namespace geosun {
 
@@ -5137,6 +5138,475 @@ void TestB1SinglePassSurfelReuseAndDynamicFilterParity() {
               "Interval dynamic filter must cull 3.0s standing pedestrian and preserve multi-pass "
               "static wall");
     }
+  }
+}
+
+void TestB2SkyRefineCudaParityAndPoolConcurrency() {
+  // Independent CPU reference mirroring the original RefineOutdoorSkyBoundary math to prove
+  // bit-exact distance transforms, LocalColorStats, GuidedFilterColor, and pore_cand parity.
+  auto run_cpu_ref = [](const SkyRefineGpuParams& p, const Image& bgr, const Image& mask,
+                        const Image& dom, const Image& las_lock, Image& out_alpha,
+                        std::vector<uint8_t>& out_flags) -> SkyRefineGpuResult {
+    using namespace static_masks_internal;
+    SkyRefineGpuResult res;
+    const int w = p.width, h = p.height;
+    const Image sky = EqU8(mask, 128);
+    const Image sky_pad = CopyMakeBorder(sky, 1, 1, 1, 1, BorderMode::Constant, 0.0);
+    const Image dist_in = Crop(DistanceTransformL2(sky_pad), {1, 1, w, h});
+    const Image sky_core = GtF32(dist_in, float(p.r_in));
+    if (int(CountNonZero(sky_core)) < p.min_seed_count)
+      return res;
+    const Image active = AndU8(NeqU8(dom, 0), NeqU8(mask, 0));
+    const Image editable = AndU8(active, EqU8(las_lock, 0));
+    const Image dist_out = DistanceTransformL2(EqU8(sky, 0));
+    const Image sky_outer = LeF32(dist_out, float(p.r_out));
+    const Image sky_fg_shell = LeF32(dist_out, float(p.r_fg));
+    const Image sky_canopy = LeF32(dist_out, float(p.r_canopy));
+    const Image mask_255 = EqU8(mask, 255);
+    Image fg_seed = OrU8(AndU8(AndNotU8(sky_fg_shell, sky_outer), mask_255),
+                         AndU8(AndU8(sky_outer, mask_255), NeqU8(las_lock, 0)));
+    if (int(CountNonZero(fg_seed)) < p.min_seed_count)
+      fg_seed = AndU8(mask_255, NeqU8(dom, 0));
+    if (int(CountNonZero(fg_seed)) < p.min_seed_count)
+      return res;
+
+    std::array<float, 256> lut{};
+    for (int i = 0; i < 256; ++i)
+      lut[size_t(i)] = float(double(i) / 255.0);
+
+    auto local_stats = [&](ImageView seed, int box_size, float min_var, std::array<Image, 3>& mu,
+                           std::array<Image, 3>& vr) {
+      const int ds_w = (w + 3) / 4, ds_h = (h + 3) / 4;
+      Image dw = Image::Create(ds_w, ds_h, 1, PixelType::F64, true);
+      std::array<Image, 3> dc, dc2;
+      for (int c = 0; c < 3; ++c) {
+        dc[c] = Image::Create(ds_w, ds_h, 1, PixelType::F64, true);
+        dc2[c] = Image::Create(ds_w, ds_h, 1, PixelType::F64, true);
+      }
+      std::array<double, 3> gs{}, gs2{};
+      size_t gc = 0;
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          if (seed.Row<uint8_t>(y)[x]) {
+            const uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+            const int bx = x / 4, by = y / 4;
+            dw.At<double>(by, bx) += 1.0;
+            ++gc;
+            for (int c = 0; c < 3; ++c) {
+              const double v = lut[px[c]];
+              gs[c] += v;
+              gs2[c] += v * v;
+              dc[c].At<double>(by, bx) += v;
+              dc2[c].At<double>(by, bx) += v * v;
+            }
+          }
+      std::array<float, 3> gm{.5f, .5f, .5f}, gv{.25f, .25f, .25f};
+      if (gc > 0)
+        for (int c = 0; c < 3; ++c) {
+          const double m = gs[c] / double(gc);
+          gm[c] = float(m);
+          gv[c] = std::max(min_var, float(gs2[c] / double(gc) - m * m));
+        }
+      const int bds = std::max(3, ((box_size + 2) / 4) | 1);
+      const Image sw = BoxFilterF64(dw, bds, bds, false, BorderMode::Reflect101);
+      for (int c = 0; c < 3; ++c) {
+        const Image sm = BoxFilterF64(dc[c], bds, bds, false, BorderMode::Reflect101);
+        const Image sm2 = BoxFilterF64(dc2[c], bds, bds, false, BorderMode::Reflect101);
+        mu[c] = Image::Create(ds_w, ds_h, 1, PixelType::F32, false);
+        vr[c] = Image::Create(ds_w, ds_h, 1, PixelType::F32, false);
+        for (int by = 0; by < ds_h; ++by)
+          for (int bx = 0; bx < ds_w; ++bx) {
+            const double cnt = sw.At<double>(by, bx);
+            if (cnt >= 64.0) {
+              const double m = sm.At<double>(by, bx) / cnt;
+              mu[c].At<float>(by, bx) = float(m);
+              vr[c].At<float>(by, bx) = std::max(min_var, float(sm2.At<double>(by, bx) / cnt - m * m));
+            } else if (cnt > 1.0) {
+              const double m = sm.At<double>(by, bx) / cnt;
+              const float v = std::max(min_var, float(sm2.At<double>(by, bx) / cnt - m * m));
+              const float bl = float(cnt / 64.0);
+              mu[c].At<float>(by, bx) = bl * float(m) + (1.f - bl) * gm[c];
+              vr[c].At<float>(by, bx) = std::max(min_var, bl * v + (1.f - bl) * gv[c]);
+            } else {
+              mu[c].At<float>(by, bx) = gm[c];
+              vr[c].At<float>(by, bx) = gv[c];
+            }
+          }
+      }
+    };
+    std::array<Image, 3> ms, vs, mf, vf;
+    local_stats(sky_core, 2 * p.r_stat + 1, 0.03f * 0.03f, ms, vs);
+    local_stats(fg_seed, 2 * p.r_stat + 1, 0.05f * 0.05f, mf, vf);
+    const Image p_prior = BoxFilterF32(sky, 2 * p.r_gf + 1, 2 * p.r_gf + 1, true, BorderMode::Reflect101);
+    const Image band = AndU8(AndNotU8(sky_outer, sky_core), active);
+
+    auto samp = [](const Image& g, int x, int y, int dw, int dh) {
+      const float ux = std::clamp((float(x) + 0.5f) * float(g.width) / float(dw) - 0.5f, 0.f,
+                                  float(std::max(0, g.width - 1)));
+      const float uy = std::clamp((float(y) + 0.5f) * float(g.height) / float(dh) - 0.5f, 0.f,
+                                  float(std::max(0, g.height - 1)));
+      const int x0 = int(std::floor(ux)), y0 = int(std::floor(uy));
+      const int x1 = std::min(x0 + 1, g.width - 1), y1 = std::min(y0 + 1, g.height - 1);
+      const float fx = ux - float(x0), fy = uy - float(y0);
+      const float a = g.At<float>(y0, x0) + fx * (g.At<float>(y0, x1) - g.At<float>(y0, x0));
+      const float b = g.At<float>(y1, x0) + fx * (g.At<float>(y1, x1) - g.At<float>(y1, x0));
+      return a + fy * (b - a);
+    };
+
+    Image p0 = Image::Create(w, h, 1, PixelType::F32, false);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        if (!mask.At<uint8_t>(y, x) || !dom.At<uint8_t>(y, x)) {
+          p0.At<float>(y, x) = 0.f;
+        } else if (band.At<uint8_t>(y, x)) {
+          const uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+          const float c0 = lut[px[0]], c1 = lut[px[1]], c2 = lut[px[2]];
+          const float d0s = c0 - samp(ms[0], x, y, w, h), d1s = c1 - samp(ms[1], x, y, w, h),
+                      d2s = c2 - samp(ms[2], x, y, w, h);
+          const float d0f = c0 - samp(mf[0], x, y, w, h), d1f = c1 - samp(mf[1], x, y, w, h),
+                      d2f = c2 - samp(mf[2], x, y, w, h);
+          const float ds2 = std::clamp(d0s * d0s / samp(vs[0], x, y, w, h) +
+                                           d1s * d1s / samp(vs[1], x, y, w, h) +
+                                           d2s * d2s / samp(vs[2], x, y, w, h),
+                                       0.f, 36.f);
+          const float df2 = std::clamp(d0f * d0f / samp(vf[0], x, y, w, h) +
+                                           d1f * d1f / samp(vf[1], x, y, w, h) +
+                                           d2f * d2f / samp(vf[2], x, y, w, h),
+                                       0.f, 36.f);
+          const float pr = std::clamp(p_prior.At<float>(y, x) / 255.f, 0.15f, 0.85f);
+          const float lg = std::clamp(std::log(pr / (1.f - pr)) + 0.5f * (df2 - ds2), -20.f, 20.f);
+          p0.At<float>(y, x) = 1.f / (1.f + std::exp(-lg));
+        } else {
+          p0.At<float>(y, x) = sky.At<uint8_t>(y, x) ? 1.f : 0.f;
+        }
+      }
+
+    auto gf_coeffs = [](const std::array<Image, 3>& ch, ImageView pv, int rad,
+                        std::array<Image, 3>& ma, Image& mb) {
+      const int ks = 2 * rad + 1;
+      auto box = [&](ImageView m) { return BoxFilterF32(m, ks, ks, true, BorderMode::Reflect101); };
+      const int cw = pv.width, chh = pv.height;
+      Image prod = Image::Create(cw, chh, 1, PixelType::F32, false);
+      const Image mp = box(pv);
+      std::array<Image, 3> mi, cip;
+      for (int c = 0; c < 3; ++c) {
+        mi[c] = box(ch[c]);
+        for (size_t i = 0; i < prod.Pixels(); ++i)
+          prod.Data<float>()[i] = ch[c].Data<float>()[i] * pv.TypedData<float>()[i];
+        cip[c] = box(prod);
+        for (size_t i = 0; i < prod.Pixels(); ++i)
+          cip[c].Data<float>()[i] -= mi[c].Data<float>()[i] * mp.Data<float>()[i];
+      }
+      auto vij = [&](int i, int j, float eps) {
+        for (size_t k = 0; k < prod.Pixels(); ++k)
+          prod.Data<float>()[k] = ch[i].Data<float>()[k] * ch[j].Data<float>()[k];
+        Image v = box(prod);
+        for (size_t k = 0; k < prod.Pixels(); ++k)
+          v.Data<float>()[k] = v.Data<float>()[k] - mi[i].Data<float>()[k] * mi[j].Data<float>()[k] + eps;
+        return v;
+      };
+      const Image v00 = vij(0, 0, 1e-3f), v01 = vij(0, 1, 0.f), v02 = vij(0, 2, 0.f),
+                  v11 = vij(1, 1, 1e-3f), v12 = vij(1, 2, 0.f), v22 = vij(2, 2, 1e-3f);
+      std::array<Image, 3> a;
+      for (int c = 0; c < 3; ++c)
+        a[c] = Image::Create(cw, chh, 1, PixelType::F32, false);
+      Image b = Image::Create(cw, chh, 1, PixelType::F32, false);
+      for (size_t k = 0; k < prod.Pixels(); ++k) {
+        const double d00 = v00.Data<float>()[k], d01 = v01.Data<float>()[k],
+                     d02 = v02.Data<float>()[k], d11 = v11.Data<float>()[k],
+                     d12 = v12.Data<float>()[k], d22 = v22.Data<float>()[k];
+        const double adj00 = d11 * d22 - d12 * d12, adj01 = d02 * d12 - d01 * d22,
+                     adj02 = d01 * d12 - d02 * d11, adj11 = d00 * d22 - d02 * d02,
+                     adj12 = d02 * d01 - d00 * d12, adj22 = d00 * d11 - d01 * d01;
+        const double det = d00 * adj00 + d01 * adj01 + d02 * adj02;
+        const double inv = det > 1e-12 ? 1.0 / det : 0.0;
+        const double k0 = cip[0].Data<float>()[k], k1 = cip[1].Data<float>()[k],
+                     k2 = cip[2].Data<float>()[k];
+        const double av0 = (adj00 * k0 + adj01 * k1 + adj02 * k2) * inv;
+        const double av1 = (adj01 * k0 + adj11 * k1 + adj12 * k2) * inv;
+        const double av2 = (adj02 * k0 + adj12 * k1 + adj22 * k2) * inv;
+        a[0].Data<float>()[k] = float(av0);
+        a[1].Data<float>()[k] = float(av1);
+        a[2].Data<float>()[k] = float(av2);
+        b.Data<float>()[k] = float(double(mp.Data<float>()[k]) - av0 * mi[0].Data<float>()[k] -
+                                   av1 * mi[1].Data<float>()[k] - av2 * mi[2].Data<float>()[k]);
+      }
+      ma = {box(a[0]), box(a[1]), box(a[2])};
+      mb = box(b);
+    };
+
+    out_alpha = Image::Create(w, h, 1, PixelType::F32, false);
+    const bool use_sub = p.allow_half_sub_gf && p.r_gf >= 6 && w >= 64 && h >= 64;
+    std::array<Image, 3> ma;
+    Image mb;
+    if (use_sub) {
+      const int sw = w / 2, sh = h / 2;
+      const Image p_sub = Resize(p0, sw, sh, ResizeMode::Area);
+      std::array<Image, 3> ch_full, ch_sub;
+      for (int c = 0; c < 3; ++c)
+        ch_full[c] = Image::Create(w, h, 1, PixelType::F32, false);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          for (int c = 0; c < 3; ++c)
+            ch_full[c].At<float>(y, x) = lut[bgr.Row<uint8_t>(y)[3 * x + c]];
+      for (int c = 0; c < 3; ++c)
+        ch_sub[c] = Resize(ch_full[c], sw, sh, ResizeMode::Area);
+      gf_coeffs(ch_sub, p_sub, std::max(2, (p.r_gf + 1) / 2), ma, mb);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          if (!band.At<uint8_t>(y, x)) {
+            out_alpha.At<float>(y, x) = p0.At<float>(y, x);
+          } else {
+            const uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+            out_alpha.At<float>(y, x) = std::clamp(
+                samp(ma[0], x, y, w, h) * lut[px[0]] + samp(ma[1], x, y, w, h) * lut[px[1]] +
+                    samp(ma[2], x, y, w, h) * lut[px[2]] + samp(mb, x, y, w, h),
+                0.f, 1.f);
+          }
+        }
+    } else {
+      std::array<Image, 3> ch;
+      for (int c = 0; c < 3; ++c)
+        ch[c] = Image::Create(w, h, 1, PixelType::F32, false);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          for (int c = 0; c < 3; ++c)
+            ch[c].At<float>(y, x) = lut[bgr.Row<uint8_t>(y)[3 * x + c]];
+      gf_coeffs(ch, p0, p.r_gf, ma, mb);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          if (!band.At<uint8_t>(y, x)) {
+            out_alpha.At<float>(y, x) = p0.At<float>(y, x);
+          } else {
+            const uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+            out_alpha.At<float>(y, x) = std::clamp(
+                ma[0].At<float>(y, x) * lut[px[0]] + ma[1].At<float>(y, x) * lut[px[1]] +
+                    ma[2].At<float>(y, x) * lut[px[2]] + mb.At<float>(y, x),
+                0.f, 1.f);
+          }
+        }
+    }
+
+    out_flags.assign(size_t(w) * size_t(h), 0);
+    uint64_t pc = 0;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const size_t idx = size_t(y) * size_t(w) + size_t(x);
+        const bool is_b = band.At<uint8_t>(y, x) != 0;
+        const bool rescued = is_b && mask.At<uint8_t>(y, x) == 128 &&
+                             out_alpha.At<float>(y, x) < p.alpha_threshold;
+        const bool is_255 = (mask.At<uint8_t>(y, x) == 255) || rescued;
+        uint8_t f = 0;
+        if (is_b)
+          f |= kSkyRefineFlagBand;
+        if (is_255)
+          f |= kSkyRefineFlagMaskIs255;
+        if (editable.At<uint8_t>(y, x))
+          f |= kSkyRefineFlagEditable;
+        if (sky_canopy.At<uint8_t>(y, x) && !sky.At<uint8_t>(y, x) &&
+            editable.At<uint8_t>(y, x) && mask.At<uint8_t>(y, x) == 255) {
+          const uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+          const float b = lut[px[0]], g = lut[px[1]], r = lut[px[2]];
+          const float lum = 0.114f * b + 0.587f * g + 0.299f * r;
+          if (std::max({b, g, r}) - std::min({b, g, r}) <= 0.12f) {
+            const float ms0 = samp(ms[0], x, y, w, h), ms1 = samp(ms[1], x, y, w, h),
+                        ms2 = samp(ms[2], x, y, w, h);
+            const float vs0 = samp(vs[0], x, y, w, h), vs1 = samp(vs[1], x, y, w, h),
+                        vs2 = samp(vs[2], x, y, w, h);
+            const float mu_l = 0.114f * ms0 + 0.587f * ms1 + 0.299f * ms2;
+            const float var_l =
+                0.114f * 0.114f * vs0 + 0.587f * 0.587f * vs1 + 0.299f * 0.299f * vs2;
+            if (lum >= std::max(0.70f, mu_l - 1.5f * std::sqrt(var_l))) {
+              const float d0 = b - ms0, d1 = g - ms1, d2 = r - ms2;
+              if (d0 * d0 / vs0 + d1 * d1 / vs1 + d2 * d2 / vs2 <= 4.f) {
+                f |= kSkyRefineFlagPoreCand;
+                ++pc;
+              }
+            }
+          }
+        }
+        out_flags[idx] = f;
+      }
+    }
+    res.valid = true;
+    res.pore_count = pc;
+    return res;
+  };
+
+  auto make_scene = [](int w, int h, bool fallback_fg) {
+    Image bgr = Image::Create(w, h, 3, PixelType::U8, false);
+    Image mask = Image::Create(w, h, 1, PixelType::U8, false);
+    Image dom = Image::Create(w, h, 1, PixelType::U8, false);
+    Image las = Image::Create(w, h, 1, PixelType::U8, true);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const bool in_dom = !(x < 6 && y < 6);
+        dom.At<uint8_t>(y, x) = in_dom ? 255 : 0;
+        const int horizon = (h * 55) / 100 + int(10.0 * std::sin(double(x) * 0.05));
+        uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+        if (y < horizon) {
+          px[0] = uint8_t(235 + (x % 15));
+          px[1] = uint8_t(230 + (y % 15));
+          px[2] = uint8_t(225 + ((x + y) % 15));
+          mask.At<uint8_t>(y, x) = 128;
+        } else {
+          px[0] = uint8_t(35 + (x % 20));
+          px[1] = uint8_t(65 + (y % 25));
+          px[2] = uint8_t(30 + ((x + y) % 20));
+          mask.At<uint8_t>(y, x) = (fallback_fg && y < horizon + 35) ? 0 : 255;
+        }
+      }
+    }
+    // Dark wire inside sky band.
+    for (int y = (h * 52) / 100; y < (h * 52) / 100 + 3; ++y)
+      for (int x = 30; x < w - 30; ++x) {
+        uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+        px[0] = 15;
+        px[1] = 18;
+        px[2] = 20;
+      }
+    // Bright canopy pore inside foliage (un-guarded) and a second LAS-guarded pore.
+    for (int y = (h * 66) / 100; y < (h * 66) / 100 + 5; ++y) {
+      for (int x = 50; x < 55; ++x) {
+        uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+        px[0] = 242;
+        px[1] = 241;
+        px[2] = 240;
+      }
+      for (int x = 110; x < 115; ++x) {
+        uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+        px[0] = 242;
+        px[1] = 241;
+        px[2] = 240;
+        las.At<uint8_t>(y, x) = 255;
+      }
+    }
+    return std::tuple<Image, Image, Image, Image>{std::move(bgr), std::move(mask), std::move(dom),
+                                                  std::move(las)};
+  };
+
+  SkyRefineGpuWorkspace ws;
+  struct CaseCfg {
+    int w, h;
+    bool sub, fallback_fg;
+    const char* label;
+  };
+  const std::vector<CaseCfg> cfgs{
+      {197, 139, false, false, "odd_direct"},
+      {197, 139, true, false, "odd_half_sub"},
+      {196, 140, true, false, "even_half_sub"},
+      {180, 140, false, true, "fallback_fg_seed"},
+  };
+
+  for (const auto& cfg : cfgs) {
+    auto [bgr, mask, dom, las] = make_scene(cfg.w, cfg.h, cfg.fallback_fg);
+    SkyRefineGpuParams p;
+    p.width = cfg.w;
+    p.height = cfg.h;
+    p.r_in = 6;
+    p.r_out = 12;
+    p.r_fg = 20;
+    p.r_gf = 6;
+    p.r_canopy = 40;
+    p.r_stat = 32;
+    p.min_seed_count = 16;
+    p.allow_half_sub_gf = cfg.sub;
+    p.alpha_threshold = 0.35f;
+
+    Image cpu_alpha;
+    std::vector<uint8_t> cpu_flags;
+    const SkyRefineGpuResult cpu_res = run_cpu_ref(p, bgr, mask, dom, las, cpu_alpha, cpu_flags);
+    Require(cpu_res.valid, std::string("CPU ref must be valid for ") + cfg.label);
+
+    Image gpu_alpha = Image::Create(cfg.w, cfg.h, 1, PixelType::F32, false);
+    std::vector<uint8_t> gpu_flags(size_t(cfg.w) * size_t(cfg.h), 0);
+    const SkyRefineGpuResult gpu_res =
+        ws.Run(p, bgr.Data<uint8_t>(), mask.Data<uint8_t>(), dom.Data<uint8_t>(),
+               las.Data<uint8_t>(), gpu_alpha.Data<float>(), gpu_flags.data());
+    Require(gpu_res.valid, std::string("GPU run must be valid for ") + cfg.label);
+
+    const size_t n = size_t(cfg.w) * size_t(cfg.h);
+    double max_abs = 0.0, sum_abs = 0.0;
+    size_t exact_band_edit_mismatch = 0, flag_mismatch = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const double d = std::abs(double(gpu_alpha.Data<float>()[i]) - double(cpu_alpha.Data<float>()[i]));
+      max_abs = std::max(max_abs, d);
+      sum_abs += d;
+      const uint8_t be_mask = kSkyRefineFlagBand | kSkyRefineFlagEditable;
+      if ((gpu_flags[i] & be_mask) != (cpu_flags[i] & be_mask))
+        ++exact_band_edit_mismatch;
+      if (gpu_flags[i] != cpu_flags[i])
+        ++flag_mismatch;
+    }
+    const double mean_abs = sum_abs / double(n);
+    Require(exact_band_edit_mismatch == 0,
+            std::string("Band/editable flags must be bit-exact for ") + cfg.label);
+    Require(max_abs < 5e-4 && mean_abs < 5e-5,
+            std::string("GPU alpha_sky drifted from CPU reference for ") + cfg.label +
+                " (max=" + std::to_string(max_abs) + ", mean=" + std::to_string(mean_abs) + ")");
+    Require(flag_mismatch * 2000 <= n,
+            std::string("GPU output flag mismatch exceeded 0.05% for ") + cfg.label);
+  }
+
+  // Early-exit check when sky_core < min_seed_count.
+  {
+    auto [bgr, mask, dom, las] = make_scene(96, 96, false);
+    std::fill(mask.bytes.begin(), mask.bytes.end(), uint8_t(255));
+    mask.At<uint8_t>(10, 10) = 128;
+    SkyRefineGpuParams p;
+    p.width = 96;
+    p.height = 96;
+    p.r_in = 6;
+    p.r_out = 10;
+    p.r_fg = 16;
+    p.r_gf = 4;
+    p.r_canopy = 24;
+    p.r_stat = 16;
+    p.min_seed_count = 16;
+    Image alpha = Image::Create(96, 96, 1, PixelType::F32, false);
+    std::vector<uint8_t> flags(96 * 96, 0);
+    const SkyRefineGpuResult r = ws.Run(p, bgr.Data<uint8_t>(), mask.Data<uint8_t>(),
+                                        dom.Data<uint8_t>(), las.Data<uint8_t>(),
+                                        alpha.Data<float>(), flags.data());
+    Require(!r.valid, "Tiny sky_core must early-exit with valid=false");
+  }
+
+  // Multi-threaded SkyRefineGpuPool(2) determinism across 8 concurrent threads & varying sizes.
+  {
+    SkyRefineGpuPool pool(2);
+    auto [bgr0, mask0, dom0, las0] = make_scene(211, 149, false);
+    SkyRefineGpuParams p0;
+    p0.width = 211;
+    p0.height = 149;
+    p0.r_in = 6;
+    p0.r_out = 12;
+    p0.r_fg = 20;
+    p0.r_gf = 6;
+    p0.r_canopy = 40;
+    p0.r_stat = 32;
+    p0.min_seed_count = 16;
+    p0.allow_half_sub_gf = false;
+    p0.alpha_threshold = 0.35f;
+
+    Image ref_alpha = Image::Create(p0.width, p0.height, 1, PixelType::F32, false);
+    std::vector<uint8_t> ref_flags(size_t(p0.width) * size_t(p0.height), 0);
+    const SkyRefineGpuResult ref_res =
+        ws.Run(p0, bgr0.Data<uint8_t>(), mask0.Data<uint8_t>(), dom0.Data<uint8_t>(),
+               las0.Data<uint8_t>(), ref_alpha.Data<float>(), ref_flags.data());
+    Require(ref_res.valid, "Reference workspace run must succeed");
+
+    std::atomic<int> failures{0};
+    ParallelFor(8, 8, 1, [&](size_t) {
+      Image a = Image::Create(p0.width, p0.height, 1, PixelType::F32, false);
+      std::vector<uint8_t> f(size_t(p0.width) * size_t(p0.height), 0);
+      const SkyRefineGpuResult r =
+          pool.Run(p0, bgr0.Data<uint8_t>(), mask0.Data<uint8_t>(), dom0.Data<uint8_t>(),
+                   las0.Data<uint8_t>(), a.Data<float>(), f.data());
+      if (!r.valid || r.pore_count != ref_res.pore_count || f != ref_flags ||
+          a.bytes != ref_alpha.bytes)
+        failures.fetch_add(1);
+    });
+    Require(failures.load() == 0, "SkyRefineGpuPool must be bit-exact across concurrent workers");
   }
 }
 

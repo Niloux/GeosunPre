@@ -399,5 +399,6 @@ void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque();
 void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth();
 void TestA6ExtendedCloseupScaleAndHighSupportFoliageGate();
 void TestB1SinglePassSurfelReuseAndDynamicFilterParity();
+void TestB2SkyRefineCudaParityAndPoolConcurrency();
 
 }  // namespace geosun

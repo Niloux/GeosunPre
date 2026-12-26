@@ -122,6 +122,7 @@ int main(int argc, char** argv) {
       {"RecolorPlyDiffuse_VisibilityFirstTier2AndDiffuseDepth", geosun::TestA5RecolorVisibilityFirstTier2AndDiffuseDepth},
       {"Monocular_ExtendedCloseupScaleAndHighSupportFoliageGate", geosun::TestA6ExtendedCloseupScaleAndHighSupportFoliageGate},
       {"Supervision_SinglePassSurfelReuseAndDynamicFilterParity", geosun::TestB1SinglePassSurfelReuseAndDynamicFilterParity},
+      {"StaticMasks_SkyRefineCudaParityAndPoolConcurrency", geosun::TestB2SkyRefineCudaParityAndPoolConcurrency},
   };
 
   std::string filter;
