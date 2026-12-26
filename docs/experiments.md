@@ -730,5 +730,63 @@
   - **独立代码审查与收口**：Senior Code Reviewer 审查全量 diff（`0 Critical, 4 Important, 5 Minor`），已全部闭环修复：① `BuildLasSolidGrid` 针孔回填收紧为四向正交夹持 `(has_lr && has_ud)`，彻底杜绝平行双导线/2-px 细桁架间 1-px 空气缝级联为 `255`；② `BuildLasSkyGuard` 为 `LasGuardInterior` 补齐同口径 1-px 针孔回填（`LasGuardValid` 保持原始 LAS 不变），避免过曝白墙出现 `5×5` 格天空洞；③ 同步修正 `docs/output.md`（`version = 5` 与新掩码契约）、`docs/cache.md`、`BuildFullResSkyRimMask` `INT_MAX` 夹紧与无天行早退及行尾规范；④ 单元测试增补平行双线/2-px 桁架空气缝、`BuildLasSkyGuard` 1-px 针孔、`RescueLasInteriorSky`、`sky_outer \ sky_roi` 边沿树冠孔洞以及 `2240×320` 半分辨率（`use_half == true`）生产路径全覆盖，Dev（`-Tests` 2/2 PASS）与 Delivery（`-Delivery` `gs_pre.exe`）均 `/W4` 零新增警告。
   - **未验证项**：`小场景-solidfix-v2` 已完成 `export`、`check` 与掩码视觉验收，尚未单独跑下游 `GeosunSplat` 全程训练；另有首次调试中间目录 `work/*-solidfix` 与 `output/*-solidfix` 及诊断图目录 `work/debug-skybox-pillars/` 留在本地供复核。
 
+## 55. 全量 15 场景端到端回归（`GeosunPre 7ddc3ca` + `GeosunSplat 44ee72d28` + OSGB，2026-12-26）
 
+- **回归范围与配置**（开发态 Release，RTX 4090 24 GB / 32 GB RAM / 44.9 GB 提交上限；总耗时 **`6h 58m`**，总占盘 `109.38 GB`，D 盘剩余 `312.26 GB`）：
+  - **覆盖全部 15 个六项输入齐全实景（16,717 图）**：`室内` → `公园` 按图数从小到大串行推进；`d:\Data\装修`（500 图）因缺失必需输入 `1126_pos_ENH.txt` 跳过并登记。
+  - **四阶段链路**：① `geosunpre run`（默认生产模式，成功删 `.work`、失败保 `.work`，Spirula `geometry-base` + `masks-small` 模型）→ ② `geosunpre check` → ③ `GeosunSplat --headless`（默认 `scene_policy` 全训练集、无 `--eval`、`--output-name model --export ply,sog --seed 42`）→ ④ `GeosunSplat mesh`（`--model splat/model.ply --format osgb --quality balanced`）。
+  - **全部成果与脚本保留**：[work/regression-20261226/summary.md](../work/regression-20261226/summary.md) / [summary.json](../work/regression-20261226/summary.json) / [run_regression.ps1](../work/regression-20261226/run_regression.ps1)（各景均留存 `pre/`、`splat/`、`osgb/` 与完整 `logs/`）。
+
+- **全量 15 场景端到端实测结果**：
+  - **`GeosunPre` + `check`**：**`15/15` 全通过**，`16,717 / 16,717 (100.0%)` 全图注册，`visual_seams.severe_seams = 0`（15/15），卷帘 `shutter.used = true`（15/15），`LasDriftWarp` 精准仅在 2 个弯曲 SLAM 场景（`厦门室内`、`日本`）自动启用；`友好医院` 与 `电力` 的 `cleanup` 按保守门控安全回退至 `shutter` 模型。
+  - **`GeosunSplat` 全训练集（PLY + SOG）**：**`15/15` 全通过**，全场景 `ModelHealth` `nan = 0`、`aspect p95 = 39.9–40.0`、零训练报错与零 OOM（覆盖至 103k 步 / `23.96M` 高斯）。
+  - **`GeosunSplat mesh`（OSGB `balanced`）**：**`13/15` 通过**（涵盖最高 `11.35M` 面 / `1,333` 节点 / `2.22 GB` 的 `树林` 与 `41.8M` 采样的 `电力`），**`2/15` 失败**（`日本` 与 `公园` 均在 `extracting` 阶段 64 块 `Delaunay3d` 触发宿主机 32 GB 内存 OOM）。
+
+| # | 场景（图数） | `Pre` 耗时 / 注册 / 重投影 (`med/p90`) | `Pre` 平面 (`med/p90`) / `warp` / 体积 | `Splat` 耗时 / 步数 / 高斯数 (`PLY / SOG`) | `OSGB` 状态与耗时 / 采样与分块 | `OSGB` 面数 / 节点 / 图集 / 体积 | 总耗时 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | ---: |
+| 1 | **`室内`** (`276`) | `01:53` / `276/276` / `0.956/2.136 px` | `4.37/25.00 mm` / `F` / `1.24 GB` | `03:20` / `20k` / `1.90M` (`123/22 MB`) | **PASS** `00:22` (`5.8M` / `1b`) | `489,883` / `56` / `56` / `70.8 MB` | `05:36` |
+| 2 | **`小场景`** (`296`) | `03:12` / `296/296` / `0.735/1.817 px` | `3.00/13.06 mm` / `F` / `1.36 GB` | `04:26` / `21k` / `3.61M` (`234/42 MB`) | **PASS** `01:05` (`11.7M` / `1b`) | `1,450,287` / `170` / `176` / `196.4 MB` | `08:44` |
+| 3 | **`篮球场`** (`536`) | `05:54` / `536/536` / `0.607/1.627 px` | `2.74/14.31 mm` / `F` / `3.50 GB` | `07:28` / `30k` / `6.36M` (`412/74 MB`) | **PASS** `08:30` (`29.7M` / `16b`) | `8,962,776` / `984` / `1,130` / `1,604 MB` | `21:53` |
+| 4 | **`生产车间`** (`560`) | `05:18` / `560/560` / `0.825/1.960 px` | `3.66/21.11 mm` / `F` / `2.50 GB` | `04:53` / `30k` / `2.90M` (`188/32 MB`) | **PASS** `00:56` (`7.5M` / `1b`) | `571,319` / `68` / `69` / `88.5 MB` | `11:09` |
+| 5 | **`厦门室外`** (`566`) | `06:31` / `566/566` / `0.673/1.777 px` | `3.96/18.84 mm` / `F` / `3.06 GB` | `07:05` / `31k` / `6.76M` (`439/77 MB`) | **PASS** `07:16` (`30.0M` / `16b`) | `8,204,652` / `756` / `847` / `1,334 MB` | `20:55` |
+| 6 | **`展厅`** (`588`) | `05:05` / `588/588` / `0.842/2.013 px` | `4.02/15.46 mm` / `F` / `2.61 GB` | `06:06` / `31k` / `4.00M` (`259/45 MB`) | **PASS** `01:15` (`11.5M` / `1b`) | `1,481,686` / `140` / `147` / `212.4 MB` | `12:28` |
+| 7 | **`友好医院`** (`594`) | `05:39` / `594/594` / `1.156/3.179 px` | `5.05/28.76 mm` / `F` / `2.13 GB` | `06:12` / `31k` / `2.90M` (`188/34 MB`) | **PASS** `00:59` (`10.1M` / `1b`) | `844,595` / `108` / `112` / `117.8 MB` | `12:51` |
+| 8 | **`树林`** (`635`) | `07:32` / `635/635` / `0.757/1.831 px` | `13.28/43.01 mm` / `F` / `5.54 GB` | `09:36` / `33k` / `7.57M` (`491/87 MB`) | **PASS** `11:11` (`34.5M` / `16b`) | `11,351,408` / `1,333` / `1,472` / `2,223 MB` | `28:21` |
+| 9 | **`电力`** (`740`) | `08:19` / `740/740` / `0.701/2.115 px` | `4.94/28.98 mm` / `F` / `3.99 GB` | `10:42` / `36k` / `8.90M` (`577/97 MB`) | **PASS** `11:43` (`41.8M` / `16b`) | `8,956,897` / `925` / `986` / `1,505 MB` | `30:46` |
+| 10 | **`涵洞`** (`832`) | `07:34` / `832/832` / `0.734/1.809 px` | `6.16/20.48 mm` / `F` / `3.37 GB` | `07:18` / `38k` / `4.11M` (`266/46 MB`) | **PASS** `01:50` (`12.3M` / `1b`) | `1,956,985` / `176` / `197` / `362.4 MB` | `16:44` |
+| 11 | **`厦门室内`** (`878`) | `12:37` / `878/878` / `1.011/2.232 px` | `7.25/40.09 mm` / `T` / `3.66 GB` | `07:03` / `40k` / `2.98M` (`193/35 MB`) | **PASS** `01:09` (`9.3M` / `1b`) | `1,205,100` / `116` / `134` / `201.2 MB` | `20:52` |
+| 12 | **`南非展会`** (`1,073`) | `09:55` / `1073/1073` / `0.887/2.030 px` | `3.11/14.07 mm` / `F` / `6.07 GB` | `11:30` / `45k` / `10.00M` (`649/113 MB`) | **PASS** `06:01` (`29.8M` / `16b`) | `3,954,867` / `291` / `322` / `467.7 MB` | `27:29` |
+| 13 | **`古建筑`** (`1,438`) | `15:24` / `1438/1438` / `0.734/1.818 px` | `4.58/21.31 mm` / `F` / `7.29 GB` | `13:07` / `53k` / `7.70M` (`499/88 MB`) | **PASS** `06:30` (`32.4M` / `16b`) | `3,824,794` / `392` / `402` / `523.6 MB` | `35:06` |
+| 14 | **`日本`** (`2,035`) | `23:24` / `2035/2035` / `0.807/1.936 px` | `8.74/51.51 mm` / `T` / `15.25 GB` | `27:34` / `66k` / `23.96M` (`1554/274 MB`) | **FAIL** `10:43` (`100.1M` / `64b`, blk 59 OOM) | — | `1:01:48` |
+| 15 | **`公园`** (`4,308`) | `48:27` / `4308/4308` / `0.647/1.722 px` | `4.54/20.76 mm` / `F` / `30.10 GB` | `40:34` / `103k` / `23.84M` (`1546/270 MB`) | **FAIL** `13:32` (`110.6M` / `64b`, blk 54 OOM) | — | `1:42:48` |
+
+- **2 例 OSGB 失败根因定位（`GeosunSplat` `delaunay_surface.cpp` 32 GB 宿主机 OOM）**：
+  - `日本`（`23.96M` 高斯 → `100.1M` 自适应采样、`auto voxel_size=0.0150 m`）在第 59/64 块抛出 `std::bad_alloc`（`mesh_runner.cpp:294`，原 OOM 日志已归档为 [日本/logs/osgb.oom_baseline.log](../work/regression-20261226/日本/logs/osgb.oom_baseline.log)）；`公园`（`23.84M` 高斯 → `110.6M` 自适应采样、`auto voxel_size=0.0327 m`）在第 54/64 块抛出 `Out of memory during Geogram Delaunay3d triangulation`（`mesh_runner.cpp:262`，原 OOM 日志已归档为 [公园/logs/osgb.oom_baseline.log](../work/regression-20261226/公园/logs/osgb.oom_baseline.log)）。
+  - 直接诱因系 `GeosunSplat/src/mesh/extraction/delaunay_surface.cpp:837,1021-1023` 在 64 块循环中跨块持续累积基于节点的 `std::unordered_set<CanonicalTet> unique_tets`（亿级采样下跨面四面体可达 1–2 亿条，单该容器即可占 10–15+ GB），叠加 110M 采样点数组（`~4.4 GB`）及块内 halo 扩至 `4×–8×`（`公园` 达 `8.042 m`、`9.64M` 输入点 / `63.87M` 四面体）时 Geogram 峰值内存，突破 32 GB 物理内存与 44.9 GB Windows 提交上限。
+  - **待跟进项**：① `delaunay_surface.cpp` 内存峰值修复与 `日本`/`公园` OSGB 复跑已在 **§56** 完成闭环（全量 **15/15** 通过）；② 本次回归未执行人工目视抽检与 2D 定量评测（按要求全训练集无 `--eval`）。
+
+## 56. 超大场景 OSGB 32 GB 宿主机 OOM 根因修复：流式分批 MarchingTets + 1-ring 锁边预简化（`GeosunSplat 1e923a18c`，2026-12-26）
+
+- **问题与根因（承 §55）**：
+  - §55 回归中 `日本`（`23.96M` 高斯 / `100.10M` 自适应采样）与 `公园`（`23.84M` 高斯 / `110.64M` 采样）在 64 块 KD-Delaunay 中分别于第 59/64 块与第 54/64 块触发 32 GB 物理内存 / 44.9 GB 提交上限 OOM。
+  - 深层根因有三：① `delaunay_surface.cpp` 跨块累积基于堆节点的 `std::unordered_set<CanonicalTet> unique_tets`（`~295M` 跨面四面体单容器即占 `14–18+ GB`）；② 即使移除 `unique_tets`，直接物化 `~385M` 原始三角面与 `~194M` 割边做全局二分与 Stage 2 简化仍会超出 32 GB 宿主机内存；③ 采样后未及时释放 `h_means/h_scales/h_quats/h_opacities`（`~1.05 GB`）、每块额外保留 `owned_all_tets`（`~184 MB`）、`valid_tets` 重复拷贝、`double` 二分数组（`25 B/edge`）以及 HLOD / UV 展开后未及时释放前置全量网格均抬高内存水位。
+- **方案 A 架构改动（`d:\Dev\GeosunSplat`，7 文件，无参数降质或采样硬截断）**：
+  1. **严格半开 KD 划分消除 `unique_tets`（`src/mesh/extraction/delaunay_surface.hpp/.cpp`）**：归属判定前对 `ct.v[0..3]` 升序排序以保证浮点质心位级确定，半开 KD 盒构成 $\mathbb{R}^3$ 严格不重不漏划分，彻底删除 KD 与网格分块两条路径的 `unique_tets`；并行扫描接触跨面顶点的四面体计算 `local2`，消除 `owned_all_tets`；原地压缩 `batch_tets`、`CutEdgeTable` 按 `2/3 * tets` 预估容量、二分状态由 `double` 压缩至 `float`（`8 B/edge`，按需现算 `t_init`/`lo_solid`）。
+  2. **有界内存流式分批提取 + 1-ring 锁边 QEM 预简化（`src/mesh/extraction/delaunay_surface.cpp`、`src/mesh/geometry/mesh_simplify.hpp/.cpp`）**：新增 `default_stream_flush_tets()` 按当前可用物理内存的 `20%`（按 `160 B/crossing_tet`，夹紧 `[8M, 35M]`）自动推导批次阈值（32 GB 机实测 `~18.7M–22.0M` tets/批）；达到阈值即触发 `flush_crossing_batch` 执行本批 MarchingTets + GPU 二分，经 `tbb::parallel_sort` 识别批次边界/非流形边并锁定 **ring-0 + ring-1** 顶点（防止锯齿状 KD 缝处内点塌缩跨越边界产生裂纹），调用新增 `simplify_mesh_absolute_error_indexed`（容差 `0.75 * max_world_err`，保留原顶点坐标与调用方锁点，不删小连通块）将原始面压减约 `5–6×` 后，按全局采样割边 `uint64_t` 键精确焊接跨批 seam 顶点入总网格并立刻释放批缓存。
+  3. **全链路及时释放大宿主缓冲（`src/mesh/extraction/adaptive_extractor.cpp`、`src/mesh/mesh_pipeline.cpp`）**：采样完成后立刻清空 `h_means/h_scales/h_quats/h_opacities`、`accumulate_and_combine_occupancy` 改直读 `const float*` 消除 `q_xyz` 拷贝、HLOD 构建后立刻释放原始 `mesh`、UV 展开后释放各节点旧 `tree.nodes[ni].mesh`。
+- **单测与实景 A/B + 15/15 全回归闭环验证（`scripts\build-windows-release.cmd test`：`/W4` 零新增警告，CTest `299/299` 100% PASS；基线 `树林/osgb` 与 `日本`/`公园` 原 OOM 日志 `osgb.oom_baseline.log` 均完整保留）**：
+  - **新增单测（`tests/test_mesh_geometry.cpp`）**：`MeshSimplifyTest.AbsoluteErrorIndexedHonorsCallerLocksAndPreservesWatertightness` 与 `DelaunaySurfaceTest.StreamingBatchSimplifyIsWatertightAndMatchesGlobal`（覆盖 KD 无 `unique_tets` 与全局严格一致、`bisect_iters=0` 面积误差 `<2%` 且开放边为 `0`、`bisect_iters=1` 预简化与全局抛光前后均 `0` 开放边）。
+  - **实景对照与大场景复跑结果**（RTX 4090 / 32 GB RAM，实时采样 `WorkingSet64` 与 `PagedMemorySize64` 峰值；[work/regression-20261226/summary.md](../work/regression-20261226/summary.md) 已刷新为 **15/15 全部通过**，D 盘剩余 `300.79 GB`）：
+
+| 场景（目录 / 采样与跨面四面体） | 流式批次 / 原始面 → 批后 → Stage 2 | Delaunay+MT / Stage 2 / 烘焙耗时 | OSGB 总耗时（管线） | 宿主机峰值内存 (`WS / Commit`) | 最终 OSGB（面数 / 节点 / 图集 / 文件 / 体积） | 相对基线变化 |
+| --- | :---: | :---: | ---: | :---: | :---: | --- |
+| **`树林` 基线**（`树林/osgb`，`34.50M` pts / `101.32M` tets） | 单批 / `131.92M` → `11.68M` | `262.9 s` / `138.2 s` / `155.6 s` | `11:11` (`668.7 s`) | 未采样（历史 OOM 边缘） | `11,351,408` / `1,333` / `1,472` / `1,334f` / `2,222.8 MB` | 基线（`cleanup`: `degen 1, dup 284k, nm 415k, holes 155k`） |
+| **`树林-AB` 修复后**（`_ab_tree_osgb/osgb`，`34.50M` pts / `101.32M` tets） | `4` 批 / `131.92M` → `24.41M` → `10.82M` | **`118.4 s` / `13.5 s` / `124.0 s`** | **`05:19` (`316.4 s`)** | **`5.79 / 10.40 GB`** | `10,581,301` / `1,191` / `1,328` / `1,192f` / `2,140.2 MB` | **提速 `2.11×`**（Stage 2 **`10.3×`**）；`degen 0, dup -28%, nm -19%, holes -14%` |
+| **`日本` 修复后**（`日本/osgb`，`100.10M` pts / `295.63M` tets） | `14` 批 / `385.47M` → `62.77M` → `22.78M` | `732.9 s` / `37.4 s` / `387.9 s` | **`22:56` (`1370.8 s`)** | **`11.25 / 20.04 GB`** | **`23,614,676` / `2,214` / `2,452` / `2,215f` / `4,666.3 MB`** | **OOM → PASS**（`6` tiles，`777,704` 批缝顶点零裂缝焊接） |
+| **`公园` 修复后**（`公园/osgb`，`110.64M` pts / `294.20M` tets） | `14` 批 / `385.13M` → `69.55M` → `26.77M` | `1237.8 s` / `39.4 s` / `680.1 s` | **`38:30` (`2300.1 s`)** | **`11.19 / 20.58 GB`** | **`27,306,662` / `2,551` / `2,770` / `2,552f` / `4,903.9 MB`** | **OOM → PASS**（`11` tiles，`450,342` 批缝顶点零裂缝焊接） |
+
+- **独立代码审查与收口**：Senior Code Reviewer 审查全量 diff（`0 Critical, 5 Important, 8 Minor`），已全部核验并修复闭环：① 移除 `flush_crossing_batch` 仅日志形参 `batch_idx_for_log` 并为日志累加变量补齐 `[[maybe_unused]]` 与 `#include <memory>`，实测 OEM 交付态 `windows-delivery`（`gs_train.exe`，`GSPLAT_DELIVERY_MODE=ON`）`/W4` 零新增警告且 `--version` 冒烟通过；② `simplify_mesh_absolute_error_indexed` 补齐顶点有限性、面索引越界校验与 `&out_faces == &mesh.faces` 别名保护；③ `report(...)` 强制单调并将 KD 循环收在 `0.10..0.78`、批刷新前推送进度、后置二分统一 `0.82..0.96`，修复单批 KD 场景进度回跳（90%→80%）；④ 在 `crossing_tets.insert` 前立即 `del.reset()` 与扩 halo 时清空局部缓存、`result.mesh.faces` 改 `1.5×` 几何扩容避免 $O(B^2)$ 拷贝、Stage 6b 前释放 `reusable_view_sel`、批预简化前补齐取消检查；⑤ 抽取 `resolve_simplify_world_error` 单一来源（`mesh_settings.hpp`）并规范日志格式；⑥ 增补 `MeshSimplifyTest.AbsoluteErrorIndexedValidationAndSmallMeshLocks` 与 `DelaunaySurfaceTest.StreamingBatchSimplifyWithBridgeCappingPreservesSeamWelding`（覆盖 `batch_capped > 0` 下的 `compact_mesh_vertices_only(..., &vert_edge_keys)`、单/多批进度单调性与 `bisect_iters=1` 半径/面积校验），`scripts\build-windows-release.cmd test` 全量 CTest **`301 / 301`（100%）PASS**（`41.82 s`）。
+- **结论与未验证项**：
+  - 方案 A 将 24M 高斯 / 亿级采样超大场景的 OSGB 宿主峰值工作集压稳在 **`~11.2 GB`**（提交峰值 **`~20.0–20.6 GB`**），在 32 GB 宿主机下留出 >11 GB 物理余量与 >24 GB 提交余量；同时在中大型场景（`树林`）上因消除 `unique_tets` 堆节点与全局超大规模简化开销获得 **`2.11×`** 端到端提速，原始跨面四面体数与基线吻合度达 `99.9999%`，且拓扑清理重复面/非流形/补洞数量均低于基线。
+  - **未验证项**：尚未在桌面 GUI / OSGB 浏览端人工目视抽检 `树林-AB`、`日本` 与 `公园` 导出的 `.osgb` 网格细节与接缝。
 
