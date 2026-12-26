@@ -229,6 +229,59 @@ inline void WriteSyntheticLas12Format2(const fs::path& path, const Eigen::Vector
 }
 
 
+inline void WriteSyntheticLas12Format3(const fs::path& path, const Eigen::Vector3d& origin,
+                                       const Eigen::Vector3d& scale,
+                                       const std::vector<LasPoint>& records) {
+  Eigen::Vector3d lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+  Eigen::Vector3d hi = Eigen::Vector3d::Constant(-std::numeric_limits<double>::infinity());
+  for (const auto& r : records) {
+    const Eigen::Vector3d w =
+        Eigen::Vector3d(r.raw[0], r.raw[1], r.raw[2]).cwiseProduct(scale) + origin;
+    lo = lo.cwiseMin(w);
+    hi = hi.cwiseMax(w);
+  }
+  if (records.empty()) {
+    lo = hi = origin;
+  }
+  std::array<uint8_t, 227> hdr{};
+  std::memcpy(hdr.data(), "LASF", 4);
+  hdr[24] = 1;
+  hdr[25] = 2;
+  const uint16_t hdr_size = 227;
+  const uint32_t offset = 227;
+  const uint8_t format = 3;
+  const uint16_t rec_size = 34;
+  const uint32_t count = static_cast<uint32_t>(records.size());
+  std::memcpy(hdr.data() + 94, &hdr_size, 2);
+  std::memcpy(hdr.data() + 96, &offset, 4);
+  hdr[104] = format;
+  std::memcpy(hdr.data() + 105, &rec_size, 2);
+  std::memcpy(hdr.data() + 107, &count, 4);
+  for (int i = 0; i < 3; ++i) {
+    std::memcpy(hdr.data() + 131 + 8 * i, &scale[i], 8);
+    std::memcpy(hdr.data() + 155 + 8 * i, &origin[i], 8);
+    std::memcpy(hdr.data() + 179 + 16 * i, &hi[i], 8);
+    std::memcpy(hdr.data() + 187 + 16 * i, &lo[i], 8);
+  }
+  fs::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary);
+  Require(bool(out), "Failed to open synthetic LAS format-3 output");
+  out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+  for (const auto& r : records) {
+    std::array<uint8_t, 34> rec{};
+    for (int j = 0; j < 3; ++j)
+      std::memcpy(rec.data() + 4 * j, &r.raw[j], 4);
+    rec[15] = r.classification;
+    std::memcpy(rec.data() + 20, &r.gps_time, 8);
+    for (int j = 0; j < 3; ++j)
+      std::memcpy(rec.data() + 28 + 2 * j, &r.rgb[j], 2);
+    out.write(reinterpret_cast<const char*>(rec.data()), static_cast<std::streamsize>(rec.size()));
+  }
+  out.close();
+  Require(bool(out), "Failed to flush synthetic LAS format-3 output");
+}
+
+
 // Registered test entry points
 void TestCameraKB8ProjectRayAndJacobian();
 void TestSO3RodriguesAndLeftJacobian();
@@ -345,5 +398,6 @@ void TestA4GroundingMovableMirrorAndStaticMotionJudge();
 void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque();
 void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth();
 void TestA6ExtendedCloseupScaleAndHighSupportFoliageGate();
+void TestB1SinglePassSurfelReuseAndDynamicFilterParity();
 
 }  // namespace geosun

@@ -957,3 +957,32 @@
   - **下游 `GeosunSplat 10k --eval` 单变量 A/B（`涵洞`，seed=42，`A5 基线 vs A6`，104 验证视图）**：
     - **直接救回的零深度验证视角（`n=3`：`00179-R`、`00411-L`、`00411-R`）**：**SSIM `0.3880 → 0.4029`（`+0.0149`）**、**法向误差 `11.053° → 7.198°`（`-3.855°` / `-34.9%`）**、**深度 `absrel 0.0253 → 0.0179`（`-29.2%`）**、`depth_std_p90 -2.5 mm`（其中 `00179-R` 单帧 PSNR `+0.361 dB`、SSIM `+0.0290`、法向 `-2.66°`、`depth_absrel -38.8%`）。
     - **弯道邻域（`n=6`）**：**SSIM `+0.0078`**、**法向误差 `10.024° → 8.013°`（`-2.012°` / `-20.1%`）**、**`depth_absrel -21.3%`**；全场景（`n=104`）几何全线改善（法向 `11.40° → 11.25°`、深度 `std_p90 -2.6 mm`），全局 `Photo-Aligned PSNR` 基本持平（`-0.021 dB`，源自主灯 `CameraLightGrid` 全局近距锚点范围微移对远端 R 帧曝光的 10k SGD 扰动）。
+
+---
+
+## 55. Phase B 系统性能第一性原理优化（2026-12-27）
+
+### B1. 导出阶段单遍 LAS 扫描与跨阶段 `LasSurfelCache` 复用（零重复扫盘/去重/法向估计）
+
+- **根因诊断**：
+  1. 完整冷启动导出中，`BuildStaticMasks` 先完整读取整份 LAS、执行 `LasDriftWarp`、可选 CUDA 体素去重（如 `厦门室内` 221M→56.8M）、分片与 `EstimateSurfels` PCA 法向估计，随后直接销毁 `LasSurfelCache`；紧接着 `PrepareSupervisionLasProjections` 仅因接入 `DynamicLasFilter`，再次重复整份 LAS 读取、`LasDriftWarp`、体素去重、分片与全部面元法向估计，造成整份 LAS 双倍磁盘 I/O 与 GPU 计算浪费。
+  2. 在体素去重场景（`厦门室内` 221M→56.8M）下，v1 初测对体素内 GPS 跨度采用启发式时长截断（`max_t - min_t <= 1.2 s` 否则置 `NaN` 跳过动态过滤），导致站立超过 `1.2 s` 的静态/缓行行人逃逸过滤并在 `00145-L` 等帧留下漂浮鬼影面元，经 `CleanLasDepth` 擦空背后真实墙地（`-123k px`，全场景 `-0.68%`）。第一性原理根治方案为**透传每体素精确观测时间区间 `[min_t, max_t]`（`Vec2f`）**，仅当区间两端点均落入动态剔除条件时才剔除该体素：零启发式时长阈值、不合成未观测时间戳、可剔除任意驻留时长的站立行人，同时严格保住多通次静态墙地。
+- **架构改造**：
+  - [src/gpu/device.h](../src/gpu/device.h) / [src/gpu/supervision_kernels.h](../src/gpu/supervision_kernels.h) / [src/gpu/supervision_cuda.cu](../src/gpu/supervision_cuda.cu)：新增 `Vec2f`；`DedupVoxelCentroids` 与 `SlabSurfels` 支持透传每面元精确 `[min_t, max_t]` 区间（`VoxelAccumTimed` 48 B POD 严格保持去重重心位级一致，分片按单元格重排 1:1 写入 `las-surfel-gps.cache`）。
+  - [src/geometry/dynamic_las_filter.h](../src/geometry/dynamic_las_filter.h) / [src/geometry/dynamic_las_filter.cpp](../src/geometry/dynamic_las_filter.cpp)：抽出共享点判定 `ClassifyPoint`，新增线程安全只读 `FilterPointsConst`、时钟预探 `PrepareClockModeFromRelIntervals` 与精确区间过滤 `FilterRawPointsFromRelIntervals`（静态点首次测试即短路退出）。
+  - [src/io/las.h](../src/io/las.h) / [src/io/las.cpp](../src/io/las.cpp)：`LasReachData` 增加 `gpstime_file` / `gps_t0` / `has_gps_time` 及 RAII 清理；`ExportLasPly` 支持可选 `reach_point_filter` 回调即时过滤 `reach_cache` 分块（零 `io/las -> geometry` 反向依赖）。
+  - [src/geometry/supervision.h](../src/geometry/supervision.h) / [src/geometry/supervision.cpp](../src/geometry/supervision.cpp) / [src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：`BuildStaticMasks` 在缓存未命中时构建可复用 `LasSurfelCache`（保留 `LasReachData` 与 `las-surfel-gps.cache`）并直接移交 `ExportBundle`；`ExportBundle` 以 `std::shared_ptr<DynamicLasFilter>` 统一共享时钟状态，同步探测后立即履行 `reach_promise` 供 `ExportLasPly` 并发消费，同时在 `las_proj_job` 中调用 `ApplyDynamicFilter`（限核 `clamp(workers/3, 2, 6)` 防 CPU 争抢）按 4M 块对常驻/磁盘面元原地置哨兵 `radius = -1.f` 并仅回写变更块，完成后自动清零全部临时缓存。同步更新 [docs/supervision.md](supervision.md) 与 [docs/cache.md](cache.md)。
+  - [tests/test_common.h](../tests/test_common.h) / [tests/test_geometry_supervision.cpp](../tests/test_geometry_supervision.cpp) / [tests/test_main.cpp](../tests/test_main.cpp)：新增 `Supervision_SinglePassSurfelReuseAndDynamicFilterParity`（覆盖 `DedupVoxelCentroids` 区间与无时戳位级等价、`SlabSurfels` 区间重排对齐、`gpu_resident` 与 `disk_streaming` 双模式单遍复用 + PLY + 动态过滤一致性及临时目录清空、以及 `3.0 s` 站立行人剔除 vs 多通次静态墙保真，总单测 `116` 项）。
+- **验证与三实景 A/B 回归（[work/b1-20261227](../work/b1-20261227)，Dev & Delivery `/W4` 零新增告警、CTest 2/2 PASS、三景 `check = PASS`、scratch 全 `CLEAN`）**：
+
+| 场景（点云规模 / 特性） | 方案 | 监督 LAS 投影（`las_proj`） | 动态滤波复用耗时 | `PLY + supervision` 耗时 | PLY 点数差 | 有效深度像素差（vs 基线） | 有效法向像素差 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`厦门室内`**（221M / 5mm 去重 + `LasDriftWarp`） | 基线 A5（双遍扫盘） | `119.07 s` | — | `~147 s` | `1,495,567` | `559,225,546` | `636,319,046` |
+| | B1 v1（`1.2s` 截断） | `44.69 s` (`2.66×`) | `1.88 s` | `86.81 s` | `0` | `-0.6788%`（`00145-L -123k`） | `+0.0000%` |
+| | **B1 v2（精确 `[min_t, max_t]`）** | **`43.58 s` (`2.73×`, `-75.5 s`)** | `4.43 s` | **`89.79 s`** | **`0`** | **`-0.1358%`**（`00145-L -8.6k`） | **`+0.0000%`** |
+| **`篮球场`**（57M / 非去重室外） | 基线 / `cache-hit` | `40.05 s` | — | `56.89 s` | `2,498,329` | `246,092,052` | `336,527,402` |
+| | **B1 单遍复用** | **`14.06 s` (`2.85×`, `-26.0 s`)** | `2.75 s` | **`41.72 s` (`-15.2 s`)** | **`0`** | **`-0.0021%`** | **`+0.0000%`** |
+| **`日本`**（64M / 2035 图 + `LasDriftWarp` v2 `se3`） | 基线 / `cache-hit` | `161.45 s` | — | `177.49 s` | `2,490,191` | `600,841,012` | `1,237,918,751` |
+| | **B1 单遍复用** | **`101.76 s` (`1.59×`, `-59.7 s`)** | `3.02 s` | **`157.35 s` (`-20.1 s`)** | `-47` | **`-0.1336%`**（仅竹叶 PCA 破平） | **`+0.0102%`** |
+
+  - 注：`cache-hit` 回退路径在 `篮球场` 与 `日本` 均实测与 A5/A6 基线 `100.0000%` 逐像素/逐毫米一致；`日本` 复用路径中所有刚性建筑/路面/护栏表面 `< 0.5 mm` 完全一致，`-0.1336%` 仅来源于 `Slab 0/1` 起点微移在各向同性竹叶上的零均值 PCA 破平。

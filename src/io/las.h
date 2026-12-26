@@ -36,13 +36,16 @@ struct RoiCropBox {
 struct LasReachData {
   fs::path coordinates_file;
   fs::path rgb_file;
+  fs::path gpstime_file;
   fs::path cleanup_dir;
   Json source_metadata;
   uint64_t total_records = 0;
   uint64_t kept_count = 0;
   uint64_t excluded_count = 0;
   uint64_t out_of_reach_count = 0;
+  double gps_t0 = 0.0;
   bool has_rgb = false;
+  bool has_gps_time = false;
   // Working-frame AABB of kept coordinates (accounts for in-place LasDriftWarp displacements).
   Eigen::Vector3d bounds_lower = Eigen::Vector3d::Zero();
   Eigen::Vector3d bounds_upper = Eigen::Vector3d::Zero();
@@ -57,6 +60,8 @@ struct LasReachData {
       fs::remove(coordinates_file, ec);
     if (!rgb_file.empty())
       fs::remove(rgb_file, ec);
+    if (!gpstime_file.empty())
+      fs::remove(gpstime_file, ec);
     if (!cleanup_dir.empty())
       fs::remove(cleanup_dir, ec);
   }
@@ -80,11 +85,14 @@ void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
 std::vector<Eigen::Vector3d> SampleLas(const fs::path& path, const LasHeader& header,
                                        Json& metadata, size_t maximum = 1500000,
                                        const fs::path& cache_path = {});
-Json ExportLasPly(const fs::path& las, const LasHeader& header, const fs::path& output,
-                  double voxel = .05, const Reconstruction* model = nullptr,
-                  const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {},
-                  const std::function<void(const RoiCropBox&)>& on_roi_ready = {},
-                  const LasReachData* reach_cache = nullptr, int workers = 0,
-                  std::vector<uint8_t>* out_vertices_buf = nullptr);
+Json ExportLasPly(
+    const fs::path& las, const LasHeader& header, const fs::path& output, double voxel = .05,
+    const Reconstruction* model = nullptr,
+    const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver = {},
+    const std::function<void(const RoiCropBox&)>& on_roi_ready = {},
+    const LasReachData* reach_cache = nullptr, int workers = 0,
+    std::vector<uint8_t>* out_vertices_buf = nullptr,
+    const std::function<void(const LasHeader&, const std::vector<LasPoint>&,
+                             std::vector<uint8_t>&)>& reach_point_filter = {});
 void VerifyInitializationPly(const fs::path& path, uint64_t points);
 }  // namespace geosun

@@ -37,10 +37,19 @@ class LasSurfelCache {
                  int cache_mb, const Reconstruction* model = nullptr, bool save_rgb = false,
                  std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
                  DynamicLasFilter* dynamic_filter = nullptr,
-                 const LasDriftWarp* drift_warp = nullptr);
+                 const LasDriftWarp* drift_warp = nullptr,
+                 bool retain_gps_for_dynamic_filter = false);
   ~LasSurfelCache();
   LasSurfelCache(const LasSurfelCache&) = delete;
   LasSurfelCache& operator=(const LasSurfelCache&) = delete;
+
+  // Probes retained surfel timestamps to lock DynamicLasFilter clock mode once before concurrent
+  // filtering in ExportLasPly and ApplyDynamicFilter.
+  void PrimeDynamicFilterClock(const LasHeader& header, DynamicLasFilter& filter) const;
+  // Filters already-built surfels in place (marking dropped surfels with radius = -1) using
+  // retained per-surfel relative GPS timestamp intervals, then removes the temporary file.
+  void ApplyDynamicFilter(const LasHeader& header, DynamicLasFilter& filter,
+                          bool update_stats = true, int workers = 0);
 
   void Finish();
   std::shared_ptr<const LasReachData> ReachData() const;

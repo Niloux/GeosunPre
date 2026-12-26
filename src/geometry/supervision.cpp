@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -166,8 +167,10 @@ class LasPointCache {
   std::array<std::unique_ptr<PointTransfer>, 2> transfers_;
   // Drain both streams before releasing any buffers, including constructor failure.
   ComputeStream compute_, upload_;
-  fs::path coordinates_file_, file_;
+  fs::path scratch_dir_, coordinates_file_, gpstime_file_, file_, surfel_gps_file_;
   std::shared_ptr<const LasReachData> reach_data_;
+  double gps_t0_ = 0.0;
+  bool has_surfel_gps_ = false;
   uint64_t count_ = 0;
   size_t slabs_ = 0;
   SurfelStats stats_;
@@ -180,15 +183,23 @@ class LasPointCache {
     std::error_code ec;
     if (!reach_data_ && !coordinates_file_.empty())
       fs::remove(coordinates_file_, ec);
+    if (!reach_data_ && !gpstime_file_.empty())
+      fs::remove(gpstime_file_, ec);
     if (!file_.empty())
       fs::remove(file_, ec);
+    if (!surfel_gps_file_.empty())
+      fs::remove(surfel_gps_file_, ec);
+    reach_data_.reset();
+    if (!scratch_dir_.empty())
+      fs::remove(scratch_dir_, ec);
   }
   std::shared_ptr<const LasReachData> ReachData() const { return reach_data_; }
   LasPointCache(const fs::path& las, const LasHeader& header, const fs::path& output, int cache_mb,
                 const Reconstruction* model = nullptr, bool save_rgb = false,
                 std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
                 DynamicLasFilter* dynamic_filter = nullptr,
-                const LasDriftWarp* drift_warp = nullptr) {
+                const LasDriftWarp* drift_warp = nullptr,
+                bool retain_gps_for_dynamic_filter = false) {
     struct ReachPromiseNotifier {
       std::promise<std::shared_ptr<const LasReachData>>* promise = nullptr;
       bool fulfilled = false;
@@ -202,6 +213,8 @@ class LasPointCache {
     } reach_notifier{reach_promise};
 
     static_assert(sizeof(Vec3i) == 3 * sizeof(int32_t));
+    static_assert(offsetof(Surfel, raw) == 0);
+    scratch_dir_ = output;
     fs::create_directories(output);
     // Kept coordinates go to a compact file with a histogram along the longest axis, which
     // splits normal estimation into slabs that fit the device together with their halo.
@@ -244,13 +257,21 @@ class LasPointCache {
       return std::clamp(int(std::floor((raw - lower) / bin_width)), 0, SlabBins - 1);
     };
     const bool write_rgb = save_rgb && (header.format == 2 || header.format == 3);
+    const bool las_has_gps = (header.format == 1 || header.format == 3 || header.format >= 6);
+    const bool retain_gps = retain_gps_for_dynamic_filter && !dynamic_filter && las_has_gps;
     coordinates_file_ = output / "las-coordinates.cache";
+    if (retain_gps)
+      gpstime_file_ = output / "las-gpstime.cache";
     std::shared_ptr<LasReachData> reach;
     if (save_rgb) {
       reach = std::make_shared<LasReachData>();
       reach->coordinates_file = coordinates_file_;
       if (write_rgb)
         reach->rgb_file = output / "las-rgb.cache";
+      if (retain_gps) {
+        reach->gpstime_file = gpstime_file_;
+        reach->has_gps_time = true;
+      }
       reach->cleanup_dir = output;
       reach->source_metadata = FileMetadata(las);
       reach->total_records = header.count;
@@ -263,6 +284,8 @@ class LasPointCache {
     Vec3i max_kept_raw{ninf32, ninf32, ninf32};
     const auto& coordinates = coordinates_file_;
     uint64_t excluded_count = 0, out_of_reach_count = 0;
+    bool gps_t0_set = false;
+    double gps_t0 = 0.0;
     {
       std::vector<char> packed_io(4ULL << 20);
       std::ofstream packed;
@@ -278,14 +301,38 @@ class LasPointCache {
         if (!rgb_out)
           throw std::runtime_error("Cannot create LAS RGB cache");
       }
+      std::vector<char> gps_io(retain_gps ? (4ULL << 20) : 0);
+      std::ofstream gps_out;
+      if (retain_gps) {
+        gps_out.rdbuf()->pubsetbuf(gps_io.data(), std::streamsize(gps_io.size()));
+        gps_out.open(gpstime_file_, std::ios::binary);
+        if (!gps_out)
+          throw std::runtime_error("Cannot create LAS GPS time cache");
+      }
       std::vector<Vec3i> kept;
       std::vector<std::array<uint16_t, 3>> kept_rgb;
+      std::vector<float> kept_gps;
       std::vector<LasPoint> in_reach_candidates;
       std::vector<uint8_t> dynamic_drop;
+      auto push_gps_rel = [&](double t) {
+        if (!retain_gps)
+          return;
+        if (std::isfinite(t)) {
+          if (!gps_t0_set) {
+            gps_t0 = t;
+            gps_t0_set = true;
+          }
+          kept_gps.push_back(float(t - gps_t0));
+        } else {
+          kept_gps.push_back(std::numeric_limits<float>::quiet_NaN());
+        }
+      };
       ScanLas(las, header, [&](uint64_t, const std::vector<LasPoint>& chunk) {
         kept.clear();
         if (write_rgb)
           kept_rgb.clear();
+        if (retain_gps)
+          kept_gps.clear();
         if (dynamic_filter || apply_warp) {
           in_reach_candidates.clear();
           in_reach_candidates.reserve(chunk.size());
@@ -319,6 +366,7 @@ class LasPointCache {
                                  std::max(max_kept_raw.z, point.raw[2])};
             if (write_rgb)
               kept_rgb.push_back(point.rgb);
+            push_gps_rel(point.gps_time);
             ++histogram[bin(point.raw[axis])];
           }
         } else {
@@ -340,6 +388,7 @@ class LasPointCache {
                                  std::max(max_kept_raw.z, point.raw[2])};
             if (write_rgb)
               kept_rgb.push_back(point.rgb);
+            push_gps_rel(point.gps_time);
             ++histogram[bin(point.raw[axis])];
           }
         }
@@ -353,6 +402,12 @@ class LasPointCache {
           if (!rgb_out)
             throw std::runtime_error("Cannot write LAS RGB cache");
         }
+        if (retain_gps) {
+          gps_out.write(reinterpret_cast<const char*>(kept_gps.data()),
+                        std::streamsize(kept_gps.size() * sizeof(float)));
+          if (!gps_out)
+            throw std::runtime_error("Cannot write LAS GPS time cache");
+        }
         count_ += kept.size();
       });
       packed.close();
@@ -363,11 +418,18 @@ class LasPointCache {
         if (!rgb_out)
           throw std::runtime_error("Incomplete LAS RGB cache write");
       }
+      if (retain_gps) {
+        gps_out.close();
+        if (!gps_out)
+          throw std::runtime_error("Incomplete LAS GPS time cache write");
+        gps_t0_ = gps_t0;
+      }
     }
     if (!count_)
       throw std::runtime_error("No valid LAS points within camera reach");
     if (reach) {
       reach->kept_count = count_;
+      reach->gps_t0 = gps_t0_;
       Eigen::Vector3d lo = Eigen::Vector3d::Constant(INFINITY);
       Eigen::Vector3d hi = Eigen::Vector3d::Constant(-INFINITY);
       for (int cx = 0; cx < 2; ++cx)
@@ -395,7 +457,9 @@ class LasPointCache {
     const Vec3f scale{float(header.scale.x()), float(header.scale.y()), float(header.scale.z())};
 
     fs::path slab_coords_path = coordinates_file_;
+    fs::path slab_gps_path = retain_gps ? gpstime_file_ : fs::path{};
     fs::path dedup_temp_file;
+    fs::path dedup_gps_temp_file;
     struct DedupTempGuard {
       fs::path& path;
       ~DedupTempGuard() {
@@ -404,11 +468,14 @@ class LasPointCache {
           fs::remove(path, ec);
         }
       }
-    } dedup_guard{dedup_temp_file};
+    } dedup_guard{dedup_temp_file}, dedup_gps_guard{dedup_gps_temp_file};
 
     const uint64_t vram_cap =
         std::min<uint64_t>(uint64_t(budget / sizeof(Surfel)), 100000000ULL);
     std::vector<Vec3i> chunk(PointChunk), own, rest;
+    std::vector<float> gps_chunk(retain_gps ? PointChunk : 0);
+    std::vector<Vec2f> gps_interval_chunk, own_gps;
+    bool slab_gps_is_interval = false;
     if (vram_cap > 0 && count_ > vram_cap) {
       constexpr size_t kMaxDedupSlabPoints = 14000000ULL;
       constexpr uint64_t kProbeTarget = 10000000ULL;
@@ -519,9 +586,25 @@ class LasPointCache {
       dedup_out.open(dedup_temp_file, std::ios::binary);
       if (!dedup_out)
         throw std::runtime_error("Cannot create LAS dedup cache");
+      std::vector<char> dedup_gps_out_io(retain_gps ? (4ULL << 20) : 0);
+      std::ofstream dedup_gps_out;
+      if (retain_gps) {
+        dedup_gps_temp_file = output / "las-dedup-gps.cache";
+        dedup_gps_out.rdbuf()->pubsetbuf(dedup_gps_out_io.data(),
+                                         std::streamsize(dedup_gps_out_io.size()));
+        dedup_gps_out.open(dedup_gps_temp_file, std::ios::binary);
+        if (!dedup_gps_out)
+          throw std::runtime_error("Cannot create LAS dedup GPS cache");
+      }
       std::fill(histogram.begin(), histogram.end(), 0);
       const uint64_t orig_count = count_;
       uint64_t dedup_total = 0;
+
+      struct TimedVec3i {
+        Vec3i raw;
+        float gps_rel = 0.f;
+      };
+      std::vector<TimedVec3i> timed_own;
 
       auto run_voxel_aligned_chunk = [&](auto& self, size_t begin, size_t end) -> void {
         const size_t n = end - begin;
@@ -571,6 +654,59 @@ class LasPointCache {
         self(self, mid, end);
       };
 
+      auto run_voxel_aligned_chunk_timed = [&](auto& self, size_t begin, size_t end) -> void {
+        const size_t n = end - begin;
+        if (n == 0)
+          return;
+        if (n <= kMaxDedupSlabPoints) {
+          std::vector<Vec3i> pts_in(n);
+          std::vector<float> gps_in(n);
+          for (size_t i = 0; i < n; ++i) {
+            pts_in[i] = timed_own[begin + i].raw;
+            gps_in[i] = timed_own[begin + i].gps_rel;
+          }
+          std::vector<Vec2f> gps_out;
+          const auto out = DedupVoxelCentroids(pts_in, min_kept_raw, scale, chosen_voxel,
+                                               compute_.Handle(), &gps_in, &gps_out);
+          if (!out.empty()) {
+            dedup_out.write(reinterpret_cast<const char*>(out.data()),
+                            std::streamsize(out.size() * sizeof(Vec3i)));
+            dedup_gps_out.write(reinterpret_cast<const char*>(gps_out.data()),
+                                std::streamsize(gps_out.size() * sizeof(Vec2f)));
+            if (!dedup_out || !dedup_gps_out)
+              throw std::runtime_error("Cannot write LAS dedup cache");
+            for (const auto& q : out)
+              ++histogram[size_t(bin(axis_val(q)))];
+            dedup_total += out.size();
+          }
+          return;
+        }
+        int64_t lo_va = std::numeric_limits<int64_t>::max(),
+                hi_va = std::numeric_limits<int64_t>::lowest();
+        for (size_t i = begin; i < end; ++i) {
+          const int64_t va = int64_t(std::floor(
+              double(int64_t(axis_val(timed_own[i].raw)) - min_kept_a) * axis_scale * inv_voxel));
+          lo_va = std::min(lo_va, va);
+          hi_va = std::max(hi_va, va);
+        }
+        if (lo_va == hi_va) {
+          for (size_t i = begin; i < end; i += kMaxDedupSlabPoints)
+            self(self, i, std::min(end, i + kMaxDedupSlabPoints));
+          return;
+        }
+        const int64_t mid_va = lo_va + (hi_va - lo_va) / 2;
+        const auto mid_it = std::partition(
+            timed_own.begin() + std::ptrdiff_t(begin), timed_own.begin() + std::ptrdiff_t(end),
+            [&](const TimedVec3i& p) {
+              const int64_t va = int64_t(std::floor(
+                  double(int64_t(axis_val(p.raw)) - min_kept_a) * axis_scale * inv_voxel));
+              return va <= mid_va;
+            });
+        const size_t mid = size_t(mid_it - timed_own.begin());
+        self(self, begin, mid);
+        self(self, mid, end);
+      };
+
       constexpr size_t kDedupGroup = 64;
       for (size_t g_start = 0; g_start < cut_vx.size(); g_start += kDedupGroup) {
         const size_t g_end = std::min(cut_vx.size(), g_start + kDedupGroup);
@@ -580,6 +716,7 @@ class LasPointCache {
           std::vector<char> io_buf;
           std::ofstream out;
           std::vector<Vec3i> buf;
+          std::vector<TimedVec3i> timed_buf;
           size_t count = 0;
           ~DedupScratch() {
             out.close();
@@ -598,7 +735,10 @@ class LasPointCache {
           sc.out.open(sc.path, std::ios::binary);
           if (!sc.out)
             throw std::runtime_error("Cannot create LAS dedup slab cache");
-          sc.buf.reserve(kBufPoints);
+          if (retain_gps)
+            sc.timed_buf.reserve(kBufPoints);
+          else
+            sc.buf.reserve(kBufPoints);
         }
         {
           std::vector<char> scatter_io(4ULL << 20);
@@ -607,31 +747,61 @@ class LasPointCache {
           packed.open(coordinates_file_, std::ios::binary);
           if (!packed)
             throw std::runtime_error("Cannot read LAS coordinate cache for dedup");
+          std::vector<char> scatter_gps_io(retain_gps ? (4ULL << 20) : 0);
+          std::ifstream gps_in;
+          if (retain_gps) {
+            gps_in.rdbuf()->pubsetbuf(scatter_gps_io.data(),
+                                      std::streamsize(scatter_gps_io.size()));
+            gps_in.open(gpstime_file_, std::ios::binary);
+            if (!gps_in)
+              throw std::runtime_error("Cannot read LAS GPS cache for dedup");
+          }
           for (uint64_t read = 0; read < orig_count; read += PointChunk) {
             const size_t n = size_t(std::min<uint64_t>(PointChunk, orig_count - read));
             if (!packed.read(reinterpret_cast<char*>(chunk.data()),
                              std::streamsize(n * sizeof(Vec3i))))
               throw std::runtime_error("Truncated LAS coordinate cache during dedup");
+            if (retain_gps &&
+                !gps_in.read(reinterpret_cast<char*>(gps_chunk.data()),
+                             std::streamsize(n * sizeof(float))))
+              throw std::runtime_error("Truncated LAS GPS cache during dedup");
             for (size_t i = 0; i < n; ++i) {
               const int s = slab_of(chunk[i]);
               if (s < int(g_start) || s >= int(g_end))
                 continue;
               auto& sc = group[size_t(s) - g_start];
-              sc.buf.push_back(chunk[i]);
               ++sc.count;
-              if (sc.buf.size() == kBufPoints) {
-                sc.out.write(reinterpret_cast<const char*>(sc.buf.data()),
-                             std::streamsize(sc.buf.size() * sizeof(Vec3i)));
-                if (!sc.out)
-                  throw std::runtime_error("Cannot write LAS dedup slab cache");
-                sc.buf.clear();
+              if (retain_gps) {
+                sc.timed_buf.push_back(TimedVec3i{chunk[i], gps_chunk[i]});
+                if (sc.timed_buf.size() == kBufPoints) {
+                  sc.out.write(reinterpret_cast<const char*>(sc.timed_buf.data()),
+                               std::streamsize(sc.timed_buf.size() * sizeof(TimedVec3i)));
+                  if (!sc.out)
+                    throw std::runtime_error("Cannot write LAS dedup slab cache");
+                  sc.timed_buf.clear();
+                }
+              } else {
+                sc.buf.push_back(chunk[i]);
+                if (sc.buf.size() == kBufPoints) {
+                  sc.out.write(reinterpret_cast<const char*>(sc.buf.data()),
+                               std::streamsize(sc.buf.size() * sizeof(Vec3i)));
+                  if (!sc.out)
+                    throw std::runtime_error("Cannot write LAS dedup slab cache");
+                  sc.buf.clear();
+                }
               }
             }
           }
         }
         for (size_t s = 0; s < g_n; ++s) {
           auto& sc = group[s];
-          if (!sc.buf.empty()) {
+          if (retain_gps && !sc.timed_buf.empty()) {
+            sc.out.write(reinterpret_cast<const char*>(sc.timed_buf.data()),
+                         std::streamsize(sc.timed_buf.size() * sizeof(TimedVec3i)));
+            if (!sc.out)
+              throw std::runtime_error("Cannot write LAS dedup slab cache");
+            sc.timed_buf.clear();
+          } else if (!retain_gps && !sc.buf.empty()) {
             sc.out.write(reinterpret_cast<const char*>(sc.buf.data()),
                          std::streamsize(sc.buf.size() * sizeof(Vec3i)));
             if (!sc.out)
@@ -643,22 +813,44 @@ class LasPointCache {
             throw std::runtime_error("Incomplete LAS dedup slab cache");
           if (sc.count == 0)
             continue;
-          own.resize(sc.count);
-          {
-            std::ifstream in_slab(sc.path, std::ios::binary);
-            if (!in_slab ||
-                !in_slab.read(reinterpret_cast<char*>(own.data()),
-                              std::streamsize(sc.count * sizeof(Vec3i))))
-              throw std::runtime_error("Cannot read LAS dedup slab cache");
+          if (retain_gps) {
+            timed_own.resize(sc.count);
+            {
+              std::ifstream in_slab(sc.path, std::ios::binary);
+              if (!in_slab ||
+                  !in_slab.read(reinterpret_cast<char*>(timed_own.data()),
+                                std::streamsize(sc.count * sizeof(TimedVec3i))))
+                throw std::runtime_error("Cannot read LAS dedup slab cache");
+            }
+            std::error_code ec;
+            fs::remove(sc.path, ec);
+            run_voxel_aligned_chunk_timed(run_voxel_aligned_chunk_timed, 0, timed_own.size());
+          } else {
+            own.resize(sc.count);
+            {
+              std::ifstream in_slab(sc.path, std::ios::binary);
+              if (!in_slab ||
+                  !in_slab.read(reinterpret_cast<char*>(own.data()),
+                                std::streamsize(sc.count * sizeof(Vec3i))))
+                throw std::runtime_error("Cannot read LAS dedup slab cache");
+            }
+            std::error_code ec;
+            fs::remove(sc.path, ec);
+            run_voxel_aligned_chunk(run_voxel_aligned_chunk, 0, own.size());
           }
-          std::error_code ec;
-          fs::remove(sc.path, ec);
-          run_voxel_aligned_chunk(run_voxel_aligned_chunk, 0, own.size());
         }
       }
+      std::vector<TimedVec3i>().swap(timed_own);
       dedup_out.close();
       if (!dedup_out || dedup_total == 0)
         throw std::runtime_error("Incomplete LAS dedup cache");
+      if (retain_gps) {
+        dedup_gps_out.close();
+        if (!dedup_gps_out)
+          throw std::runtime_error("Incomplete LAS dedup GPS cache");
+        slab_gps_path = dedup_gps_temp_file;
+        slab_gps_is_interval = true;
+      }
       count_ = dedup_total;
       slab_coords_path = dedup_temp_file;
       Log("LAS voxel dedup (" + std::to_string(int(std::lround(chosen_voxel * 1000.f))) + "mm): " +
@@ -689,6 +881,7 @@ class LasPointCache {
     const double halo = (2 * NormalRings + 1) * NormalCell / header.scale[axis];
     struct SlabOverflowRetry {};
     std::ofstream surfels;
+    std::ofstream surfel_gps_out;
     uint64_t stored = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
       const size_t capacity = slab_plan.capacity;
@@ -713,15 +906,26 @@ class LasPointCache {
       stored = 0;
       slabs_ = 0;
       if (!resident_) {
+        surfels.close();
         file_ = output / "las-surfels.cache";
         surfels.open(file_, std::ios::binary | std::ios::trunc);
         if (!surfels)
           throw std::runtime_error("Cannot create LAS surfel cache");
       }
+      if (retain_gps) {
+        surfel_gps_out.close();
+        surfel_gps_file_ = output / "las-surfel-gps.cache";
+        surfel_gps_out.open(surfel_gps_file_, std::ios::binary | std::ios::trunc);
+        if (!surfel_gps_out)
+          throw std::runtime_error("Cannot create LAS surfel GPS cache");
+      }
       auto commit_slab = [&](size_t mine, const Vec3i& origin) {
         if (mine == 0)
           return;
-        const auto result = SlabSurfels(own, mine, origin, scale, compute_.Handle(), stats_);
+        std::vector<Vec2f> sorted_gps;
+        const auto result = SlabSurfels(
+            own, mine, origin, scale, compute_.Handle(), stats_, retain_gps ? &own_gps : nullptr,
+            retain_gps ? &sorted_gps : nullptr);
         for (size_t base = 0; base < result.size(); base += PointChunk) {
           const size_t n = std::min(PointChunk, result.size() - base);
           Vec3i cmin = result[base].raw, cmax = result[base].raw;
@@ -743,8 +947,33 @@ class LasPointCache {
           if (!surfels)
             throw std::runtime_error("Cannot write LAS surfel cache");
         }
+        if (retain_gps) {
+          surfel_gps_out.write(reinterpret_cast<const char*>(sorted_gps.data()),
+                               std::streamsize(sorted_gps.size() * sizeof(Vec2f)));
+          if (!surfel_gps_out)
+            throw std::runtime_error("Cannot write LAS surfel GPS cache");
+        }
         stored += result.size();
         ++slabs_;
+      };
+      if (retain_gps && slab_gps_is_interval && gps_interval_chunk.size() < PointChunk)
+        gps_interval_chunk.resize(PointChunk);
+      auto read_slab_gps_chunk = [&](std::ifstream& gps_in, size_t n) {
+        if (!retain_gps)
+          return;
+        if (slab_gps_is_interval) {
+          if (!gps_in.read(reinterpret_cast<char*>(gps_interval_chunk.data()),
+                           std::streamsize(n * sizeof(Vec2f))))
+            throw std::runtime_error("Truncated LAS GPS interval cache");
+        } else {
+          if (!gps_in.read(reinterpret_cast<char*>(gps_chunk.data()),
+                           std::streamsize(n * sizeof(float))))
+            throw std::runtime_error("Truncated LAS GPS cache");
+        }
+      };
+      auto gps_interval_at = [&](size_t idx) -> Vec2f {
+        return slab_gps_is_interval ? gps_interval_chunk[idx]
+                                    : Vec2f{gps_chunk[idx], gps_chunk[idx]};
       };
 
       try {
@@ -755,6 +984,7 @@ class LasPointCache {
                                              : lower + last * bin_width;
           own.clear();
           rest.clear();
+          own_gps.clear();
           Vec3i origin{inf32, inf32, inf32};
           std::vector<char> slab_io(4ULL << 20);
           std::ifstream packed;
@@ -762,18 +992,33 @@ class LasPointCache {
           packed.open(slab_coords_path, std::ios::binary);
           if (!packed)
             throw std::runtime_error("Cannot read LAS coordinate cache");
+          std::vector<char> slab_gps_io(retain_gps ? (4ULL << 20) : 0);
+          std::ifstream gps_in;
+          if (retain_gps) {
+            gps_in.rdbuf()->pubsetbuf(slab_gps_io.data(), std::streamsize(slab_gps_io.size()));
+            gps_in.open(slab_gps_path, std::ios::binary);
+            if (!gps_in)
+              throw std::runtime_error("Cannot read LAS GPS cache");
+          }
           for (uint64_t read = 0; read < count_; read += PointChunk) {
             const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
             if (!packed.read(reinterpret_cast<char*>(chunk.data()),
                              std::streamsize(n * sizeof(Vec3i))))
               throw std::runtime_error("Truncated LAS coordinate cache");
+            read_slab_gps_chunk(gps_in, n);
             for (size_t i = 0; i < n; ++i) {
               const auto& p = chunk[i];
               const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z, b = bin(a);
               const bool mine = b >= first && b < last;
               if (!mine && (a < lo - halo || a >= hi + halo))
                 continue;
-              (mine ? own : rest).push_back(p);
+              if (mine) {
+                own.push_back(p);
+                if (retain_gps)
+                  own_gps.push_back(gps_interval_at(i));
+              } else {
+                rest.push_back(p);
+              }
               origin =
                   Vec3i{std::min(origin.x, p.x), std::min(origin.y, p.y), std::min(origin.z, p.z)};
             }
@@ -794,10 +1039,11 @@ class LasPointCache {
             const size_t g_end = std::min(slabs.size(), g_start + kSlabGroup);
             const size_t g_n = g_end - g_start;
             struct SlabScratch {
-              fs::path own_path, halo_path;
-              std::vector<char> own_io, halo_io;
-              std::ofstream own_out, halo_out;
+              fs::path own_path, halo_path, own_gps_path;
+              std::vector<char> own_io, halo_io, own_gps_io;
+              std::ofstream own_out, halo_out, own_gps_out;
               std::vector<Vec3i> own_buf, halo_buf;
+              std::vector<Vec2f> own_gps_buf;
               Vec3i origin{0, 0, 0};
               size_t own_count = 0, halo_count = 0;
               double lo = 0.0, hi = 0.0;
@@ -805,11 +1051,14 @@ class LasPointCache {
               ~SlabScratch() {
                 own_out.close();
                 halo_out.close();
+                own_gps_out.close();
                 std::error_code ec;
                 if (!own_path.empty())
                   fs::remove(own_path, ec);
                 if (!halo_path.empty())
                   fs::remove(halo_path, ec);
+                if (!own_gps_path.empty())
+                  fs::remove(own_gps_path, ec);
               }
             };
             std::deque<SlabScratch> group(g_n);
@@ -836,6 +1085,16 @@ class LasPointCache {
                 throw std::runtime_error("Cannot create LAS slab partition cache");
               sc.own_buf.reserve(kBufPoints);
               sc.halo_buf.reserve(kBufPoints);
+              if (retain_gps) {
+                sc.own_gps_path = output / ("slab-" + std::to_string(abs_s) + "-own-gps.bin");
+                sc.own_gps_io.resize(512ULL << 10);
+                sc.own_gps_out.rdbuf()->pubsetbuf(sc.own_gps_io.data(),
+                                                  std::streamsize(sc.own_gps_io.size()));
+                sc.own_gps_out.open(sc.own_gps_path, std::ios::binary);
+                if (!sc.own_gps_out)
+                  throw std::runtime_error("Cannot create LAS slab GPS partition cache");
+                sc.own_gps_buf.reserve(kBufPoints);
+              }
               for (int b = sc.first; b < sc.last; ++b)
                 bin_to_local[size_t(b)] = int(s);
             }
@@ -848,6 +1107,15 @@ class LasPointCache {
                 throw std::runtime_error("Cannot write LAS slab partition cache");
               v.clear();
             };
+            auto flush_gps = [](std::ofstream& os, std::vector<Vec2f>& v) {
+              if (v.empty())
+                return;
+              os.write(reinterpret_cast<const char*>(v.data()),
+                       std::streamsize(v.size() * sizeof(Vec2f)));
+              if (!os)
+                throw std::runtime_error("Cannot write LAS slab GPS partition cache");
+              v.clear();
+            };
             {
               std::vector<char> slab_io(4ULL << 20);
               std::ifstream packed;
@@ -855,11 +1123,21 @@ class LasPointCache {
               packed.open(slab_coords_path, std::ios::binary);
               if (!packed)
                 throw std::runtime_error("Cannot read LAS coordinate cache");
+              std::vector<char> slab_gps_io(retain_gps ? (4ULL << 20) : 0);
+              std::ifstream gps_in;
+              if (retain_gps) {
+                gps_in.rdbuf()->pubsetbuf(slab_gps_io.data(),
+                                          std::streamsize(slab_gps_io.size()));
+                gps_in.open(slab_gps_path, std::ios::binary);
+                if (!gps_in)
+                  throw std::runtime_error("Cannot read LAS GPS cache");
+              }
               for (uint64_t read = 0; read < count_; read += PointChunk) {
                 const size_t n = size_t(std::min<uint64_t>(PointChunk, count_ - read));
                 if (!packed.read(reinterpret_cast<char*>(chunk.data()),
                                  std::streamsize(n * sizeof(Vec3i))))
                   throw std::runtime_error("Truncated LAS coordinate cache");
+                read_slab_gps_chunk(gps_in, n);
                 for (size_t i = 0; i < n; ++i) {
                   const auto& p = chunk[i];
                   const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z;
@@ -868,11 +1146,16 @@ class LasPointCache {
                   if (own_local >= 0) {
                     auto& sc = group[size_t(own_local)];
                     sc.own_buf.push_back(p);
+                    if (retain_gps)
+                      sc.own_gps_buf.push_back(gps_interval_at(i));
                     ++sc.own_count;
                     sc.origin = Vec3i{std::min(sc.origin.x, p.x), std::min(sc.origin.y, p.y),
                                       std::min(sc.origin.z, p.z)};
-                    if (sc.own_buf.size() == kBufPoints)
+                    if (sc.own_buf.size() == kBufPoints) {
                       flush_vec(sc.own_out, sc.own_buf);
+                      if (retain_gps)
+                        flush_gps(sc.own_gps_out, sc.own_gps_buf);
+                    }
                   }
                   for (size_t s = 0; s < g_n; ++s) {
                     if (int(s) == own_local)
@@ -896,9 +1179,13 @@ class LasPointCache {
               auto& sc = group[s];
               flush_vec(sc.own_out, sc.own_buf);
               flush_vec(sc.halo_out, sc.halo_buf);
+              if (retain_gps)
+                flush_gps(sc.own_gps_out, sc.own_gps_buf);
               sc.own_out.close();
               sc.halo_out.close();
-              if (!sc.own_out || !sc.halo_out)
+              if (retain_gps)
+                sc.own_gps_out.close();
+              if (!sc.own_out || !sc.halo_out || (retain_gps && !sc.own_gps_out))
                 throw std::runtime_error("Incomplete LAS slab partition cache");
               if (sc.own_count == 0)
                 continue;
@@ -922,9 +1209,19 @@ class LasPointCache {
                                   std::streamsize(sc.halo_count * sizeof(Vec3i))))
                   throw std::runtime_error("Cannot read LAS slab halo partition");
               }
+              if (retain_gps) {
+                own_gps.resize(sc.own_count);
+                std::ifstream in_gps(sc.own_gps_path, std::ios::binary);
+                if (!in_gps ||
+                    !in_gps.read(reinterpret_cast<char*>(own_gps.data()),
+                                 std::streamsize(sc.own_count * sizeof(Vec2f))))
+                  throw std::runtime_error("Cannot read LAS slab GPS partition");
+              }
               std::error_code ec;
               fs::remove(sc.own_path, ec);
               fs::remove(sc.halo_path, ec);
+              if (retain_gps)
+                fs::remove(sc.own_gps_path, ec);
               commit_slab(sc.own_count, sc.origin);
             }
           }
@@ -936,15 +1233,26 @@ class LasPointCache {
         slab_plan = EvaluateLasSlabPlan(QueryDeviceMemory().free_bytes, max_bin, false);
       }
     }
-    if (!reach_data_)
-      fs::remove(coordinates_file_);
+    if (!reach_data_) {
+      std::error_code ec;
+      fs::remove(coordinates_file_, ec);
+      if (!gpstime_file_.empty())
+        fs::remove(gpstime_file_, ec);
+    }
     coordinates_file_.clear();
+    gpstime_file_.clear();
     if (stored != count_)
       throw std::runtime_error("LAS normal slabs do not cover every kept point");
     if (!resident_) {
       surfels.close();
       if (!surfels)
         throw std::runtime_error("Incomplete LAS surfel cache write");
+    }
+    if (retain_gps) {
+      surfel_gps_out.close();
+      if (!surfel_gps_out)
+        throw std::runtime_error("Incomplete LAS surfel GPS cache write");
+      has_surfel_gps_ = true;
     }
     for (auto& slot : transfers_)
       slot = std::make_unique<PointTransfer>(!resident_);
@@ -1029,16 +1337,137 @@ class LasPointCache {
                                                  width, height, compute_.Handle());
     });
   }
+  void PrimeDynamicFilterClock(const LasHeader& header, DynamicLasFilter& filter) const {
+    if (filter.ClockChecked())
+      return;
+    if (!has_surfel_gps_ || surfel_gps_file_.empty()) {
+      filter.PrepareClockModeFromRelIntervals(header, 0.0, nullptr, 0);
+      return;
+    }
+    std::vector<char> io_buf(4ULL << 20);
+    std::ifstream gps_in;
+    gps_in.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+    gps_in.open(surfel_gps_file_, std::ios::binary);
+    if (!gps_in)
+      throw std::runtime_error("Cannot read LAS surfel GPS cache for clock probing");
+    constexpr uint64_t kProbeChunk = 4000000ULL;
+    std::vector<Vec2f> gbuf(static_cast<size_t>(std::min<uint64_t>(kProbeChunk, count_)));
+    for (uint64_t off = 0; off < count_ && !filter.ClockChecked(); off += kProbeChunk) {
+      const size_t n = size_t(std::min<uint64_t>(kProbeChunk, count_ - off));
+      if (!gps_in.read(reinterpret_cast<char*>(gbuf.data()), std::streamsize(n * sizeof(Vec2f))))
+        throw std::runtime_error("Truncated LAS surfel GPS cache during clock probing");
+      filter.PrepareClockModeFromRelIntervals(header, gps_t0_, gbuf.data(), n);
+    }
+  }
+  void ApplyDynamicFilter(const LasHeader& header, DynamicLasFilter& filter,
+                          bool update_stats = true, int workers = 0) {
+    struct GpsCleanup {
+      fs::path& path;
+      bool& flag;
+      ~GpsCleanup() {
+        flag = false;
+        if (!path.empty()) {
+          std::error_code ec;
+          fs::remove(path, ec);
+          path.clear();
+        }
+      }
+    } cleanup{surfel_gps_file_, has_surfel_gps_};
+
+    PrimeDynamicFilterClock(header, filter);
+    if (!has_surfel_gps_ || surfel_gps_file_.empty() || !filter.Stats().synced_gps_time ||
+        count_ == 0) {
+      if (update_stats)
+        filter.AccumulateStats(count_, 0, 0);
+      return;
+    }
+
+    const auto started = Clock::now();
+    compute_.Synchronize();
+    upload_.Synchronize();
+    std::vector<char> gps_io(4ULL << 20);
+    std::ifstream gps_in;
+    gps_in.rdbuf()->pubsetbuf(gps_io.data(), std::streamsize(gps_io.size()));
+    gps_in.open(surfel_gps_file_, std::ios::binary);
+    if (!gps_in)
+      throw std::runtime_error("Cannot read LAS surfel GPS cache");
+    std::fstream surfel_io;
+    if (!resident_) {
+      surfel_io.open(file_, std::ios::binary | std::ios::in | std::ios::out);
+      if (!surfel_io)
+        throw std::runtime_error("Cannot open LAS surfel cache for dynamic filtering");
+    }
+
+    constexpr uint64_t kFilterChunk = 4000000ULL;
+    const size_t max_chunk = size_t(std::min<uint64_t>(kFilterChunk, count_));
+    std::vector<Surfel> sbuf(max_chunk);
+    std::vector<Vec2f> gbuf(max_chunk);
+    std::vector<uint8_t> drop;
+    uint64_t total_near = 0;
+    uint64_t total_sync = 0;
+    for (uint64_t off = 0; off < count_; off += kFilterChunk) {
+      const size_t n = size_t(std::min<uint64_t>(kFilterChunk, count_ - off));
+      if (!gps_in.read(reinterpret_cast<char*>(gbuf.data()), std::streamsize(n * sizeof(Vec2f))))
+        throw std::runtime_error("Truncated LAS surfel GPS cache");
+      if (resident_) {
+        CopyD2HAsync(sbuf.data(), static_cast<const Surfel*>(resident_->data) + off,
+                     n * sizeof(Surfel), compute_.Handle());
+        compute_.Synchronize();
+      } else {
+        surfel_io.seekg(std::streamoff(off * sizeof(Surfel)), std::ios::beg);
+        if (!surfel_io.read(reinterpret_cast<char*>(sbuf.data()),
+                            std::streamsize(n * sizeof(Surfel))))
+          throw std::runtime_error("Truncated LAS surfel cache during dynamic filtering");
+      }
+      uint64_t near_c = 0;
+      uint64_t sync_c = 0;
+      filter.FilterRawPointsFromRelIntervals(header, sbuf.data(), sizeof(Surfel), gps_t0_,
+                                             gbuf.data(), n, drop, near_c, sync_c, workers);
+      total_near += near_c;
+      total_sync += sync_c;
+      bool modified = false;
+      for (size_t i = 0; i < n; ++i) {
+        if (drop[i] && sbuf[i].radius >= 0.f) {
+          sbuf[i].radius = -1.f;
+          modified = true;
+        }
+      }
+      if (modified) {
+        if (resident_) {
+          CopyH2D(static_cast<Surfel*>(resident_->data) + off, sbuf.data(), n * sizeof(Surfel));
+        } else {
+          surfel_io.seekp(std::streamoff(off * sizeof(Surfel)), std::ios::beg);
+          surfel_io.write(reinterpret_cast<const char*>(sbuf.data()),
+                          std::streamsize(n * sizeof(Surfel)));
+          if (!surfel_io)
+            throw std::runtime_error("Cannot update LAS surfel cache during dynamic filtering");
+        }
+      }
+    }
+    if (update_stats)
+      filter.AccumulateStats(count_, total_near, total_sync);
+    Log("Applied dynamic filter to reused LAS surfels (" + std::to_string(count_) +
+        " surfels) in " + std::to_string(Seconds(started)) + " s");
+  }
   void Finish() {
     compute_.Synchronize();
     upload_.Synchronize();
     resident_.reset();
     for (auto& slot : transfers_)
       slot.reset();
+    std::error_code ec;
     if (!file_.empty()) {
-      fs::remove(file_);
+      fs::remove(file_, ec);
       file_.clear();
     }
+    if (!surfel_gps_file_.empty()) {
+      fs::remove(surfel_gps_file_, ec);
+      surfel_gps_file_.clear();
+    }
+    has_surfel_gps_ = false;
+    reach_data_.reset();
+    if (!scratch_dir_.empty())
+      fs::remove(scratch_dir_, ec);
   }
 };
 fs::path ExtraMask(const SupervisionOptions& options, const std::string& name) {
@@ -2588,10 +3017,20 @@ struct LasSurfelCache::Implementation : LasPointCache {
 LasSurfelCache::LasSurfelCache(const fs::path& las, const LasHeader& header, const fs::path& scratch,
                                int cache_mb, const Reconstruction* model, bool save_rgb,
                                std::promise<std::shared_ptr<const LasReachData>>* reach_promise,
-                               DynamicLasFilter* dynamic_filter, const LasDriftWarp* drift_warp)
+                               DynamicLasFilter* dynamic_filter, const LasDriftWarp* drift_warp,
+                               bool retain_gps_for_dynamic_filter)
     : impl_(std::make_unique<Implementation>(las, header, scratch, cache_mb, model, save_rgb,
-                                             reach_promise, dynamic_filter, drift_warp)) {}
+                                             reach_promise, dynamic_filter, drift_warp,
+                                             retain_gps_for_dynamic_filter)) {}
 LasSurfelCache::~LasSurfelCache() = default;
+void LasSurfelCache::PrimeDynamicFilterClock(const LasHeader& header,
+                                             DynamicLasFilter& filter) const {
+  impl_->PrimeDynamicFilterClock(header, filter);
+}
+void LasSurfelCache::ApplyDynamicFilter(const LasHeader& header, DynamicLasFilter& filter,
+                                        bool update_stats, int workers) {
+  impl_->ApplyDynamicFilter(header, filter, update_stats, workers);
+}
 void LasSurfelCache::Finish() { impl_->Finish(); }
 std::shared_ptr<const LasReachData> LasSurfelCache::ReachData() const {
   return impl_->ReachData();

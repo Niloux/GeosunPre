@@ -14,6 +14,7 @@
 
 namespace geosun::supervision_gpu {
 static_assert(sizeof(Vec3i) == sizeof(int3) && alignof(Vec3i) == alignof(int3));
+static_assert(sizeof(Vec2f) == sizeof(float2) && alignof(Vec2f) == alignof(float2));
 static_assert(sizeof(Vec3f) == sizeof(float3) && alignof(Vec3f) == alignof(float3));
 static_assert(sizeof(Vec4f) == sizeof(float4) && alignof(Vec4f) == alignof(float4));
 static_assert(sizeof(Vec3d) == sizeof(double3) && alignof(Vec3d) == alignof(double3));
@@ -462,7 +463,8 @@ __global__ void MarkOwn(const unsigned* order, int count, unsigned own, unsigned
 // own) produce surfels, emitted compactly in cell order via compact_idx.
 __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsigned* compact_idx,
                                 const float* spacings, int count, int own, const int3* raw,
-                                float3 scale, Surfel* surfels, float* rms) {
+                                float3 scale, Surfel* surfels, float* rms, const float2* in_gps,
+                                float2* out_gps) {
   const int s = blockIdx.x * blockDim.x + threadIdx.x;
   if (s >= count)
     return;
@@ -470,6 +472,8 @@ __global__ void EstimateSurfels(CellGrid grid, const unsigned* order, const unsi
   if (index >= unsigned(own))
     return;
   const unsigned dst = compact_idx[s];
+  if (in_gps && out_gps)
+    out_gps[dst] = in_gps[index];
   const float3 p = grid.xyz[s];
   const int3 cell = CellOf(p);
   const float reach = NormalRings * NormalCell;
@@ -637,17 +641,80 @@ __global__ void FinalizeCentroids(const VoxelAccum* agg, int count, int3 origin,
   out[i] = make_int3(origin.x + DivRoundNearest(a.dx, n), origin.y + DivRoundNearest(a.dy, n),
                      origin.z + DivRoundNearest(a.dz, n));
 }
+struct alignas(8) VoxelAccumTimed {
+  long long dx, dy, dz;
+  unsigned long long count;
+  float min_t, max_t;
+  unsigned long long valid_t_count;
+};
+
+struct VoxelAccumTimedAdd {
+  __host__ __device__ __forceinline__ VoxelAccumTimed operator()(const VoxelAccumTimed& a,
+                                                                 const VoxelAccumTimed& b) const {
+    return VoxelAccumTimed{a.dx + b.dx,
+                           a.dy + b.dy,
+                           a.dz + b.dz,
+                           a.count + b.count,
+                           fminf(a.min_t, b.min_t),
+                           fmaxf(a.max_t, b.max_t),
+                           a.valid_t_count + b.valid_t_count};
+  }
+};
+
+__global__ void GatherVoxelAccumTimed(const int3* raw, const float* gps_rel, const unsigned* order,
+                                      int3 origin, int count, VoxelAccumTimed* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const unsigned idx = order[i];
+  const int3 r = raw[idx];
+  const float t = gps_rel[idx];
+  const bool valid_t = isfinite(t);
+  out[i] = VoxelAccumTimed{(long long)r.x - origin.x,
+                           (long long)r.y - origin.y,
+                           (long long)r.z - origin.z,
+                           1ull,
+                           valid_t ? t : CUDART_INF_F,
+                           valid_t ? t : -CUDART_INF_F,
+                           valid_t ? 1ull : 0ull};
+}
+
+__global__ void FinalizeCentroidsTimed(const VoxelAccumTimed* agg, int count, int3 origin,
+                                       int3* out, float2* out_gps) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const VoxelAccumTimed a = agg[i];
+  const long long n = (long long)a.count;
+  out[i] = make_int3(origin.x + DivRoundNearest(a.dx, n), origin.y + DivRoundNearest(a.dy, n),
+                     origin.z + DivRoundNearest(a.dz, n));
+  // Preserve exact observed [min_t, max_t] interval so downstream DynamicLasFilter culls
+  // standing/slowly-moving dynamic objects (dropped at both min_t and max_t) while preserving
+  // multi-pass static surfaces (confirmed static at either endpoint).
+  if (a.valid_t_count > 0 && a.valid_t_count == a.count && isfinite(a.min_t) &&
+      isfinite(a.max_t))
+    out_gps[i] = make_float2(a.min_t, a.max_t);
+  else
+    out_gps[i] = make_float2(CUDART_NAN_F, CUDART_NAN_F);
+}
 }  // namespace
 
 // Surfels of the slab's first own points; the rest of points is the halo.
 std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Vec3i origin,
-                                Vec3f scale, StreamHandle stream_handle,
-                                SurfelStats& stats) {
-  if (points.empty() || own == 0)
+                                Vec3f scale, StreamHandle stream_handle, SurfelStats& stats,
+                                const std::vector<Vec2f>* in_gps_interval,
+                                std::vector<Vec2f>* out_gps_interval) {
+  const bool track_gps = (in_gps_interval != nullptr && out_gps_interval != nullptr);
+  if (points.empty() || own == 0) {
+    if (out_gps_interval)
+      out_gps_interval->clear();
     return {};
+  }
   EnsureCudaDeviceOnCurrentThread();
   if (own > points.size() || points.size() > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("Invalid SlabSurfels point count");
+  if (track_gps && in_gps_interval->size() < own)
+    throw std::invalid_argument("SlabSurfels in_gps_interval smaller than own count");
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const size_t count_sz = points.size();
   const int count = int(count_sz);
@@ -658,6 +725,13 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
       order_out(count_sz * sizeof(unsigned)), unique(count_sz * sizeof(unsigned long long)),
       counts(count_sz * sizeof(unsigned)), starts(count_sz * sizeof(unsigned)), runs(sizeof(int)),
       surfels(own * sizeof(Surfel)), rms(own * sizeof(float));
+  std::unique_ptr<DeviceBuffer> d_in_gps, d_out_gps;
+  if (track_gps) {
+    d_in_gps = std::make_unique<DeviceBuffer>(own * sizeof(float2));
+    d_out_gps = std::make_unique<DeviceBuffer>(own * sizeof(float2));
+    CudaCheck(cudaMemcpyAsync(d_in_gps->data, in_gps_interval->data(), d_in_gps->bytes,
+                              cudaMemcpyHostToDevice, stream));
+  }
   std::unique_ptr<DeviceBuffer> temporary;
   CudaCheck(cudaMemcpyAsync(raw.data, points.data(), raw.bytes, cudaMemcpyHostToDevice, stream));
   CellKeys<<<blocks, 256, 0, stream>>>(
@@ -718,10 +792,14 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   EstimateSurfels<<<(count + 127) / 128, 128, 0, stream>>>(
       grid, o_out, compact_idx, static_cast<const float*>(spacing.data), count, int(own),
       static_cast<const int3*>(raw.data), make_float3(scale.x, scale.y, scale.z),
-      static_cast<Surfel*>(surfels.data), static_cast<float*>(rms.data));
+      static_cast<Surfel*>(surfels.data), static_cast<float*>(rms.data),
+      d_in_gps ? static_cast<const float2*>(d_in_gps->data) : nullptr,
+      d_out_gps ? static_cast<float2*>(d_out_gps->data) : nullptr);
   CudaCheck(cudaGetLastError());
   std::vector<Surfel> result(own);
   std::vector<float> sigma(own);
+  if (track_gps)
+    out_gps_interval->resize(own);
   struct StreamSyncOnUnwind {
     cudaStream_t stream = nullptr;
     bool armed = true;
@@ -733,6 +811,9 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
   CudaCheck(cudaMemcpyAsync(result.data(), surfels.data, surfels.bytes, cudaMemcpyDeviceToHost,
                             stream));
   CudaCheck(cudaMemcpyAsync(sigma.data(), rms.data, rms.bytes, cudaMemcpyDeviceToHost, stream));
+  if (track_gps)
+    CudaCheck(cudaMemcpyAsync(out_gps_interval->data(), d_out_gps->data, d_out_gps->bytes,
+                              cudaMemcpyDeviceToHost, stream));
   sync_guard.armed = false;
   CudaCheck(cudaStreamSynchronize(stream));
   for (size_t i = 0; i < own; ++i) {
@@ -746,11 +827,19 @@ std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Ve
 }
 
 std::vector<Vec3i> DedupVoxelCentroids(const std::vector<Vec3i>& points, Vec3i origin, Vec3f scale,
-                                       float voxel_m, StreamHandle stream_handle) {
-  if (points.empty())
+                                       float voxel_m, StreamHandle stream_handle,
+                                       const std::vector<float>* in_gps_rel,
+                                       std::vector<Vec2f>* out_gps_interval) {
+  const bool track_gps = (in_gps_rel != nullptr && out_gps_interval != nullptr);
+  if (points.empty()) {
+    if (out_gps_interval)
+      out_gps_interval->clear();
     return {};
+  }
   if (points.size() > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument("DedupVoxelCentroids point count exceeds int range");
+  if (track_gps && in_gps_rel->size() != points.size())
+    throw std::invalid_argument("DedupVoxelCentroids in_gps_rel size mismatch");
   EnsureCudaDeviceOnCurrentThread();
   const cudaStream_t stream = ToCudaStream(stream_handle);
   const int count = int(points.size()), blocks = (count + 255) / 256;
@@ -776,6 +865,60 @@ std::vector<Vec3i> DedupVoxelCentroids(const std::vector<Vec3i>& points, Vec3i o
   });
   keys_a.reset();
   order_a.reset();
+
+  if (track_gps) {
+    auto d_in_gps = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(float));
+    CudaCheck(cudaMemcpyAsync(d_in_gps->data, in_gps_rel->data(), d_in_gps->bytes,
+                              cudaMemcpyHostToDevice, stream));
+    auto accum_in = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(VoxelAccumTimed));
+    GatherVoxelAccumTimed<<<blocks, 256, 0, stream>>>(
+        static_cast<const int3*>(raw->data), static_cast<const float*>(d_in_gps->data), o_out,
+        make_int3(origin.x, origin.y, origin.z), count,
+        static_cast<VoxelAccumTimed*>(accum_in->data));
+    CudaCheck(cudaGetLastError());
+    raw.reset();
+    d_in_gps.reset();
+    order_b.reset();
+    auto unique_keys = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(unsigned long long));
+    auto accum_out = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(VoxelAccumTimed));
+    DeviceBuffer num_runs(sizeof(int));
+    Cub(temporary, [&](void* t, size_t& b) {
+      return cub::DeviceReduce::ReduceByKey(
+          t, b, k_out, static_cast<unsigned long long*>(unique_keys->data),
+          static_cast<const VoxelAccumTimed*>(accum_in->data),
+          static_cast<VoxelAccumTimed*>(accum_out->data), static_cast<int*>(num_runs.data),
+          VoxelAccumTimedAdd{}, count, stream);
+    });
+    int unique_count = 0;
+    CudaCheck(cudaMemcpyAsync(&unique_count, num_runs.data, sizeof(int), cudaMemcpyDeviceToHost,
+                              stream));
+    CudaCheck(cudaStreamSynchronize(stream));
+    keys_b.reset();
+    accum_in.reset();
+    unique_keys.reset();
+    temporary.reset();
+    if (unique_count <= 0) {
+      out_gps_interval->clear();
+      return {};
+    }
+    DeviceBuffer out_raw(size_t(unique_count) * sizeof(int3));
+    DeviceBuffer d_out_gps(size_t(unique_count) * sizeof(float2));
+    FinalizeCentroidsTimed<<<(unique_count + 255) / 256, 256, 0, stream>>>(
+        static_cast<const VoxelAccumTimed*>(accum_out->data), unique_count,
+        make_int3(origin.x, origin.y, origin.z), static_cast<int3*>(out_raw.data),
+        static_cast<float2*>(d_out_gps.data));
+    CudaCheck(cudaGetLastError());
+    std::vector<Vec3i> result(static_cast<size_t>(unique_count));
+    out_gps_interval->resize(static_cast<size_t>(unique_count));
+    CudaCheck(cudaMemcpyAsync(result.data(), out_raw.data, size_t(unique_count) * sizeof(Vec3i),
+                              cudaMemcpyDeviceToHost, stream));
+    CudaCheck(cudaMemcpyAsync(out_gps_interval->data(), d_out_gps.data,
+                              size_t(unique_count) * sizeof(Vec2f), cudaMemcpyDeviceToHost,
+                              stream));
+    CudaCheck(cudaStreamSynchronize(stream));
+    return result;
+  }
+
   auto accum_in = std::make_unique<DeviceBuffer>(size_t(count) * sizeof(VoxelAccum));
   GatherVoxelAccum<<<blocks, 256, 0, stream>>>(
       static_cast<const int3*>(raw->data), o_out, make_int3(origin.x, origin.y, origin.z), count,

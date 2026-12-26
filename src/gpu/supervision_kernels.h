@@ -38,12 +38,20 @@ struct SurfelStats {
 };
 
 // Surfels of the slab's first own points; the rest of points is the halo.
+// When in_gps_interval and out_gps_interval are non-null, reorders per-point relative GPS
+// timestamp intervals [min_t, max_t] to match the emitted cell-sorted surfels 1-to-1.
 std::vector<Surfel> SlabSurfels(const std::vector<Vec3i>& points, size_t own, Vec3i origin,
-                                Vec3f scale, StreamHandle stream, SurfelStats& stats);
+                                Vec3f scale, StreamHandle stream, SurfelStats& stats,
+                                const std::vector<Vec2f>* in_gps_interval = nullptr,
+                                std::vector<Vec2f>* out_gps_interval = nullptr);
 
 // Deduplicates points into 3D voxel grid centroids of side length `voxel_m` (meters).
+// When in_gps_rel and out_gps_interval are non-null, emits each voxel's exact observed relative
+// GPS timestamp interval {min_t, max_t} (or {NaN, NaN} if any contributing hit lacked valid GPS).
 std::vector<Vec3i> DedupVoxelCentroids(const std::vector<Vec3i>& points, Vec3i origin, Vec3f scale,
-                                       float voxel_m, StreamHandle stream);
+                                       float voxel_m, StreamHandle stream,
+                                       const std::vector<float>* in_gps_rel = nullptr,
+                                       std::vector<Vec2f>* out_gps_interval = nullptr);
 void ProjectNearest(const Surfel* points, size_t count, size_t images, const Projection* cameras,
                     const Vec3f* rays, float* nearest, int width, int height, StreamHandle stream);
 void ResolveNearest(float* depths, size_t count, StreamHandle stream);

@@ -876,12 +876,14 @@ void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
       out_best_dist[i] = std::sqrt(best_sq[i]);
   }
 }
-Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& output, double voxel,
-                  const Reconstruction* model,
-                  const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver,
-                  const std::function<void(const RoiCropBox&)>& on_roi_ready,
-                  const LasReachData* reach_cache, int workers,
-                  std::vector<uint8_t>* out_vertices_buf) {
+Json ExportLasPly(
+    const fs::path& las, const LasHeader& h, const fs::path& output, double voxel,
+    const Reconstruction* model,
+    const std::function<uint64_t(uint64_t voxel_points)>& cap_resolver,
+    const std::function<void(const RoiCropBox&)>& on_roi_ready, const LasReachData* reach_cache,
+    int workers, std::vector<uint8_t>* out_vertices_buf,
+    const std::function<void(const LasHeader&, const std::vector<LasPoint>&,
+                             std::vector<uint8_t>&)>& reach_point_filter) {
   if (!std::isfinite(voxel) || voxel <= 0 || fs::absolute(las) == fs::absolute(output))
     throw std::runtime_error("Invalid PLY voxel size or output");
   if (!out_vertices_buf && fs::exists(output))
@@ -1225,7 +1227,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
   double bucket_write_s = 0.0;
   const auto scan_started = std::chrono::steady_clock::now();
   auto process_chunk = [&](uint64_t start, const std::vector<LasPoint>& block,
-                           uint64_t total_records) {
+                           uint64_t total_records,
+                           const std::vector<uint8_t>* drop_mask = nullptr) {
     const size_t total = block.size();
     const size_t slices =
         total >= 4096 ? size_t(std::clamp(n_workers, 1, 16)) : size_t(1);
@@ -1244,7 +1247,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
       table.Reset(s_hi - s_lo);
       for (size_t k = s_lo; k < s_hi; ++k) {
         const auto& p = block[k];
-        if (!KeepLasPoint(p)) {
+        if (!KeepLasPoint(p) || (drop_mask && (*drop_mask)[k])) {
           ++sr.rejected;
           continue;
         }
@@ -1337,6 +1340,8 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
     const bool need_rgb = h.format == 2 || h.format == 3;
     if (need_rgb && !reach_cache->has_rgb)
       throw std::runtime_error("LAS reach cache is missing RGB channel data");
+    const bool need_gps = bool(reach_point_filter) && reach_cache->has_gps_time &&
+                          !reach_cache->gpstime_file.empty();
     rejected = reach_cache->excluded_count;
     culled = reach_cache->out_of_reach_count;
     {
@@ -1368,8 +1373,17 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
             if (!rgb_in)
               throw std::runtime_error("Cannot open LAS reach RGB cache");
           }
+          std::vector<char> gps_io(need_gps ? (4ULL << 20) : 0);
+          std::ifstream gps_in;
+          if (need_gps) {
+            gps_in.rdbuf()->pubsetbuf(gps_io.data(), std::streamsize(gps_io.size()));
+            gps_in.open(reach_cache->gpstime_file, std::ios::binary);
+            if (!gps_in)
+              throw std::runtime_error("Cannot open LAS reach GPS time cache");
+          }
           std::vector<std::array<int32_t, 3>> raw_buf(kReachChunk);
           std::vector<std::array<uint16_t, 3>> rgb_buf(need_rgb ? kReachChunk : 0);
+          std::vector<float> gps_buf(need_gps ? kReachChunk : 0);
           uint64_t offset = 0;
           size_t slot_idx = 0;
           while (offset < reach_cache->kept_count) {
@@ -1388,12 +1402,24 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
                 !rgb_in.read(reinterpret_cast<char*>(rgb_buf.data()),
                              std::streamsize(n * sizeof(std::array<uint16_t, 3>))))
               throw std::runtime_error("Truncated LAS reach RGB cache");
+            if (need_gps &&
+                !gps_in.read(reinterpret_cast<char*>(gps_buf.data()),
+                             std::streamsize(n * sizeof(float))))
+              throw std::runtime_error("Truncated LAS reach GPS time cache");
             auto& pts = slots[slot_idx].points;
             pts.resize(n);
             for (size_t i = 0; i < n; ++i) {
               pts[i].raw = raw_buf[i];
               pts[i].rgb = need_rgb ? rgb_buf[i] : std::array<uint16_t, 3>{127, 127, 127};
               pts[i].classification = 0;
+              if (need_gps) {
+                const float r = gps_buf[i];
+                pts[i].gps_time = std::isfinite(r)
+                                      ? (reach_cache->gps_t0 + double(r))
+                                      : std::numeric_limits<double>::quiet_NaN();
+              } else {
+                pts[i].gps_time = 0.0;
+              }
             }
             slots[slot_idx].start = offset;
             {
@@ -1431,6 +1457,7 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
         }
       } reader_guard{mu, cv_prod, stop, reader};
 
+      std::vector<uint8_t> reach_drop;
       size_t cons_idx = 0;
       for (;;) {
         {
@@ -1443,7 +1470,13 @@ Json ExportLasPly(const fs::path& las, const LasHeader& h, const fs::path& outpu
           if (!slots[cons_idx].ready && done)
             break;
         }
-        process_chunk(slots[cons_idx].start, slots[cons_idx].points, reach_cache->kept_count);
+        const std::vector<uint8_t>* drop_ptr = nullptr;
+        if (need_gps) {
+          reach_point_filter(h, slots[cons_idx].points, reach_drop);
+          drop_ptr = &reach_drop;
+        }
+        process_chunk(slots[cons_idx].start, slots[cons_idx].points, reach_cache->kept_count,
+                      drop_ptr);
         {
           std::lock_guard<std::mutex> lock(mu);
           slots[cons_idx].ready = false;

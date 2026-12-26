@@ -8,6 +8,9 @@ namespace geosun {
 struct Vec3i {
   int32_t x = 0, y = 0, z = 0;
 };
+struct alignas(8) Vec2f {
+  float x = 0.f, y = 0.f;
+};
 struct Vec3f {
   float x = 0.f, y = 0.f, z = 0.f;
 };

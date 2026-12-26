@@ -44,11 +44,20 @@ void ApplyRoiCropBoxToBundle(const Json& init, SceneBundle& bundle) {
   }
 }
 
+struct StaticMasksBuildResult {
+  fs::path masks_dir;
+  std::unique_ptr<LasSurfelCache> surfel_cache;
+};
+
 // Masks with the people that are persistent in the scene made static again (see StaticMasks),
-// cached in the work directory beside the masks they come from.
-fs::path BuildStaticMasks(const Scene& scene, const Reconstruction& selected,
-                          const ShutterMotion* motion, const fs::path& work, const Json& report,
-                          int cache_mb, const LasDriftWarp* drift_warp) {
+// cached in the work directory beside the masks they come from. On a cache miss, keeps the
+// already-built LasSurfelCache (with optional reach RGB + relative GPS timestamps) alive so
+// ExportBundle reuses it directly for ExportLasPly and Supervision LAS projection without a
+// second full-file LAS scan, dedup, or surfel normal estimation.
+StaticMasksBuildResult BuildStaticMasks(const Scene& scene, const Reconstruction& selected,
+                                        const ShutterMotion* motion, const fs::path& work,
+                                        const Json& report, int cache_mb,
+                                        const LasDriftWarp* drift_warp, bool save_rgb) {
   const auto source = work / "cache/masks", target = work / "cache/static_masks";
   Json inputs = Json::object();
   for (const auto& image : scene.images)
@@ -65,26 +74,27 @@ fs::path BuildStaticMasks(const Scene& scene, const Reconstruction& selected,
     request["motion_file"] = FileMetadata(work / "cache/shutter.json");
   if (fs::is_regular_file(target / "static_masks.json") &&
       ReadJson(target / "static_masks.json").at("request") == request)
-    return target;
+    return {target, nullptr};
   if (FileMetadata(scene.las) != scene.sources.at("las"))
     throw std::runtime_error("LAS changed since reconstruction; choose a new work directory");
   auto pending = target;
   pending += ".pending";
   ArchiveInterrupted(pending);
   fs::create_directories(pending);
+  const auto las_scratch = work / "cache/.las_shared_scratch";
+  RemoveAll(las_scratch);
   const auto header = ReadSceneLas(scene);
-  auto surfel_cache = std::make_unique<LasSurfelCache>(scene.las, header, work / "cache", cache_mb,
-                                                       &selected, false, nullptr, nullptr,
-                                                       drift_warp);
+  auto surfel_cache = std::make_unique<LasSurfelCache>(
+      scene.las, header, las_scratch, cache_mb, &selected, save_rgb, nullptr, nullptr, drift_warp,
+      /*retain_gps_for_dynamic_filter=*/true);
   const auto result =
       StaticMasks(scene, selected, motion, header, *surfel_cache,
                   [&](uint32_t id) { return source / (std::to_string(id) + ".png"); },
                   [&](uint32_t id) { return pending / (std::to_string(id) + ".png"); });
-  surfel_cache->Finish();
   WriteJson(pending / "static_masks.json", {{"request", request}, {"result", result}});
   RemoveAll(target);
   PublishDirectory(pending, target);
-  return target;
+  return {target, std::move(surfel_cache)};
 }
 }  // namespace
 
@@ -171,9 +181,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       (las_drift_warp && las_drift_warp->Active()) ? &*las_drift_warp : nullptr;
   std::unordered_map<uint32_t, CalibratedPhoto> calibrated_photos;
   std::unordered_map<uint32_t, double> blur_weights;
+  std::unique_ptr<LasSurfelCache> shared_surfel_cache;
   if (options.enabled && options.static_masks) {
-    masks = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
-                             options.cache_mb, active_las_warp);
+    auto built = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
+                                  options.cache_mb, active_las_warp, include_ply);
+    masks = std::move(built.masks_dir);
+    shared_surfel_cache = std::move(built.surfel_cache);
     static_request = {{"rules", StaticMaskRules()},
                       {"file", FileMetadata(masks / "static_masks.json")}};
     static_summary = ReadJson(masks / "static_masks.json").at("result");
@@ -358,7 +371,26 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_initialization{initialization_job};
-  std::unique_ptr<DynamicLasFilter> dynamic_las_filter;
+  std::shared_ptr<DynamicLasFilter> dynamic_las_filter;
+  if (options.enabled && options.static_masks) {
+    dynamic_las_filter =
+        std::make_shared<DynamicLasFilter>(scene, selected, masks, imu_time_offset);
+  }
+  const bool reuse_shared_surfels = options.enabled && shared_surfel_cache != nullptr;
+  const bool need_reach_from_proj = include_ply && !reuse_shared_surfels;
+  const bool ply_needs_dynamic_filter = reuse_shared_surfels && dynamic_las_filter != nullptr;
+  LasHeader shared_las_header;
+  if (reuse_shared_surfels) {
+    shared_las_header = ReadSceneLas(scene);
+    if (dynamic_las_filter)
+      shared_surfel_cache->PrimeDynamicFilterClock(shared_las_header, *dynamic_las_filter);
+    if (include_ply)
+      reach_promise.set_value(shared_surfel_cache->ReachData());
+    else
+      reach_promise.set_value(nullptr);
+  } else if (!options.enabled || !include_ply) {
+    reach_promise.set_value(nullptr);
+  }
   std::future<SupervisionLasProjections> las_proj_job;
   struct JoinLasProj {
     std::future<SupervisionLasProjections>& job;
@@ -367,13 +399,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_las_proj{las_proj_job};
-  if (options.enabled && options.static_masks) {
-    dynamic_las_filter =
-        std::make_unique<DynamicLasFilter>(scene, selected, masks, imu_time_offset);
-  }
-  const bool need_reach_from_proj = include_ply;
-  if (!options.enabled || !include_ply)
-    reach_promise.set_value(nullptr);
   if (options.enabled)
     las_proj_job = std::async(std::launch::async, [&] {
       struct ReachPromiseGuard {
@@ -388,37 +413,59 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           }
         }
       } reach_guard{reach_promise, need_reach_from_proj};
+      if (reuse_shared_surfels && dynamic_las_filter) {
+        const int dyn_workers = std::clamp(workers / 3, 2, 6);
+        shared_surfel_cache->ApplyDynamicFilter(shared_las_header, *dynamic_las_filter, true,
+                                                dyn_workers);
+      }
       auto res = PrepareSupervisionLasProjections(
-          scene, model, pending, options, rolling ? &motion : nullptr, nullptr,
-          need_reach_from_proj, need_reach_from_proj ? &reach_promise : nullptr,
-          dynamic_las_filter.get(), active_las_warp);
+          scene, model, pending, options, rolling ? &motion : nullptr,
+          reuse_shared_surfels ? shared_surfel_cache.get() : nullptr, need_reach_from_proj,
+          need_reach_from_proj ? &reach_promise : nullptr, dynamic_las_filter.get(),
+          active_las_warp);
       reach_guard.active = false;
       return res;
     });
   if (include_ply)
-    initialization_job = std::async(std::launch::async, [&] {
-      RoiPromiseGuard roi_guard{roi_promise};
-      Json init;
-      std::vector<uint8_t> ply_vertices_buf;
-      {
-        const auto reach_data = reach_future.get();
-        init = ExportLasPly(
-            scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
-            cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
-            reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr);
-      }
-      roi_guard.Fulfill(std::nullopt);
-      if (run_recolor) {
-        const uint64_t total_ply_pts = init.at("points").get<uint64_t>();
-        const Json diffuse_ply = RecolorPlyDiffuseBuffer(
-            ply_vertices_buf, total_ply_pts, pending / "sparse/0/points3D.ply", selected,
-            rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
-        init["color"] = "calibrated_multi_view_diffuse_srgb";
-        init["diffuse_recoloring"] = diffuse_ply;
-        init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
-      }
-      return init;
-    });
+    initialization_job = std::async(
+        std::launch::async,
+        [&, ply_filter = std::shared_ptr<const DynamicLasFilter>(
+                ply_needs_dynamic_filter ? dynamic_las_filter : nullptr)] {
+          RoiPromiseGuard roi_guard{roi_promise};
+          Json init;
+          std::vector<uint8_t> ply_vertices_buf;
+          {
+            const auto reach_data = reach_future.get();
+            std::function<void(const LasHeader&, const std::vector<LasPoint>&,
+                               std::vector<uint8_t>&)>
+                reach_filter;
+            if (ply_filter) {
+              reach_filter = [ply_filter, ply_workers](const LasHeader& fh,
+                                                       const std::vector<LasPoint>& pts,
+                                                       std::vector<uint8_t>& drop) {
+                uint64_t near_c = 0;
+                uint64_t sync_c = 0;
+                ply_filter->FilterPointsConst(fh, pts, drop, near_c, sync_c, ply_workers);
+              };
+            }
+            init = ExportLasPly(
+                scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
+                cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
+                reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr,
+                reach_filter);
+          }
+          roi_guard.Fulfill(std::nullopt);
+          if (run_recolor) {
+            const uint64_t total_ply_pts = init.at("points").get<uint64_t>();
+            const Json diffuse_ply = RecolorPlyDiffuseBuffer(
+                ply_vertices_buf, total_ply_pts, pending / "sparse/0/points3D.ply", selected,
+                rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
+            init["color"] = "calibrated_multi_view_diffuse_srgb";
+            init["diffuse_recoloring"] = diffuse_ply;
+            init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
+          }
+          return init;
+        });
   else
     roi_promise.set_value(std::nullopt);
   for (const auto* e : registered) {
@@ -526,6 +573,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::optional<SupervisionLasProjections> precomputed_las;
   if (options.enabled) {
     precomputed_las.emplace(las_proj_job.get());
+    shared_surfel_cache.reset();
     dynamic_las_filter.reset();
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,

@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
       {"Supervision_SeeThroughBlocksThroughGlassLas", geosun::TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque},
       {"RecolorPlyDiffuse_VisibilityFirstTier2AndDiffuseDepth", geosun::TestA5RecolorVisibilityFirstTier2AndDiffuseDepth},
       {"Monocular_ExtendedCloseupScaleAndHighSupportFoliageGate", geosun::TestA6ExtendedCloseupScaleAndHighSupportFoliageGate},
+      {"Supervision_SinglePassSurfelReuseAndDynamicFilterParity", geosun::TestB1SinglePassSurfelReuseAndDynamicFilterParity},
   };
 
   std::string filter;

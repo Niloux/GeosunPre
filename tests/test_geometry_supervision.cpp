@@ -4855,4 +4855,289 @@ void TestA6ExtendedCloseupScaleAndHighSupportFoliageGate() {
   }
 }
 
+void TestB1SinglePassSurfelReuseAndDynamicFilterParity() {
+  SelectCudaDevice(std::nullopt);
+  ComputeStream stream;
+
+  // Part 1: DedupVoxelCentroids timed aggregation preserves exact observed [min_t, max_t]
+  // timestamp intervals across arbitrarily long spans (no magic duration threshold), marks
+  // mixed-NaN voxels as {NaN, NaN}, and matches untimed centroids bit-for-bit.
+  {
+    const Vec3i origin{0, 0, 0};
+    const Vec3f scale{0.001f, 0.001f, 0.001f};
+    std::vector<Vec3i> pts{
+        // Voxel A (0..4 mm): 3 hits in [10.0, 10.2] -> {10.0, 10.2}
+        {1, 1, 1},
+        {2, 2, 2},
+        {3, 3, 3},
+        // Voxel B (100..104 mm): 2 hits 5.0 s apart (standing person OR multi-pass static) -> {5.0, 10.0}
+        {101, 101, 101},
+        {103, 103, 103},
+        // Voxel C (200..204 mm): 1 finite + 1 NaN -> {NaN, NaN}
+        {201, 201, 201},
+        {202, 202, 202},
+    };
+    std::vector<float> gps{10.0f, 10.1f, 10.2f, 5.0f, 10.0f, 20.0f,
+                           std::numeric_limits<float>::quiet_NaN()};
+    std::vector<Vec2f> out_gps;
+    const auto untimed =
+        supervision_gpu::DedupVoxelCentroids(pts, origin, scale, 0.005f, stream.Handle());
+    const auto timed = supervision_gpu::DedupVoxelCentroids(pts, origin, scale, 0.005f,
+                                                            stream.Handle(), &gps, &out_gps);
+    Require(timed.size() == 3 && untimed.size() == 3 && out_gps.size() == 3,
+            "DedupVoxelCentroids must emit 3 unique voxels");
+    for (size_t i = 0; i < 3; ++i) {
+      Require(timed[i].x == untimed[i].x && timed[i].y == untimed[i].y &&
+                  timed[i].z == untimed[i].z,
+              "Timed DedupVoxelCentroids centroids must match untimed centroids bit-for-bit");
+    }
+    bool saw_a = false, saw_b = false, saw_c = false;
+    for (size_t i = 0; i < 3; ++i) {
+      if (timed[i].x < 50) {
+        saw_a = true;
+        Require(std::isfinite(out_gps[i].x) && std::isfinite(out_gps[i].y) &&
+                    std::abs(out_gps[i].x - 10.0f) < 1e-4f &&
+                    std::abs(out_gps[i].y - 10.2f) < 1e-4f,
+                "Single-pass voxel must preserve exact observed [min_t, max_t] interval");
+      } else if (timed[i].x < 150) {
+        saw_b = true;
+        Require(std::isfinite(out_gps[i].x) && std::isfinite(out_gps[i].y) &&
+                    std::abs(out_gps[i].x - 5.0f) < 1e-4f &&
+                    std::abs(out_gps[i].y - 10.0f) < 1e-4f,
+                "Long-span voxel must preserve exact [min_t, max_t] interval for endpoint filtering");
+      } else {
+        saw_c = true;
+        Require(!std::isfinite(out_gps[i].x) && !std::isfinite(out_gps[i].y),
+                "Mixed finite+NaN voxel must emit {NaN, NaN}");
+      }
+    }
+    Require(saw_a && saw_b && saw_c, "All 3 dedup test voxels must be present");
+  }
+
+  // Part 2: SlabSurfels preserves 1-to-1 per-surfel relative GPS intervals across cell sorting.
+  {
+    const Vec3i origin{0, 0, 0};
+    const Vec3f scale{0.001f, 0.001f, 0.001f};
+    std::vector<Vec3i> pts{
+        {900, 0, 0}, {300, 0, 0}, {600, 0, 0}, {0, 0, 0},  // own (4)
+        {1200, 0, 0}, {1500, 0, 0},                        // halo (2)
+    };
+    std::vector<Vec2f> in_gps{{9.0f, 19.0f}, {3.0f, 13.0f}, {6.0f, 16.0f}, {0.0f, 10.0f}};
+    std::vector<Vec2f> out_gps;
+    supervision_gpu::SurfelStats st;
+    const auto surfels = supervision_gpu::SlabSurfels(pts, 4, origin, scale, stream.Handle(), st,
+                                                      &in_gps, &out_gps);
+    Require(surfels.size() == 4 && out_gps.size() == 4, "SlabSurfels must emit 4 own surfels");
+    for (size_t i = 0; i < 4; ++i) {
+      const float expected = float(surfels[i].raw.x) / 100.0f;
+      RequireNearScalar(out_gps[i].x, expected, 1e-5,
+                        "SlabSurfels out_gps_interval.x misaligned after cell-sort compaction");
+      RequireNearScalar(out_gps[i].y, expected + 10.0f, 1e-5,
+                        "SlabSurfels out_gps_interval.y misaligned after cell-sort compaction");
+    }
+  }
+
+  // Part 3: Full LasSurfelCache reuse (GPU-resident AND disk-streaming) + PrimeDynamicFilterClock
+  // + ApplyDynamicFilter + ExportLasPly reach_point_filter parity against baseline scan-time filter.
+  {
+    TempDirGuard tmp("b1_surfel_reuse");
+    const fs::path masks_dir = tmp.path / "masks";
+    const fs::path las_path = tmp.path / "scene.las";
+    fs::create_directories(masks_dir);
+
+    Camera cam;
+    cam.label = "R";
+    cam.width = 256;
+    cam.height = 256;
+    cam.params = {120.0, 120.0, 128.0, 128.0, 0.0, 0.0, 0.0, 0.0};
+
+    Scene scene;
+    scene.las = las_path;
+    scene.cameras = {cam, cam};
+    Exposure exp;
+    exp.id = 0;
+    exp.camera = 0;
+    exp.name = "00000-L.jpg";
+    exp.week = 2300;
+    exp.seconds = 1000.0;
+    scene.images = {exp};
+
+    Reconstruction model;
+    model.cameras = {cam, cam};
+    model.images.resize(1);
+    model.images[0].camera = 0;
+    model.images[0].registered = true;
+    model.images[0].pose = Pose();  // Identity pose at origin looking along +Z
+
+    // Mask: left half (x < 128) = static (255), right half (x >= 128) = dynamic (0).
+    Image mask = Image::Create(256, 256, 1, PixelType::U8, false);
+    for (int y = 0; y < 256; ++y) {
+      uint8_t* row = mask.Row<uint8_t>(y);
+      for (int x = 0; x < 256; ++x)
+        row[x] = (x < 128) ? 255 : 0;
+    }
+    WriteImage(masks_dir / "0.png", mask, 1);
+
+    const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+    const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+    std::vector<LasPoint> records;
+    auto push_patch = [&](double x0, double y0, double z0, double t, uint16_t r_val) {
+      // 7x7 dense patch (49 points, 1.5 cm spacing) so points pass MinNeighbours and get planar surfels.
+      for (int iy = -3; iy <= 3; ++iy) {
+        for (int ix = -3; ix <= 3; ++ix) {
+          LasPoint p;
+          p.raw = {int32_t(std::lround((x0 + ix * 0.015) / scale.x())),
+                   int32_t(std::lround((y0 + iy * 0.015) / scale.y())),
+                   int32_t(std::lround(z0 / scale.z()))};
+          p.rgb = {r_val, r_val, r_val};
+          p.classification = 0;
+          p.gps_time = t;
+          records.push_back(p);
+        }
+      }
+    };
+    // 1) Static left wall (x = -0.8 m, z = 2.0 m, t = 1000.0): must survive.
+    push_patch(-0.80, 0.0, 2.0, 1000.0, 20000);
+    // 2) Dynamic right pedestrian (x = +0.8 m, z = 2.0 m, t = 1000.1): must be culled (sync mask).
+    push_patch(+0.80, 0.0, 2.0, 1000.1, 40000);
+    // 3) Near-camera self-hit (x = -0.05 m, z = 0.15 m, t = 1000.0): must be culled (near cam < 0.30 m).
+    push_patch(-0.05, 0.0, 0.15, 1000.0, 50000);
+    // 4) Cross-pass static right surface (x = +0.8 m, z = 3.5 m, t = 1015.0): outside 0.6s window -> must survive!
+    push_patch(+0.80, 0.0, 3.5, 1015.0, 30000);
+
+    WriteSyntheticLas12Format3(las_path, origin, scale, records);
+    const LasHeader header = ReadLasHeader(las_path);
+
+    auto project_single = [&](LasSurfelCache& cache) -> Image {
+      Image depth;
+      ProjectLasDepths(cache, header, model, nullptr, 128,
+                       [&](uint32_t, Image&& d) { depth = std::move(d); });
+      return depth;
+    };
+
+    // Baseline: scan-time dynamic filtering.
+    DynamicLasFilter f_base(scene, model, masks_dir, 0.0);
+    const fs::path base_scratch = tmp.path / "base_scratch";
+    LasSurfelCache cache_base(las_path, header, base_scratch, 256, &model, true, nullptr, &f_base,
+                              nullptr, false);
+    const Image depth_base = project_single(cache_base);
+    const Json ply_base = ExportLasPly(las_path, header, tmp.path / "base.ply", 0.05, &model, {},
+                                       {}, cache_base.ReachData().get(), 2);
+    cache_base.Finish();
+
+    const auto st_base = f_base.Stats();
+    Require(st_base.synced_gps_time && st_base.clock_mode == "week_seconds",
+            "Baseline dynamic filter must lock week_seconds");
+    Require(st_base.culled_near_camera == 49 && st_base.culled_sync_mask == 49,
+            "Baseline dynamic filter must cull 49 near-cam + 49 sync-mask points");
+
+    auto run_reuse_case = [&](const std::string& label, int cache_mb) {
+      DynamicLasFilter f_reuse(scene, model, masks_dir, 0.0);
+      const fs::path reuse_scratch = tmp.path / ("reuse_" + label);
+      LasSurfelCache cache_reuse(las_path, header, reuse_scratch, cache_mb, &model, true, nullptr,
+                                 nullptr, nullptr, /*retain_gps_for_dynamic_filter=*/true);
+      cache_reuse.PrimeDynamicFilterClock(header, f_reuse);
+      Require(f_reuse.ClockChecked() && f_reuse.Stats().synced_gps_time &&
+                  f_reuse.Stats().clock_mode == "week_seconds",
+              "PrimeDynamicFilterClock must lock week_seconds before concurrent jobs (" + label +
+                  ")");
+
+      // PLY export runs concurrently using const FilterPointsConst callback.
+      const Json ply_reuse = ExportLasPly(
+          las_path, header, tmp.path / ("reuse_" + label + ".ply"), 0.05, &model, {}, {},
+          cache_reuse.ReachData().get(), 2, nullptr,
+          [&](const LasHeader& fh, const std::vector<LasPoint>& chunk, std::vector<uint8_t>& drop) {
+            uint64_t nc = 0, sc = 0;
+            f_reuse.FilterPointsConst(fh, chunk, drop, nc, sc, 2);
+          });
+
+      cache_reuse.ApplyDynamicFilter(header, f_reuse, true);
+      const Image depth_reuse = project_single(cache_reuse);
+      cache_reuse.Finish();
+
+      const auto st_reuse = f_reuse.Stats();
+      Require(st_reuse.clock_mode == st_base.clock_mode &&
+                  st_reuse.total_tested == st_base.total_tested &&
+                  st_reuse.culled_near_camera == st_base.culled_near_camera &&
+                  st_reuse.culled_sync_mask == st_base.culled_sync_mask,
+              "Reused surfel dynamic filter stats must match baseline (" + label + "): " +
+                  st_reuse.ToJson().dump() + " vs " + st_base.ToJson().dump());
+
+      Require(ply_reuse.at("points").get<uint64_t>() == ply_base.at("points").get<uint64_t>() &&
+                  ply_reuse.at("excluded_withheld_or_noise").get<uint64_t>() ==
+                      ply_base.at("excluded_withheld_or_noise").get<uint64_t>(),
+              "Reused reach_cache PLY export must match baseline vertex/rejected counts (" + label +
+                  ")");
+
+      Require(depth_reuse.width == depth_base.width && depth_reuse.height == depth_base.height,
+              "Projected depth dimensions mismatch");
+      size_t valid_left = 0, valid_right_far = 0, leaked_dynamic = 0;
+      for (int y = 0; y < depth_reuse.height; ++y) {
+        for (int x = 0; x < depth_reuse.width; ++x) {
+          const float dr = depth_reuse.At<float>(y, x);
+          const float db = depth_base.At<float>(y, x);
+          Require(std::abs(dr - db) <= 1e-4f,
+                  "Reused surfel depth map differs from baseline at (" + std::to_string(x) + "," +
+                      std::to_string(y) + "): " + std::to_string(dr) + " vs " + std::to_string(db));
+          if (dr > 0.f) {
+            if (x < depth_reuse.width / 2)
+              ++valid_left;
+            else if (dr > 3.0f)
+              ++valid_right_far;
+            else if (dr < 2.5f)
+              ++leaked_dynamic;
+          }
+        }
+      }
+      Require(valid_left > 0 && valid_right_far > 0 && leaked_dynamic == 0,
+              "Reused surfel projection must keep static+cross-pass and block dynamic (" + label +
+                  ")");
+      Require(!fs::exists(reuse_scratch),
+              "Scratch directory must be cleaned up after Finish() (" + label + ")");
+    };
+
+    run_reuse_case("gpu_resident", 256);
+    run_reuse_case("disk_streaming", 0);
+
+    // Part 4: Verify FilterRawPointsFromRelIntervals handles standing pedestrians (>1.2 s span)
+    // AND multi-pass static surfaces without any magic duration threshold.
+    {
+      // Add a second frame at t = 1003.0 s with the same right-half dynamic mask.
+      Scene scene2 = scene;
+      Exposure exp2 = exp;
+      exp2.id = 1;
+      exp2.name = "00001-L.jpg";
+      exp2.seconds = 1003.0;
+      scene2.images.push_back(exp2);
+      Reconstruction model2 = model;
+      model2.images.push_back(model.images[0]);
+      WriteImage(masks_dir / "1.png", mask, 1);
+
+      DynamicLasFilter f_int(scene2, model2, masks_dir, 0.0);
+      const std::vector<Vec3i> raws{
+          // 0: Standing pedestrian on right half hit at t=1000.0 and t=1003.0 (3.0 s > 1.2 s) -> DROP
+          {800, 0, 2000},
+          // 1: Static wall on right half occluded at t=1000.0, seen clear at t=1015.0 -> KEEP
+          {800, 0, 2000},
+          // 2: Static left wall hit at t=1000.0 and t=1003.0 -> KEEP
+          {-800, 0, 2000},
+      };
+      const std::vector<Vec2f> intervals{
+          {0.0f, 3.0f},
+          {0.0f, 15.0f},
+          {0.0f, 3.0f},
+      };
+      f_int.PrepareClockModeFromRelIntervals(header, 1000.0, intervals.data(), intervals.size());
+      std::vector<uint8_t> drop;
+      uint64_t nc = 0, sc = 0;
+      f_int.FilterRawPointsFromRelIntervals(header, raws.data(), sizeof(Vec3i), 1000.0,
+                                            intervals.data(), raws.size(), drop, nc, sc, 2);
+      Require(drop.size() == 3 && drop[0] == 1 && drop[1] == 0 && drop[2] == 0 && nc == 0 &&
+                  sc == 1,
+              "Interval dynamic filter must cull 3.0s standing pedestrian and preserve multi-pass "
+              "static wall");
+    }
+  }
+}
+
 }  // namespace geosun
