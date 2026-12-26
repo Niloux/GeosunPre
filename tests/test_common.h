@@ -337,5 +337,7 @@ void TestBatch1CropLasPngAndDeliveryRegressions();
 void TestBatch2AlgorithmAndCudaRegressions();
 void TestBatch3DeliveryCheckBundleAndInvariants();
 void TestBatch4P2EdgeCasesAndRegressions();
+void TestShutterSelectBaTracksCoversReadoutBands();
+void TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention();
 
 }  // namespace geosun

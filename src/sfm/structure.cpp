@@ -331,9 +331,12 @@ Json StructureCoverage(const Reconstruction& before, const Reconstruction& after
     previous[before.images[id].camera] += before.images[id].registered;
     next[after.images[id].camera] += after.images[id].registered;
   }
+  // Match FilterSparseStructure's minimum_track_length (2) and CleanSparseStructure's
+  // retained_planes definition: trimming a single outlier observation from a 3-view LAS plane
+  // point leaves a clean LAS-supported 2-view point rather than losing surface support.
   size_t retained = 0;
   for (const auto& plane : planes)
-    retained += after.points[plane.point].track.size() >= 3;
+    retained += after.points[plane.point].track.size() >= 2;
   std::vector<uint32_t> parent(after.images.size());
   std::iota(parent.begin(), parent.end(), 0);
   auto root = [&](uint32_t id) {

@@ -49,6 +49,15 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
 Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>& planes);
 // Names of the boolean checks that failed.
 Json FailedChecks(const Json& checks);
+// Local fixed-camera position uncertainty proxy (meters) from multi-view projection Jacobians.
+double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& point,
+                                const ShutterMotion* motion = nullptr);
+// Physically consistent fixed-camera position sigma limit: preserves max_sigma_base in the
+// near field and scales linearly with minimum viewing distance (max_relative_sigma * min_range)
+// in the mid/far field so distant well-triangulated LAS-backed structures are not pruned by a
+// single indoor absolute cap.
+double PointMaxSigmaM(const Reconstruction& model, const ModelPoint& point, double max_sigma_base,
+                      double max_relative_sigma = 0.01);
 Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
                            const AlignmentLimits& limits, const fs::path& las_sample_cache = {},
                            const ShutterMotion* motion = nullptr);

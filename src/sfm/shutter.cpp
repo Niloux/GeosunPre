@@ -711,43 +711,104 @@ std::set<uint64_t> SelectScreenTracks(const Reconstruction& source,
       }
   return selected;
 }
+}  // namespace
+
 std::set<uint64_t> SelectShutterBaTracks(const Reconstruction& model,
-                                         const std::set<uint64_t>& candidate_tracks,
-                                         size_t min_obs_per_image = 48) {
+                                         const std::set<uint64_t>& candidate_tracks, int axis,
+                                         size_t min_obs_per_image, size_t min_obs_per_band) {
+  constexpr size_t kBands = 4;
+  constexpr double kMinParallaxDeg = 1.5;
+  constexpr double kPreferredMinRangeM = 1.5;
+  const double max_cos_parallax = std::cos(kMinParallaxDeg * Pi / 180.0);
+
+  auto band_of = [&](const Observation& o) -> size_t {
+    const auto& img = model.images[o.image];
+    const auto& cam = model.cameras[img.camera];
+    const auto& px = img.pixels[o.feature];
+    const double coord = axis ? px.y() : px.x();
+    const double span = double(std::max(1, axis ? cam.height : cam.width));
+    return size_t(std::clamp(int(std::floor(coord / span * double(kBands))), 0, int(kBands) - 1));
+  };
+
+  std::vector<Eigen::Vector3d> centers(model.images.size(), Eigen::Vector3d::Zero());
+  for (size_t i = 0; i < model.images.size(); ++i)
+    if (model.images[i].registered)
+      centers[i] = model.images[i].pose.Center();
+
   std::set<uint64_t> selected;
-  std::vector<uint64_t> two_view;
+  struct TwoViewCandidate {
+    uint64_t id = 0;
+    uint8_t tier = 2;  // 0: parallax>=1.5 deg & range>=1.5m; 1: parallax>=1.5 deg near; 2: low parallax
+    double error = 0.0;
+    std::array<size_t, 2> bands{};
+  };
+  std::vector<TwoViewCandidate> two_view;
   two_view.reserve(candidate_tracks.size() / 2);
   std::vector<size_t> observations(model.images.size(), 0);
+  std::vector<std::array<size_t, kBands>> band_obs(model.images.size());
+  for (auto& b : band_obs)
+    b.fill(0);
+
   for (const uint64_t id : candidate_tracks) {
-    if (model.points[id].track.size() >= 3) {
+    const auto& pt = model.points[id];
+    if (pt.track.size() >= 3) {
       selected.insert(id);
-      for (const auto& o : model.points[id].track)
+      for (const auto& o : pt.track) {
         ++observations[o.image];
-    } else {
-      two_view.push_back(id);
+        ++band_obs[o.image][band_of(o)];
+      }
+    } else if (pt.track.size() == 2) {
+      const auto& o0 = pt.track[0];
+      const auto& o1 = pt.track[1];
+      const Eigen::Vector3d v0 = pt.xyz - centers[o0.image];
+      const Eigen::Vector3d v1 = pt.xyz - centers[o1.image];
+      const double r0 = v0.norm(), r1 = v1.norm();
+      uint8_t tier = 2;
+      if (r0 > 1e-6 && r1 > 1e-6 && std::isfinite(r0) && std::isfinite(r1)) {
+        const double cos_p = v0.dot(v1) / (r0 * r1);
+        if (cos_p <= max_cos_parallax)
+          tier = (std::min(r0, r1) >= kPreferredMinRangeM) ? uint8_t(0) : uint8_t(1);
+      }
+      two_view.push_back({id, tier, std::isfinite(pt.error) ? pt.error : INFINITY,
+                          {band_of(o0), band_of(o1)}});
     }
   }
   if (two_view.empty())
     return selected;
-  std::sort(two_view.begin(), two_view.end(), [&](uint64_t a, uint64_t b) {
-    const double ea = model.points[a].error;
-    const double eb = model.points[b].error;
-    return ea != eb ? ea < eb : a < b;
+
+  // Supplement under-covered frames AND under-covered readout-axis bands so per-image shutter
+  // rotation omega remains well-constrained across the full readout lever arm (s in [-0.5, 0.5])
+  // even on fast-stride scenes where 3+ view tracks cluster near the center band.
+  std::sort(two_view.begin(), two_view.end(), [](const TwoViewCandidate& a, const TwoViewCandidate& b) {
+    if (a.tier != b.tier)
+      return a.tier < b.tier;
+    if (a.error != b.error)
+      return a.error < b.error;
+    return a.id < b.id;
   });
-  for (const uint64_t id : two_view) {
-    const auto& track = model.points[id].track;
-    const bool needed = std::any_of(track.begin(), track.end(), [&](const Observation& o) {
-      return observations[o.image] < min_obs_per_image;
-    });
+  for (const auto& cand : two_view) {
+    const auto& track = model.points[cand.id].track;
+    const bool allow_band_fill = (cand.tier <= 1) && (min_obs_per_band > 0);
+    bool needed = false;
+    for (size_t k = 0; k < 2; ++k) {
+      const uint32_t img = track[k].image;
+      if (observations[img] < min_obs_per_image ||
+          (allow_band_fill && band_obs[img][cand.bands[k]] < min_obs_per_band)) {
+        needed = true;
+        break;
+      }
+    }
     if (!needed)
       continue;
-    selected.insert(id);
-    for (const auto& o : track)
-      ++observations[o.image];
+    selected.insert(cand.id);
+    for (size_t k = 0; k < 2; ++k) {
+      const uint32_t img = track[k].image;
+      ++observations[img];
+      ++band_obs[img][cand.bands[k]];
+    }
   }
   return selected;
 }
-}  // namespace
 
 Eigen::Vector3d SeedPointForUpdatedPoses(const std::vector<Pose>& old_poses,
                                          const Reconstruction& model, const ShutterMotion& motion,
@@ -962,7 +1023,7 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   for (const uint64_t id : inputs.training)
     if (HasPositiveShutterDepth(model, motion, model.points[id]))
       active_training.insert(id);
-  const auto ba_training = SelectShutterBaTracks(model, active_training);
+  const auto ba_training = SelectShutterBaTracks(model, active_training, axis);
   Log(std::string("Rolling-shutter readout along ") + (axis ? "rows" : "columns") + " (" +
       std::to_string(ba_training.size()) + "/" + std::to_string(active_training.size()) +
       " BA tracks)");
@@ -1496,7 +1557,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
       all_tracks.insert(id);
       model.points[id].error = ShutterPointError(model, motion, model.points[id]);
     }
-    polish_ba_tracks = SelectShutterBaTracks(model, all_tracks);
+    polish_ba_tracks = SelectShutterBaTracks(model, all_tracks, motion.axis);
     polish_planes = UpdatePolishPlanes(inputs.las_surface, model, all_tracks,
                                        inputs.plane_max_distance, polish_plane_state);
     const double before_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));

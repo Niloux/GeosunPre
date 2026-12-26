@@ -82,6 +82,10 @@ bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool p
 bool PolishPlaneFitImproved(double before_p90, double after_p90);
 double PerImageValidationLimit(double before_median, double allowance, double scene_before_median,
                                double scene_after_median);
+std::set<uint64_t> SelectShutterBaTracks(const Reconstruction& model,
+                                         const std::set<uint64_t>& candidate_tracks, int axis,
+                                         size_t min_obs_per_image = 48,
+                                         size_t min_obs_per_band = 16);
 // Transports a pre-BA 3D point seed into updated camera poses (with triangulation fallback if
 // needed) so held-out validation and excluded-track refit do not fail at z <= 0 when LAS planes
 // shift a near-field camera block during shutter BA.

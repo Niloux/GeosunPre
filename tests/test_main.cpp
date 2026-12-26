@@ -113,6 +113,8 @@ int main(int argc, char** argv) {
       {"Batch2_AlgorithmAndCudaRegressions", geosun::TestBatch2AlgorithmAndCudaRegressions},
       {"Batch3_DeliveryCheckBundleAndInvariants", geosun::TestBatch3DeliveryCheckBundleAndInvariants},
       {"Batch4_P2EdgeCasesAndRegressions", geosun::TestBatch4P2EdgeCasesAndRegressions},
+      {"Shutter_SelectBaTracksCoversReadoutBands", geosun::TestShutterSelectBaTracksCoversReadoutBands},
+      {"Cleanup_RangeScaledSigmaAndTwoViewPlaneRetention", geosun::TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention},
   };
 
   std::string filter;

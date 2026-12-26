@@ -490,9 +490,8 @@ Similarity RefineSimilarity(const Points& source, const Points& target, Similari
 
 }  // namespace
 
-namespace {
 double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& point,
-                                const ShutterMotion* motion = nullptr) {
+                                const ShutterMotion* motion) {
   // Local uncertainty proxy with camera parameters fixed, not absolute accuracy.
   Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
   for (const auto& o : point.track) {
@@ -524,6 +523,8 @@ double FixedCameraPositionSigma(const Reconstruction& model, const ModelPoint& p
     return INFINITY;
   return std::max(.5, point.error) / std::sqrt(std::max(min_eig, 1e-18));
 }
+
+namespace {
 std::vector<double> LasSupportDistances(const Scene& scene, const Reconstruction& model,
                                         const LasHeader& header, double maximum,
                                         const fs::path& las_sample_cache, Json& report) {
@@ -861,6 +862,26 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
   return LasPlaneConstraints(BuildLasPlaneIndex(scene, workers, las_sample_cache), model,
                              max_distance, max_error);
 }
+double PointMaxSigmaM(const Reconstruction& model, const ModelPoint& point, double max_sigma_base,
+                      double max_relative_sigma) {
+  if (!std::isfinite(max_sigma_base) || max_sigma_base < 0.0)
+    throw std::invalid_argument("max_sigma_base must be finite and non-negative");
+  if (!std::isfinite(max_relative_sigma) || max_relative_sigma < 0.0)
+    throw std::invalid_argument("max_relative_sigma must be finite and non-negative");
+  if (!point.xyz.allFinite() || point.track.empty() || max_relative_sigma == 0.0)
+    return max_sigma_base;
+  double min_range_sq = INFINITY;
+  for (const auto& o : point.track) {
+    if (o.image >= model.images.size() || !model.images[o.image].registered)
+      continue;
+    const double d2 = (point.xyz - model.images[o.image].pose.Center()).squaredNorm();
+    if (std::isfinite(d2) && d2 < min_range_sq)
+      min_range_sq = d2;
+  }
+  if (!std::isfinite(min_range_sq) || min_range_sq <= 0.0)
+    return max_sigma_base;
+  return std::max(max_sigma_base, max_relative_sigma * std::sqrt(min_range_sq));
+}
 Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
                            const AlignmentLimits& limits, const fs::path& las_sample_cache,
                            const ShutterMotion* motion) {
@@ -868,6 +889,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
   // seed 3DGS when parallax, depth precision and LAS support pass.
   constexpr size_t minimum_track_length = 2;
   constexpr double minimum_parallax_degrees = 1.5;
+  constexpr double max_relative_sigma = 0.01;
   const auto header = ReadSceneLas(scene);
   const double max_error = std::min(3., limits.p90_px),
                max_sigma = std::max(.5 * limits.median_m, 3 * header.scale.maxCoeff()),
@@ -886,7 +908,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
       continue;
     }
     const double sigma = FixedCameraPositionSigma(model, point, motion);
-    if (sigma > max_sigma) {
+    if (sigma > PointMaxSigmaM(model, point, max_sigma, max_relative_sigma)) {
       point.track.clear();
       ++uncertain;
       continue;
@@ -957,7 +979,8 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
       if (point.track.empty())
         continue;
       if (point.track.size() < minimum_track_length ||
-          FixedCameraPositionSigma(model, point, motion) > max_sigma)
+          FixedCameraPositionSigma(model, point, motion) >
+              PointMaxSigmaM(model, point, max_sigma, max_relative_sigma))
         point.track.clear();
     }
     if (refined_any) {
@@ -1027,6 +1050,7 @@ Json FilterSparseStructure(const Scene& scene, Reconstruction& model,
             {"minimum_parallax_degrees", minimum_parallax_degrees},
             {"maximum_reprojection_px", max_error},
             {"maximum_sigma_proxy_m", max_sigma},
+            {"maximum_relative_sigma_proxy", max_relative_sigma},
             {"maximum_nearest_las_m", max_distance}}}};
 }
 namespace {

@@ -6574,5 +6574,271 @@ void TestGlobalSfmPeriodicSpatialAliasing() {
   }
 }
 
+void TestShutterSelectBaTracksCoversReadoutBands() {
+  Reconstruction model;
+  model.cameras = {MakeFisheyeCamera(0), MakeFisheyeCamera(1)};
+  model.images.resize(3);
+  const std::array<Eigen::Vector3d, 3> centers{
+      Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Vector3d(3.0, 0.0, 0.0),
+      Eigen::Vector3d(6.0, 0.0, 0.0)};
+  for (uint32_t i = 0; i < 3; ++i) {
+    model.images[i].camera = 0;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -centers[i]);
+  }
+  const auto& cam = model.cameras[0];
+  std::set<uint64_t> candidates;
+
+  auto add_pt = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& imgs,
+                    double forced_y, double err) -> uint64_t {
+    const uint64_t pid = model.points.size();
+    ModelPoint pt;
+    pt.xyz = xyz;
+    pt.error = err;
+    for (uint32_t im : imgs) {
+      const Eigen::Vector2d proj = cam.Project(model.images[im].pose.Apply(xyz));
+      const Eigen::Vector2d px(std::clamp(proj.x(), 100.0, double(cam.width - 100)), forced_y);
+      const uint32_t fid = uint32_t(model.images[im].pixels.size());
+      model.images[im].pixels.push_back(px);
+      model.images[im].points.push_back(NoPoint);
+      pt.track.push_back({im, fid});
+    }
+    model.points.push_back(std::move(pt));
+    candidates.insert(pid);
+    return pid;
+  };
+
+  // 80 3-view tracks clustered strictly in the center readout bands (y in [1350, 2250] => bands 1,2),
+  // leaving readout lever-arm ends (band 0: y < 900, band 3: y >= 2700) completely uncovered.
+  for (int k = 0; k < 80; ++k) {
+    const double y = (k % 2 == 0) ? 1400.0 : 2200.0;
+    add_pt({3.0 + 0.05 * double(k - 40), 0.0, 12.0}, {0, 1, 2}, y, 0.5);
+  }
+  // 25 high-parallax mid/far 2-view tracks in band 0 (y = 300) and 25 in band 3 (y = 3300).
+  std::set<uint64_t> far_band_ids, near_band_ids, low_par_ids, redundant_mid_ids;
+  for (int k = 0; k < 25; ++k) {
+    far_band_ids.insert(add_pt({1.5 + 0.1 * double(k - 12), -6.0, 15.0}, {0, 1}, 300.0, 0.6 + 0.01 * k));
+    far_band_ids.insert(add_pt({1.5 + 0.1 * double(k - 12), 6.0, 15.0}, {0, 1}, 3300.0, 0.6 + 0.01 * k));
+  }
+  // 10 near-field (< 1.5 m) 2-view tracks in band 0 with lower error (must lose priority to Tier 0).
+  for (int k = 0; k < 10; ++k)
+    near_band_ids.insert(add_pt({0.2 + 0.02 * k, -0.3, 1.0}, {0, 1}, 250.0, 0.1));
+  // 20 low-parallax (< 1.5 deg, d = 300 m, B = 3 m -> 0.57 deg) 2-view tracks in band 0 (must NOT fill bands).
+  for (int k = 0; k < 20; ++k)
+    low_par_ids.insert(add_pt({1.5 + 0.1 * k, -10.0, 300.0}, {0, 1}, 200.0, 0.05));
+  // 30 redundant 2-view tracks in already-covered center band 1 (must NOT be selected).
+  for (int k = 0; k < 30; ++k)
+    redundant_mid_ids.insert(add_pt({1.5 + 0.1 * k, 0.0, 10.0}, {0, 1}, 1450.0, 0.2));
+
+  model.RebuildReferences();
+  const auto sel = SelectShutterBaTracks(model, candidates, /*axis=*/1, 48, 16);
+
+  // Count selected band coverage on image 0.
+  std::array<size_t, 4> band_cnt{};
+  size_t picked_far = 0, picked_near = 0, picked_low_par = 0, picked_redundant = 0;
+  for (uint64_t pid : sel) {
+    if (far_band_ids.count(pid))
+      ++picked_far;
+    if (near_band_ids.count(pid))
+      ++picked_near;
+    if (low_par_ids.count(pid))
+      ++picked_low_par;
+    if (redundant_mid_ids.count(pid))
+      ++picked_redundant;
+    for (const auto& o : model.points[pid].track) {
+      if (o.image == 0) {
+        const size_t b = size_t(std::clamp(int(std::floor(model.images[0].pixels[o.feature].y() /
+                                                          double(cam.height) * 4.0)),
+                                           0, 3));
+        ++band_cnt[b];
+      }
+    }
+  }
+  Require(band_cnt[0] == 16 && band_cnt[3] == 16,
+          "Top and bottom readout bands must each be filled to 16 tracks");
+  Require(picked_far == 32, "Tier-0 far/mid parallax 2-view tracks must fill both bands");
+  Require(picked_near == 0, "Near-field (<1.5 m) 2-view tracks must not pre-empt Tier-0 tracks");
+  Require(picked_low_par == 0, "Low-parallax (<1.5 deg) 2-view tracks must not fill readout bands");
+  Require(picked_redundant == 0, "Already-covered center band must not pull redundant 2-view tracks");
+}
+
+void TestCleanupRangeScaledSigmaAndTwoViewPlaneRetention() {
+  TempDirGuard tmp("cleanup_range_sigma");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& p) -> std::array<int32_t, 3> {
+    return {int32_t(std::llround(p.x() / scale.x())), int32_t(std::llround(p.y() / scale.y())),
+            int32_t(std::llround(p.z() / scale.z()))};
+  };
+
+  // Build two clean planar LAS walls:
+  // 1) Near wall at z = 3.0 m, x in [-3, 3], y in [-2, 2]
+  // 2) Far substation structure wall at z = 25.0 m, x in [-12, 12], y in [-8, 8]
+  std::vector<LasPoint> records;
+  for (int ix = -60; ix <= 60; ++ix) {
+    for (int iy = -40; iy <= 40; ++iy) {
+      LasPoint p{};
+      p.raw = to_raw({0.05 * ix, 0.05 * iy, 3.0});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  for (int ix = -60; ix <= 60; ++ix) {
+    for (int iy = -40; iy <= 40; ++iy) {
+      LasPoint p{};
+      p.raw = to_raw({0.20 * ix, 0.20 * iy, 25.0});
+      p.classification = 2;
+      records.push_back(p);
+    }
+  }
+  const fs::path las_path = tmp.path / "range_sigma.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const fs::path nav_path = tmp.path / "pos.txt";
+  const fs::path enh_path = tmp.path / "enh.txt";
+  {
+    std::ofstream fn(nav_path), fe(enh_path);
+    fn << std::fixed << std::setprecision(6);
+    fe << std::fixed << std::setprecision(6);
+    const std::array<Eigen::Vector3d, 4> pts{{Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(10, 0, 0),
+                                              Eigen::Vector3d(10, 10, 0),
+                                              Eigen::Vector3d(0, 10, 5)}};
+    for (size_t i = 0; i < pts.size(); ++i) {
+      fn << "2400 " << (100.0 + double(i)) << ' ' << (pts[i].x() + 1e3) << ' '
+         << (pts[i].y() + 1e3) << ' ' << (pts[i].z() + 1e3) << '\n';
+      fe << "2400 " << (100.0 + double(i)) << ' ' << pts[i].x() << ' ' << pts[i].y() << ' '
+         << pts[i].z() << '\n';
+    }
+  }
+
+  const Camera cam0 = MakeFisheyeCamera(0);
+  const Camera cam1 = MakeFisheyeCamera(1);
+  Scene scene;
+  scene.las = las_path;
+  scene.navigation = nav_path;
+  scene.enh = enh_path;
+  scene.cameras = {cam0, cam1};
+  Reconstruction model;
+  model.cameras = scene.cameras;
+
+  // 8 cameras along x in [-2.1, +2.1] at z = 0 (baseline ~4.2 m => at z = 25 m parallax ~9.6 deg,
+  // FixedCameraPositionSigma ~0.075 m > 0.05 m absolute cap, but <= 0.25 m = 1% * 25 m!).
+  const uint32_t n_imgs = 8;
+  scene.images.resize(n_imgs);
+  model.images.resize(n_imgs);
+  for (uint32_t i = 0; i < n_imgs; ++i) {
+    const Eigen::Vector3d c(-2.1 + 0.6 * double(i), (i % 2 == 0) ? -0.15 : 0.15, 0.0);
+    scene.images[i].id = i;
+    scene.images[i].camera = i % 2;
+    scene.images[i].week = 2400;
+    scene.images[i].seconds = 100.0 + double(i);
+    scene.images[i].name = (i % 2 == 0 ? "L/r_" : "R/r_") + std::to_string(i) + ".JPG";
+    scene.images[i].navigation_raw = c + Eigen::Vector3d(1e3, 1e3, 1e3);
+    model.images[i].camera = i % 2;
+    model.images[i].registered = true;
+    model.images[i].pose.Set(Eigen::Quaterniond::Identity(), -c);
+  }
+
+  auto add_point = [&](const Eigen::Vector3d& xyz, const std::vector<uint32_t>& imgs,
+                       int bad_obs_idx = -1, double bad_shift_px = 0.0) -> uint64_t {
+    const uint64_t pid = model.points.size();
+    ModelPoint pt;
+    pt.xyz = xyz;
+    double err_sum = 0.0;
+    for (size_t k = 0; k < imgs.size(); ++k) {
+      const uint32_t im = imgs[k];
+      const auto& cam = model.cameras[model.images[im].camera];
+      const Eigen::Vector3d v = model.images[im].pose.Apply(xyz);
+      Eigen::Vector2d px = cam.Project(v);
+      if (int(k) == bad_obs_idx) {
+        px.x() += bad_shift_px;
+        err_sum += std::abs(bad_shift_px);
+      }
+      const uint32_t fid = uint32_t(model.images[im].pixels.size());
+      model.images[im].pixels.push_back(px);
+      model.images[im].points.push_back(NoPoint);
+      pt.track.push_back({im, fid});
+    }
+    pt.error = pt.track.empty() ? 0.0 : err_sum / double(pt.track.size());
+    model.points.push_back(std::move(pt));
+    return pid;
+  };
+
+  // 1) 180 clean near-wall points seen by all 8 views (guarantee >= 32 obs, >= 8 cells per image).
+  for (int ix = -7; ix <= 7; ++ix)
+    for (int iy = -5; iy <= 6; ++iy)
+      add_point({0.38 * ix, 0.30 * iy, 3.0}, {0, 1, 2, 3, 4, 5, 6, 7});
+
+  // 2) 100 clean far-wall (z = 25 m) 3-view points with ~7-9 deg parallax:
+  //    their FixedCameraPositionSigma is ~0.07-0.14 m (would ALL be killed by old 5 cm cap,
+  //    causing > 10% las_supported_track_retention failure!).
+  std::vector<uint64_t> far_good_ids;
+  for (int ix = -4; ix <= 5; ++ix)
+    for (int iy = -4; iy <= 5; ++iy)
+      far_good_ids.push_back(add_point({1.5 * ix, 1.2 * iy, 25.0}, {0, 3, 7}));
+
+  // 3) 40 3-view near-wall points where 1 observation has a 4.5 px outlier (mean err = 1.5 <= 2.0,
+  //    so all 40 enter LasPlaneConstraints). Cleanup trims the bad obs leaving a clean 2-view point.
+  std::vector<uint64_t> trimmed_to_two_ids;
+  for (int k = 0; k < 40; ++k) {
+    const double x = -2.0 + 0.1 * double(k);
+    const double y = (k % 2 == 0) ? -1.4 : 1.4;
+    trimmed_to_two_ids.push_back(add_point({x, y, 3.0}, {0, 4, 7}, /*bad_obs_idx=*/2, 4.5));
+  }
+
+  // 4) 10 genuinely bad far-wall low-parallax points (cameras 0 & 1, baseline 0.6 m at z=25 m ->
+  //    parallax ~1.37 deg < 1.5 deg or sigma ~0.55 m > 0.25 m -> must be pruned!).
+  std::vector<uint64_t> far_bad_ids;
+  for (int k = 0; k < 10; ++k)
+    far_bad_ids.push_back(add_point({-5.0 + double(k), 0.0, 25.0}, {0, 1, 2}));
+  // Make far_bad_ids have 2.0 px reprojection error so sigma exceeds 1% * 25m = 0.25 m even with 3 views (B=1.2m).
+  for (uint64_t pid : far_bad_ids) {
+    auto& pt = model.points[pid];
+    for (const auto& o : pt.track)
+      model.images[o.image].pixels[o.feature].x() += 1.8;
+    pt.error = 1.8;
+  }
+
+  model.RebuildReferences();
+
+  // Verify PointMaxSigmaM preserves near cap and scales linearly in far field.
+  RequireNearScalar(PointMaxSigmaM(model, model.points[0], 0.05, 0.01), 0.05, 1e-12,
+                    "Near-field (<5 m) PointMaxSigmaM must stay strictly at 5 cm base");
+  Require(PointMaxSigmaM(model, model.points[far_good_ids[0]], 0.05, 0.01) >= 0.24,
+          "Far-field (25 m) PointMaxSigmaM must scale to ~1% of range (~0.25 m)");
+  // Verify far_good actually had sigma > 0.05 m (proving old fixed 5 cm cap would have killed them).
+  size_t far_over_5cm = 0;
+  for (uint64_t pid : far_good_ids)
+    if (FixedCameraPositionSigma(model, model.points[pid]) > 0.05)
+      ++far_over_5cm;
+  Require(far_over_5cm >= 80, "Test fixture must exercise far LAS points with sigma > 5 cm");
+
+  AlignmentLimits limits;
+  limits.median_m = 0.10;
+  limits.p90_m = 0.20;
+  const auto res = CleanSparseStructure(scene, model, 4, limits);
+  Require(res.accepted, "CleanSparseStructure must accept with range-scaled sigma and 2-view plane retention: " +
+                            res.report.dump());
+
+  size_t kept_far_good = 0, kept_trimmed_two = 0, kept_far_bad = 0;
+  for (uint64_t pid : far_good_ids)
+    if (res.candidate.points[pid].track.size() >= 3)
+      ++kept_far_good;
+  for (uint64_t pid : trimmed_to_two_ids)
+    if (res.candidate.points[pid].track.size() == 2)
+      ++kept_trimmed_two;
+  for (uint64_t pid : far_bad_ids)
+    if (!res.candidate.points[pid].track.empty())
+      ++kept_far_bad;
+
+  Require(kept_far_good >= 95,
+          "Well-triangulated 25 m LAS-backed points must be retained, kept=" +
+              std::to_string(kept_far_good));
+  Require(kept_trimmed_two >= 38,
+          "3-view LAS plane points with 1 bad obs must be trimmed to clean 2-view and retained, kept=" +
+              std::to_string(kept_trimmed_two));
+  Require(kept_far_bad == 0,
+          "High-sigma far-field points (>1% range) must still be pruned, kept=" +
+              std::to_string(kept_far_bad));
+}
 
 }  // namespace geosun

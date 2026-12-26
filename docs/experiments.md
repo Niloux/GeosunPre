@@ -818,3 +818,26 @@
     - 交付二进制脱敏与版本审计：`gs_pre.exe` 与 `geosun_sdk.dll` 均 `ProductVersion = 2.0.0`、`FileVersion = 2.0.0`，ASCII 与 UTF-16LE 禁用正则命中均为 **`0`**。
     - 脚本与 Python 门禁：`package.ps1` / `tools/windows/{build,package-sdk,prepare-models}.ps1` PowerShell AST 解析 `4/4` OK；`tools/models/test_ssnet_export.py`（`-B`）`3/3` OK；`geosunpre.exe check` 回读 `work/review-regression-20261226/{小场景,厦门室内}/pre` 均 `passed: true`。
   - **未验证项**：① 尚未针对本次 5 景回归产物跑下游 `GeosunSplat` 训练视觉对照；② 尚未实际执行 `package.ps1 -Delivery` 完整交付包生成（仅通过脚本 AST 解析及对 `gs_pre.exe` / `geosun_sdk.dll` 执行同口径脱敏与版本门禁验证）。
+
+## 58. 第一性原理算法缺陷根治与系统提速专项（Phase A 算法根治 + Phase B 性能提速，2026-12-27）
+
+本专项基于 §55 15 场景基线（[work/regression-20261226](../work/regression-20261226)）与 §57 审后主线，按“先根治算法短板（A1–A6）、再系统提速（B1–B4）”分里程碑推进；每项均要求第一性原理根因修复、TDD 单测、Dev/Delivery 双构建 `/W4` 零新增告警及独立目录实景回归验证。
+
+### A1. 稀疏清理测距缩放不确定度口径 + 卷帘 BA 读出轴分带覆盖修复
+
+- **根因诊断**：
+  1. **`FilterSparseStructure` 固定 `5 cm` 绝对上限误杀中远景真实 LAS 支撑点**：按三角化几何关系，深度不确定度代理 `FixedCameraPositionSigma` 与最近相机距离 $d_{\min}$ 成正比（`电力` 在 $d = 20\text{–}40\text{ m}$、视差 $10^\circ$ 下理论不确定度约 $12\text{ cm}$），原固定 `0.05 m` 上限将 `电力` $10\text{–}20\text{ m}$ 的 `41%` 与 $20\text{–}40\text{ m}$ 的 `83%` 有效 LAS 支撑点误删，导致 `las_supported_track_retention` 跌至 `88.93%`（`< 90%`）而整景拒收 `cleanup`。
+  2. **`StructureCoverage` 口径自相矛盾**：`FilterSparseStructure` 允许 `minimum_track_length = 2` 且 `CleanSparseStructure` 对 `retained_planes` 按 `>= 2` 计数，但 `StructureCoverage` 却硬要求 `track.size() >= 3`，导致 `友好医院` 在 3-view 点剔除 1 条离群观测后被误判为失支撑（`89.47% < 90%`），拒收 `cleanup` 而遗留全库最差重投影 `1.156 / 3.179 px`。
+  3. **`SelectShutterBaTracks` 读出轴杠杆臂饥饿**：快速步幅场景（`电力`）下 `3+` 视图轨迹集中在像面中带，原策略在总观测 `>= 48` 时直接截断全部 2-view 轨迹，导致外读出带（`s` 靠近 `±0.5`）缺少有效观测约束单帧卷帘角速度 `ω`。
+- **根因改造**：
+  - [src/alignment/alignment.h](../src/alignment/alignment.h) / [src/alignment/alignment.cpp](../src/alignment/alignment.cpp)：引入按最近相机距离缩放的不确定度上限 `PointMaxSigmaM = max(0.05 m, 0.01 * d_min)`（`<= 5 m` 严格保持 `5 cm`、中远景 `1%` 相对精度），保持 `10 cm` LAS 支撑与 `1.5°` 视差门槛不变。
+  - [src/sfm/structure.cpp](../src/sfm/structure.cpp)：`StructureCoverage` `las_supported_track_retention` 对齐 `FilterSparseStructure` 与 `retained_planes` 口径（`track.size() >= 2`）。
+  - [src/sfm/shutter_internal.h](../src/sfm/shutter_internal.h) / [src/sfm/shutter.cpp](../src/sfm/shutter.cpp)：升级 `SelectShutterBaTracks` 沿读出轴分 4 带（`min_obs_per_band = 16`），优先按 3 档（Tier 0 `>= 1.5° && d >= 1.5 m`、Tier 1 `>= 1.5°` 近景、Tier 2 仅作总观测 `< 48` 兜底）补齐读出带杠杆臂；同步更新 [docs/reconstruction.md](reconstruction.md)。
+  - [tests/test_sfm_alignment.cpp](../tests/test_sfm_alignment.cpp)：新增 `Shutter_SelectBaTracksCoversReadoutBands` 与 `Cleanup_RangeScaledSigmaAndTwoViewPlaneRetention`（总单测 `109` 项）。
+- **验证与实景回归（[work/a1-20261227](../work/a1-20261227)，Dev & Delivery `/W4` 零新增告警、CTest 2/2 PASS、3/3 `check` PASS）**：
+
+| 场景 | 注册 | `cleanup.used` (`LAS 留存`) | 重投影 `med/p90` (px) | 平面 `med/p90` (mm) | 备注 |
+| --- | :---: | :---: | :---: | :---: | --- |
+| **`友好医院`** | `594 → 594` | `F → T` (`89.47% → 93.80%`) | `1.1563/3.1795 → 1.0174/2.2281` (**`-12.0% / -29.9%`**) | `5.3/32.5 → 5.3/32.4` | `polish=T`，`check=PASS` |
+| **`电力`** | `740 → 740` | `F → T` (`88.93% → 96.08%`) | `0.7005/2.1153 → 0.5577/1.5891` (**`-20.4% / -24.9%`**) | `28.1/102.0 → 6.7/70.7` (**`-76.2% / -30.7%`**) | `00237-R` 稳定，`00249-L` 主解 `2.54→1.99 px`；`polish` 仍由 `00249-L/00250-L`（高角加速 `330°/s²` + 重复绝缘子）健康护栏拦截 |
+| **`展厅`**（对照） | `588 → 588` | `T → T` (`98.42%`) | `0.842/2.013 → 0.843/2.015` | 持平 | 零回退，`polish=T`，`check=PASS` |
