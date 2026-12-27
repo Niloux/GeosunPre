@@ -26,6 +26,7 @@
 #include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
+#include "io/supervision_map.h"
 #include "sfm/global_sfm.h"
 #include "sfm/gpu_ba.h"
 #include "sfm/optimization.h"
@@ -402,5 +403,6 @@ void TestB1SinglePassSurfelReuseAndDynamicFilterParity();
 void TestB2SkyRefineCudaParityAndPoolConcurrency();
 void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos();
 void TestB4RecheckLasFeaturesAndTracksParity();
+void TestSupervisionMapGsdGsnCodecAndChecks();
 
 }  // namespace geosun

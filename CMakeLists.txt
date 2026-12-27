@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;120-real" CACHE STRING "Target CUDA architectures")
 endif()
-project(GeosunPre VERSION 2.0.0 LANGUAGES CXX CUDA)
+project(GeosunPre VERSION 2.0.0 LANGUAGES C CXX CUDA)
 option(GEOSUN_DELIVERY_MODE "Build desensitized delivery binaries" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,10 +17,10 @@ if(MSVC)
     file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" GEOSUN_BINARY_NATIVE)
     file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}" GEOSUN_SOURCE_NATIVE)
     add_compile_options(
-      $<$<COMPILE_LANGUAGE:CXX>:/experimental:deterministic>
-      $<$<COMPILE_LANGUAGE:CXX>:/pathmap:${GEOSUN_CERES_SRC_NATIVE}=c>
-      $<$<COMPILE_LANGUAGE:CXX>:/pathmap:${GEOSUN_BINARY_NATIVE}=b>
-      $<$<COMPILE_LANGUAGE:CXX>:/pathmap:${GEOSUN_SOURCE_NATIVE}=s>)
+      $<$<COMPILE_LANGUAGE:C,CXX>:/experimental:deterministic>
+      $<$<COMPILE_LANGUAGE:C,CXX>:/pathmap:${GEOSUN_CERES_SRC_NATIVE}=c>
+      $<$<COMPILE_LANGUAGE:C,CXX>:/pathmap:${GEOSUN_BINARY_NATIVE}=b>
+      $<$<COMPILE_LANGUAGE:C,CXX>:/pathmap:${GEOSUN_SOURCE_NATIVE}=s>)
   endif()
 endif()
 include(dependencies/dependencies.cmake)
@@ -99,10 +99,11 @@ add_library(geosunpre_model STATIC
   src/geometry/camera.cpp src/geometry/model.cpp src/geometry/solvers.cpp)
 target_link_libraries(geosunpre_model PUBLIC geosunpre_base)
 
-# Layer 2: scene, binary cache, LAS/PLY, COLMAP binary I/O, valid-domain crop.
+# Layer 2: scene, binary cache, LAS/PLY, COLMAP binary I/O, valid-domain crop, supervision maps.
 add_library(geosunpre_io STATIC
-  src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp)
-target_link_libraries(geosunpre_io PUBLIC geosunpre_model)
+  src/io/scene.cpp src/io/cache.cpp src/io/las.cpp src/io/colmap.cpp src/io/crop.cpp
+  src/io/supervision_map.cpp)
+target_link_libraries(geosunpre_io PUBLIC geosunpre_model PRIVATE zstd_static)
 
 # Layer 3: frontend, SfM, alignment, monocular/photometric/static-masks/supervision, export.
 add_library(geosunpre_stages STATIC

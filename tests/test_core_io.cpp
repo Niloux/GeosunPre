@@ -3258,4 +3258,206 @@ void TestB4RecheckLasFeaturesAndTracksParity() {
   }
 }
 
+void TestSupervisionMapGsdGsnCodecAndChecks() {
+  TempDirGuard tmp("supervision_map_codec");
+
+  // 1) Oct16 exact cardinal axes, sentinel handling, and full-sphere precision.
+  {
+    const std::array<Eigen::Vector3f, 6> axes{{
+        {0.0f, 0.0f, -1.0f},
+        {0.0f, 0.0f, 1.0f},
+        {1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, -1.0f, 0.0f},
+    }};
+    for (const auto& a : axes) {
+      uint8_t u = 0, v = 0;
+      EncodeNormalOct16(a.x(), a.y(), a.z(), u, v);
+      Require(u <= kNormalOct16MaxValid && v <= kNormalOct16MaxValid,
+              "Encoded Oct16 cardinal axis must lie in [0, 254]");
+      float dx = 0, dy = 0, dz = 0;
+      DecodeNormalOct16(u, v, dx, dy, dz);
+      RequireNearScalar(dx, a.x(), 1e-5, "Oct16 cardinal axis X exactness");
+      RequireNearScalar(dy, a.y(), 1e-5, "Oct16 cardinal axis Y exactness");
+      RequireNearScalar(dz, a.z(), 1e-5, "Oct16 cardinal axis Z exactness");
+    }
+    uint8_t cu = 0, cv = 0;
+    EncodeNormalOct16(0.0f, 0.0f, -1.0f, cu, cv);
+    Require(cu == 127 && cv == 127, "OpenCV front-facing (0,0,-1) must map to center (127,127)");
+
+    float ix = 1, iy = 1, iz = 1;
+    DecodeNormalOct16(kNormalOct16Invalid, kNormalOct16Invalid, ix, iy, iz);
+    Require(ix == 0.0f && iy == 0.0f && iz == 0.0f, "Oct16 sentinel must decode to zero vector");
+
+    // Zero, NaN, and Inf inputs must encode to invalid sentinel (255, 255) without UB.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::array<std::array<float, 3>, 4> bad_normals{{
+        {0.0f, 0.0f, 0.0f},
+        {qnan, 0.0f, -1.0f},
+        {inf, 0.0f, 0.0f},
+        {0.0f, -inf, -1.0f},
+    }};
+    for (const auto& bn : bad_normals) {
+      uint8_t bu = 0, bv = 0;
+      EncodeNormalOct16(bn[0], bn[1], bn[2], bu, bv);
+      Require(bu == kNormalOct16Invalid && bv == kNormalOct16Invalid,
+              "Non-finite or zero normal must encode to Oct16 invalid sentinel");
+    }
+
+    std::mt19937 rng(20261227u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    double sum_deg = 0.0, max_deg = 0.0;
+    constexpr int kSamples = 20000;
+    for (int i = 0; i < kSamples; ++i) {
+      Eigen::Vector3f n(nd(rng), nd(rng), nd(rng));
+      if (n.squaredNorm() < 1e-6f)
+        n = Eigen::Vector3f(0.0f, 0.0f, -1.0f);
+      n.normalize();
+      uint8_t u = 0, v = 0;
+      EncodeNormalOct16(n.x(), n.y(), n.z(), u, v);
+      float dx = 0, dy = 0, dz = 0;
+      DecodeNormalOct16(u, v, dx, dy, dz);
+      const Eigen::Vector3f dec(dx, dy, dz);
+      RequireNearScalar(dec.norm(), 1.0, 1e-5, "Oct16 decoded vector must be unit length");
+      const double deg = std::acos(std::clamp(double(n.dot(dec)), -1.0, 1.0)) * 180.0 / Pi;
+      sum_deg += deg;
+      max_deg = std::max(max_deg, deg);
+    }
+    Require(sum_deg / kSamples < 0.40 && max_deg < 1.05,
+            "Oct16 full-sphere quantization error exceeded expected bounds");
+  }
+
+  // 2) GSD DepthU16 roundtrip (non-multiple of 64 dimensions, sparse, dense, and all-zero).
+  {
+    const int w = 73, h = 51;
+    Image depth_sparse = Image::Create(w, h, 1, PixelType::U16, true);
+    uint32_t expected_valid = 0;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        if (((x * 3 + y * 5) % 7) != 0 && !(y >= 20 && y < 30)) {
+          depth_sparse.At<uint16_t>(y, x) = uint16_t(1311 + ((x * 41 + y * 97) % 64000));
+          ++expected_valid;
+        }
+      }
+    }
+    const fs::path dp = tmp.path / "sparse.gsd";
+    WriteSupervisionDepthGsd(dp, depth_sparse);
+    const SupervisionMapHeader probed = ProbeSupervisionMap(dp);
+    Require(probed.width == uint32_t(w) && probed.height == uint32_t(h) &&
+                probed.valid_pixels == expected_valid &&
+                probed.format == SupervisionMapFormat::DepthU16,
+            "GSD probe header mismatch");
+    SupervisionMapHeader hdr;
+    const Image back = ReadSupervisionDepthGsd(dp, &hdr);
+    Require(back.width == w && back.height == h && back.type == PixelType::U16 &&
+                back.channels == 1 && back.bytes == depth_sparse.bytes &&
+                hdr.valid_pixels == expected_valid,
+            "GSD sparse depth roundtrip mismatch");
+
+    // All-zero frame (allowed by honest frame gate).
+    Image depth_zero = Image::Create(w, h, 1, PixelType::U16, true);
+    const fs::path zp = tmp.path / "zero.gsd";
+    WriteSupervisionDepthGsd(zp, depth_zero);
+    const Image zero_back = ReadSupervisionDepthGsd(zp, &hdr);
+    Require(hdr.valid_pixels == 0 && zero_back.bytes == depth_zero.bytes,
+            "GSD all-zero depth roundtrip mismatch");
+
+    // Dense 100%-valid frame (exercises full ~0ULL word fast path).
+    Image depth_dense = Image::Create(128, 64, 1, PixelType::U16, false);
+    for (size_t i = 0; i < depth_dense.Pixels(); ++i)
+      depth_dense.Data<uint16_t>()[i] = uint16_t(2000 + (i % 60000));
+    const auto dense_bytes = EncodeSupervisionDepthGsd(depth_dense);
+    const Image dense_back = DecodeSupervisionDepthGsd(dense_bytes.data(), dense_bytes.size(), &hdr);
+    Require(hdr.valid_pixels == depth_dense.Pixels() && dense_back.bytes == depth_dense.bytes,
+            "GSD dense depth roundtrip mismatch");
+  }
+
+  // 3) GSN NormalOct16 roundtrip + tamper/corruption rejection.
+  {
+    const int w = 73, h = 51;
+    Image norm = Image::Create(w, h, 2, PixelType::U8, false);
+    std::memset(norm.bytes.data(), kNormalOct16Invalid, norm.bytes.size());
+    uint32_t expected_valid = 0;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        if ((x + y) % 3 != 0) {
+          uint8_t* uv = &norm.At<uint8_t>(y, x, 0);
+          uv[0] = uint8_t((x * 13 + y * 7) % 255);
+          uv[1] = uint8_t((x * 5 + y * 19) % 255);
+          ++expected_valid;
+        }
+      }
+    }
+    const fs::path np = tmp.path / "norm.gsn";
+    WriteSupervisionNormalGsn(np, norm);
+    SupervisionMapHeader hdr;
+    const Image back = ReadSupervisionNormalGsn(np, &hdr);
+    Require(back.width == w && back.height == h && back.channels == 2 &&
+                back.type == PixelType::U8 && hdr.valid_pixels == expected_valid &&
+                back.bytes == norm.bytes,
+            "GSN normal roundtrip mismatch");
+
+    // Cross-format rejection (reading GSN as GSD must throw).
+    bool threw_cross = false;
+    try {
+      (void)ReadSupervisionDepthGsd(np);
+    } catch (const std::runtime_error&) {
+      threw_cross = true;
+    }
+    Require(threw_cross, "DecodeSupervisionDepthGsd must reject NormalOct16 GSN file");
+
+    // Payload tamper rejection (Zstd content checksum must catch flipped byte).
+    auto bytes = EncodeSupervisionNormalGsn(norm);
+    bytes.back() ^= 0x5Au;
+    bool threw_tamper = false;
+    try {
+      (void)DecodeSupervisionNormalGsn(bytes.data(), bytes.size());
+    } catch (const std::runtime_error&) {
+      threw_tamper = true;
+    }
+    Require(threw_tamper, "Corrupted ZSTD payload must throw via checksum/frame check");
+
+    // Truncated header rejection.
+    bool threw_trunc = false;
+    try {
+      (void)DecodeSupervisionNormalGsn(bytes.data(), 12);
+    } catch (const std::runtime_error&) {
+      threw_trunc = true;
+    }
+    Require(threw_trunc, "Truncated GSSUP01 buffer must throw");
+
+    // Half-invalid Oct16 pixel must throw on encode.
+    Image bad_half = norm;
+    bad_half.At<uint8_t>(0, 0, 0) = kNormalOct16Invalid;
+    bad_half.At<uint8_t>(0, 0, 1) = 127;
+    bool threw_half = false;
+    try {
+      (void)EncodeSupervisionNormalGsn(bad_half);
+    } catch (const std::runtime_error&) {
+      threw_half = true;
+    }
+    Require(threw_half, "EncodeSupervisionNormalGsn must reject half-invalid Oct16 pixel");
+
+    // All-invalid GSN (valid_pixels == 0) and 100%-valid GSN (~0ULL fast path).
+    Image norm_empty = Image::Create(w, h, 2, PixelType::U8, false);
+    std::memset(norm_empty.bytes.data(), kNormalOct16Invalid, norm_empty.bytes.size());
+    const auto empty_bytes = EncodeSupervisionNormalGsn(norm_empty);
+    const Image empty_back = DecodeSupervisionNormalGsn(empty_bytes.data(), empty_bytes.size(), &hdr);
+    Require(hdr.valid_pixels == 0 && empty_back.bytes == norm_empty.bytes,
+            "GSN all-invalid normal roundtrip mismatch");
+
+    Image norm_full = Image::Create(128, 64, 2, PixelType::U8, false);
+    for (size_t i = 0; i < norm_full.Pixels(); ++i) {
+      norm_full.Data<uint8_t>()[2u * i] = uint8_t(i % 255u);
+      norm_full.Data<uint8_t>()[2u * i + 1u] = uint8_t((i * 7u) % 255u);
+    }
+    const auto full_bytes = EncodeSupervisionNormalGsn(norm_full);
+    const Image full_back = DecodeSupervisionNormalGsn(full_bytes.data(), full_bytes.size(), &hdr);
+    Require(hdr.valid_pixels == norm_full.Pixels() && full_back.bytes == norm_full.bytes,
+            "GSN 100%-valid normal roundtrip mismatch");
+  }
+}
+
 }  // namespace geosun

@@ -60,7 +60,7 @@ class MonocularEstimator {
 
 struct MonocularSsiResult {
   Image depth_u16;           // PixelType::U16, 1ch: 0 invalid/hole; verified LAS [min_d, max_d] -> [1311, 65535]
-  Image normal_rgb;          // PixelType::U8, 3ch (BGR byte order for PNG RGB): round(127.5*(n+1))
+  Image normal_oct16;        // PixelType::U8, 2ch: full-sphere front-negZ octahedron [0, 254], (255, 255) invalid
   Image geo_invalid;         // PixelType::U8, 1ch on supervision grid: 255 where min(valid, 1-sky) < 0.5 or nonfinite
   Image geo_sky;             // PixelType::U8, 1ch on supervision grid: 255 where p_sky >= 0.5
   Image geo_see_through;     // PixelType::U8, 1ch on supervision grid: 255 where p_see_through >= 0.5

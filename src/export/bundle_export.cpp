@@ -6,6 +6,7 @@
 #include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
+#include "io/supervision_map.h"
 #include "geometry/dynamic_las_filter.h"
 #include "geometry/las_warp.h"
 #include "geometry/photometric.h"
@@ -870,8 +871,8 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
     if (photometric_images_normalized && ReadJpegExifEv(image).has_value())
       throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);
     if (has_supervision && !(has_manifest && fs::is_regular_file(output / "supervision.json"))) {
-      const auto dp = output / depth_dir / fs::u8path(e.name + ".png");
-      const auto np = output / normal_dir / fs::u8path(e.name + ".png");
+      const auto dp = output / depth_dir / fs::u8path(e.name + kSupervisionDepthExt);
+      const auto np = output / normal_dir / fs::u8path(e.name + kSupervisionNormalExt);
       if (!fs::is_regular_file(dp) || fs::file_size(dp) == 0 ||
           !fs::is_regular_file(np) || fs::file_size(np) == 0)
         throw std::runtime_error("Missing or empty supervision map for " + e.name);

@@ -872,9 +872,10 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
             "FuseLasNormals should reduce median normal angle error");
     for (int y = 0; y < 96; ++y)
       for (int x = 0; x < 96; ++x) {
-        const uint8_t* rgb = &res.normal_rgb.At<uint8_t>(y, x, 0);
-        const Eigen::Vector3d n(double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
-                                double(rgb[0]) / 127.5 - 1.0);
+        const uint8_t* uv = &res.normal_oct16.At<uint8_t>(y, x, 0);
+        float nx = 0, ny = 0, nz = 0;
+        DecodeNormalOct16(uv[0], uv[1], nx, ny, nz);
+        const Eigen::Vector3d n(nx, ny, nz);
         const float* rp = &lens.rays.At<float>(y, x, 0);
         const Eigen::Vector3d r(rp[0], rp[1], rp[2]);
         Require(n.dot(r) <= 0.02, "Normal map must not flip away from camera ray");
@@ -911,13 +912,13 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
     RequireNearScalar(bg_d, 3.0, 1e-4, "Verified background LAS must preserve exact raw LAS depth");
     Require(glass_d == 0.0 && res.depth_u16.At<uint16_t>(48, 20) == 0,
             "Glass see-through LAS patch must be rejected to 0 in sparse verified depth");
-    const uint8_t* glass_rgb = &res.normal_rgb.At<uint8_t>(48, 20, 0);
-    Require(glass_rgb[0] != 0 || glass_rgb[1] != 0 || glass_rgb[2] != 0,
+    const uint8_t* glass_uv = &res.normal_oct16.At<uint8_t>(48, 20, 0);
+    Require(glass_uv[0] != kNormalOct16Invalid && glass_uv[1] != kNormalOct16Invalid,
             "Glass see-through pixel with zeroed depth must still retain decoupled monocular normal");
   }
 
   // 3) Disallowed mask-halo pixels still receive aligned metric_depth when need_geo_masks=true,
-  //    while depth_u16 and normal_rgb stay masked to zero.
+  //    while depth_u16 and normal_oct16 stay masked to invalid.
   {
     const MonocularEstimate est = make_est(64, 0.0f,
         [](int, int, float& ld, Eigen::Vector3f& n, float& sky, float& val) {
@@ -942,9 +943,9 @@ void TestMonocularLasNormalFusionAndDepthAlignment() {
             "Disallowed halo pixel must retain aligned metric_depth when need_geo_masks=true");
     Require(res.depth_u16.At<uint16_t>(48, 48) == 0,
             "Disallowed halo pixel must remain zero in depth_u16");
-    const uint8_t* halo_rgb = &res.normal_rgb.At<uint8_t>(48, 48, 0);
-    Require(halo_rgb[0] == 0 && halo_rgb[1] == 0 && halo_rgb[2] == 0,
-            "Disallowed halo pixel must remain zero in normal_rgb");
+    const uint8_t* halo_uv = &res.normal_oct16.At<uint8_t>(48, 48, 0);
+    Require(halo_uv[0] == kNormalOct16Invalid && halo_uv[1] == kNormalOct16Invalid,
+            "Disallowed halo pixel must remain invalid in normal_oct16");
 
     const MonocularSsiResult res_no_inv =
         EncodeSupervisionMaps(lens, est, halo_allowed, &las_depth, nullptr, false);
@@ -3151,9 +3152,10 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
     const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
     return (u << 16) | v;
   };
-  auto decode_normal_rgb = [](const uint8_t* rgb) -> Eigen::Vector3d {
-    return {double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
-            double(rgb[0]) / 127.5 - 1.0};
+  auto decode_normal_oct16 = [](const uint8_t* uv) -> Eigen::Vector3d {
+    float nx = 0, ny = 0, nz = 0;
+    DecodeNormalOct16(uv[0], uv[1], nx, ny, nz);
+    return {nx, ny, nz};
   };
 
   // Single-pass sparse verified LAS depth + decoupled normals + FuseLasNormals gating.
@@ -3219,7 +3221,7 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
                       "Verified LAS pixel must preserve exact raw LAS distance without bilateral smoothing");
     Require(res.depth_u16.At<uint16_t>(60, 60) >= 1311,
             "Verified LAS pixel must have valid encoded depth_u16 >= 1311");
-    const Eigen::Vector3d n_clean = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(60, 60, 0));
+    const Eigen::Vector3d n_clean = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(60, 60, 0));
     Require(n_clean.y() < 0.15,
             "Verified planar pixel normal must be fused toward LAS normal (y << 0.31), got y=" +
                 std::to_string(n_clean.y()));
@@ -3227,7 +3229,7 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
     Require(res.verified_las_depth.At<float>(16, 16) == 0.0f &&
                 res.depth_u16.At<uint16_t>(16, 16) == 0,
             "LAS hole pixel must have zero depth_u16");
-    const Eigen::Vector3d n_hole = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(16, 16, 0));
+    const Eigen::Vector3d n_hole = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(16, 16, 0));
     RequireNearScalar(n_hole.norm(), 1.0, 0.02, "LAS hole pixel must keep unit normal");
     RequireNearScalar(n_hole.y(), double(nm_mono.y()), 0.03,
                       "LAS hole pixel must stay pure monocular normal");
@@ -3237,10 +3239,10 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
                   res.depth_u16.At<uint16_t>(pt.second, pt.first) == 0,
               "Rejected penetration/ghost/normal-conflict pixel must have depth_u16 == 0");
       const Eigen::Vector3d n_rej =
-          decode_normal_rgb(&res.normal_rgb.At<uint8_t>(pt.second, pt.first, 0));
+          decode_normal_oct16(&res.normal_oct16.At<uint8_t>(pt.second, pt.first, 0));
       RequireNearScalar(n_rej.norm(), 1.0, 0.02, "Rejected pixel must still keep unit normal");
       RequireNearScalar(n_rej.y(), double(nm_mono.y()), 0.03,
-                        "FuseLasNormals must NOT fuse rejected LAS pixels into normal_rgb");
+                        "FuseLasNormals must NOT fuse rejected LAS pixels into normal_oct16");
     }
   }
 
@@ -3260,7 +3262,7 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
     for (size_t i = 0; i < res.depth_u16.Pixels(); ++i)
       Require(res.depth_u16.Data<uint16_t>()[i] == 0,
               "Frame with < 256 verified LAS pixels must emit all-zero depth_u16");
-    const Eigen::Vector3d n_c = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(48, 48, 0));
+    const Eigen::Vector3d n_c = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(48, 48, 0));
     RequireNearScalar(n_c.norm(), 1.0, 0.02,
                       "Frame failing depth honest gate must still output dense normals");
   }
@@ -3286,7 +3288,7 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
     for (size_t i = 0; i < res.depth_u16.Pixels(); ++i)
       Require(res.depth_u16.Data<uint16_t>()[i] == 0,
               "Frame with < 25% LAS pass rate must emit all-zero depth_u16");
-    const Eigen::Vector3d n_c = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(20, 20, 0));
+    const Eigen::Vector3d n_c = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(20, 20, 0));
     RequireNearScalar(n_c.norm(), 1.0, 0.02,
                       "Frame failing pass-rate gate must still output dense normals");
   }
@@ -3326,7 +3328,7 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
         EncodeSupervisionMaps(lens, tilted, allowed, &las_depth, &las_codes);
     RequireNearScalar(double(res.verified_las_depth.At<float>(48, 76)), 1.40, 1e-4,
                       "Coplanar wall at log_r=-0.357 must pass verified_las");
-    const Eigen::Vector3d n_drift = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(48, 76, 0));
+    const Eigen::Vector3d n_drift = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(48, 76, 0));
     const double ang_drift =
         std::acos(std::clamp(n_drift.normalized().dot(Eigen::Vector3d(0, 0, -1)), -1.0, 1.0)) *
         180.0 / Pi;
@@ -3341,9 +3343,10 @@ void TestSparseVerifiedLasDepthAndDecoupledNormals() {
 
 
 void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
-  auto decode_normal_rgb = [](const uint8_t* rgb) -> Eigen::Vector3d {
-    return {double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
-            double(rgb[0]) / 127.5 - 1.0};
+  auto decode_normal_oct16 = [](const uint8_t* uv) -> Eigen::Vector3d {
+    float nx = 0, ny = 0, nz = 0;
+    DecodeNormalOct16(uv[0], uv[1], nx, ny, nz);
+    return {nx, ny, nz};
   };
 
   // 1) Review Focus #1: Strict separation of geo_sky (p_sky >= 0.5) vs geo_invalid (min(valid, 1-sky) < 0.5).
@@ -3532,7 +3535,7 @@ void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
               "Letterbox padding sky=1 must not bleed into content edges");
       RequireNearScalar(res.metric_depth.At<float>(y, 32), 4.0, 1e-4,
                         "Letterbox uncrop must decode exact 4.0 m depth at top/bottom rows");
-      const Eigen::Vector3d n = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(y, 32, 0));
+      const Eigen::Vector3d n = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(y, 32, 0));
       Require(n.z() < -0.95, "Letterbox padding normal=(1,0,0) must not bleed into content");
     }
   }
@@ -3619,21 +3622,22 @@ void TestCountsAllowsDecoupledSparseDepthAndDenseNormals() {
   fs::create_directories(norm_dir);
 
   auto write_pair = [&](const std::string& name, const Image& d, const Image& n) {
-    WriteImage(depth_dir / (name + ".png"), d, 1);
-    WriteImage(norm_dir / (name + ".png"), n, 1);
+    WriteSupervisionDepthGsd(depth_dir / (name + kSupervisionDepthExt), d);
+    WriteSupervisionNormalGsn(norm_dir / (name + kSupervisionNormalExt), n);
   };
 
   Image d0 = Image::Create(64, 64, 1, PixelType::U16, true);
   Image d1 = Image::Create(64, 64, 1, PixelType::U16, true);  // 0 depth pixels on frame 1!
-  Image n_valid = Image::Create(64, 64, 3, PixelType::U8, true);
+  Image n_valid = Image::Create(64, 64, 2, PixelType::U8, false);
+  uint8_t front_u = 0, front_v = 0;
+  EncodeNormalOct16(0.0f, 0.0f, -1.0f, front_u, front_v);
   for (int y = 0; y < 64; ++y)
     for (int x = 0; x < 64; ++x) {
       if (y < 16)
         d0.At<uint16_t>(y, x) = 20000;  // 1024 sparse depth pixels
-      uint8_t* rgb = &n_valid.At<uint8_t>(y, x, 0);
-      rgb[0] = 0;    // n_z = -1
-      rgb[1] = 128;  // n_y = 0
-      rgb[2] = 128;  // n_x = 0
+      uint8_t* uv = &n_valid.At<uint8_t>(y, x, 0);
+      uv[0] = front_u;
+      uv[1] = front_v;
     }
   write_pair("img0.jpg", d0, n_valid);
   write_pair("img1.jpg", d1, n_valid);
@@ -3657,8 +3661,8 @@ void TestCountsAllowsDecoupledSparseDepthAndDenseNormals() {
         {"depth_source", kDepSrc},
         {"normal_source", kNrmSrc},
         {"depth_type", "ray_distance"},
-        {"depth_format", "uint16_png_ssi"},
-        {"normal_format", "rgb8_png"},
+        {"depth_format", "gsd_u16_zstd_v1"},
+        {"normal_format", "gsn_oct16_zstd_v1"},
         {"normal_frame", "opencv_camera"},
         {"request", {{"max_size", 64}}},
         {"depth_pixels", d0_cnt + d1_cnt},
@@ -3669,16 +3673,16 @@ void TestCountsAllowsDecoupledSparseDepthAndDenseNormals() {
               {"name", "img0.jpg"},
               {"width", 64},
               {"height", 64},
-              {"depth_size", fs::file_size(depth_dir / "img0.jpg.png")},
-              {"normal_size", fs::file_size(norm_dir / "img0.jpg.png")},
+              {"depth_size", fs::file_size(depth_dir / (std::string("img0.jpg") + kSupervisionDepthExt))},
+              {"normal_size", fs::file_size(norm_dir / (std::string("img0.jpg") + kSupervisionNormalExt))},
               {"depth_pixels", d0_cnt},
               {"normal_pixels", n0_cnt}},
              {{"image_index", 1},
               {"name", "img1.jpg"},
               {"width", 64},
               {"height", 64},
-              {"depth_size", fs::file_size(depth_dir / "img1.jpg.png")},
-              {"normal_size", fs::file_size(norm_dir / "img1.jpg.png")},
+              {"depth_size", fs::file_size(depth_dir / (std::string("img1.jpg") + kSupervisionDepthExt))},
+              {"normal_size", fs::file_size(norm_dir / (std::string("img1.jpg") + kSupervisionNormalExt))},
               {"depth_pixels", d1_cnt},
               {"normal_pixels", n1_cnt}},
          })},
@@ -3701,19 +3705,23 @@ void TestCountsAllowsDecoupledSparseDepthAndDenseNormals() {
   Require(threw_bad_depth, "CheckSupervision must reject depth code in [1, 1310]");
   write_pair("img0.jpg", d0, n_valid);
 
-  // 3) Non-unit normal must still THROW even where depth == 0.
-  Image n_bad = n_valid;
-  n_bad.At<uint8_t>(40, 40, 0) = 220;
-  n_bad.At<uint8_t>(40, 40, 1) = 220;
-  n_bad.At<uint8_t>(40, 40, 2) = 220;
-  write_pair("img0.jpg", d0, n_bad);
-  bool threw_bad_norm = false;
-  try {
-    CheckSupervision(tmp.path, model, photos, make_summary(1024, 0, 4096, 4096));
-  } catch (const std::runtime_error&) {
-    threw_bad_norm = true;
+  // 3) Corrupted normal GSN file on zero-depth frame must still THROW.
+  {
+    const fs::path bad_np = norm_dir / (std::string("img1.jpg") + kSupervisionNormalExt);
+    auto raw_bytes = EncodeSupervisionNormalGsn(n_valid);
+    raw_bytes.back() ^= 0xFFu;
+    std::ofstream out(bad_np, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(raw_bytes.data()), std::streamsize(raw_bytes.size()));
+    out.close();
+    bool threw_bad_norm = false;
+    try {
+      CheckSupervision(tmp.path, model, photos, make_summary(1024, 0, 4096, 4096));
+    } catch (const std::runtime_error&) {
+      threw_bad_norm = true;
+    }
+    Require(threw_bad_norm, "CheckSupervision must reject corrupt GSN normal file on zero-depth frame");
+    write_pair("img1.jpg", d1, n_valid);
   }
-  Require(threw_bad_norm, "CheckSupervision must still reject non-unit normals on zero-depth pixels");
 }
 
 
@@ -4312,9 +4320,10 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
     const uint32_t v = uint32_t(std::lround((y * 0.5f + 0.5f) * 65534.f)) + 1u;
     return (u << 16) | v;
   };
-  auto decode_normal_rgb = [](const uint8_t* rgb) -> Eigen::Vector3d {
-    return {double(rgb[2]) / 127.5 - 1.0, double(rgb[1]) / 127.5 - 1.0,
-            double(rgb[0]) / 127.5 - 1.0};
+  auto decode_normal_oct16 = [](const uint8_t* uv) -> Eigen::Vector3d {
+    float nx = 0, ny = 0, nz = 0;
+    DecodeNormalOct16(uv[0], uv[1], nx, ny, nz);
+    return {nx, ny, nz};
   };
 
   Camera grid;
@@ -4423,7 +4432,7 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
   // Patch 1 interior (20, 20): verified raw LAS preserved (> 10 m) AND normal replaced by n_side.
   Require(res.verified_las_depth.At<float>(20, 20) > 10.0f && res.depth_u16.At<uint16_t>(20, 20) >= 1311,
           "Dark-blind dense LiDAR tunnel wall must bypass monocular veto");
-  const Eigen::Vector3d n_tunnel = decode_normal_rgb(&res.normal_rgb.At<uint8_t>(20, 20, 0));
+  const Eigen::Vector3d n_tunnel = decode_normal_oct16(&res.normal_oct16.At<uint8_t>(20, 20, 0));
   Require(n_tunnel.dot(n_side.cast<double>()) > 0.98,
           "Dark-blind coplanar LiDAR surfel normal must replace hallucinated monocular flat-wall normal");
   // Patch 2 isolated 2x2 cluster (19, 47): only 3 coherent neighbors < 6 -> MUST still be rejected.
@@ -4495,7 +4504,7 @@ void TestPhotometricBlindLasVerificationAndNormalFusion() {
         lens, est_hole, allowed, &las_depth, &codes_inv, true, blind);
     Require(res_hole.verified_las_depth.At<float>(70, 20) == 0.0f,
             "Blind pixel with back-facing LAS normal (-(n.r) < 0.08) must be rejected");
-    const Eigen::Vector3d n_filled = decode_normal_rgb(&res_hole.normal_rgb.At<uint8_t>(20, 20, 0));
+    const Eigen::Vector3d n_filled = decode_normal_oct16(&res_hole.normal_oct16.At<uint8_t>(20, 20, 0));
     Require(n_filled.norm() > 0.95 && n_filled.dot(n_side.cast<double>()) > 0.98,
             "Blind coplanar LAS surfel must populate unit normal even when monocular has_normal == 0");
   }

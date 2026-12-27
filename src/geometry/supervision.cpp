@@ -7,6 +7,7 @@
 #include "geometry/monocular.h"
 #include "io/las.h"
 #include "io/scene_bundle.h"
+#include "io/supervision_map.h"
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -42,7 +43,9 @@ constexpr const char* NormalSource = "ssnet_normals";
 constexpr const char* NormalAlignment = "las_surfel_robust_v4";
 #endif
 constexpr const char* PhotoInput = "delivered_images";
-constexpr const char* DepthFormat = "uint16_png_ssi";
+constexpr const char* DepthFormat = "gsd_u16_zstd_v1";
+constexpr const char* NormalFormat = "gsn_oct16_zstd_v1";
+constexpr const char* NormalEncoding = "octahedron_front_negz_u8x2_[0,254]";
 constexpr const char* DepthType = "ray_distance";
 constexpr const char* NormalFrame = "opencv_camera";
 // SSI encoding maps valid [min_d, max_d] linearly onto [0.02, 1.0] * 65535 -> >= 1311.
@@ -1648,26 +1651,22 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
           std::move(raw_ignore_grid)};
 }
 std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
-  static const auto squares = [] {
-    std::array<double, 256> values;
-    for (int v = 0; v < 256; ++v)
-      values[v] = std::pow(v / 127.5 - 1, 2);
-    return values;
-  }();
+  if (depth.type != PixelType::U16 || depth.channels != 1 || normal.type != PixelType::U8 ||
+      normal.channels != 2 || depth.width != normal.width || depth.height != normal.height)
+    throw std::runtime_error("Supervision map pixel layout differs from GSD/GSN contract");
   uint64_t depths = 0, normals = 0;
   for (int y = 0; y < depth.height; ++y) {
     const auto* d = depth.Row<uint16_t>(y);
     const auto* n = normal.Row<uint8_t>(y);
-    for (int x = 0; x < depth.width; ++x, n += 3) {
+    for (int x = 0; x < depth.width; ++x, n += 2) {
       const bool has_depth = d[x] != 0;
-      const bool has_normal = n[0] || n[1] || n[2];
+      const bool u_inv = (n[0] == kNormalOct16Invalid);
+      const bool v_inv = (n[1] == kNormalOct16Invalid);
+      if (u_inv != v_inv)
+        throw std::runtime_error("Corrupt half-invalid Oct16 normal pixel");
+      const bool has_normal = !u_inv;
       if (has_depth && d[x] < MinValidSsiDepth)
         throw std::runtime_error("SSI depth pixel outside [0.02, 1.0] * 65535 range");
-      if (has_normal) {
-        const double norm = squares[n[0]] + squares[n[1]] + squares[n[2]];
-        if (std::abs(norm - 1) > .025)
-          throw std::runtime_error("Nonunit encoded normal");
-      }
       depths += has_depth;
       normals += has_normal;
     }
@@ -2927,8 +2926,10 @@ Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const f
   Json request = {{"source", SupervisionSource},
                   {"depth_source", DepthSource},
                   {"depth_alignment", DepthAlignment},
+                  {"depth_format", DepthFormat},
                   {"normal_source", NormalSource},
                   {"normal_alignment", NormalAlignment},
+                  {"normal_format", NormalFormat},
                   {"photo_input", PhotoInput},
                   {"max_size", options.max_size},
                   {"boundary_pixels", options.boundary},
@@ -3813,15 +3814,17 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     {
       std::set<fs::path> created_dirs;
       for (const uint32_t id : images) {
-        const auto rel = fs::u8path(scene.images[id].name + ".png");
-        const auto d_dir = (output / kBundleDepthDir / rel).parent_path();
+        const auto d_rel = fs::u8path(scene.images[id].name + kSupervisionDepthExt);
+        const auto d_dir = (output / kBundleDepthDir / d_rel).parent_path();
         if (created_dirs.insert(d_dir).second)
           fs::create_directories(d_dir);
-        const auto n_dir = (output / kBundleNormalDir / rel).parent_path();
+        const auto n_rel = fs::u8path(scene.images[id].name + kSupervisionNormalExt);
+        const auto n_dir = (output / kBundleNormalDir / n_rel).parent_path();
         if (created_dirs.insert(n_dir).second)
           fs::create_directories(n_dir);
         if (write_mask) {
-          const auto m_dir = (output / kBundleMaskDir / rel).parent_path();
+          const auto m_rel = fs::u8path(scene.images[id].name + ".png");
+          const auto m_dir = (output / kBundleMaskDir / m_rel).parent_path();
           if (created_dirs.insert(m_dir).second)
             fs::create_directories(m_dir);
         }
@@ -3844,8 +3847,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
 
       const MonocularLens* plan = &*lens;
       const auto& name = scene.images[id].name;
-      const auto dp = output / kBundleDepthDir / fs::u8path(name + ".png"),
-                 np = output / kBundleNormalDir / fs::u8path(name + ".png");
+      const auto dp = output / kBundleDepthDir / fs::u8path(name + kSupervisionDepthExt),
+                 np = output / kBundleNormalDir / fs::u8path(name + kSupervisionNormalExt);
       const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
       const auto waiting = Clock::now();
       write_pool.Enqueue(
@@ -3884,16 +3887,15 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               if (mask_grid.Empty() || CountNonZero(mask_grid) == 0)
                 return;
               uint16_t* dp_u16 = ssi.depth_u16.Data<uint16_t>();
-              uint8_t* np_u8 = ssi.normal_rgb.Data<uint8_t>();
+              uint8_t* np_u8 = ssi.normal_oct16.Data<uint8_t>();
               const size_t grid_n = mask_grid.Pixels();
               for (size_t k = 0; k < grid_n; ++k) {
                 if (mask_grid.bytes[k]) {
                   if (dp_u16[k] != 0)
                     zeroed_any_depth = true;
                   dp_u16[k] = 0;
-                  np_u8[3 * k] = 0;
-                  np_u8[3 * k + 1] = 0;
-                  np_u8[3 * k + 2] = 0;
+                  np_u8[2 * k] = kNormalOct16Invalid;
+                  np_u8[2 * k + 1] = kNormalOct16Invalid;
                 }
               }
             };
@@ -3911,9 +3913,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                 ssi.report["las_alignment"]["blind_bypass_las_pixels"] = 0;
               }
             }
-            const auto valid = Counts(ssi.depth_u16, ssi.normal_rgb);
-            WriteImage(dp, ssi.depth_u16, 1);
-            WriteImage(np, ssi.normal_rgb, 1);
+            const auto valid = Counts(ssi.depth_u16, ssi.normal_oct16);
+            WriteSupervisionDepthGsd(dp, ssi.depth_u16);
+            WriteSupervisionNormalGsn(np, ssi.normal_oct16);
             Json row = {{"image_index", id},
                         {"name", name},
                         {"width", w},
@@ -4006,10 +4008,10 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   {"depth_type", DepthType},
                   {"depth_encoding", "linear_[min_d,max_d]_to_[0.02,1.0]*65535"},
                   {"invalid_depth", 0},
-                  {"normal_format", "rgb8_png"},
+                  {"normal_format", NormalFormat},
                   {"normal_frame", NormalFrame},
-                  {"normal_encoding", "round(127.5 * (n + 1))"},
-                  {"invalid_normal_rgb", {0, 0, 0}},
+                  {"normal_encoding", NormalEncoding},
+                  {"invalid_normal", {kNormalOct16Invalid, kNormalOct16Invalid}},
 #ifdef GEOSUN_DELIVERY_MODE
                   {"normal_estimator", motion ? "single_readout_line" : "single"},
 #else
@@ -4066,7 +4068,7 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       summary.value("normal_source", std::string()) != NormalSource ||
       summary.value("depth_type", std::string()) != DepthType ||
       summary.value("depth_format", std::string()) != DepthFormat ||
-      summary.value("normal_format", std::string()) != "rgb8_png" ||
+      summary.value("normal_format", std::string()) != NormalFormat ||
       summary.value("normal_frame", std::string()) != NormalFrame ||
       summary.at("images").size() != photos.size())
     throw std::runtime_error("Unexpected supervision output contract");
@@ -4081,21 +4083,24 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
       throw std::runtime_error("Supervision image identity differs");
     const auto camera = MapCamera(model.cameras[image.at("camera").get<size_t>()],
                                   summary.at("request").at("max_size"));
-    const auto rel = fs::u8path(image.at("name").get<std::string>() + ".png");
-    const auto dp = output / d_dir / rel, np = output / n_dir / rel;
+    const auto name_str = image.at("name").get<std::string>();
+    const auto dp = output / d_dir / fs::u8path(name_str + kSupervisionDepthExt);
+    const auto np = output / n_dir / fs::u8path(name_str + kSupervisionNormalExt);
     if (fs::file_size(dp) != row.at("depth_size").get<uint64_t>() ||
         fs::file_size(np) != row.at("normal_size").get<uint64_t>())
       throw std::runtime_error("Supervision file size differs");
     if (row.at("width") != camera.width || row.at("height") != camera.height)
       throw std::runtime_error("Supervision map dimensions differ");
-    const auto depth = ReadImage(dp, ImageReadMode::Unchanged),
-               normal = ReadImage(np, ImageReadMode::Unchanged);
+    SupervisionMapHeader d_hdr, n_hdr;
+    const auto depth = ReadSupervisionDepthGsd(dp, &d_hdr);
+    const auto normal = ReadSupervisionNormalGsn(np, &n_hdr);
     if (depth.type != PixelType::U16 || depth.channels != 1 || normal.type != PixelType::U8 ||
-        normal.channels != 3 || depth.width != normal.width || depth.height != normal.height ||
+        normal.channels != 2 || depth.width != normal.width || depth.height != normal.height ||
         depth.width != camera.width || depth.height != camera.height)
       throw std::runtime_error("Supervision map dimensions or pixel types differ");
     const auto counts = Counts(depth, normal);
-    if (counts.first != row.at("depth_pixels").get<uint64_t>() ||
+    if (counts.first != d_hdr.valid_pixels || counts.second != n_hdr.valid_pixels ||
+        counts.first != row.at("depth_pixels").get<uint64_t>() ||
         counts.second != row.at("normal_pixels").get<uint64_t>())
       throw std::runtime_error("Supervision valid pixel counts differ");
     per_image[i] = counts;
@@ -4125,13 +4130,13 @@ Json CheckSupervisionBundle(const fs::path& output, const Reconstruction& model,
     if (rec.camera_id < 1 || size_t(rec.camera_id) > model.cameras.size())
       throw std::runtime_error("Supervision image references invalid camera");
     const auto& camera = model.cameras[size_t(rec.camera_id - 1)];
-    const auto rel = fs::u8path(rec.name + ".png");
-    const auto dp = output / d_dir / rel;
-    const auto np = output / n_dir / rel;
-    const auto depth = ReadImage(dp, ImageReadMode::Unchanged);
-    const auto normal = ReadImage(np, ImageReadMode::Unchanged);
+    const auto dp = output / d_dir / fs::u8path(rec.name + kSupervisionDepthExt);
+    const auto np = output / n_dir / fs::u8path(rec.name + kSupervisionNormalExt);
+    SupervisionMapHeader d_hdr, n_hdr;
+    const auto depth = ReadSupervisionDepthGsd(dp, &d_hdr);
+    const auto normal = ReadSupervisionNormalGsn(np, &n_hdr);
     if (depth.type != PixelType::U16 || depth.channels != 1 || normal.type != PixelType::U8 ||
-        normal.channels != 3 || depth.width <= 0 || depth.height <= 0 ||
+        normal.channels != 2 || depth.width <= 0 || depth.height <= 0 ||
         depth.width != normal.width || depth.height != normal.height ||
         depth.width > camera.width || depth.height > camera.height)
       throw std::runtime_error("Supervision map dimensions or pixel types differ for " + rec.name);
@@ -4140,6 +4145,8 @@ Json CheckSupervisionBundle(const fs::path& output, const Reconstruction& model,
     if (std::abs(map_aspect - cam_aspect) > 0.01 * cam_aspect + 1e-3)
       throw std::runtime_error("Supervision map aspect ratio differs from camera for " + rec.name);
     const auto counts = Counts(depth, normal);
+    if (counts.first != d_hdr.valid_pixels || counts.second != n_hdr.valid_pixels)
+      throw std::runtime_error("Supervision valid pixel counts differ from header for " + rec.name);
     if (has_metric_ranges) {
       if (!std::isfinite(rec.depth_min_m) || !std::isfinite(rec.depth_max_m))
         throw std::runtime_error("Nonfinite depth range in scene.dat for " + rec.name);

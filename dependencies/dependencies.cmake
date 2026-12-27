@@ -71,6 +71,25 @@ FetchContent_Declare(libpng URL https://codeload.github.com/pnggroup/libpng/tar.
 FetchContent_MakeAvailable(libpng)
 target_include_directories(png_static PUBLIC "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
 
+FetchContent_Declare(zstd URL https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.5.7
+  URL_HASH SHA512=26E441267305F6E58080460F96AB98645219A90D290A533410B1B0B1D2F870721C95F8384E342EE647C5E968385A5B7E30C2D04340C37F59B3E6D86762C3260C)
+FetchContent_MakeAvailable(zstd)
+file(GLOB _geosun_zstd_sources CONFIGURE_DEPENDS
+  "${zstd_SOURCE_DIR}/lib/common/*.c"
+  "${zstd_SOURCE_DIR}/lib/compress/*.c"
+  "${zstd_SOURCE_DIR}/lib/decompress/*.c")
+add_library(zstd_static STATIC ${_geosun_zstd_sources})
+target_include_directories(zstd_static
+  PUBLIC "${zstd_SOURCE_DIR}/lib"
+  PRIVATE "${zstd_SOURCE_DIR}/lib/common")
+target_compile_definitions(zstd_static PRIVATE
+  XXH_NAMESPACE=ZSTD_
+  ZSTD_DISABLE_ASM
+  ZSTD_LEGACY_SUPPORT=0)
+if(MSVC)
+  target_compile_options(zstd_static PRIVATE /W0 $<$<CONFIG:Release>:/arch:AVX2>)
+endif()
+
 include(ExternalProject)
 file(GLOB _geosun_nasm_hints
   "$ENV{LOCALAPPDATA}/vcpkg/downloads/tools/nasm/*"

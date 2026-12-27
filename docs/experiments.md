@@ -1093,3 +1093,34 @@
 - **关键核验 hygiene**：9 景交付目录无任何残留 `.las_scratch` 或 `.pending`；`友好医院`/`电力` 恢复 `cleanup.used = T`；`涵洞` 主动光标定与 `extended_closeup` 全激活；`日本` `LasDriftWarp v2 se3` 与 `consensus_mode` 全激活且单景提速 `9m 12s`、交付直省 `4.23 GB`。
 - **OEM Delivery 打包审计（clean `HEAD 4f7098f`）**：`.\package.ps1 -Delivery` 成功产出 `packages/GeosunPre-2.0.0-delivery-ampere_plus`（`2.83 GB`，零 `.pdb`、零 `docs/`、零明文 `manifest.json`，含加密 `models/index.dat` 与 5 个 `ampere_plus` 引擎）；`gs_pre.exe` 与 `geosun_sdk.dll` 均验证 `ProductVersion = 2.0.0`、`FileVersion = 2.0.0`，ASCII 与 UTF-16LE 敏感正则泄露命中均为 **`0`**；打包产物直跑 `gs_pre.exe check-models` 返回 `{"passed":true}`（`exit = 0`）。
 - **产物留存与清理**：Phase A/B 过程实验目录（`work/a1..a6-20261227`、`work/b1..b4-20261227`）、`work/review-regression-20261226`、`work/final-regression-20261227/*/work` 调试缓存以及历史 `1.2.3`/`1.2.4` 旧包与备份已完成清理；终态 9 景交付成果（[work/final-regression-20261227](../work/final-regression-20261227) 的 `*/pre`、`logs` 与 `splat_sanity_xiamen`，`30.34 GB`）、§55 全量基线（`work/regression-20261226`，`120.69 GB`）、最新交付包 `packages/GeosunPre-2.0.0-delivery-ampere_plus`（`2.83 GB`）与离线五模型包 `packages/onnx-bundle-v2`（`2.07 GB`）均完整保留。
+
+---
+
+## 61. 监督深度/法向原生二进制压缩格式 `.gsd`/`.gsn`（`GSSUP01` + `Zstd L1` + `Oct16`，2026-12-27）
+
+- **背景与选型实测**：§60 终态 9 景总交付 `30.15 GB` 中，`depths/`（`4.06 GB`）+ `normals/`（`6.77 GB`）占 `10.83 GB`（`35.9%`），且 PNG 编解码在 `GeosunPre` 写出与 `GeosunSplat` 训练加载两端均存在显著 CPU 瓶颈。在 4 景实景抽样（`厦门室内`/`日本`/`涵洞`/`电力` 各 40 帧，共 160 帧，MSVC Release `/O2 /arch:AVX2`）微基准中实测对比 `libpng`、`zlib-ng`、`LZ4`、`Zstd L1/L3` 与 `RGB8`/`Oct16`/`Oct20` 量化及 1D/2D 稀疏预测：
+  - `zlib-ng L1` 较 `Zstd L1` 大 `30–40%` 且编解码更慢，`L3` 编码慢于 PNG `1.7–2.4×`；`LZ4` 对深度低字节与连续法向压缩率不足；`Oct20`（10+10 bit）压缩后体积 `62.7%–66.8%` 反超无损 `RGB8`（`59.9%`）；逐像素分支 2D MED 预测因分支误预测多耗时 `4–6 ms/帧` 仅换 `1–2%` 体积，均弃用。
+  - 最终选定 **`GSSUP01` 统一容器**（32 字节小端头 + 64 位有效位图 + 有效像素 1D `prev_valid` ZigZag 差分 + 平面分流 + `Zstd level 1` 含内容校验和）：
+    - **深度 `.gsd`（`DepthU16`，100% 位级无损）**：微基准体积 `88.20 → 43.16 MB`（`48.9%`），编码 `4.52 → 3.16 ms/f`（`1.43×`），解码 `4.59 (libpng) / 6.44 (Splat stb) → 1.00 ms/f`（`4.6× / 6.4×`）。
+    - **法向 `.gsn`（`NormalOct16`，OpenCV `-Z` 居中全向八面体 2 B/px，`[0..254]²` 有效、`(127,127)=(0,0,-1)`、`(255,255)` 无效）**：由 FP32 融合法向直编无二次量化（理论均值误差 `0.337°`，p95 `0.628°`，最大 `0.945°`）；微基准体积 `153.16 → 63.61 MB`（`41.5%`），编码 `6.71 → 3.86 ms/f`（`1.74×`），解码 `4.76 (libpng) / 9.40 (Splat stb) → 1.52 ms/f`（`3.1× / 6.2×`）。
+- **跨仓落地与单测**：
+  - **`GeosunPre`**：[dependencies/dependencies.cmake](../dependencies/dependencies.cmake) 新增静态 `zstd_static`（`v1.5.7`）；新增 [src/io/supervision_map.h](../src/io/supervision_map.h) / [src/io/supervision_map.cpp](../src/io/supervision_map.cpp)；[src/geometry/monocular.cpp](../src/geometry/monocular.cpp)、[src/geometry/supervision.cpp](../src/geometry/supervision.cpp) 与 [src/export/bundle_export.cpp](../src/export/bundle_export.cpp) 单线切换普通态（`depths/*.gsd`、`normals/*.gsn`）与交付态（`.gs/c1/*.gsd`、`.gs/c2/*.gsn`），无 PNG 输出旁路开关，`masks/` PNG 与 `scene.dat` v2 保持不变；同步更新 [docs/output.md](output.md)、[docs/supervision.md](supervision.md)、[docs/cache.md](cache.md)、[docs/deployment.md](deployment.md)。Dev & Delivery `/W4` 零新增告警，CTest `2/2`（`120` 项单测含 `CoreIo_SupervisionMapGsdGsnCodecAndChecks`）PASS。
+  - **`GeosunSplat`**：`vcpkg.json` 接入 `zstd 1.5.7`（自动部署 `zstd.dll`）；新增 `src/core/supervision_map.{hpp,cpp}`、`image_codecs` 探查/解码支持、`DepthDirCache`/`NormalDirCache` 优先发现 `.gsd`/`.gsn`（完整保留 `.png` 兼容外部数据集与历史基线）、`las_prior_sidecar` 识别 `gsd_u16_zstd_v1`、融合 CUDA 核 `launch_normal_prior_oct16_planar_to_float32_chw` 与 `PipelinedImageLoader` 热/冷路径支持（原始缓存 `LFNOCT16` 由 `3 MB` 降至 `2 MB/帧`，内存满时直存磁盘 `.gsd`/`.gsn` 零 `zlib` 重压）。Dev（`GeosunSplat.exe`，CTest `303/303` PASS 含 `SupervisionMapGsdGsnCodecDiscoveryAndLoaderParity`）与 Delivery（`gs_train.exe`）双构建零新增告警。
+- **实景端到端体积、速度与校验（[work/gsup-v1-20261227](../work/gsup-v1-20261227)，对照 §60 PNG 基线 [work/final-regression-20261227](../work/final-regression-20261227)）**：
+
+| 场景（图数 / 模式） | `depths` 体积 | `normals` 体积 | 监督图合计 | 总交付体积 | `result_write_wait` | `Export readback` | `export` / 全流程耗时 | `check` / 审计 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`厦门室内`**（878 / Dev） | `590.7 → 289.8 MB` (`49.1%`) | `720.8 → 297.1 MB` (`41.2%`) | **`1311.5 → 586.9 MB` (`-55.3%`)** | `2990.5 → 2265.9 MB` (`-24.2%`) | **`22.88 → 5.26 s` (`4.35×`)** | `2.74 → 1.91 s` | `218.7 → 191.1 s` / `445.1 → 411.8 s` | **PASS** (`1.89 s`) |
+| **`篮球场`**（536 / Dev） | `330.8 → 163.6 MB` (`49.5%`) | `489.6 → 201.0 MB` (`41.0%`) | **`820.4 → 364.6 MB` (`-55.6%`)** | `2738.9 → 2283.1 MB` (`-16.6%`) | `9.76 → 7.32 s` (`1.33×`) | `1.60 → 1.14 s` | `94.5 → 87.1 s` / `213.5 → 203.9 s` | **PASS** (`1.23 s`) |
+| **`小场景`**（296 / Delivery `gs_pre.exe`） | `197.0 → 96.3 MB` (`48.9%`) | `250.6 → 102.7 MB` (`41.0%`) | **`447.6 → 199.0 MB` (`-55.5%`)** | `1094.8 → 843.8 MB` (`-22.9%`) | — | — | `116.7 s`（全流程） | `.gs/c1=296 .gsd`, `.gs/c2=296 .gsn`, 0 PNG, 0 JSON, `gs_train.exe` 500 iter `13.9 s` PASS |
+
+- **同二进制 `GeosunSplat 10k --eval` 质量门禁 A/B（`--test-every 8 --seed 42`，均使用新编译 `GeosunSplat.exe`）**：
+
+| 场景 | 输入格式 | `PSNR` (dB) | `Aligned PSNR` | `Photo-Aligned PSNR` | `SSIM` / `Aligned SSIM` | `Normal angle` (°) | `Depth AbsRel` (mean / med) | 前 1510 iter 吞吐 (`elapsed`) |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`厦门室内`**（110 验证） | PNG 基线（§60 / 本次同二进制） | `21.7011` / `21.7238` | `21.8128` / `21.8366` | `23.1444` / `23.1513` | `0.86883` / `0.87188` | `5.1298` | `0.00948` / `0.00791` | `118.0 iter/s` (`13.21 s`) |
+| | **GSD + GSN (`Oct16`)** | `21.6808` | `21.7914` | `23.1363` (`-0.008..-0.015`) | **`0.86883`** / `0.87180` | `5.1409`（同 PNG GT 交叉评测 **`5.1280°`**） | `0.00958` / **`0.00787`** | **`122.6 iter/s` (`12.68 s`, `+4.2%`)** |
+| **`篮球场`**（67 验证） | PNG 基线（本次同二进制） | `18.3209` | `18.5033` | `19.3227` | `0.57097` / `0.58443` | `11.6836` | `0.00624` / `0.00605` | `80.5 iter/s` (`16.36 s`) |
+| | **GSD + GSN (`Oct16`)** | `18.3130` (`-0.0079`) | `18.4953` (`-0.0080`) | `19.3152` (`-0.0075`) | **`0.57107`** / **`0.58450`** | `11.6863` | **`0.00619`** / `0.00608` | `80.6 iter/s` (`16.29 s`) |
+
+- **结论与清理**：两景质量指标均在正常运行噪声内完全持平（`厦门室内` 同 PNG GT 交叉评测法向角 `5.1280°` 略优于 PNG 基线 `5.1298°`，`SSIM` 五位小数一致；`篮球场` `SSIM`、`Depth AbsRel` 与天空透明率均略优），监督图体积稳定削减 **`55.3%–55.6%`**，`GeosunPre` 写出等待提速最高 `4.35×`、`GeosunSplat` 冷启吞吐提升 `+4.2%`，Delivery 黑盒全链路端到端验证通过，正式定型采用 **Route B（`.gsd` 无损 `DepthU16` + `.gsn` `Oct16`）**。临时微基准目录 `work/codec-bench-20261227` 已清理，端到端实景产物与 A/B 记录完整保留于 [work/gsup-v1-20261227](../work/gsup-v1-20261227)。

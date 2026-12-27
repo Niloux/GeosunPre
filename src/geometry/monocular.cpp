@@ -1,4 +1,5 @@
 #include "geometry/monocular.h"
+#include "io/supervision_map.h"
 #include "core/image_ops.h"
 #include "gpu/preprocessing.h"
 #include <algorithm>
@@ -1014,7 +1015,8 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
 
   MonocularSsiResult out;
   out.depth_u16 = Image::Create(w, h, 1, PixelType::U16, true);
-  out.normal_rgb = Image::Create(w, h, 3, PixelType::U8, true);
+  out.normal_oct16 = Image::Create(w, h, 2, PixelType::U8, false);
+  std::memset(out.normal_oct16.bytes.data(), kNormalOct16Invalid, out.normal_oct16.bytes.size());
   out.geo_invalid = std::move(geo_invalid);
   out.geo_sky = std::move(geo_sky);
   out.geo_see_through = std::move(geo_see_through);
@@ -1062,19 +1064,14 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
     }
   }
 
-  const auto encode_norm = [](double v) -> uint8_t {
-    return uint8_t(std::clamp(std::lround(127.5 * (v + 1.0)), 0L, 255L));
-  };
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * size_t(w) + size_t(x);
       if (!allowed_ptr[i] || !has_normal[i])
         continue;
       const auto& n = blended_normals[i];
-      uint8_t* rgb = &out.normal_rgb.At<uint8_t>(y, x, 0);
-      rgb[0] = encode_norm(n[2]);
-      rgb[1] = encode_norm(n[1]);
-      rgb[2] = encode_norm(n[0]);
+      uint8_t* uv = &out.normal_oct16.At<uint8_t>(y, x, 0);
+      EncodeNormalOct16(float(n[0]), float(n[1]), float(n[2]), uv[0], uv[1]);
     }
 
   out.report = {{"min_distance_m", out.min_distance},

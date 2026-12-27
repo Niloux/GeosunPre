@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
       {"StaticMasks_SkyRefineCudaParityAndPoolConcurrency", geosun::TestB2SkyRefineCudaParityAndPoolConcurrency},
       {"CoreIo_GsmkMaskCodecAndPrecomputedSupervisionPhotos", geosun::TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos},
       {"CoreIo_B4RecheckLasFeaturesAndTracksParity", geosun::TestB4RecheckLasFeaturesAndTracksParity},
+      {"CoreIo_SupervisionMapGsdGsnCodecAndChecks", geosun::TestSupervisionMapGsdGsnCodecAndChecks},
   };
 
   std::string filter;

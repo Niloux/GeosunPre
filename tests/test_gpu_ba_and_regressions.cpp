@@ -1744,22 +1744,23 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
   Image mask = Image::Create(64, 64, 1, PixelType::U8, false);
   std::memset(mask.bytes.data(), 255, mask.bytes.size());
   Image depth = Image::Create(64, 64, 1, PixelType::U16, true);
-  Image normal = Image::Create(64, 64, 3, PixelType::U8, true);
+  Image normal = Image::Create(64, 64, 2, PixelType::U8, false);
+  uint8_t fu = 0, fv = 0;
+  EncodeNormalOct16(0.0f, 0.0f, -1.0f, fu, fv);
   for (int y = 0; y < 64; ++y) {
     for (int x = 0; x < 64; ++x) {
       if (y < 16)
         depth.At<uint16_t>(y, x) = 20000;
       uint8_t* n = &normal.At<uint8_t>(y, x, 0);
-      n[0] = 0;    // n_z = -1
-      n[1] = 128;  // n_y = 0
-      n[2] = 128;  // n_x = 0
+      n[0] = fu;
+      n[1] = fv;
     }
   }
   for (const auto& e : scene.images) {
     WriteImage(bundle_dir / "images" / fs::u8path(e.name), photo);
     WriteImage(bundle_dir / ".gs/c0" / fs::u8path(e.name + ".png"), mask, 1);
-    WriteImage(bundle_dir / ".gs/c1" / fs::u8path(e.name + ".png"), depth, 1);
-    WriteImage(bundle_dir / ".gs/c2" / fs::u8path(e.name + ".png"), normal, 1);
+    WriteSupervisionDepthGsd(bundle_dir / ".gs/c1" / fs::u8path(e.name + kSupervisionDepthExt), depth);
+    WriteSupervisionNormalGsn(bundle_dir / ".gs/c2" / fs::u8path(e.name + kSupervisionNormalExt), normal);
   }
 
   auto make_valid_bundle = [&]() {
@@ -1804,7 +1805,7 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
   {
     Image bad_depth = depth;
     bad_depth.At<uint16_t>(0, 0) = 500;
-    WriteImage(bundle_dir / ".gs/c1/L/0001.jpg.png", bad_depth, 1);
+    WriteSupervisionDepthGsd(bundle_dir / ".gs/c1/L/0001.jpg.gsd", bad_depth);
     bool threw = false;
     try {
       (void)CheckBundle(bundle_dir);
@@ -1812,24 +1813,24 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
       threw = true;
     }
     Require(threw, "Delivery CheckBundle must reject invalid depth code in .gs/c1");
-    WriteImage(bundle_dir / ".gs/c1/L/0001.jpg.png", depth, 1);
+    WriteSupervisionDepthGsd(bundle_dir / ".gs/c1/L/0001.jpg.gsd", depth);
   }
 
-  // 3) Non-unit normal in .gs/c2 must THROW in delivery CheckBundle.
+  // 3) Corrupted normal GSN in .gs/c2 must THROW in delivery CheckBundle.
   {
-    Image bad_norm = normal;
-    bad_norm.At<uint8_t>(0, 0, 0) = 255;
-    bad_norm.At<uint8_t>(0, 0, 1) = 255;
-    bad_norm.At<uint8_t>(0, 0, 2) = 255;
-    WriteImage(bundle_dir / ".gs/c2/L/0001.jpg.png", bad_norm, 1);
+    auto bad_bytes = EncodeSupervisionNormalGsn(normal);
+    bad_bytes.back() ^= 0xFFu;
+    std::ofstream out(bundle_dir / ".gs/c2/L/0001.jpg.gsn", std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bad_bytes.data()), std::streamsize(bad_bytes.size()));
+    out.close();
     bool threw = false;
     try {
       (void)CheckBundle(bundle_dir);
     } catch (const std::runtime_error&) {
       threw = true;
     }
-    Require(threw, "Delivery CheckBundle must reject non-unit normal in .gs/c2");
-    WriteImage(bundle_dir / ".gs/c2/L/0001.jpg.png", normal, 1);
+    Require(threw, "Delivery CheckBundle must reject corrupted normal GSN in .gs/c2");
+    WriteSupervisionNormalGsn(bundle_dir / ".gs/c2/L/0001.jpg.gsn", normal);
   }
 
   // 4) Inverted cropbox min >= max in scene.dat must THROW.
