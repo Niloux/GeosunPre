@@ -47,8 +47,51 @@ T Sample1ch(ImageView src, int y, int x, BorderMode mode, T constant_val) {
 template <class T, bool IsErode>
 void Morph1DLine(const T* in, T* out, int n, int k, BorderMode mode, T border_val,
                  std::vector<int>& dq_idx, std::vector<T>& dq_val) {
+  if (k <= 1) {
+    if (n > 0)
+      std::memcpy(out, in, size_t(n) * sizeof(T));
+    return;
+  }
   const int left = k / 2;
   const int right = k - 1 - left;
+  auto op = [](T a, T b) -> T {
+    if constexpr (IsErode)
+      return a < b ? a : b;
+    else
+      return a > b ? a : b;
+  };
+  if (k <= 9 && n >= k) {
+    auto eval_border = [&](int x) -> T {
+      const int m0 = MapIndex(x - left, n, mode);
+      T best = m0 < 0 ? border_val : in[m0];
+      for (int d = -left + 1; d <= right; ++d) {
+        const int m = MapIndex(x + d, n, mode);
+        best = op(best, m < 0 ? border_val : in[m]);
+      }
+      return best;
+    };
+    for (int x = 0; x < left; ++x)
+      out[x] = eval_border(x);
+    const int interior_end = n - right;
+    if (k == 3) {
+      for (int x = left; x < interior_end; ++x)
+        out[x] = op(op(in[x - 1], in[x]), in[x + 1]);
+    } else if (k == 5) {
+      for (int x = left; x < interior_end; ++x)
+        out[x] = op(op(op(in[x - 2], in[x - 1]), op(in[x], in[x + 1])), in[x + 2]);
+    } else {
+      for (int x = left; x < interior_end; ++x) {
+        T best = in[x - left];
+        for (int d = -left + 1; d <= right; ++d)
+          best = op(best, in[x + d]);
+        out[x] = best;
+      }
+    }
+    for (int x = interior_end; x < n; ++x)
+      out[x] = eval_border(x);
+    return;
+  }
+
   dq_idx.clear();
   dq_val.clear();
   size_t head = 0;
@@ -83,8 +126,10 @@ Image MorphRectImpl(ImageView src, int kw, int kh, BorderMode border, T border_v
   Image horiz = Image::Create(w, h, 1, src.type, false);
   std::vector<int> dq_idx;
   std::vector<T> dq_val;
-  dq_idx.reserve(size_t(w) + size_t(kw));
-  dq_val.reserve(size_t(w) + size_t(kw));
+  if (kw > 9 || w < kw) {
+    dq_idx.reserve(size_t(w) + size_t(kw));
+    dq_val.reserve(size_t(w) + size_t(kw));
+  }
 
   for (int y = 0; y < h; ++y)
     Morph1DLine<T, IsErode>(src.Row<T>(y), horiz.Row<T>(y), w, kw, border, border_val, dq_idx,
@@ -93,18 +138,104 @@ Image MorphRectImpl(ImageView src, int kw, int kh, BorderMode border, T border_v
   if (kh == 1)
     return horiz;
 
+  auto op = [](T a, T b) -> T {
+    if constexpr (IsErode)
+      return a < b ? a : b;
+    else
+      return a > b ? a : b;
+  };
   Image out = Image::Create(w, h, 1, src.type, false);
-  std::vector<T> col_in(static_cast<size_t>(h));
-  std::vector<T> col_out(static_cast<size_t>(h));
-  dq_idx.reserve(size_t(h) + size_t(kh));
-  dq_val.reserve(size_t(h) + size_t(kh));
-  for (int x = 0; x < w; ++x) {
-    for (int y = 0; y < h; ++y)
-      col_in[size_t(y)] = horiz.Row<T>(y)[x];
-    Morph1DLine<T, IsErode>(col_in.data(), col_out.data(), h, kh, border, border_val, dq_idx,
-                            dq_val);
-    for (int y = 0; y < h; ++y)
-      out.Row<T>(y)[x] = col_out[size_t(y)];
+  const int top = kh / 2;
+  const int bottom = kh - 1 - top;
+
+  // Row-major vertical pass avoids power-of-2 stride L1 cache set aliasing on w=1024 grids
+  // while enabling full AVX2 auto-vectorization across x.
+  if (kh <= 9) {
+    for (int y = 0; y < h; ++y) {
+      const T* rows[9];
+      int n_rows = 0;
+      bool has_const = false;
+      for (int dy = -top; dy <= bottom; ++dy) {
+        const int sy = MapIndex(y + dy, h, border);
+        if (sy < 0)
+          has_const = true;
+        else
+          rows[n_rows++] = horiz.Row<T>(sy);
+      }
+      T* dst = out.Row<T>(y);
+      if (!has_const && n_rows == 3) {
+        const T* r0 = rows[0];
+        const T* r1 = rows[1];
+        const T* r2 = rows[2];
+        for (int x = 0; x < w; ++x)
+          dst[x] = op(op(r0[x], r1[x]), r2[x]);
+      } else if (!has_const && n_rows == 5) {
+        const T* r0 = rows[0];
+        const T* r1 = rows[1];
+        const T* r2 = rows[2];
+        const T* r3 = rows[3];
+        const T* r4 = rows[4];
+        for (int x = 0; x < w; ++x)
+          dst[x] = op(op(op(r0[x], r1[x]), op(r2[x], r3[x])), r4[x]);
+      } else if (n_rows == 0) {
+        std::fill(dst, dst + w, border_val);
+      } else {
+        int start = 0;
+        if (has_const) {
+          const T* r0 = rows[0];
+          for (int x = 0; x < w; ++x)
+            dst[x] = op(border_val, r0[x]);
+          start = 1;
+        } else {
+          std::memcpy(dst, rows[0], size_t(w) * sizeof(T));
+          start = 1;
+        }
+        for (int r = start; r < n_rows; ++r) {
+          const T* rr = rows[r];
+          for (int x = 0; x < w; ++x)
+            dst[x] = op(dst[x], rr[x]);
+        }
+      }
+    }
+    return out;
+  }
+
+  // Row-major van Herk / Gil-Werman block prefix-suffix for arbitrary kh > 9 (O(1) ops/pixel).
+  const int total_v = h + kh - 1;
+  std::vector<T> const_row(size_t(w), border_val);
+  auto vrow = [&](int v) -> const T* {
+    const int sy = MapIndex(v - top, h, border);
+    return sy < 0 ? const_row.data() : horiz.Row<T>(sy);
+  };
+  std::vector<T> suffix(size_t(kh) * size_t(w));
+  std::vector<T> prefix(static_cast<size_t>(w));
+  for (int b0 = 0; b0 < h; b0 += kh) {
+    const int b1 = std::min(total_v, b0 + kh);
+    const int len = b1 - b0;
+    std::memcpy(suffix.data() + size_t(len - 1) * size_t(w), vrow(b1 - 1), size_t(w) * sizeof(T));
+    for (int j = len - 2; j >= 0; --j) {
+      const T* cur = vrow(b0 + j);
+      const T* nxt = suffix.data() + size_t(j + 1) * size_t(w);
+      T* dst = suffix.data() + size_t(j) * size_t(w);
+      for (int x = 0; x < w; ++x)
+        dst[x] = op(cur[x], nxt[x]);
+    }
+    std::memcpy(out.Row<T>(b0), suffix.data(), size_t(w) * sizeof(T));
+    const int next_start = b0 + kh;
+    const int max_j = std::min(len - 1, h - 1 - b0);
+    for (int j = 0; j < max_j; ++j) {
+      const T* cur = vrow(next_start + j);
+      if (j == 0) {
+        std::memcpy(prefix.data(), cur, size_t(w) * sizeof(T));
+      } else {
+        for (int x = 0; x < w; ++x)
+          prefix[size_t(x)] = op(prefix[size_t(x)], cur[x]);
+      }
+      const T* suf = suffix.data() + size_t(j + 1) * size_t(w);
+      T* dst = out.Row<T>(b0 + 1 + j);
+      for (int x = 0; x < w; ++x)
+        dst[x] = op(suf[x], prefix[size_t(x)]);
+    }
   }
   return out;
 }
@@ -665,22 +796,32 @@ Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
   const auto wy = BuildResizeAxisWeights(src.height, dst_h, mode);
   const int ch = src.channels;
   const size_t dst_stride = size_t(dst_w) * size_t(ch);
-  std::vector<float> horiz(size_t(src.height) * dst_stride);
-
-  for (int y = 0; y < src.height; ++y) {
-    float* hrow = horiz.data() + size_t(y) * dst_stride;
-    if (src.type == PixelType::U8) {
-      if (ch == 1)
-        ResizeHorizRow<uint8_t, 1>(src.Row<uint8_t>(y), hrow, dst_w, wx);
-      else
-        ResizeHorizRow<uint8_t, 3>(src.Row<uint8_t>(y), hrow, dst_w, wx);
-    } else {
-      if (ch == 1)
-        ResizeHorizRow<float, 1>(src.Row<float>(y), hrow, dst_w, wx);
-      else
-        ResizeHorizRow<float, 3>(src.Row<float>(y), hrow, dst_w, wx);
+  int max_y_count = 1;
+  for (int y = 0; y < dst_h; ++y)
+    max_y_count = std::max(max_y_count, wy.spans[size_t(y)].count);
+  // Sliding horizontal-row ring buffer keeps working set in L1/L2 cache (~50-100 KB vs ~43 MB).
+  const int ring_rows = max_y_count + 1;
+  std::vector<float> ring(size_t(ring_rows) * dst_stride);
+  std::vector<int> ring_sy(static_cast<size_t>(ring_rows), -1);
+  auto ensure_row = [&](int sy) -> const float* {
+    const int slot = sy % ring_rows;
+    float* hrow = ring.data() + size_t(slot) * dst_stride;
+    if (ring_sy[size_t(slot)] != sy) {
+      if (src.type == PixelType::U8) {
+        if (ch == 1)
+          ResizeHorizRow<uint8_t, 1>(src.Row<uint8_t>(sy), hrow, dst_w, wx);
+        else
+          ResizeHorizRow<uint8_t, 3>(src.Row<uint8_t>(sy), hrow, dst_w, wx);
+      } else {
+        if (ch == 1)
+          ResizeHorizRow<float, 1>(src.Row<float>(sy), hrow, dst_w, wx);
+        else
+          ResizeHorizRow<float, 3>(src.Row<float>(sy), hrow, dst_w, wx);
+      }
+      ring_sy[size_t(slot)] = sy;
     }
-  }
+    return hrow;
+  };
 
   std::vector<float> row_acc(src.type == PixelType::U8 ? dst_stride : 0);
   for (int y = 0; y < dst_h; ++y) {
@@ -688,12 +829,12 @@ Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
     const float* w = wy.weights.data() + ay.offset;
     float* acc_ptr = src.type == PixelType::U8 ? row_acc.data() : out.Row<float>(y);
     const float w0 = w[0];
-    const float* hr0 = horiz.data() + size_t(ay.start) * dst_stride;
+    const float* hr0 = ensure_row(ay.start);
     for (size_t i = 0; i < dst_stride; ++i)
       acc_ptr[i] = w0 * hr0[i];
     for (int k = 1; k < ay.count; ++k) {
       const float wk = w[k];
-      const float* hr = horiz.data() + size_t(ay.start + k) * dst_stride;
+      const float* hr = ensure_row(ay.start + k);
       for (size_t i = 0; i < dst_stride; ++i)
         acc_ptr[i] += wk * hr[i];
     }
@@ -704,6 +845,83 @@ Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode) {
     }
   }
   return out;
+}
+
+void ResizeDualAreaRgbU8(ImageView src, int w1, int h1, int w2, int h2, Image& out1, Image& out2) {
+  if (src.Empty() || src.type != PixelType::U8 || src.channels != 3 || w1 <= 0 || h1 <= 0 ||
+      w2 <= 0 || h2 <= 0)
+    throw std::runtime_error("Invalid ResizeDualAreaRgbU8 arguments");
+  if (w1 >= src.width || h1 >= src.height || w2 >= src.width || h2 >= src.height) {
+    out1 = Resize(src, w1, h1, ResizeMode::Area);
+    out2 = Resize(src, w2, h2, ResizeMode::Area);
+    return;
+  }
+  out1 = Image::Create(w1, h1, 3, PixelType::U8, false);
+  out2 = Image::Create(w2, h2, 3, PixelType::U8, false);
+  const auto wx1 = BuildAreaWeights(src.width, w1);
+  const auto wy1 = BuildAreaWeights(src.height, h1);
+  const auto wx2 = BuildAreaWeights(src.width, w2);
+  const auto wy2 = BuildAreaWeights(src.height, h2);
+  const size_t stride1 = size_t(w1) * 3;
+  const size_t stride2 = size_t(w2) * 3;
+  std::vector<float> hrow1(stride1), hrow2(stride2);
+  std::vector<float> acc1a(stride1, 0.0f), acc1b(stride1, 0.0f);
+  std::vector<float> acc2a(stride2, 0.0f), acc2b(stride2, 0.0f);
+
+  // Two-slot active-row accumulator per target (for downsampling, any source row sy overlaps at
+  // most 2 output rows). Reading each 12MP source row once keeps it L1-resident across both passes.
+  struct TargetState {
+    Image& out;
+    const AxisWeightTable& wx;
+    const AxisWeightTable& wy;
+    size_t stride;
+    std::vector<float>& hrow;
+    std::array<std::vector<float>*, 2> acc;
+    std::array<int, 2> active_y{-1, -1};
+    int next_y = 0;
+
+    void ConsumeSourceRow(const uint8_t* srow, int sy) {
+      ResizeHorizRow<uint8_t, 3>(srow, hrow.data(), out.width, wx);
+      while (next_y < out.height && wy.spans[size_t(next_y)].start <= sy) {
+        const int slot = (active_y[0] < 0) ? 0 : 1;
+        active_y[size_t(slot)] = next_y;
+        std::fill(acc[size_t(slot)]->begin(), acc[size_t(slot)]->end(), 0.0f);
+        ++next_y;
+      }
+      for (int slot = 0; slot < 2; ++slot) {
+        const int dy = active_y[size_t(slot)];
+        if (dy < 0)
+          continue;
+        const auto& ay = wy.spans[size_t(dy)];
+        const int k = sy - ay.start;
+        if (k < 0 || k >= ay.count)
+          continue;
+        const float wk = wy.weights[size_t(ay.offset + k)];
+        float* ap = acc[size_t(slot)]->data();
+        const float* hp = hrow.data();
+        if (k == 0) {
+          for (size_t i = 0; i < stride; ++i)
+            ap[i] = wk * hp[i];
+        } else {
+          for (size_t i = 0; i < stride; ++i)
+            ap[i] += wk * hp[i];
+        }
+        if (k + 1 == ay.count) {
+          uint8_t* drow = out.Row<uint8_t>(dy);
+          for (size_t i = 0; i < stride; ++i)
+            drow[i] = uint8_t(std::clamp(int(ap[i] + 0.5f), 0, 255));
+          active_y[size_t(slot)] = -1;
+        }
+      }
+    }
+  };
+  TargetState t1{out1, wx1, wy1, stride1, hrow1, {&acc1a, &acc1b}};
+  TargetState t2{out2, wx2, wy2, stride2, hrow2, {&acc2a, &acc2b}};
+  for (int sy = 0; sy < src.height; ++sy) {
+    const uint8_t* srow = src.Row<uint8_t>(sy);
+    t1.ConsumeSourceRow(srow, sy);
+    t2.ConsumeSourceRow(srow, sy);
+  }
 }
 
 SquareInputTransform PlanSquareInputTransform(int width, int height, int target_size,

@@ -1005,3 +1005,45 @@
 | | **B2（CUDA 池化）** | **`193.65 s` (`4.87×`)** | **`38.06 s` (`2.33×`, `-50.6 s`)** | **`170.54 s` (`-38.9 s`)** | **`3,156` / `19,166,377`** (`-11 / 26.37B px`) | **`0 / 531M px (0.000000%)`** | `StaticMasks` 全量完结* |
 
   - 注*：`日本` 在 `StaticMasks` 100% 完结并落盘后，于写交付 `images/` 阶段因 `D:` 盘剩余空间耗尽（仅剩 `1.31 GiB`）中断，中断残余 `pre.pending` 已清理；全 2035 帧 `static_masks` 产物与计时均完整留存于 [work/b2-20261227/日本/work](../work/b2-20261227/日本/work) 并实测 `99.99999996%` 像素一致。
+
+### B3. I/O、无损内部掩码缓存、源采样匹配 JPEG 与监督导出后处理热路径优化
+
+- **根因诊断**：
+  1. 内部工作目录掩码（`cache/masks`、`cache/static_masks`、`rig_mask_{0,1}`）仅由 `GeosunPre` 内部读写，却反复用 libpng+zlib 压缩/解压 12MP 稀疏语义图，造成 `masks` 写入与 `StaticMasks` Pass 1/Pass 3 读写的无谓 CPU 开销。
+  2. 实查全部 5 套实景相机原图 SOF0 头部确认均为原生 `4:2:0` 色度采样，而 `ExportNormalizedJpeg` 强制升采为 `Q=97 4:4:4`，无增量色度信息却令交付 `images/` 体积膨胀 `50%`、编解码色度 DCT 计算量翻倍；随后 `ExportSupervision` 又立即重新全分辨率解码刚刚写出的 12MP JPEG 仅用于缩放到 `1008×1008` 与 `1024` 监督网格。
+  3. 解除 `photo_and_mask_wait` 后，实测暴露 `ExportSupervision` 写盘池（`result_write_wait`）成为新主导瓶颈（`日本 60.25 s`、`厦门室内 22.42 s`、`篮球场 19.01 s`）：`MorphRectImpl` 垂直列扫在 `w = 1024` 处触发 Power-of-2 L1D 缓存组冲突抖动；`BuildUpperGeoNoLasGrid` 对 12MP `full_mask` 重复执行 `DownsampleEqMaskOrRoi`；`FuseLasNormals` 5×5 邻域跨 4 个分散数组（29 MB/线程）引发 L3 抖动；`BuildPhotometricBlindMask` 与 `Resize` 分配巨型中间缓冲；`BuildFullResSkyRimMask` 全图遍历无天空行。
+- **架构改造（零旧路径兼容、100% 保持交付标准 PNG 掩码与算法等价）**：
+  - [src/core/image.h](../src/core/image.h) / [src/io/scene.h](../src/io/scene.h) / [src/io/scene.cpp](../src/io/scene.cpp)：新增 `ImageReadMode::ColorHalfRgb`（libjpeg-turbo 1/2 SIMD IDCT 直出 RGB）与无损单通道 RLE 内部掩码格式 `.gsmk`（魔数 `GSMK\0\0\0\1`、8 字节字宽加速编码与 `memset` 解码，严格校验维度/截断；`ImageHeader` 严格限定仅 `.gsmk` 扩展名放行，交付 `.png` 掩码不受影响）；全部内部 `cache/masks`、`cache/static_masks` 与 `rig_mask_{0,1}` 切换为 `.gsmk`（涉及 [frontend.cpp](../src/frontend/frontend.cpp)、[static_masks.cpp](../src/geometry/static_masks.cpp)、[dynamic_las_filter.cpp](../src/geometry/dynamic_las_filter.cpp)、[crop.cpp](../src/io/crop.cpp)）。
+  - [src/core/image_ops.h](../src/core/image_ops.h) / [src/core/image_ops.cpp](../src/core/image_ops.cpp)：`Resize` 改为 L1/L2 行环形滑窗（~72 KB 替代 43 MB）；新增单遍读源行的 L1 缓存双目标面积降采样 `ResizeDualAreaRgbU8`（与两次 `Resize(Area)` 位级一致）；`Morph1DLine` 增 `k <= 9` 内域 AVX2 直算、`MorphRectImpl` 垂直通次全面替换为行主序扫描（`kh <= 9` AVX2 直算 + `kh > 9` 行主序 van Herk / Gil-Werman 块前后缀，消除 `w = 1024` 步长 L1 冲突）。
+  - [src/io/crop.h](../src/io/crop.h) / [src/io/crop.cpp](../src/io/crop.cpp)：`ExportNormalizedJpeg` 记录并沿用源图 JPEG 色度采样因子（`4:2:0` 保 `4:2:0`、`4:4:4` 保 `4:4:4`），默认 `jpeg_quality = 95`（记入 `request.photometric_normalization` 的 `jpeg_quality = 95`、`chroma_subsampling = "source_matched"`），并在压缩前热态回调 `on_normalized_rgb`。
+  - [src/geometry/supervision.h](../src/geometry/supervision.h) / [src/geometry/supervision.cpp](../src/geometry/supervision.cpp) / [src/geometry/monocular.cpp](../src/geometry/monocular.cpp) / [src/export/bundle_export.cpp](../src/export/bundle_export.cpp)：新增 `SupervisionPhotoSink` + `SupervisionPrecomputedPhotos`（RAII 清理 `.las_scratch/sup_photos.bin`），在照片归一化热态用 `ResizeDualAreaRgbU8` + 5 行滑窗 `BuildPhotometricBlindMask` 一次生成 `1008×1008` 输入与位打包致盲掩码（非归一化直通帧走 `ColorHalfRgb`）；`BuildStaticAndAllowedMasks` 复用 `raw_ignore_grid` 删除 `DownsampleEqMaskOrRoi` 12MP 冗余扫描；`FuseLasNormals` 改为 28 B 紧凑 AoS 与安全快速对数边界剪枝；`BuildFullResSkyRimMask` 按天空活跃行带剪枝；`ExportSupervision` 预建目录、每帧单次计算 `r_neg` 并将 `write_workers` 上限放宽至 `clamp(hw-2, 4, 22)`（`photo_workers` 至 16）。同步更新 [docs/cache.md](cache.md) 与 [docs/output.md](output.md)。
+  - [tests/test_core_io.cpp](../tests/test_core_io.cpp) 等：新增 `CoreIo_GsmkMaskCodecAndPrecomputedSupervisionPhotos`（覆盖 `.gsmk` 编解码与伪装 `.png` 拒止、源采样匹配 JPEG、RAII 清理、`ResizeDualAreaRgbU8` 位级一致、`MorphRectImpl` U8/F32 × `k=1..15` × 3 边界模式暴力对照及 `BuildFullResSkyRimMask` 多带暴力对照；总单测 `118` 项，Dev & Delivery `/W4` 零新增告警、CTest 2/2 PASS）。
+- **实景端到端速度与体积对比（[work/b3-20261227](../work/b3-20261227)，三景 `check = PASS`、scratch 全 `CLEAN`）**：
+
+| 场景（图像数） | 方案 | `StaticMasks`（`pass3_write`） | `photos_masks` | `photo_and_mask_wait` | `result_write_wait` | `Supervision` 总耗时 | `images/` 体积 | `cache/masks` 体积 | 深度 / 法向像素差 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`厦门室内`**（878 图） | B2 (`Q=97 4:4:4`, PNG 缓存) | `106.74 s` (`8.34 s`) | `29.79 s` | `37.41 s` | `5.22 s` | `67.1 s` | `2236.3 MB` | `108.1 MB` | 基线（`PLY Δ=0`） |
+| | B3 v1 (`.gsmk` + `Q=95` + PhotoPipe) | `108.06 s` (`3.45 s`) | `40.97 s` | **`0.92 s` (`40.6×`)** | `22.42 s` | `48.39 s` | **`1490.0 MB (-33.4%)`** | **`19.4 MB (-82.1%)`** | `+0.0575% / +0.0029%` |
+| | **B3 完整版（+WritePool/Morph 优化）** | — (`cache-hit`) | **`34.67 s`** | **`0.67 s` (`55.8×`)** | **`7.37 s` (`-15.1 s`)** | **`37.91 s` (`1.77×`, `-29.2 s`)** | **`1490.0 MB (-33.4%)`** | **`19.4 MB`** | 与 `cache-hit` 位级一致 |
+| **`篮球场`**（536 图） | B2 (`Q=97 4:4:4`, PNG 缓存) | `31.39 s` (`5.39 s`) | `26.36 s` | `26.31 s` | `0.52 s` | `41.5 s` | `2532.6 MB` | `81.1 MB` | 基线（`PLY Δ=-1`） |
+| | B3 v1 | `35.44 s` (`2.31 s`) | `25.07 s` | **`0.30 s` (`88.6×`)** | `19.01 s` | `33.17 s` | **`1696.1 MB (-33.0%)`** | **`35.1 MB (-56.7%)`** | `-0.0284% / -0.0659%` |
+| | **B3 完整版（+WritePool/Morph 优化）** | — (`cache-hit`) | `36.16 s`* | **`0.76 s`** | **`9.58 s` (`-9.4 s`)** | **`27.38 s` (`1.52×`, `-14.1 s`)** | **`1696.1 MB (-33.0%)`** | **`35.1 MB`** | 与 `cache-hit` 位级一致 |
+| **`日本`**（2035 图） | B2 / `regression-20261226` | `170.54 s` (`24.94 s`) | — | `204.76 s` | `1.54 s` | `278.0 s` | `11102.3 MB` | — | — |
+| | B3 v1 | **`146.53 s` (`11.23 s`, `-24.0 s`)** | `120.55 s` | **`2.23 s` (`91.9×`)** | `60.25 s` | `112.28 s` | **`6799.7 MB (-38.8%, -4.3 GB)`** | `145.2 MB` | 完整通过 `check` |
+| | **B3 完整版（+WritePool/Morph 优化）** | — (`cache-hit`) | **`109.59 s` (`-11.0 s`)** | `9.56 s` | **`30.29 s` (`-30.0 s`)** | **`100.21 s` (`2.77×`, `-177.8 s`)** | **`6799.7 MB (-38.8%)`** | `145.2 MB` | 与 `cache-hit` 位级一致 |
+
+  - 注*：`篮球场` B3 完整版因复用 `static_masks` 缓存触发并发全量 LAS 扫描，`photos_masks` 略受 CPU 争抢；`厦门室内` `masks` 阶段另由 `24.84 s` 降至 `18.53 s`（`-25.4%`）。
+- **下游 `GeosunSplat 10k --eval` 强制验收 A/B + `--eval-only` 同真值交叉评测（`Q=95 4:2:0` vs `Q=97 4:4:4`，[work/b3-20261227/splat_ab](../work/b3-20261227/splat_ab)，`seed=42`，`test_every=8`）**：
+
+| 场景（验证视图数） | 训练数据 / 评测真值 | 10k 墙钟 | PSNR (dB) | Aligned PSNR | Photo-Aligned PSNR | SSIM / Aligned SSIM | `normal_angle` / `depth_absrel` |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`厦门室内`**（110 视图） | `Q=97 4:4:4` 自评 | `160.58 s` | `21.6965` | `21.8073` | `23.1271` | `0.8687 / 0.8717` | `5.1378°` / `0.0096` |
+| | **`Q=95 4:2:0` 自评** | **`159.51 s`** | **`21.7181 (+0.022)`** | **`21.8299 (+0.023)`** | **`23.1530 (+0.026)`** | **`0.8688 / 0.8718`** | **`5.1295°` / `0.0095`** |
+| | `Q=97` PLY → `Q=97 4:4:4` GT | — | `20.9729` | `21.0726` | `22.7587` | `0.8635 / 0.8666` | `5.1378°` / `0.0096` |
+| | **`Q=95 4:2:0` PLY → `Q=97 4:4:4` GT** | — | **`20.9628 (-0.010)`** | **`21.0625 (-0.010)`** | **`22.7775 (+0.019)`** | **`0.8635 / 0.8665`** | **`5.1370°` / `0.0095`** |
+| **`篮球场`**（67 视图） | `Q=97 4:4:4` 自评 | `176.74 s` | `18.3387` | `18.5210` | `19.3106` | `0.5719 / 0.5852` | `11.6669°` / `0.0060` |
+| | **`Q=95 4:2:0` 自评** | **`175.47 s`** | **`18.3208 (-0.018)`** | **`18.5038 (-0.017)`** | **`19.3207 (+0.010)`** | `0.5712 / 0.5846` | **`11.6635°` / `0.0060`** |
+| | `Q=97` PLY → `Q=97 4:4:4` GT | — | `17.9521` | `18.1152` | `18.7598` | `0.5525 / 0.5653` | `12.3967°` / `0.0089` |
+| | **`Q=95 4:2:0` PLY → `Q=97 4:4:4` GT** | — | **`17.9166 (-0.036)`** | **`18.0786 (-0.037)`** | **`18.7204 (-0.039)`** | **`0.5522 / 0.5650`** | **`12.3879°` / `0.0088`** |
+
+  - **验收结论**：同真值（`Q=97 4:4:4`）离线交叉评测确认 `Q=95` 源采样匹配 JPEG 零视觉质量退化（PSNR 差 `-0.010.. -0.036 dB`、SSIM 差 `0.0000..-0.0003`，双景几何法向与深度误差均微幅优于基线），同时交付照片体积缩减 **`33.0%–38.8%`**（`日本` 单景直省 **`4.3 GB`**），通过 B3 强制验收门控并保留为默认导出策略。

@@ -1526,7 +1526,7 @@ void TestBatch2AlgorithmAndCudaRegressions() {
       for (int y = 168; y < 200; ++y)
         for (int x = 112; x < 144; ++x)
           m.At<uint8_t>(y, x) = 0;
-      WriteImage(masks_dir / (std::to_string(i) + ".png"), m, 1);
+      WriteImage(MaskCacheFile(masks_dir, i), m);
     }
 
     DynamicLasFilter filter(scene, model, masks_dir, 0.0);
@@ -2023,7 +2023,7 @@ void TestBatch4P2EdgeCasesAndRegressions() {
       model.images[i].registered = true;
       model.images[i].pose = Pose{};
       Image m = Image::Create(128, 128, 1, PixelType::U8, true);
-      WriteImage(masks_dir / (std::to_string(i) + ".png"), m, 1);
+      WriteImage(MaskCacheFile(masks_dir, i), m);
     }
     DynamicLasFilter filter(scene, model, masks_dir, 0.0);
     LasHeader h;

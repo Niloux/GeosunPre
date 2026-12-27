@@ -108,7 +108,7 @@ GEOSUN_NOINLINE bool DecodeJpegRaw(JpegDecompGuard* guard, const uint8_t* bytes,
     guard->cinfo.out_color_space = JCS_GRAYSCALE;
   } else if (mode == ImageReadMode::Unchanged && guard->cinfo.num_components == 1) {
     guard->cinfo.out_color_space = JCS_GRAYSCALE;
-  } else if (mode == ImageReadMode::ColorRgb) {
+  } else if (mode == ImageReadMode::ColorRgb || mode == ImageReadMode::ColorHalfRgb) {
     guard->cinfo.out_color_space = JCS_RGB;
   } else {
 #ifdef JCS_EXTENSIONS
@@ -117,7 +117,7 @@ GEOSUN_NOINLINE bool DecodeJpegRaw(JpegDecompGuard* guard, const uint8_t* bytes,
     guard->cinfo.out_color_space = JCS_RGB;
 #endif
   }
-  if (mode == ImageReadMode::ColorHalf) {
+  if (mode == ImageReadMode::ColorHalf || mode == ImageReadMode::ColorHalfRgb) {
     guard->cinfo.scale_num = 1;
     guard->cinfo.scale_denom = 2;
   } else if (mode == ImageReadMode::ColorQuarter) {
@@ -159,7 +159,7 @@ Image DecodeJpeg(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs
   out.type = PixelType::U8;
   out.bytes = std::move(pixels);
 #ifndef JCS_EXTENSIONS
-  if (ch == 3 && mode != ImageReadMode::ColorRgb)
+  if (ch == 3 && mode != ImageReadMode::ColorRgb && mode != ImageReadMode::ColorHalfRgb)
     SwapRedBlueInPlace(out);
 #endif
   return out;
@@ -282,7 +282,7 @@ GEOSUN_NOINLINE bool DecodePngRaw(PngReadGuard* guard, const uint8_t* bytes, siz
     } else {
       if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
         png_set_gray_to_rgb(guard->png);
-      if (mode != ImageReadMode::ColorRgb)
+      if (mode != ImageReadMode::ColorRgb && mode != ImageReadMode::ColorHalfRgb)
         png_set_bgr(guard->png);
     }
   }
@@ -319,11 +319,91 @@ Image DecodePng(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs:
   out.channels = ch;
   out.type = bits == 16 ? PixelType::U16 : PixelType::U8;
   out.bytes = std::move(pixels);
-  if (mode == ImageReadMode::ColorHalf)
+  if (mode == ImageReadMode::ColorHalf || mode == ImageReadMode::ColorHalfRgb)
     return Resize(out, std::max(1, w / 2), std::max(1, h / 2), ResizeMode::Area);
   if (mode == ImageReadMode::ColorQuarter)
     return Resize(out, std::max(1, w / 4), std::max(1, h / 4), ResizeMode::Area);
   return out;
+}
+
+constexpr char kGsmkMagic[8] = {'G', 'S', 'M', 'K', '\0', '\0', '\0', '\1'};
+
+void EncodeGsmk(const ImageView& image, std::vector<uint8_t>& out_bytes, const fs::path& path) {
+  if (image.channels != 1 || image.type != PixelType::U8 || image.width <= 0 || image.height <= 0)
+    throw std::runtime_error("GSMK mask cache requires 1-channel U8 image: " + path.u8string());
+  const uint32_t w = uint32_t(image.width), h = uint32_t(image.height);
+  const uint8_t* src = image.TypedData<uint8_t>();
+  const size_t n = image.Pixels();
+  std::vector<uint32_t> runs;
+  runs.reserve(std::min<size_t>(n, 32768));
+  constexpr size_t kMaxRun = 0x00FFFFFFu;
+  size_t i = 0;
+  while (i < n) {
+    const uint8_t val = src[i];
+    const size_t start = i;
+    const size_t limit = std::min(n, start + kMaxRun);
+    const uint64_t pat = uint64_t(val) * 0x0101010101010101ULL;
+    ++i;
+    while (i + 8 <= limit) {
+      uint64_t word = 0;
+      std::memcpy(&word, src + i, 8);
+      if (word != pat)
+        break;
+      i += 8;
+    }
+    while (i < limit && src[i] == val)
+      ++i;
+    runs.push_back((uint32_t(i - start) << 8) | uint32_t(val));
+  }
+  out_bytes.resize(16 + runs.size() * sizeof(uint32_t));
+  std::memcpy(out_bytes.data(), kGsmkMagic, 8);
+  std::memcpy(out_bytes.data() + 8, &w, 4);
+  std::memcpy(out_bytes.data() + 12, &h, 4);
+  if (!runs.empty())
+    std::memcpy(out_bytes.data() + 16, runs.data(), runs.size() * sizeof(uint32_t));
+}
+
+Image DecodeGsmk(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs::path& path) {
+  if (bytes.size() < 16 || std::memcmp(bytes.data(), kGsmkMagic, 8) != 0 ||
+      ((bytes.size() - 16) % 4) != 0)
+    throw std::runtime_error("Corrupt GSMK mask cache: " + path.u8string());
+  uint32_t w = 0, h = 0;
+  std::memcpy(&w, bytes.data() + 8, 4);
+  std::memcpy(&h, bytes.data() + 12, 4);
+  if (w == 0 || h == 0 || w > 65536 || h > 65536)
+    throw std::runtime_error("Invalid GSMK dimensions: " + path.u8string());
+  Image gray = Image::Create(int(w), int(h), 1, PixelType::U8, false);
+  const size_t total = gray.Pixels();
+  uint8_t* dst = gray.bytes.data();
+  const size_t n_runs = (bytes.size() - 16) / 4;
+  size_t pos = 0;
+  for (size_t r = 0; r < n_runs; ++r) {
+    uint32_t rec = 0;
+    std::memcpy(&rec, bytes.data() + 16 + r * 4, 4);
+    const size_t run = size_t(rec >> 8);
+    const uint8_t val = uint8_t(rec & 0xFFu);
+    if (run == 0 || run > total - pos)
+      throw std::runtime_error("Corrupt GSMK RLE stream: " + path.u8string());
+    std::memset(dst + pos, val, run);
+    pos += run;
+  }
+  if (pos != total)
+    throw std::runtime_error("Truncated GSMK RLE stream: " + path.u8string());
+  if (mode == ImageReadMode::Gray || mode == ImageReadMode::Unchanged)
+    return gray;
+  Image rgb = Image::Create(int(w), int(h), 3, PixelType::U8, false);
+  uint8_t* out = rgb.bytes.data();
+  for (size_t i = 0; i < total; ++i) {
+    const uint8_t v = dst[i];
+    out[3 * i + 0] = v;
+    out[3 * i + 1] = v;
+    out[3 * i + 2] = v;
+  }
+  if (mode == ImageReadMode::ColorHalf || mode == ImageReadMode::ColorHalfRgb)
+    return Resize(rgb, std::max(1, int(w) / 2), std::max(1, int(h) / 2), ResizeMode::Area);
+  if (mode == ImageReadMode::ColorQuarter)
+    return Resize(rgb, std::max(1, int(w) / 4), std::max(1, int(h) / 4), ResizeMode::Area);
+  return rgb;
 }
 
 GEOSUN_NOINLINE bool EncodePngRaw(PngWriteGuard* guard, const ImageView& image, int png_compression,
@@ -458,7 +538,16 @@ Json ImageHeader(const fs::path& path) {
   std::ifstream stream(path, std::ios::binary);
   std::array<uint8_t, 29> header{};
   stream.read(reinterpret_cast<char*>(header.data()), header.size());
-  if (stream.gcount() == std::streamsize(header.size()) &&
+  const auto got = stream.gcount();
+  if (LowerExt(path) == ".gsmk" && got >= 16 && !std::memcmp(header.data(), kGsmkMagic, 8)) {
+    uint32_t w = 0, h = 0;
+    std::memcpy(&w, header.data() + 8, 4);
+    std::memcpy(&h, header.data() + 12, 4);
+    if (w == 0 || h == 0)
+      throw std::runtime_error("Invalid GSMK mask header");
+    return {{"width", w}, {"height", h}, {"orientation", 1}, {"mode", "L"}};
+  }
+  if (got == std::streamsize(header.size()) &&
       !std::memcmp(header.data(), "\x89PNG\r\n\x1a\n", 8)) {
     if (std::memcmp(header.data() + 12, "IHDR", 4))
       throw std::runtime_error("Missing PNG image header");
@@ -486,6 +575,8 @@ Image ReadImage(const fs::path& path, ImageReadMode mode) {
   stream.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
   if (!stream)
     throw std::runtime_error("Truncated image: " + path.u8string());
+  if (bytes.size() >= 16 && !std::memcmp(bytes.data(), kGsmkMagic, 8))
+    return DecodeGsmk(bytes, mode, path);
   if (bytes.size() >= 8 && !std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8))
     return DecodePng(bytes, mode, path);
   if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8)
@@ -502,7 +593,9 @@ void WriteImage(const fs::path& path, ImageView image, int png_compression) {
 
   std::vector<uint8_t> bytes;
   const std::string ext = LowerExt(path);
-  if (ext == ".png") {
+  if (ext == ".gsmk") {
+    EncodeGsmk(image, bytes, path);
+  } else if (ext == ".png") {
     std::vector<png_bytep> row_ptrs;
     char err[256]{};
     PngWriteGuard guard;

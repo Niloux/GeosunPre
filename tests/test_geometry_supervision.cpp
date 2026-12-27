@@ -2764,7 +2764,7 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
   for (int y = 20; y < 40; ++y)
     for (int x = 112; x < 144; ++x)
       rig_mask.At<uint8_t>(y, x) = 255;
-  WriteImage(tmp / "rig_mask_0.png", rig_mask, 1);
+  WriteImage(RigMaskCacheFile(tmp, 0), rig_mask);
 
   for (uint32_t i = 0; i < 4; ++i) {
     Image m = Image::Create(256, 256, 1, PixelType::U8, true);
@@ -2782,7 +2782,7 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
         for (int x = 112; x < 144; ++x)
           m.At<uint8_t>(y, x) = 0;
     }
-    WriteImage(tmp / (std::to_string(i) + ".png"), m, 1);
+    WriteImage(MaskCacheFile(tmp, i), m);
   }
 
   // Helper to build a LasPoint in file coords (accounting for header.frame if converted).
@@ -2860,7 +2860,8 @@ void TestDynamicLasFilterSyncMaskNearCamAndClockFallback() {
     multi_model.images[4] = model.images[3];
     multi_model.images[4].camera = 1;
     // Write static mask for frame 4; intentionally omit mask file for frame 5.
-    fs::copy_file(tmp / "3.png", tmp / "4.png", fs::copy_options::overwrite_existing);
+    fs::copy_file(MaskCacheFile(tmp, 3), MaskCacheFile(tmp, 4),
+                  fs::copy_options::overwrite_existing);
     multi_scene.images[5] = scene.images[0];
     multi_scene.images[5].id = 5;
     multi_scene.images[5].camera = 0;
@@ -4977,7 +4978,7 @@ void TestB1SinglePassSurfelReuseAndDynamicFilterParity() {
       for (int x = 0; x < 256; ++x)
         row[x] = (x < 128) ? 255 : 0;
     }
-    WriteImage(masks_dir / "0.png", mask, 1);
+    WriteImage(MaskCacheFile(masks_dir, 0), mask);
 
     const Eigen::Vector3d origin(0.0, 0.0, 0.0);
     const Eigen::Vector3d scale(0.001, 0.001, 0.001);
@@ -5112,7 +5113,7 @@ void TestB1SinglePassSurfelReuseAndDynamicFilterParity() {
       scene2.images.push_back(exp2);
       Reconstruction model2 = model;
       model2.images.push_back(model.images[0]);
-      WriteImage(masks_dir / "1.png", mask, 1);
+      WriteImage(MaskCacheFile(masks_dir, 1), mask);
 
       DynamicLasFilter f_int(scene2, model2, masks_dir, 0.0);
       const std::vector<Vec3i> raws{

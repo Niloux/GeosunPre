@@ -178,56 +178,66 @@ Image DownsampleMaskPredicateArea(ImageView mask, const Image* optional_domain, 
       dst_h < mask.height ? BuildAreaWeights(mask.height, dst_h)
                           : BuildLinearWeights(mask.height, dst_h);
   const size_t dst_stride = size_t(dst_w);
-  std::vector<float> horiz(size_t(mask.height) * dst_stride);
-  for (int y = 0; y < mask.height; ++y) {
-    const uint8_t* mrow = mask.Row<uint8_t>(y);
-    const uint8_t* drow = optional_domain ? optional_domain->Row<uint8_t>(y) : nullptr;
-    float* hrow = horiz.data() + size_t(y) * dst_stride;
-    for (int x = 0; x < dst_w; ++x) {
-      const auto& ax = wx.spans[size_t(x)];
-      const float* w = wx.weights.data() + ax.offset;
-      float acc = 0.0f;
-      if (drow) {
-        if (match_equal) {
-          for (int k = 0; k < ax.count; ++k) {
-            const int sx = ax.start + k;
-            if (mrow[sx] == target_val && drow[sx] != 0)
-              acc += w[k] * 255.0f;
+  int max_y_count = 1;
+  for (int y = 0; y < dst_h; ++y)
+    max_y_count = std::max(max_y_count, wy.spans[size_t(y)].count);
+  const int ring_rows = max_y_count + 1;
+  std::vector<float> ring(size_t(ring_rows) * dst_stride);
+  std::vector<int> ring_sy(static_cast<size_t>(ring_rows), -1);
+  auto ensure_row = [&](int sy) -> const float* {
+    const int slot = sy % ring_rows;
+    float* hrow = ring.data() + size_t(slot) * dst_stride;
+    if (ring_sy[size_t(slot)] != sy) {
+      const uint8_t* mrow = mask.Row<uint8_t>(sy);
+      const uint8_t* drow = optional_domain ? optional_domain->Row<uint8_t>(sy) : nullptr;
+      for (int x = 0; x < dst_w; ++x) {
+        const auto& ax = wx.spans[size_t(x)];
+        const float* w = wx.weights.data() + ax.offset;
+        float acc = 0.0f;
+        if (drow) {
+          if (match_equal) {
+            for (int k = 0; k < ax.count; ++k) {
+              const int sx = ax.start + k;
+              if (mrow[sx] == target_val && drow[sx] != 0)
+                acc += w[k] * 255.0f;
+            }
+          } else {
+            for (int k = 0; k < ax.count; ++k) {
+              const int sx = ax.start + k;
+              if (mrow[sx] != target_val && drow[sx] != 0)
+                acc += w[k] * 255.0f;
+            }
           }
         } else {
-          for (int k = 0; k < ax.count; ++k) {
-            const int sx = ax.start + k;
-            if (mrow[sx] != target_val && drow[sx] != 0)
-              acc += w[k] * 255.0f;
+          if (match_equal) {
+            for (int k = 0; k < ax.count; ++k) {
+              if (mrow[ax.start + k] == target_val)
+                acc += w[k] * 255.0f;
+            }
+          } else {
+            for (int k = 0; k < ax.count; ++k) {
+              if (mrow[ax.start + k] != target_val)
+                acc += w[k] * 255.0f;
+            }
           }
         }
-      } else {
-        if (match_equal) {
-          for (int k = 0; k < ax.count; ++k) {
-            if (mrow[ax.start + k] == target_val)
-              acc += w[k] * 255.0f;
-          }
-        } else {
-          for (int k = 0; k < ax.count; ++k) {
-            if (mrow[ax.start + k] != target_val)
-              acc += w[k] * 255.0f;
-          }
-        }
+        hrow[x] = acc;
       }
-      hrow[x] = acc;
+      ring_sy[size_t(slot)] = sy;
     }
-  }
+    return hrow;
+  };
   std::vector<float> row_acc(dst_stride);
   for (int y = 0; y < dst_h; ++y) {
     const auto& ay = wy.spans[size_t(y)];
     const float* w = wy.weights.data() + ay.offset;
     const float w0 = w[0];
-    const float* hr0 = horiz.data() + size_t(ay.start) * dst_stride;
+    const float* hr0 = ensure_row(ay.start);
     for (size_t i = 0; i < dst_stride; ++i)
       row_acc[i] = w0 * hr0[i];
     for (int k = 1; k < ay.count; ++k) {
       const float wk = w[k];
-      const float* hr = horiz.data() + size_t(ay.start + k) * dst_stride;
+      const float* hr = ensure_row(ay.start + k);
       for (size_t i = 0; i < dst_stride; ++i)
         row_acc[i] += wk * hr[i];
     }
@@ -1294,9 +1304,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
                                   model.cameras[c].height, ResizeMode::Linear);
       rig_full_masks[c] = AndU8(GeU8(rig_up, 128), context.full_domains[c]);
       if (!written.empty() && CountNonZero(rig_full_masks[c]) > 0) {
-        WriteImage(context.destination(written.front()).parent_path() /
-                       ("rig_mask_" + std::to_string(c) + ".png"),
-                   rig_full_masks[c], 1);
+        WriteImage(RigMaskCacheFile(context.destination(written.front()).parent_path(), c),
+                   rig_full_masks[c]);
       }
     }
   }

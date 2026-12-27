@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
       {"Monocular_ExtendedCloseupScaleAndHighSupportFoliageGate", geosun::TestA6ExtendedCloseupScaleAndHighSupportFoliageGate},
       {"Supervision_SinglePassSurfelReuseAndDynamicFilterParity", geosun::TestB1SinglePassSurfelReuseAndDynamicFilterParity},
       {"StaticMasks_SkyRefineCudaParityAndPoolConcurrency", geosun::TestB2SkyRefineCudaParityAndPoolConcurrency},
+      {"CoreIo_GsmkMaskCodecAndPrecomputedSupervisionPhotos", geosun::TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos},
   };
 
   std::string filter;

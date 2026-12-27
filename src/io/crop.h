@@ -55,13 +55,15 @@ VignettingMap BuildVignettingMap(const Camera& camera,
 // Decodes source JPEG, optionally crops on pixel coordinates, applies 3-channel linear
 // de-vignetting, highlight-safe 3-channel white-balance gains (blending clipped neutral highlights
 // above linear 0.88 toward max(1, wb) to avoid downward WB color casts), bounded exposure shift,
-// and per-channel soft highlight roll-off, re-encodes at jpeg_quality, and strips EXIF APP1
-// markers while preserving non-EXIF markers (e.g. ICC/XMP).
+// and per-channel soft highlight roll-off, invokes optional on_normalized_rgb(ImageView RGB U8)
+// while pixels are hot in RAM, re-encodes at jpeg_quality with source-matched chroma subsampling,
+// and strips EXIF APP1 markers while preserving non-EXIF markers (e.g. ICC/XMP).
 void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const std::optional<CropWindow>& window,
-                          const PhotometricCorrection& correction, int jpeg_quality = 97,
+                          const PhotometricCorrection& correction, int jpeg_quality = 95,
                           const VignettingLut* precomputed_lut = nullptr,
-                          const VignettingMap* precomputed_map = nullptr);
+                          const VignettingMap* precomputed_map = nullptr,
+                          const std::function<void(ImageView)>& on_normalized_rgb = nullptr);
 // Exact crop of a single-channel PNG mask.
 void CropMask(const fs::path& source, const fs::path& destination, const CropWindow& window);
 }  // namespace geosun

@@ -30,7 +30,15 @@ struct Rect {
   bool Empty() const { return width <= 0 || height <= 0; }
 };
 
-enum class ImageReadMode : uint8_t { Gray, Color, ColorRgb, ColorHalf, ColorQuarter, Unchanged };
+enum class ImageReadMode : uint8_t {
+  Gray,
+  Color,
+  ColorRgb,
+  ColorHalf,
+  ColorHalfRgb,
+  ColorQuarter,
+  Unchanged
+};
 
 // Non-owning contiguous packed raster view; channel ordering (e.g. RGB vs BGR) is caller-defined.
 struct ImageView {

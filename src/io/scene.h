@@ -32,6 +32,13 @@ inline double ExposureTime(const Exposure& e) { return e.week * 604800. + e.seco
 Image ReadImage(const fs::path& path, ImageReadMode mode);
 void WriteImage(const fs::path& path, ImageView image, int png_compression = -1);
 Json ImageHeader(const fs::path& path);
+// Fast lossless RLE internal mask cache file paths (.gsmk, work/cache only; delivered masks stay PNG).
+inline fs::path MaskCacheFile(const fs::path& dir, uint32_t id) {
+  return dir / (std::to_string(id) + ".gsmk");
+}
+inline fs::path RigMaskCacheFile(const fs::path& dir, int camera) {
+  return dir / ("rig_mask_" + std::to_string(camera) + ".gsmk");
+}
 std::vector<Eigen::Vector3d> NavigationPositions(const Scene& scene);
 // The scene LAS header in the navigation frame: a LAS in ECEF is converted to it.
 LasHeader ReadSceneLas(const Scene& scene);

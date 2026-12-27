@@ -19,6 +19,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #ifdef _MSC_VER
@@ -1474,12 +1475,13 @@ fs::path ExtraMask(const SupervisionOptions& options, const std::string& name) {
   return options.mask_dir / fs::u8path(name + ".png");
 }
 fs::path StaticMaskPath(const fs::path& masks, uint32_t image) {
-  return masks / (std::to_string(image) + ".png");
+  return MaskCacheFile(masks, image);
 }
 struct SupervisionMasks {
   Image static_mask;
   Image allowed;
   Image full_mask;
+  Image raw_ignore_grid;
 };
 struct FootprintSpan {
   int start = 0;
@@ -1543,39 +1545,6 @@ std::vector<LinearSpan> BuildLinearSpans(int src_n, int dst_n) {
   }
   return out;
 }
-// Downsamples value_equal mask from src ROI (wx, wy, cw, ch) using separable footprint-OR.
-Image DownsampleEqMaskOrRoi(ImageView src, int wx, int wy, int cw, int ch, uint8_t target_val,
-                            int dst_w, int dst_h) {
-  const auto xs = BuildFootprintOrSpans(cw, dst_w);
-  const auto ys = BuildFootprintOrSpans(ch, dst_h);
-  std::vector<uint8_t> horiz(size_t(ch) * size_t(dst_w), 0);
-  for (int sy = 0; sy < ch; ++sy) {
-    const uint8_t* srow = src.Row<uint8_t>(wy + sy) + wx;
-    uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
-    for (int dx = 0; dx < dst_w; ++dx) {
-      uint8_t hit = 0;
-      for (int sx = xs[size_t(dx)].start; sx < xs[size_t(dx)].end; ++sx) {
-        if (srow[sx] == target_val) {
-          hit = 255;
-          break;
-        }
-      }
-      hrow[dx] = hit;
-    }
-  }
-  Image out = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
-  for (int dy = 0; dy < dst_h; ++dy) {
-    uint8_t* drow = out.Row<uint8_t>(dy);
-    const auto yspan = ys[size_t(dy)];
-    std::memcpy(drow, horiz.data() + size_t(yspan.start) * size_t(dst_w), size_t(dst_w));
-    for (int sy = yspan.start + 1; sy < yspan.end; ++sy) {
-      const uint8_t* hrow = horiz.data() + size_t(sy) * size_t(dst_w);
-      for (int dx = 0; dx < dst_w; ++dx)
-        drow[dx] |= hrow[dx];
-    }
-  }
-  return out;
-}
 SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& masks,
                                             uint32_t image, const Camera& camera,
                                             const SupervisionOptions& options) {
@@ -1608,6 +1577,9 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   const int dst_w = camera.width, dst_h = camera.height;
   const auto xs = BuildFootprintOrSpans(cw, dst_w);
   const auto ys = BuildFootprintOrSpans(ch, dst_h);
+  const bool need_full = options.fuse_geo_sky || options.ignore_out_of_box;
+  const bool track_raw_ignore = need_full && !extra.Empty();
+  const uint8_t all_bits = track_raw_ignore ? 7u : 3u;
   std::vector<uint8_t> horiz(size_t(ch) * size_t(dst_w), 0);
   for (int sy = 0; sy < ch; ++sy) {
     const uint8_t* rrow = raw.Row<uint8_t>(wy + sy) + wx;
@@ -1618,11 +1590,13 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
       const auto xspan = xs[size_t(dx)];
       for (int sx = xspan.start; sx < xspan.end; ++sx) {
         const uint8_t rv = rrow[sx];
-        if (rv == 0 || (erow && erow[sx] != 255))
+        if (rv == 0)
+          bits |= track_raw_ignore ? 5u : 1u;
+        else if (erow && erow[sx] != 255)
           bits |= 1u;
         if (rv == 128)
           bits |= 2u;
-        if (bits == 3u)
+        if (bits == all_bits)
           break;
       }
       hrow[dx] = bits;
@@ -1630,17 +1604,22 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   }
   Image ignore_grid = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
   Image sky_grid = Image::Create(dst_w, dst_h, 1, PixelType::U8, false);
+  Image raw_ignore_grid =
+      track_raw_ignore ? Image::Create(dst_w, dst_h, 1, PixelType::U8, false) : Image{};
   for (int dy = 0; dy < dst_h; ++dy) {
     const auto yspan = ys[size_t(dy)];
     uint8_t* irow = ignore_grid.Row<uint8_t>(dy);
     uint8_t* srow = sky_grid.Row<uint8_t>(dy);
+    uint8_t* rrow = track_raw_ignore ? raw_ignore_grid.Row<uint8_t>(dy) : nullptr;
     const uint8_t* first_h = horiz.data() + size_t(yspan.start) * size_t(dst_w);
     for (int dx = 0; dx < dst_w; ++dx) {
       uint8_t bits = first_h[dx];
-      for (int sy = yspan.start + 1; sy < yspan.end && bits != 3u; ++sy)
+      for (int sy = yspan.start + 1; sy < yspan.end && bits != all_bits; ++sy)
         bits |= horiz[size_t(sy) * size_t(dst_w) + size_t(dx)];
       irow[dx] = (bits & 1u) ? 255 : 0;
       srow[dx] = (bits & 2u) ? 255 : 0;
+      if (rrow)
+        rrow[dx] = (bits & 4u) ? 255 : 0;
     }
   }
   const size_t grid_n = size_t(dst_w) * size_t(dst_h);
@@ -1660,9 +1639,13 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   for (size_t i = 0; i < grid_n; ++i)
     allowed.bytes[i] = (dilated_ignore.bytes[i] == 0 && dilated_sky.bytes[i] == 0) ? 255 : 0;
   Image full_mask;
-  if (options.fuse_geo_sky || options.ignore_out_of_box)
+  if (need_full) {
     full_mask = options.crop ? Crop(raw, Rect{wx, wy, cw, ch}) : std::move(raw);
-  return {std::move(static_mask), std::move(allowed), std::move(full_mask)};
+    if (!track_raw_ignore)
+      raw_ignore_grid = std::move(ignore_grid);
+  }
+  return {std::move(static_mask), std::move(allowed), std::move(full_mask),
+          std::move(raw_ignore_grid)};
 }
 std::pair<uint64_t, uint64_t> Counts(ImageView depth, ImageView normal) {
   static const auto squares = [] {
@@ -1731,8 +1714,21 @@ double RayExitObbDistance(const Eigen::Vector3d& c_loc, const Eigen::Vector3d& b
   return t_exit > std::max(0.5, t_enter) ? t_exit : -1.0;
 }
 
-Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eigen::Vector3d* omega,
-                          int axis, const Image& metric_depth, const Image* las_depth,
+std::vector<Eigen::Matrix3d> BuildRollingNegRotations(const Eigen::Vector3d* omega, int axis_len) {
+  std::vector<Eigen::Matrix3d> r_neg;
+  if (!omega || omega->isZero() || axis_len <= 0)
+    return r_neg;
+  r_neg.resize(size_t(axis_len));
+  for (int c = 0; c < axis_len; ++c) {
+    const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
+    r_neg[size_t(c)] = RodriguesMatrix(-s * (*omega));
+  }
+  return r_neg;
+}
+
+Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose,
+                          const std::vector<Eigen::Matrix3d>& r_neg, int axis,
+                          const Image& metric_depth, const Image* las_depth,
                           const RoiCropBox& box) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (!box.valid || metric_depth.Empty() || metric_depth.width != w || metric_depth.height != h)
@@ -1743,16 +1739,7 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose, const Eig
   const Eigen::Vector3d dp = pose.Center() - box_c;
   const Eigen::Vector3d c_loc(dp.x() * cy + dp.y() * sy, -dp.x() * sy + dp.y() * cy, dp.z());
 
-  const bool rolling = omega && !omega->isZero();
-  std::vector<Eigen::Matrix3d> r_neg;
-  if (rolling) {
-    const int axis_len = axis ? h : w;
-    r_neg.resize(size_t(axis_len));
-    for (int c = 0; c < axis_len; ++c) {
-      const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
-      r_neg[size_t(c)] = RodriguesMatrix(-s * (*omega));
-    }
-  }
+  const bool rolling = !r_neg.empty();
   const Eigen::Matrix3d r_wc = pose.Rotation().toRotationMatrix().transpose();
   Image raw_oob = Image::Create(w, h, 1, PixelType::U8, true);
   for (int y = 0; y < h; ++y) {
@@ -1804,9 +1791,9 @@ struct MaskFusionCounts {
   uint64_t total_pixels = 0;
 };
 Image BuildUpperGeoNoLasGrid(const MonocularLens& lens, const Pose& pose,
-                             const Eigen::Vector3d* omega, int axis,
+                             const std::vector<Eigen::Matrix3d>& r_neg, int axis,
                              const Image& geo_sky, const Image* las_depth,
-                             const Image& full_mask) {
+                             const Image& raw_ignore_grid) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (geo_sky.type != PixelType::U8 || geo_sky.channels != 1 ||
       geo_sky.width != w || geo_sky.height != h)
@@ -1815,16 +1802,10 @@ Image BuildUpperGeoNoLasGrid(const MonocularLens& lens, const Pose& pose,
 #else
     throw std::runtime_error("Geometry sky mask differs from supervision grid");
 #endif
-  const bool rolling = omega && !omega->isZero();
-  std::vector<Eigen::Matrix3d> r_neg;
-  if (rolling) {
-    const int axis_len = axis ? h : w;
-    r_neg.resize(size_t(axis_len));
-    for (int c = 0; c < axis_len; ++c) {
-      const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
-      r_neg[size_t(c)] = RodriguesMatrix(-s * (*omega));
-    }
-  }
+  if (raw_ignore_grid.type != PixelType::U8 || raw_ignore_grid.channels != 1 ||
+      raw_ignore_grid.width != w || raw_ignore_grid.height != h)
+    throw std::runtime_error("Raw ignore grid differs from supervision grid");
+  const bool rolling = !r_neg.empty();
   const Eigen::Matrix3d r_cw = pose.Rotation().toRotationMatrix();
   const Eigen::Vector3d up_cam = r_cw.col(2);
   Image geo_sky_grid = Image::Create(w, h, 1, PixelType::U8, true);
@@ -1851,25 +1832,23 @@ Image BuildUpperGeoNoLasGrid(const MonocularLens& lens, const Pose& pose,
         dst_row[x] = 255;
     }
   }
-  const int full_w = full_mask.width, full_h = full_mask.height;
-  const Image ignore_grid = DownsampleEqMaskOrRoi(full_mask, 0, 0, full_w, full_h, 0, w, h);
   const int k_sky = 2 * GeoSkyIgnoreMarginGridPx + 1;
   const Image ignore_rim =
-      Dilate(ignore_grid, k_sky, k_sky, MorphShape::Ellipse, BorderMode::Constant, 0.0);
+      Dilate(raw_ignore_grid, k_sky, k_sky, MorphShape::Ellipse, BorderMode::Constant, 0.0);
   for (size_t i = 0; i < geo_sky_grid.Pixels(); ++i)
     if (ignore_rim.bytes[i])
       geo_sky_grid.bytes[i] = 0;
   return Erode(geo_sky_grid, 5, 5, MorphShape::Ellipse, BorderMode::Constant, 0.0);
 }
 Image BuildIndoorSkyIgnoreGrid(const MonocularLens& lens, const Pose& pose,
-                               const Eigen::Vector3d* omega, int axis,
+                               const std::vector<Eigen::Matrix3d>& r_neg, int axis,
                                const Image& geo_sky, const Image* las_depth,
-                               const Image& full_mask) {
+                               const Image& full_mask, const Image& raw_ignore_grid) {
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
     throw std::runtime_error("Delivered static mask differs from camera dimensions");
   const Image eroded =
-      BuildUpperGeoNoLasGrid(lens, pose, omega, axis, geo_sky, las_depth, full_mask);
+      BuildUpperGeoNoLasGrid(lens, pose, r_neg, axis, geo_sky, las_depth, raw_ignore_grid);
   if (int(CountNonZero(eroded)) < OutOfBoxMinCompArea)
     return Image::Create(eroded.width, eroded.height, 1, PixelType::U8, true);
   const ConnectedComponents cc = ConnectedComponentsWithStats(eroded, 8);
@@ -1900,12 +1879,13 @@ bool IsDistantNoLasBelowHorizonLocal(const Eigen::Vector3d& c_loc,
 }
 
 MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
-                                const Eigen::Vector3d* omega, int axis,
+                                const std::vector<Eigen::Matrix3d>& r_neg, int axis,
                                 const Image& geo_sky, const Image& geo_invalid,
                                 const Image& geo_see_through,
                                 const Image* las_depth, const Image* metric_depth,
                                 const RoiCropBox* roi_box, const Image* oob_grid,
-                                Image full_mask, const fs::path& dst_mask_path) {
+                                const Image& raw_ignore_grid, Image full_mask,
+                                const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
@@ -1915,23 +1895,13 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
       geo_invalid.width != w || geo_invalid.height != h)
     throw std::runtime_error("Geometry invalid mask differs from supervision grid");
 
-  const bool rolling = omega && !omega->isZero();
-  std::vector<Eigen::Matrix3d> r_neg;
-  if (rolling) {
-    const int axis_len = axis ? h : w;
-    r_neg.resize(size_t(axis_len));
-    for (int c = 0; c < axis_len; ++c) {
-      const double s = (c + 0.5 - 0.5 * axis_len) / axis_len;
-      r_neg[size_t(c)] = RodriguesMatrix(-s * (*omega));
-    }
-  }
-
+  const bool rolling = !r_neg.empty();
   const Eigen::Matrix3d r_cw = pose.Rotation().toRotationMatrix();
   const Eigen::Vector3d up_cam = r_cw.col(2);
   const int full_w = full_mask.width, full_h = full_mask.height;
   const size_t full_n = full_mask.Pixels();
   const Image geo_sky_eroded =
-      BuildUpperGeoNoLasGrid(lens, pose, omega, axis, geo_sky, las_depth, full_mask);
+      BuildUpperGeoNoLasGrid(lens, pose, r_neg, axis, geo_sky, las_depth, raw_ignore_grid);
   const bool apply_sky = CountNonZero(geo_sky_eroded) > 0;
   const bool apply_oob = oob_grid && !oob_grid->Empty() && CountNonZero(*oob_grid) > 0;
   uint64_t promoted = 0;
@@ -1960,12 +1930,17 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
     }
     const auto x_lin = BuildLinearSpans(w, full_w);
     const auto y_lin = BuildLinearSpans(h, full_h);
-    auto eval_lin_u8 = [&](const Image& grid, const LinearSpan& ys, const LinearSpan& xs) -> uint8_t {
-      const uint8_t* r0 = grid.Row<uint8_t>(ys.i0);
-      const uint8_t* r1 = grid.Row<uint8_t>(ys.i1);
-      const float h0 = xs.w0 * float(r0[xs.i0]) + xs.w1 * float(r0[xs.i1]);
-      const float h1 = xs.w0 * float(r1[xs.i0]) + xs.w1 * float(r1[xs.i1]);
-      return uint8_t(std::clamp(int(ys.w0 * h0 + ys.w1 * h1 + 0.5f), 0, 255));
+    auto eval_lin_ge128 = [&](const uint8_t* r0, const uint8_t* r1, const LinearSpan& ys,
+                              const LinearSpan& xs) -> bool {
+      const uint8_t v00 = r0[xs.i0], v01 = r0[xs.i1];
+      const uint8_t v10 = r1[xs.i0], v11 = r1[xs.i1];
+      if ((v00 | v01 | v10 | v11) == 0)
+        return false;
+      if ((v00 & v01 & v10 & v11) == 255)
+        return true;
+      const float h0 = xs.w0 * float(v00) + xs.w1 * float(v01);
+      const float h1 = xs.w0 * float(v10) + xs.w1 * float(v11);
+      return int(ys.w0 * h0 + ys.w1 * h1 + 0.5f) >= 128;
     };
     for (int y = 0; y < full_h; ++y) {
       const auto& ys = y_lin[size_t(y)];
@@ -1975,15 +1950,19 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
           apply_oob && (oob_row_nz[size_t(ys.i0)] != 0 || oob_row_nz[size_t(ys.i1)] != 0);
       if (!row_sky && !row_oob)
         continue;
+      const uint8_t* sky_r0 = row_sky ? geo_sky_eroded.Row<uint8_t>(ys.i0) : nullptr;
+      const uint8_t* sky_r1 = row_sky ? geo_sky_eroded.Row<uint8_t>(ys.i1) : nullptr;
+      const uint8_t* oob_r0 = row_oob ? oob_grid->Row<uint8_t>(ys.i0) : nullptr;
+      const uint8_t* oob_r1 = row_oob ? oob_grid->Row<uint8_t>(ys.i1) : nullptr;
       uint8_t* row = full_mask.Row<uint8_t>(y);
       for (int x = 0; x < full_w; ++x) {
         if (row[x] != 255)
           continue;
         const auto& xs = x_lin[size_t(x)];
-        if (row_sky && eval_lin_u8(geo_sky_eroded, ys, xs) >= 128) {
+        if (row_sky && eval_lin_ge128(sky_r0, sky_r1, ys, xs)) {
           row[x] = 128;
           ++promoted;
-        } else if (row_oob && eval_lin_u8(*oob_grid, ys, xs) >= 128) {
+        } else if (row_oob && eval_lin_ge128(oob_r0, oob_r1, ys, xs)) {
           row[x] = 0;
           ++oob_ignored;
         }
@@ -2329,12 +2308,27 @@ Image BuildFullResSkyRimMask(ImageView full_mask, int radius) {
     return {};
   const int w = full_mask.width, h = full_mask.height;
   radius = std::min(radius, std::max(w, h));
-  std::vector<uint8_t> horiz(n, 0);
+  std::vector<uint8_t> row_has_sky(static_cast<size_t>(h), 0);
+  int min_sky_y = h, max_sky_y = -1;
   for (int y = 0; y < h; ++y) {
-    const uint8_t* srow = full_mask.Row<uint8_t>(y);
-    if (!std::memchr(srow, 128, size_t(w)))
+    if (std::memchr(full_mask.Row<uint8_t>(y), 128, size_t(w)) != nullptr) {
+      row_has_sky[size_t(y)] = 1;
+      if (min_sky_y == h)
+        min_sky_y = y;
+      max_sky_y = y;
+    }
+  }
+  if (max_sky_y < min_sky_y)
+    return {};
+  const int y_lo = std::max(0, min_sky_y - radius);
+  const int y_hi = std::min(h - 1, max_sky_y + radius);
+  const int band_h = y_hi - y_lo + 1;
+  std::vector<uint8_t> horiz(size_t(band_h) * size_t(w), 0);
+  for (int y = min_sky_y; y <= max_sky_y; ++y) {
+    if (!row_has_sky[size_t(y)])
       continue;
-    uint8_t* hrow = horiz.data() + size_t(y) * size_t(w);
+    const uint8_t* srow = full_mask.Row<uint8_t>(y);
+    uint8_t* hrow = horiz.data() + size_t(y - y_lo) * size_t(w);
     int dist = radius + 1;
     for (int x = 0; x < w; ++x) {
       if (srow[x] == 128)
@@ -2354,10 +2348,37 @@ Image BuildFullResSkyRimMask(ImageView full_mask, int radius) {
         hrow[x] = 255;
     }
   }
+  // Row-wise vertical dilation only across rows within +/- radius of at least one sky row.
+  std::vector<uint8_t> row_active(static_cast<size_t>(band_h), 0);
+  int active_cnt = 0;
+  for (int y = y_lo; y <= y_hi; ++y) {
+    const int enter = y + radius;
+    const int leave = y - radius - 1;
+    if (y == y_lo) {
+      for (int yy = std::max(0, y_lo - radius); yy <= std::min(h - 1, y_lo + radius); ++yy)
+        active_cnt += row_has_sky[size_t(yy)];
+    } else {
+      if (enter < h)
+        active_cnt += row_has_sky[size_t(enter)];
+      if (leave >= 0)
+        active_cnt -= row_has_sky[size_t(leave)];
+    }
+    if (active_cnt > 0)
+      row_active[size_t(y - y_lo)] = 1;
+  }
   Image out = Image::Create(w, h, 1, PixelType::U8, true);
   std::vector<int> dist_col(static_cast<size_t>(w), radius + 1);
-  for (int y = 0; y < h; ++y) {
-    const uint8_t* hrow = horiz.data() + size_t(y) * size_t(w);
+  bool prev_active = false;
+  for (int y = y_lo; y <= y_hi; ++y) {
+    const bool act = row_active[size_t(y - y_lo)] != 0;
+    if (!act) {
+      prev_active = false;
+      continue;
+    }
+    if (!prev_active)
+      std::fill(dist_col.begin(), dist_col.end(), radius + 1);
+    prev_active = true;
+    const uint8_t* hrow = horiz.data() + size_t(y - y_lo) * size_t(w);
     uint8_t* orow = out.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       if (hrow[x])
@@ -2368,9 +2389,17 @@ Image BuildFullResSkyRimMask(ImageView full_mask, int radius) {
         orow[x] = 255;
     }
   }
-  std::fill(dist_col.begin(), dist_col.end(), radius + 1);
-  for (int y = h - 1; y >= 0; --y) {
-    const uint8_t* hrow = horiz.data() + size_t(y) * size_t(w);
+  prev_active = false;
+  for (int y = y_hi; y >= y_lo; --y) {
+    const bool act = row_active[size_t(y - y_lo)] != 0;
+    if (!act) {
+      prev_active = false;
+      continue;
+    }
+    if (!prev_active)
+      std::fill(dist_col.begin(), dist_col.end(), radius + 1);
+    prev_active = true;
+    const uint8_t* hrow = horiz.data() + size_t(y - y_lo) * size_t(w);
     uint8_t* orow = out.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       if (hrow[x])
@@ -3325,11 +3354,154 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
   return proj;
 }
 
+int SupervisionGeometryInputSize(const fs::path& geometry_models) {
+  const auto manifest = ReadModelManifest(geometry_models);
+  if (!manifest.contains("geometry_size"))
+    throw std::runtime_error("Model package missing geometry_size");
+  const int size = manifest.at("geometry_size").get<int>();
+  if (size < 64)
+    throw std::runtime_error("Invalid geometry_size in model package");
+  return size;
+}
+
+namespace {
+void PackBinaryMaskBits(ImageView mask, std::vector<uint8_t>& out) {
+  const size_t n = mask.Pixels();
+  out.assign((n + 7) / 8, 0);
+  const uint8_t* src = mask.TypedData<uint8_t>();
+  for (size_t i = 0; i < n; ++i)
+    if (src[i])
+      out[i >> 3] |= uint8_t(1u << (i & 7));
+}
+Image UnpackBinaryMaskBits(const uint8_t* data, size_t bytes, int w, int h) {
+  const size_t n = size_t(w) * size_t(h);
+  if (bytes != (n + 7) / 8)
+    throw std::runtime_error("Truncated precomputed blind mask record");
+  Image out = Image::Create(w, h, 1, PixelType::U8, false);
+  uint8_t* dst = out.bytes.data();
+  for (size_t i = 0; i < n; ++i)
+    dst[i] = (data[i >> 3] & uint8_t(1u << (i & 7))) ? uint8_t(255) : uint8_t(0);
+  return out;
+}
+bool IsJpegExtension(const fs::path& path) {
+  std::string ext = path.extension().u8string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  return ext == ".jpg" || ext == ".jpeg";
+}
+}  // namespace
+
+struct SupervisionPhotoSink::Impl {
+  fs::path file_path;
+  int input_size = 0;
+  std::array<Camera, 2> sup_cameras;
+  std::vector<SupervisionPrecomputedPhotos::Record> records;
+  std::mutex mu;
+  std::vector<char> io_buf;
+  std::ofstream out;
+  uint64_t offset = 0;
+  bool finished = false;
+
+  Impl(const fs::path& scratch_file, int geo_input_size, const std::array<Camera, 2>& cams,
+       size_t image_count)
+      : file_path(scratch_file),
+        input_size(geo_input_size),
+        sup_cameras(cams),
+        records(image_count),
+        io_buf(8ULL << 20) {
+    fs::create_directories(file_path.parent_path());
+    out.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+    out.open(file_path, std::ios::binary | std::ios::trunc);
+    if (!out)
+      throw std::runtime_error("Cannot create temporary supervision photo cache");
+  }
+  ~Impl() {
+    if (!finished) {
+      out.close();
+      std::error_code ec;
+      fs::remove(file_path, ec);
+    }
+  }
+};
+
+SupervisionPhotoSink::SupervisionPhotoSink(const fs::path& scratch_file, int geo_input_size,
+                                           const std::array<Camera, 2>& sup_cameras,
+                                           size_t image_count)
+    : impl_(std::make_unique<Impl>(scratch_file, geo_input_size, sup_cameras, image_count)) {}
+SupervisionPhotoSink::~SupervisionPhotoSink() = default;
+
+void SupervisionPhotoSink::RecordNormalizedRgb(uint32_t image_id, uint32_t camera_id,
+                                               ImageView rgb) {
+  auto& st = *impl_;
+  if (image_id >= st.records.size() || camera_id >= 2)
+    throw std::runtime_error("SupervisionPhotoSink index out of range");
+  const auto& sc = st.sup_cameras[camera_id];
+  const SquareInputTransform transform =
+      PlanSquareInputTransform(rgb.width, rgb.height, st.input_size);
+  Image prepared_rgb;
+  Image rgb_blind;
+  if (rgb.width == sc.width && rgb.height == sc.height) {
+    SquareInputTransform unused_t;
+    prepared_rgb = PrepareSquareModelInput(rgb, st.input_size, unused_t);
+    rgb_blind = BuildPhotometricBlindMask(rgb);
+  } else if (!transform.letterboxed) {
+    Image grid_rgb;
+    ResizeDualAreaRgbU8(rgb, st.input_size, st.input_size, sc.width, sc.height, prepared_rgb,
+                        grid_rgb);
+    rgb_blind = BuildPhotometricBlindMask(grid_rgb);
+  } else {
+    Image content_rgb, grid_rgb;
+    ResizeDualAreaRgbU8(rgb, transform.content_w, transform.content_h, sc.width, sc.height,
+                        content_rgb, grid_rgb);
+    prepared_rgb = Image::Create(st.input_size, st.input_size, 3, PixelType::U8, false);
+    std::memset(prepared_rgb.bytes.data(), 128, prepared_rgb.bytes.size());
+    const size_t row_bytes = size_t(transform.content_w) * 3;
+    for (int y = 0; y < transform.content_h; ++y)
+      std::memcpy(prepared_rgb.Row<uint8_t>(transform.pad_y + y) + size_t(transform.pad_x) * 3,
+                  content_rgb.Row<uint8_t>(y), row_bytes);
+    rgb_blind = BuildPhotometricBlindMask(grid_rgb);
+  }
+  std::vector<uint8_t> packed_blind;
+  PackBinaryMaskBits(rgb_blind, packed_blind);
+
+  std::lock_guard<std::mutex> lock(st.mu);
+  const uint64_t rec_off = st.offset;
+  st.out.write(reinterpret_cast<const char*>(prepared_rgb.bytes.data()),
+               std::streamsize(prepared_rgb.bytes.size()));
+  st.out.write(reinterpret_cast<const char*>(packed_blind.data()),
+               std::streamsize(packed_blind.size()));
+  if (!st.out)
+    throw std::runtime_error("Cannot write temporary supervision photo cache");
+  st.offset += uint64_t(prepared_rgb.bytes.size()) + uint64_t(packed_blind.size());
+  st.records[image_id] = {rec_off,
+                          uint32_t(prepared_rgb.bytes.size()),
+                          uint32_t(packed_blind.size()),
+                          sc.width,
+                          sc.height,
+                          transform,
+                          true};
+}
+
+SupervisionPrecomputedPhotos SupervisionPhotoSink::Finish() {
+  auto& st = *impl_;
+  std::lock_guard<std::mutex> lock(st.mu);
+  st.out.close();
+  if (!st.out)
+    throw std::runtime_error("Incomplete temporary supervision photo cache write");
+  st.finished = true;
+  SupervisionPrecomputedPhotos res;
+  res.file_path = st.file_path;
+  res.input_size = st.input_size;
+  res.records = std::move(st.records);
+  return res;
+}
+
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                        const fs::path& output, const SupervisionOptions& options,
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
-                       SupervisionLasProjections* precomputed_las) {
+                       SupervisionLasProjections* precomputed_las,
+                       const SupervisionPrecomputedPhotos* precomputed_photos) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
@@ -3369,14 +3541,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     const auto cam = MapCamera(model.cameras[cid], options.max_size);
     max_grid_pixels = std::max(max_grid_pixels, size_t(cam.width) * size_t(cam.height));
   }
-  constexpr size_t kWritePoolBudgetBytes = 6ULL << 30;
+  constexpr size_t kWritePoolBudgetBytes = 8ULL << 30;
   const size_t est_worker_bytes = std::max<size_t>(1, max_grid_pixels) * 140ULL;
   const int mem_worker_cap =
       std::max(1, int(kWritePoolBudgetBytes / std::max<size_t>(est_worker_bytes, 1)));
-  const int hw_write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 4, 4, 16);
-  const int write_workers = std::clamp(std::min(hw_write_workers, mem_worker_cap), 1, 16);
+  const int hw_write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 2, 4, 22);
+  const int write_workers = std::clamp(std::min(hw_write_workers, mem_worker_cap), 1, 22);
   const size_t max_pending_writes =
-      std::clamp(size_t(write_workers) * 2, size_t(2), size_t(32));
+      std::clamp(size_t(write_workers) * 2, size_t(2), size_t(48));
   // Lens plans must outlive write_pool even during exception unwinding.
   std::array<std::optional<MonocularLens>, 2> lens_plans;
   SupervisionWritePool write_pool(write_workers, max_pending_writes);
@@ -3403,6 +3575,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   struct LoadedInput {
     Image allowed;
     Image full_mask;
+    Image raw_ignore_grid;
     int static_pixels = 0;
     Image prepared_rgb;
     SquareInputTransform transform;
@@ -3434,18 +3607,24 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
      public:
       BoundedInputLoader(
           size_t count, size_t max_in_flight, int workers,
-          const std::function<LoadedInput(size_t, std::ifstream&, std::vector<uint8_t>&)>& load_fn,
-          const fs::path& proj_path)
+          const std::function<LoadedInput(size_t, std::ifstream&, std::ifstream&,
+                                          std::vector<uint8_t>&)>& load_fn,
+          const fs::path& proj_path, const fs::path& photo_cache_path)
           : max_in_flight_(std::max<size_t>(1, max_in_flight)), slots_(count) {
         const int n = std::clamp(workers, 1, int(std::max<size_t>(1, count)));
         threads_.reserve(size_t(n));
         for (int t = 0; t < n; ++t) {
-          threads_.emplace_back([this, load_fn, proj_path] {
+          threads_.emplace_back([this, load_fn, proj_path, photo_cache_path] {
             std::vector<char> las_io(4ULL << 20);
             std::ifstream las_in;
             las_in.rdbuf()->pubsetbuf(las_io.data(), std::streamsize(las_io.size()));
             if (!proj_path.empty())
               las_in.open(proj_path, std::ios::binary);
+            std::vector<char> photo_io(4ULL << 20);
+            std::ifstream photo_in;
+            photo_in.rdbuf()->pubsetbuf(photo_io.data(), std::streamsize(photo_io.size()));
+            if (!photo_cache_path.empty())
+              photo_in.open(photo_cache_path, std::ios::binary);
             std::vector<uint8_t> packed_buf;
             for (;;) {
               size_t idx = 0;
@@ -3460,7 +3639,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                 idx = next_fetch_++;
               }
               try {
-                LoadedInput loaded = load_fn(idx, las_in, packed_buf);
+                LoadedInput loaded = load_fn(idx, las_in, photo_in, packed_buf);
                 std::lock_guard<std::mutex> lock(mu_);
                 slots_[idx].data = std::move(loaded);
                 slots_[idx].ready = true;
@@ -3510,21 +3689,22 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       std::vector<std::thread> threads_;
     };
 
+    const fs::path precomp_photo_path =
+        (precomputed_photos && precomputed_photos->input_size == geo_input_size)
+            ? precomputed_photos->file_path
+            : fs::path{};
+    const SquareInputTransform full_cam_transform =
+        PlanSquareInputTransform(model.cameras[cid].width, model.cameras[cid].height, geo_input_size);
     const size_t max_in_flight =
         std::min(std::max<size_t>(8, size_t(load_workers) + 2),
                  std::max<size_t>(2, size_t(write_workers) * 2));
     BoundedInputLoader loader(
         images.size(), max_in_flight, load_workers,
-        [&](size_t k, std::ifstream& las_in, std::vector<uint8_t>& packed_buf) {
+        [&](size_t k, std::ifstream& las_in, std::ifstream& photo_in,
+            std::vector<uint8_t>& packed_buf) {
           const uint32_t id = images[k];
           auto masks = BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options);
           const int static_count = int(CountNonZero(masks.static_mask));
-          const fs::path photo_path = output / "images" / fs::u8path(scene.images[id].name);
-          Image photo = ReadImage(photo_path, ImageReadMode::ColorRgb);
-          if (photo.Empty() || photo.width != model.cameras[cid].width ||
-              photo.height != model.cameras[cid].height)
-            throw std::runtime_error("Delivered image missing or differs from model camera: " +
-                                     scene.images[id].name);
           Image las_depth;
           std::vector<uint32_t> las_normal_codes;
           const auto& rec = las_records[id];
@@ -3550,20 +3730,103 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                       las_depth.Data<float>(), las_normal_codes.data());
           }
           SquareInputTransform transform;
-          Image prepared_rgb = PrepareSquareModelInput(photo, geo_input_size, transform);
+          Image prepared_rgb;
           Image rgb_blind;
-          if (photo.width == w && photo.height == h) {
-            rgb_blind = BuildPhotometricBlindMask(photo);
+          const bool use_precomp =
+              precomputed_photos && precomputed_photos->input_size == geo_input_size &&
+              id < precomputed_photos->records.size() && precomputed_photos->records[id].valid &&
+              precomputed_photos->records[id].grid_w == w &&
+              precomputed_photos->records[id].grid_h == h;
+          if (use_precomp) {
+            const auto& prec = precomputed_photos->records[id];
+            if (!photo_in.is_open()) {
+              photo_in.open(precomputed_photos->file_path, std::ios::binary);
+              if (!photo_in)
+                throw std::runtime_error("Cannot read temporary supervision photo cache");
+            }
+            photo_in.clear();
+            photo_in.seekg(std::streamoff(prec.offset), std::ios::beg);
+            prepared_rgb = Image::Create(geo_input_size, geo_input_size, 3, PixelType::U8, false);
+            if (prec.prepared_bytes != prepared_rgb.bytes.size() ||
+                !photo_in.read(reinterpret_cast<char*>(prepared_rgb.bytes.data()),
+                               std::streamsize(prec.prepared_bytes)))
+              throw std::runtime_error("Truncated precomputed supervision RGB record");
+            packed_buf.resize(prec.blind_bytes);
+            if (prec.blind_bytes > 0 &&
+                !photo_in.read(reinterpret_cast<char*>(packed_buf.data()),
+                               std::streamsize(prec.blind_bytes)))
+              throw std::runtime_error("Truncated precomputed supervision blind mask record");
+            rgb_blind = UnpackBinaryMaskBits(packed_buf.data(), prec.blind_bytes, w, h);
+            transform = prec.transform;
           } else {
-            const Image grid_rgb = Resize(photo, w, h, ResizeMode::Area);
-            rgb_blind = BuildPhotometricBlindMask(grid_rgb);
+            const fs::path photo_path = output / "images" / fs::u8path(scene.images[id].name);
+            const bool can_half_idct =
+                IsJpegExtension(photo_path) &&
+                model.cameras[cid].width >= 2 * std::max(geo_input_size, w) &&
+                model.cameras[cid].height >= 2 * std::max(geo_input_size, h);
+            Image photo = ReadImage(
+                photo_path, can_half_idct ? ImageReadMode::ColorHalfRgb : ImageReadMode::ColorRgb);
+            const int expect_w =
+                can_half_idct ? (model.cameras[cid].width + 1) / 2 : model.cameras[cid].width;
+            const int expect_h =
+                can_half_idct ? (model.cameras[cid].height + 1) / 2 : model.cameras[cid].height;
+            if (photo.Empty() || std::abs(photo.width - expect_w) > (can_half_idct ? 1 : 0) ||
+                std::abs(photo.height - expect_h) > (can_half_idct ? 1 : 0))
+              throw std::runtime_error("Delivered image missing or differs from model camera: " +
+                                       scene.images[id].name);
+            if (can_half_idct) {
+              transform = full_cam_transform;
+              if (!transform.letterboxed) {
+                prepared_rgb = Resize(photo, geo_input_size, geo_input_size, ResizeMode::Area);
+              } else {
+                const Image resized =
+                    Resize(photo, transform.content_w, transform.content_h, ResizeMode::Area);
+                prepared_rgb =
+                    Image::Create(geo_input_size, geo_input_size, 3, PixelType::U8, false);
+                std::memset(prepared_rgb.bytes.data(), 128, prepared_rgb.bytes.size());
+                const size_t row_bytes = size_t(transform.content_w) * 3;
+                for (int y = 0; y < transform.content_h; ++y)
+                  std::memcpy(prepared_rgb.Row<uint8_t>(transform.pad_y + y) +
+                                  size_t(transform.pad_x) * 3,
+                              resized.Row<uint8_t>(y), row_bytes);
+              }
+            } else {
+              prepared_rgb = PrepareSquareModelInput(photo, geo_input_size, transform);
+            }
+            if (photo.width == w && photo.height == h) {
+              rgb_blind = BuildPhotometricBlindMask(photo);
+            } else {
+              const Image grid_rgb = Resize(photo, w, h, ResizeMode::Area);
+              rgb_blind = BuildPhotometricBlindMask(grid_rgb);
+            }
           }
-          return LoadedInput{std::move(masks.allowed), std::move(masks.full_mask), static_count,
-                             std::move(prepared_rgb),  transform,
-                             std::move(rgb_blind),     std::move(las_depth),
+          return LoadedInput{std::move(masks.allowed),     std::move(masks.full_mask),
+                             std::move(masks.raw_ignore_grid), static_count,
+                             std::move(prepared_rgb),      transform,
+                             std::move(rgb_blind),         std::move(las_depth),
                              std::move(las_normal_codes)};
         },
-        las_proj_path);
+        las_proj_path, precomp_photo_path);
+
+    const bool fuse_sky = options.fuse_geo_sky;
+    const bool write_mask = fuse_sky || options.ignore_out_of_box;
+    {
+      std::set<fs::path> created_dirs;
+      for (const uint32_t id : images) {
+        const auto rel = fs::u8path(scene.images[id].name + ".png");
+        const auto d_dir = (output / kBundleDepthDir / rel).parent_path();
+        if (created_dirs.insert(d_dir).second)
+          fs::create_directories(d_dir);
+        const auto n_dir = (output / kBundleNormalDir / rel).parent_path();
+        if (created_dirs.insert(n_dir).second)
+          fs::create_directories(n_dir);
+        if (write_mask) {
+          const auto m_dir = (output / kBundleMaskDir / rel).parent_path();
+          if (created_dirs.insert(m_dir).second)
+            fs::create_directories(m_dir);
+        }
+      }
+    }
 
     for (size_t idx = 0; idx < images.size(); ++idx) {
       const uint32_t id = images[idx];
@@ -3583,21 +3846,17 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto& name = scene.images[id].name;
       const auto dp = output / kBundleDepthDir / fs::u8path(name + ".png"),
                  np = output / kBundleNormalDir / fs::u8path(name + ".png");
-      const bool fuse_sky = options.fuse_geo_sky;
-      const bool write_mask = fuse_sky || options.ignore_out_of_box;
       const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
-      fs::create_directories(dp.parent_path());
-      fs::create_directories(np.parent_path());
-      if (write_mask)
-        fs::create_directories(dst_mask.parent_path());
       const auto waiting = Clock::now();
       write_pool.Enqueue(
           [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),
+           raw_ignore_grid = std::move(loaded.raw_ignore_grid),
            rgb_blind = std::move(loaded.rgb_blind), estimate = std::move(estimate),
            las_depth = std::move(loaded.las_depth),
            las_normal_codes = std::move(loaded.las_normal_codes),
            static_pixels = loaded.static_pixels]() mutable {
-            const Eigen::Vector3d* omega_ptr = rolling_shutter ? &omega : nullptr;
+            const std::vector<Eigen::Matrix3d> r_neg =
+                BuildRollingNegRotations(rolling_shutter ? &omega : nullptr, axis ? h : w);
             const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
@@ -3611,14 +3870,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               if (rbox && rbox->valid) {
                 row_apply_oob = true;
                 roi_ptr = &(*rbox);
-                oob_grid = ComputeOutOfBoxGrid(*plan, pose, omega_ptr, axis, ssi.metric_depth,
+                oob_grid = ComputeOutOfBoxGrid(*plan, pose, r_neg, axis, ssi.metric_depth,
                                                las_ptr, *rbox);
               }
             }
             Image indoor_sky_grid;
             if (!fuse_sky && write_mask) {
               indoor_sky_grid = BuildIndoorSkyIgnoreGrid(
-                  *plan, pose, omega_ptr, axis, ssi.geo_sky, las_ptr, full_mask);
+                  *plan, pose, r_neg, axis, ssi.geo_sky, las_ptr, full_mask, raw_ignore_grid);
             }
             bool zeroed_any_depth = false;
             const auto zero_supervision_where = [&](const Image& mask_grid) {
@@ -3670,8 +3929,9 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             if (fuse_sky) {
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
               const auto counts = FuseGeoSkyMask(
-                  *plan, pose, omega_ptr, axis, ssi.geo_sky, ssi.geo_invalid, ssi.geo_see_through,
-                  las_ptr, &ssi.metric_depth, roi_ptr, oob_ptr, std::move(full_mask), dst_mask);
+                  *plan, pose, r_neg, axis, ssi.geo_sky, ssi.geo_invalid, ssi.geo_see_through,
+                  las_ptr, &ssi.metric_depth, roi_ptr, oob_ptr, raw_ignore_grid,
+                  std::move(full_mask), dst_mask);
               sky_promoted = counts.sky_promoted;
               oob_ignored = counts.oob_ignored;
               solid_keep = counts.solid_keep;

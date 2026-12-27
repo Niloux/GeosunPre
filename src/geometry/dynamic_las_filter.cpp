@@ -77,7 +77,7 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
     cams_[c].sx = cam.width > 0 ? double(gw) / double(cam.width) : 1.0;
     cams_[c].sy = cam.height > 0 ? double(gh) / double(cam.height) : 1.0;
 
-    const fs::path rig_path = masks_dir / ("rig_mask_" + std::to_string(c) + ".png");
+    const fs::path rig_path = RigMaskCacheFile(masks_dir, int(c));
     if (fs::is_regular_file(rig_path)) {
       const Image rig_full = ReadImage(rig_path, ImageReadMode::Gray);
       if (!rig_full.Empty())
@@ -101,7 +101,7 @@ DynamicLasFilter::DynamicLasFilter(const Scene& scene, const Reconstruction& unc
   ParallelFor(reg_ids.size(), workers, 4, [&](size_t i) {
     const uint32_t id = reg_ids[i];
     const uint32_t c = uncropped_model.images[id].camera;
-    const fs::path mpath = masks_dir / (std::to_string(id) + ".png");
+    const fs::path mpath = MaskCacheFile(masks_dir, id);
     if (!fs::is_regular_file(mpath))
       return;
     const Image raw = ReadImage(mpath, ImageReadMode::Gray);

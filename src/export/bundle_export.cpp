@@ -62,7 +62,7 @@ StaticMasksBuildResult BuildStaticMasks(const Scene& scene, const Reconstruction
   Json inputs = Json::object();
   for (const auto& image : scene.images)
     if (selected.images[image.id].registered)
-      inputs[image.name] = FileMetadata(source / (std::to_string(image.id) + ".png"));
+      inputs[image.name] = FileMetadata(MaskCacheFile(source, image.id));
   Json request = {{"las_file", FileMetadata(scene.las)},
                   {"model_file", FileMetadata(SelectedModelPath(work, report))},
                   {"rules", StaticMaskRules()},
@@ -89,8 +89,8 @@ StaticMasksBuildResult BuildStaticMasks(const Scene& scene, const Reconstruction
       /*retain_gps_for_dynamic_filter=*/true);
   const auto result =
       StaticMasks(scene, selected, motion, header, *surfel_cache,
-                  [&](uint32_t id) { return source / (std::to_string(id) + ".png"); },
-                  [&](uint32_t id) { return pending / (std::to_string(id) + ".png"); });
+                  [&](uint32_t id) { return MaskCacheFile(source, id); },
+                  [&](uint32_t id) { return MaskCacheFile(pending, id); });
   WriteJson(pending / "static_masks.json", {{"request", request}, {"result", result}});
   RemoveAll(target);
   PublishDirectory(pending, target);
@@ -276,7 +276,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                             {"mode", homog_mode},
                                             {"images_normalized", normalize_delivered_jpegs},
                                             {"active_light_passthrough", active_light_scene},
-                                            {"jpeg_quality", 97},
+                                            {"jpeg_quality", 95},
+                                            {"chroma_subsampling", "source_matched"},
                                             {"vignetting_corrected", normalize_delivered_jpegs},
                                             {"vignetting_rgb", normalize_delivered_jpegs},
                                             {"soft_highlight_knee", 0.92},
@@ -400,6 +401,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     }
   } join_las_proj{las_proj_job};
   if (options.enabled)
+    fs::create_directories(pending / ".las_scratch");
+  if (options.enabled)
     las_proj_job = std::async(std::launch::async, [&] {
       struct ReachPromiseGuard {
         std::promise<std::shared_ptr<const LasReachData>>& promise;
@@ -486,29 +489,32 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const bool sanitize_raw_masks = !options.static_masks;
   const auto write_raw_delivered_mask = [&](const fs::path& src, const fs::path& dst,
                                             const std::optional<CropWindow>& win) {
-    if (!sanitize_raw_masks) {
-      if (win)
-        CropMask(src, dst, *win);
-      else
-        fs::copy_file(src, dst);
-      return;
-    }
     Image m = ReadImage(src, ImageReadMode::Gray);
     if (win)
       m = Crop(m, {win->x, win->y, win->width, win->height});
-    for (uint8_t& v : m.bytes)
-      if (v == 64 || v == 96)
-        v = 255;
+    if (sanitize_raw_masks) {
+      for (uint8_t& v : m.bytes)
+        if (v == 64 || v == 96)
+          v = 255;
+    }
     WriteImage(dst, m, 1);
   };
+  std::unique_ptr<SupervisionPhotoSink> photo_sink;
+  if (options.enabled && normalize_delivered_jpegs) {
+    const int geo_input_size = SupervisionGeometryInputSize(options.geometry_models);
+    const std::array<Camera, 2> sup_cams{MapCamera(model.cameras[0], options.max_size),
+                                         MapCamera(model.cameras[1], options.max_size)};
+    photo_sink = std::make_unique<SupervisionPhotoSink>(
+        pending / ".las_scratch/sup_photos.bin", geo_input_size, sup_cams, model.images.size());
+  }
   const int photo_workers =
-      (include_ply || options.enabled) ? std::max(1, std::min(workers - 4, 10)) : workers;
+      (include_ply || options.enabled) ? std::max(1, std::min(workers - 2, 16)) : workers;
   std::vector<Json> rows(registered.size());
   ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];
     const auto destination = pending / "images" / fs::u8path(e.name);
     const auto mask = pending / kBundleMaskDir / fs::u8path(e.name + ".png");
-    const auto source_mask = masks / (std::to_string(e.id) + ".png");
+    const auto source_mask = MaskCacheFile(masks, e.id);
     const auto cal_it = calibrated_photos.find(e.id);
     if (normalize_delivered_jpegs) {
       PhotometricCorrection corr;
@@ -524,8 +530,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       }
       const std::optional<CropWindow> win =
           windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
-      ExportNormalizedJpeg(e.source, destination, win, corr, 97, &vig_luts[e.camera],
-                           &vig_maps[e.camera]);
+      std::function<void(ImageView)> on_rgb;
+      if (photo_sink) {
+        on_rgb = [&, id = e.id, cam = e.camera](ImageView rgb) {
+          photo_sink->RecordNormalizedRgb(id, cam, rgb);
+        };
+      }
+      ExportNormalizedJpeg(e.source, destination, win, corr, 95, &vig_luts[e.camera],
+                           &vig_maps[e.camera], on_rgb);
       if (!supervision_writes_masks)
         write_raw_delivered_mask(source_mask, mask, win);
       if (FileMetadata(e.source) != e.source_file)
@@ -565,6 +577,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       rows[i]["wb_gains"] = {cp.wb_gains[0], cp.wb_gains[1], cp.wb_gains[2]};
     }
   });
+  std::optional<SupervisionPrecomputedPhotos> precomputed_photos;
+  if (photo_sink) {
+    precomputed_photos.emplace(photo_sink->Finish());
+    photo_sink.reset();
+  }
   Json photos = Json::array();
   for (auto& row : rows)
     photos.push_back(std::move(row));
@@ -577,7 +594,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     dynamic_las_filter.reset();
     supervision = ExportSupervision(
         scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
-        [roi_future]() { return roi_future.get(); }, &*precomputed_las);
+        [roi_future]() { return roi_future.get(); }, &*precomputed_las,
+        precomputed_photos ? &*precomputed_photos : nullptr);
+    precomputed_photos.reset();
     supervision["photometric_weights"] = {{"enabled", !blur_weights.empty() || photometric_calibrated},
                                           {"storage", "manifest_scalar"}};
     if (!precomputed_las->dynamic_las_filter.is_null())
@@ -589,6 +608,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
 #endif
   }
   Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
+  precomputed_photos.reset();
   precomputed_las.reset();
   if (supervision_writes_masks) {
     for (size_t i = 0; i < registered.size(); ++i) {

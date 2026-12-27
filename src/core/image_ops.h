@@ -39,6 +39,8 @@ Image SwapRedBlue(ImageView src);
 Image BgrToGray(ImageView src);
 
 Image Resize(ImageView src, int dst_w, int dst_h, ResizeMode mode);
+// Single-pass L1-cached dual Area downsample for 3-channel U8 images (bit-exact with two Resize calls).
+void ResizeDualAreaRgbU8(ImageView src, int w1, int h1, int w2, int h2, Image& out1, Image& out2);
 
 struct SquareInputTransform {
   int size = 0;

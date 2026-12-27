@@ -18,7 +18,7 @@
 
 namespace geosun {
 fs::path MaskPath(const fs::path& work, uint32_t id) {
-  return work / "cache/masks" / (std::to_string(id) + ".png");
+  return MaskCacheFile(work / "cache/masks", id);
 }
 namespace {
 double ExposureDeltaSeconds(const Exposure& a, const Exposure& b) {
@@ -1514,8 +1514,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
           FinalizeTransientFull(person_core_full.View(), people_aux.View(), kTransientMarginRadius);
       const Image mask = ComposeFullMask(transient_full.View(), sky_full.View(),
                                          movable_full.View(), mirror_full.View(), *domain, roi);
-      const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.png");
-      WriteImage(temporary, mask, 1);
+      const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.gsmk");
+      WriteImage(temporary, mask);
       PublishFile(temporary, path);
     });
   };

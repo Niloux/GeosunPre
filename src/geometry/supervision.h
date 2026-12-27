@@ -1,4 +1,5 @@
 #pragma once
+#include "core/image_ops.h"
 #include "geometry/model.h"
 #include "io/scene.h"
 #include <future>
@@ -64,6 +65,8 @@ SupervisionOptions ParseSupervisionOptions(const Arguments& args);
 void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& package);
 // Supervision-map camera: the longest side reduced to max_size, never enlarged.
 Camera MapCamera(const Camera& source, int max_size);
+// Returns the geometry model's square input side (e.g. 1008) from the model package manifest.
+int SupervisionGeometryInputSize(const fs::path& geometry_models);
 struct LasSlabPlan {
   bool keep_resident = false;
   size_t capacity = 0;
@@ -167,6 +170,67 @@ SupervisionLasProjections PrepareSupervisionLasProjections(
     LasSurfelCache* surfel_cache = nullptr, bool save_rgb = false,
     std::promise<std::shared_ptr<const LasReachData>>* reach_promise = nullptr,
     DynamicLasFilter* dynamic_filter = nullptr, const LasDriftWarp* drift_warp = nullptr);
+// Precomputed (prepared_rgb, bit-packed rgb_blind) scratch records produced while normalized
+// delivered RGB buffers are hot in RAM so ExportSupervision avoids re-decoding 12MP JPEGs.
+struct SupervisionPrecomputedPhotos {
+  struct Record {
+    uint64_t offset = 0;
+    uint32_t prepared_bytes = 0;
+    uint32_t blind_bytes = 0;
+    int grid_w = 0, grid_h = 0;
+    SquareInputTransform transform;
+    bool valid = false;
+  };
+  fs::path file_path;
+  int input_size = 0;
+  std::vector<Record> records;
+
+  SupervisionPrecomputedPhotos() = default;
+  SupervisionPrecomputedPhotos(const SupervisionPrecomputedPhotos&) = delete;
+  SupervisionPrecomputedPhotos& operator=(const SupervisionPrecomputedPhotos&) = delete;
+  SupervisionPrecomputedPhotos(SupervisionPrecomputedPhotos&& other) noexcept
+      : file_path(std::move(other.file_path)),
+        input_size(other.input_size),
+        records(std::move(other.records)) {
+    other.file_path.clear();
+  }
+  SupervisionPrecomputedPhotos& operator=(SupervisionPrecomputedPhotos&& other) noexcept {
+    if (this != &other) {
+      Cleanup();
+      file_path = std::move(other.file_path);
+      input_size = other.input_size;
+      records = std::move(other.records);
+      other.file_path.clear();
+    }
+    return *this;
+  }
+  void Cleanup() {
+    if (file_path.empty())
+      return;
+    std::error_code ec;
+    fs::remove(file_path, ec);
+    fs::remove(file_path.parent_path(), ec);
+    file_path.clear();
+  }
+  ~SupervisionPrecomputedPhotos() { Cleanup(); }
+};
+
+class SupervisionPhotoSink {
+ public:
+  SupervisionPhotoSink(const fs::path& scratch_file, int geo_input_size,
+                       const std::array<Camera, 2>& sup_cameras, size_t image_count);
+  ~SupervisionPhotoSink();
+  SupervisionPhotoSink(const SupervisionPhotoSink&) = delete;
+  SupervisionPhotoSink& operator=(const SupervisionPhotoSink&) = delete;
+
+  void RecordNormalizedRgb(uint32_t image_id, uint32_t camera_id, ImageView rgb);
+  SupervisionPrecomputedPhotos Finish();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Exports sparse verified LAS depth and decoupled OpenCV camera-frame normal maps. With motion,
 // LAS pre-projection and ray-based sky/OOB masks evaluate exact rolling-shutter readout lines.
 Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs::path& masks,
@@ -174,7 +238,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const ShutterMotion* motion = nullptr,
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
-                       SupervisionLasProjections* precomputed_las = nullptr);
+                       SupervisionLasProjections* precomputed_las = nullptr,
+                       const SupervisionPrecomputedPhotos* precomputed_photos = nullptr);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

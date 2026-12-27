@@ -235,7 +235,7 @@ std::array<CropWindow, 2> ValidDomainCrop(const Scene& scene, const Reconstructi
     std::vector<Extent> boxes(registered.size());
     ParallelFor(registered.size(), workers, 1, [&](size_t i) {
       const auto& e = *registered[i];
-      const Image mask = ReadImage(masks / (std::to_string(e.id) + ".png"), ImageReadMode::Gray);
+      const Image mask = ReadImage(MaskCacheFile(masks, e.id), ImageReadMode::Gray);
       const auto& camera = model.cameras[e.camera];
       if (mask.width != camera.width || mask.height != camera.height)
         throw std::runtime_error("Static mask size differs from its camera: " + e.name);
@@ -741,7 +741,8 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const std::optional<CropWindow>& window,
                           const PhotometricCorrection& correction, int jpeg_quality,
                           const VignettingLut* precomputed_lut,
-                          const VignettingMap* precomputed_map) {
+                          const VignettingMap* precomputed_map,
+                          const std::function<void(ImageView)>& on_normalized_rgb) {
   static const std::array<float, 256> kSrgbToLin = [] {
     std::array<float, 256> t{};
     for (int i = 0; i < 256; ++i) {
@@ -775,6 +776,8 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
     int src_w = 0;
     int src_h = 0;
     int components = 0;
+    std::array<int, 3> h_samp{2, 1, 1};
+    std::array<int, 3> v_samp{2, 1, 1};
     std::vector<uint8_t> decoded_rgb;
     std::vector<SavedMarker> markers;
     ~DecodeNormState() {
@@ -798,6 +801,12 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
       for (int m = 0; m < 16; ++m)
         jpeg_save_markers(&st->in, JPEG_APP0 + m, 0xffff);
       jpeg_read_header(&st->in, TRUE);
+      if (st->in.num_components == 3 && st->in.jpeg_color_space == JCS_YCbCr && st->in.comp_info) {
+        for (int ci = 0; ci < 3; ++ci) {
+          st->h_samp[size_t(ci)] = std::clamp(st->in.comp_info[ci].h_samp_factor, 1, 2);
+          st->v_samp[size_t(ci)] = std::clamp(st->in.comp_info[ci].v_samp_factor, 1, 2);
+        }
+      }
       st->in.out_color_space = JCS_RGB;
       jpeg_start_decompress(&st->in);
       st->src_w = int(st->in.output_width);
@@ -953,6 +962,9 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
     }
   }
 
+  if (on_normalized_rgb)
+    on_normalized_rgb(ImageView{out_rgb.data(), out_w, out_h, 3, PixelType::U8});
+
   struct EncodeNormState {
     JpegError error{};
     jpeg_compress_struct out{};
@@ -968,6 +980,8 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   };
   struct EncodeNormHelper {
     static GEOSUN_NOINLINE bool Run(const uint8_t* rgb_ptr, int w, int h, int quality,
+                                    const std::array<int, 3>& h_samp,
+                                    const std::array<int, 3>& v_samp,
                                     const std::vector<SavedMarker>* markers, EncodeNormState* st,
                                     char* err_buf) {
       st->out.err = jpeg_std_error(&st->error.manager);
@@ -985,9 +999,11 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
       st->out.in_color_space = JCS_RGB;
       jpeg_set_defaults(&st->out);
       jpeg_set_quality(&st->out, std::clamp(quality, 1, 100), TRUE);
-      for (int ci = 0; ci < st->out.num_components; ++ci) {
-        st->out.comp_info[ci].h_samp_factor = 1;
-        st->out.comp_info[ci].v_samp_factor = 1;
+      if (st->out.num_components == 3 && st->out.comp_info) {
+        for (int ci = 0; ci < 3; ++ci) {
+          st->out.comp_info[ci].h_samp_factor = h_samp[size_t(ci)];
+          st->out.comp_info[ci].v_samp_factor = v_samp[size_t(ci)];
+        }
       }
       jpeg_start_compress(&st->out, TRUE);
       for (const auto& marker : *markers) {
@@ -1016,7 +1032,8 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
   };
 
   EncodeNormState enc;
-  if (!EncodeNormHelper::Run(out_rgb.data(), out_w, out_h, jpeg_quality, &dec.markers, &enc, err))
+  if (!EncodeNormHelper::Run(out_rgb.data(), out_w, out_h, jpeg_quality, dec.h_samp, dec.v_samp,
+                             &dec.markers, &enc, err))
     throw std::runtime_error("Cannot normalize JPEG " + source.u8string() + ": " + err);
   WriteBytes(destination, enc.buffer, enc.buffer_size);
 }

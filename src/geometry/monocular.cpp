@@ -77,29 +77,6 @@ std::array<double, K> QuantilesInPlace(std::vector<double>& v, std::array<double
   return out;
 }
 
-float SampleBilinearF32(const float* data, int stride_w, int x0, int x1, int y0, int y1,
-                        float wx0, float wx1, float wy0, float wy1) {
-  const float* r0 = data + size_t(y0) * size_t(stride_w);
-  const float* r1 = data + size_t(y1) * size_t(stride_w);
-  const float top = wx0 * r0[x0] + wx1 * r0[x1];
-  const float bot = wx0 * r1[x0] + wx1 * r1[x1];
-  return wy0 * top + wy1 * bot;
-}
-
-Eigen::Vector3f SampleBilinearVec3F32(const float* data, int stride_w, int x0, int x1, int y0,
-                                      int y1, float wx0, float wx1, float wy0, float wy1) {
-  const float* r0 = data + size_t(y0) * size_t(stride_w) * 3;
-  const float* r1 = data + size_t(y1) * size_t(stride_w) * 3;
-  const float* p00 = r0 + size_t(x0) * 3;
-  const float* p10 = r0 + size_t(x1) * 3;
-  const float* p01 = r1 + size_t(x0) * 3;
-  const float* p11 = r1 + size_t(x1) * 3;
-  const float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
-  return {w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0],
-          w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1],
-          w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]};
-}
-
 double ComputeContentMedianLogd(const float* logd_ptr, const float* sky_ptr, const float* valid_ptr,
                                 int full_w, const SquareInputTransform& t) {
   const int cw = t.content_w, ch = t.content_h;
@@ -186,19 +163,23 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
 
   const float* rays_ptr = rays.Data<float>();
 
-  std::vector<uint8_t> las_ok(pixels, 0);
-  std::vector<Eigen::Vector3f> las_p(pixels, Eigen::Vector3f::Zero());
+  // Pack valid LAS surfel 3D point + unit normal + depth into one contiguous 28-byte AoS struct
+  // (d == 0 marks invalid) so the 5x5 neighborhood loop reads 1 stream instead of 4 scattered arrays.
+  struct LasSurfelPx {
+    float px, py, pz;
+    float nx, ny, nz;
+    float d;
+  };
+  std::vector<LasSurfelPx> las_px(pixels, LasSurfelPx{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
   for (size_t i = 0; i < pixels; ++i) {
     const float d = las_clean_ptr[i];
     if (!allowed_ptr[i] || !(d > 0.f) || !decoded_las_n_valid[i])
       continue;
     const Eigen::Vector3f& n = decoded_las_n[i];
     const float* rp = rays_ptr + 3 * i;
-    const Eigen::Vector3f r(rp[0], rp[1], rp[2]);
-    if (-(n.dot(r)) < 0.15f)
+    if (-(n[0] * rp[0] + n[1] * rp[1] + n[2] * rp[2]) < 0.15f)
       continue;
-    las_ok[i] = 1;
-    las_p[i] = d * r;
+    las_px[i] = {d * rp[0], d * rp[1], d * rp[2], n[0], n[1], n[2], d};
     ++stats.las_normal_pixels;
   }
   if (stats.las_normal_pixels == 0)
@@ -206,6 +187,10 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
 
   constexpr float RadToDeg = 180.f / float(Pi);
   constexpr float Cos12Deg = 0.9781476f;
+  const float min_ratio_lo = std::exp(LasVerifyMinLogRatio) * 0.9999f;
+  const float min_ratio_hi = std::exp(LasVerifyMinLogRatio) * 1.0001f;
+  const float max_ratio_lo = std::exp(LasVerifyMaxLogRatio) * 0.9999f;
+  const float max_ratio_hi = std::exp(LasVerifyMaxLogRatio) * 1.0001f;
   double weight_sum = 0.0;
   std::vector<double> angles_before;
   std::vector<double> angles_after;
@@ -216,54 +201,64 @@ NormalFusionStats FuseLasNormals(int w, int h, const Image& rays, const uint8_t*
     const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * size_t(w) + size_t(x);
-      if (!allowed_ptr[i] || !las_ok[i])
+      const LasSurfelPx& ci = las_px[i];
+      if (!(ci.d > 0.f))
         continue;
       const bool is_blind = rgb_blind_ptr && rgb_blind_ptr[i] != 0;
       if (!is_blind && (!has_normal[i] || !geo_valid_flag[i] || !(merged[i] > 0.05f)))
         continue;
 
-      const float d_p = las_clean_ptr[i];
+      const float d_p = ci.d;
       if (!(d_p < 30.0f))
         continue;
       const float w_dist = 1.f - SmoothRamp(d_p, 15.0f, 30.0f);
 
       if (!is_blind) {
         const float mf = merged[i];
-        const float log_r = std::log(d_p / mf);
-        if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+        if (d_p < mf * min_ratio_lo || d_p > mf * max_ratio_hi)
           continue;
+        if (d_p <= mf * min_ratio_hi || d_p >= mf * max_ratio_lo) {
+          const float log_r = std::log(d_p / mf);
+          if (log_r < LasVerifyMinLogRatio || log_r > LasVerifyMaxLogRatio)
+            continue;
+        }
       }
 
       const float plane_tol = std::max(0.025f, 0.008f * d_p);
       const float max_dd = 0.25f * d_p;
-      const Eigen::Vector3f& ni = decoded_las_n[i];
-      const Eigen::Vector3f& pi = las_p[i];
-      Eigen::Vector3f sn = Eigen::Vector3f::Zero();
+      const float pix = ci.px, piy = ci.py, piz = ci.pz;
+      const float nix = ci.nx, niy = ci.ny, niz = ci.nz;
+      float snx = 0.f, sny = 0.f, snz = 0.f;
       int n_in = 0;
       const int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
       for (int yy = y0; yy <= y1; ++yy) {
-        const size_t row = size_t(yy) * size_t(w);
+        const LasSurfelPx* row = las_px.data() + size_t(yy) * size_t(w);
         for (int xx = x0; xx <= x1; ++xx) {
-          const size_t q = row + size_t(xx);
-          if (!las_ok[q])
+          const LasSurfelPx& q = row[xx];
+          if (!(q.d > 0.f))
             continue;
-          if (std::abs(las_clean_ptr[q] - d_p) > max_dd)
+          if (std::abs(q.d - d_p) > max_dd)
             continue;
-          if (std::abs((las_p[q] - pi).dot(ni)) > plane_tol)
+          const float dist_plane =
+              (q.px - pix) * nix + (q.py - piy) * niy + (q.pz - piz) * niz;
+          if (std::abs(dist_plane) > plane_tol)
             continue;
-          sn += decoded_las_n[q];
+          snx += q.nx;
+          sny += q.ny;
+          snz += q.nz;
           ++n_in;
         }
       }
       if (n_in <= 12)
         continue;
-      const float sn_norm = std::sqrt(sn.dot(sn));
+      const float sn_norm = std::sqrt(snx * snx + sny * sny + snz * snz);
       if (!(sn_norm > 1e-6f))
         continue;
-      const Eigen::Vector3f ns = sn * (1.f / sn_norm);
+      const float inv_sn = 1.f / sn_norm;
+      const Eigen::Vector3f ns(snx * inv_sn, sny * inv_sn, snz * inv_sn);
       const float r_len = std::clamp(sn_norm / float(n_in), 0.f, 1.f);
       const float disp_deg = std::sqrt(2.f * std::max(0.f, 1.f - r_len)) * RadToDeg;
-      if (!(disp_deg < 12.0f) || ni.dot(ns) < Cos12Deg)
+      if (!(disp_deg < 12.0f) || (nix * ns[0] + niy * ns[1] + niz * ns[2]) < Cos12Deg)
         continue;
 
       const float* rp = rays_ptr + 3 * i;
@@ -511,48 +506,54 @@ Image BuildPhotometricBlindMask(ImageView rgb_grid) {
   if (rgb_grid.type != PixelType::U8 || rgb_grid.channels != 3)
     throw std::runtime_error("BuildPhotometricBlindMask requires 3-channel U8 RGB image");
   const int w = rgb_grid.width, h = rgb_grid.height;
-  const size_t n = size_t(w) * size_t(h);
-  std::vector<float> luma(n);
-  std::vector<float> hmin(n), hmax(n);
   constexpr float Inv255 = 1.f / 255.f;
-  for (int y = 0; y < h; ++y) {
-    const uint8_t* src = rgb_grid.Row<uint8_t>(y);
-    float* dst = luma.data() + size_t(y) * size_t(w);
+  // 5-row sliding ring buffer keeps working set in L1 cache (~60 KB vs 12 MB VirtualAlloc).
+  constexpr int kRing = 5;
+  std::vector<float> luma_ring(size_t(kRing) * size_t(w));
+  std::vector<float> hmin_ring(size_t(kRing) * size_t(w));
+  std::vector<float> hmax_ring(size_t(kRing) * size_t(w));
+  std::array<int, kRing> ring_y{-1, -1, -1, -1, -1};
+  auto ensure_row = [&](int ry) {
+    const int slot = ry % kRing;
+    if (ring_y[size_t(slot)] == ry)
+      return;
+    const uint8_t* src = rgb_grid.Row<uint8_t>(ry);
+    float* lrow = luma_ring.data() + size_t(slot) * size_t(w);
     for (int x = 0; x < w; ++x) {
       const float r = float(src[3 * x]) * Inv255;
       const float g = float(src[3 * x + 1]) * Inv255;
       const float b = float(src[3 * x + 2]) * Inv255;
-      dst[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+      lrow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
     }
-  }
-  for (int y = 0; y < h; ++y) {
-    const float* row = luma.data() + size_t(y) * size_t(w);
-    float* lo = hmin.data() + size_t(y) * size_t(w);
-    float* hi = hmax.data() + size_t(y) * size_t(w);
+    float* lo = hmin_ring.data() + size_t(slot) * size_t(w);
+    float* hi = hmax_ring.data() + size_t(slot) * size_t(w);
     for (int x = 0; x < w; ++x) {
       const int x0 = std::max(0, x - 2), x1 = std::min(w - 1, x + 2);
-      float mn = row[x0], mx = row[x0];
+      float mn = lrow[x0], mx = lrow[x0];
       for (int xx = x0 + 1; xx <= x1; ++xx) {
-        mn = std::min(mn, row[xx]);
-        mx = std::max(mx, row[xx]);
+        mn = std::min(mn, lrow[xx]);
+        mx = std::max(mx, lrow[xx]);
       }
       lo[x] = mn;
       hi[x] = mx;
     }
-  }
+    ring_y[size_t(slot)] = ry;
+  };
   Image blind = Image::Create(w, h, 1, PixelType::U8, true);
   for (int y = 0; y < h; ++y) {
     const int y0 = std::max(0, y - 2), y1 = std::min(h - 1, y + 2);
+    for (int yy = y0; yy <= y1; ++yy)
+      ensure_row(yy);
     const uint8_t* src = rgb_grid.Row<uint8_t>(y);
-    const float* lrow = luma.data() + size_t(y) * size_t(w);
+    const float* lrow = luma_ring.data() + size_t(y % kRing) * size_t(w);
     uint8_t* dst = blind.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
-      float mn = hmin[size_t(y0) * size_t(w) + size_t(x)];
-      float mx = hmax[size_t(y0) * size_t(w) + size_t(x)];
+      float mn = hmin_ring[size_t(y0 % kRing) * size_t(w) + size_t(x)];
+      float mx = hmax_ring[size_t(y0 % kRing) * size_t(w) + size_t(x)];
       for (int yy = y0 + 1; yy <= y1; ++yy) {
-        const size_t idx = size_t(yy) * size_t(w) + size_t(x);
-        mn = std::min(mn, hmin[idx]);
-        mx = std::max(mx, hmax[idx]);
+        const size_t idx = size_t(yy % kRing) * size_t(w) + size_t(x);
+        mn = std::min(mn, hmin_ring[idx]);
+        mx = std::max(mx, hmax_ring[idx]);
       }
       const float contrast = mx - mn;
       const float r = float(src[3 * x]) * Inv255;
@@ -665,6 +666,19 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
   uint8_t* geo_st_ptr = geo_see_through.bytes.data();
   for (int y = 0; y < h; ++y) {
     const auto& yt = y_taps[size_t(y)];
+    const size_t y0_row = size_t(yt.i0) * size_t(isize);
+    const size_t y1_row = size_t(yt.i1) * size_t(isize);
+    const float wy0 = yt.w0, wy1 = yt.w1;
+    const float* sky_r0 = sky_ptr + y0_row;
+    const float* sky_r1 = sky_ptr + y1_row;
+    const float* st_r0 = st_ptr ? (st_ptr + y0_row) : nullptr;
+    const float* st_r1 = st_ptr ? (st_ptr + y1_row) : nullptr;
+    const float* val_r0 = val_ptr + y0_row;
+    const float* val_r1 = val_ptr + y1_row;
+    const float* ld_r0 = ld_ptr + y0_row;
+    const float* ld_r1 = ld_ptr + y1_row;
+    const float* n_r0 = n_ptr + y0_row * 3;
+    const float* n_r1 = n_ptr + y1_row * 3;
     for (int x = 0; x < w; ++x) {
       const size_t i = size_t(y) * size_t(w) + size_t(x);
       if (!need_geo_masks && !allowed_ptr[i])
@@ -673,30 +687,44 @@ MonocularSsiResult EncodeSupervisionMaps(const MonocularLens& lens,
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
         continue;
       const auto& xt = x_taps[size_t(x)];
-      const float p_sky = SampleBilinearF32(sky_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
-                                            xt.w0, xt.w1, yt.w0, yt.w1);
-      const float p_st = st_ptr ? SampleBilinearF32(st_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
-                                                    xt.w0, xt.w1, yt.w0, yt.w1)
+      const float wx0 = xt.w0, wx1 = xt.w1;
+      const int x0 = xt.i0, x1 = xt.i1;
+      const float p_sky =
+          wy0 * (wx0 * sky_r0[x0] + wx1 * sky_r0[x1]) + wy1 * (wx0 * sky_r1[x0] + wx1 * sky_r1[x1]);
+      const float p_st = st_ptr ? (wy0 * (wx0 * st_r0[x0] + wx1 * st_r0[x1]) +
+                                   wy1 * (wx0 * st_r1[x0] + wx1 * st_r1[x1]))
                                 : 0.f;
-      const float p_val = SampleBilinearF32(val_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
-                                            xt.w0, xt.w1, yt.w0, yt.w1);
-      const float ld_val = SampleBilinearF32(ld_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
-                                             xt.w0, xt.w1, yt.w0, yt.w1);
-      Eigen::Vector3f n = SampleBilinearVec3F32(n_ptr, isize, xt.i0, xt.i1, yt.i0, yt.i1,
-                                                xt.w0, xt.w1, yt.w0, yt.w1);
-
       const bool is_sky = std::isfinite(p_sky) && p_sky >= 0.5f;
       if (need_geo_masks && is_sky)
         geo_sky_ptr[i] = 255;
       if (std::isfinite(p_st) && p_st >= GeoSeeThroughThreshold && !is_sky)
         geo_st_ptr[i] = 255;
-
-      const float n_norm = n.norm();
+      if (is_sky) {
+        if (need_geo_masks)
+          geo_invalid_ptr[i] = 255;
+        continue;
+      }
+      const float p_val =
+          wy0 * (wx0 * val_r0[x0] + wx1 * val_r0[x1]) + wy1 * (wx0 * val_r1[x0] + wx1 * val_r1[x1]);
       const bool finite_probs = std::isfinite(p_sky) && std::isfinite(p_val);
       const float conf = finite_probs ? std::min(p_val, 1.f - p_sky) : 0.f;
-      const bool valid_px = finite_probs && !is_sky && conf >= 0.5f && std::isfinite(ld_val) &&
-                            std::isfinite(n_norm) && n_norm > 1e-6f;
-      if (!valid_px) {
+      if (!finite_probs || conf < 0.5f) {
+        if (need_geo_masks)
+          geo_invalid_ptr[i] = 255;
+        continue;
+      }
+      const float ld_val =
+          wy0 * (wx0 * ld_r0[x0] + wx1 * ld_r0[x1]) + wy1 * (wx0 * ld_r1[x0] + wx1 * ld_r1[x1]);
+      const float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+      const float* p00 = n_r0 + size_t(x0) * 3;
+      const float* p10 = n_r0 + size_t(x1) * 3;
+      const float* p01 = n_r1 + size_t(x0) * 3;
+      const float* p11 = n_r1 + size_t(x1) * 3;
+      Eigen::Vector3f n(w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0],
+                        w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1],
+                        w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]);
+      const float n_norm = n.norm();
+      if (!std::isfinite(ld_val) || !std::isfinite(n_norm) || !(n_norm > 1e-6f)) {
         if (need_geo_masks)
           geo_invalid_ptr[i] = 255;
         continue;

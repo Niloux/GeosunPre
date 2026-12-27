@@ -2874,5 +2874,224 @@ void TestCorePrepareSquareModelInput() {
   }
 }
 
+void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos() {
+  TempDirGuard tmp("b3_gsmk_and_photo_sink");
+
+  // 1) GSMK lossless RLE roundtrip on odd dimensions with 5-level semantics, single-pixel runs,
+  //    long runs, ImageHeader validation, and strict corruption guards.
+  {
+    constexpr int W = 317, H = 211;
+    Image src = Image::Create(W, H, 1, PixelType::U8, false);
+    const std::array<uint8_t, 5> vals{0, 64, 96, 128, 255};
+    for (int y = 0; y < H; ++y) {
+      uint8_t* row = src.Row<uint8_t>(y);
+      for (int x = 0; x < W; ++x) {
+        if (y < 60)
+          row[x] = 255;
+        else if (y == 60)
+          row[x] = vals[size_t(x) % vals.size()];  // alternating 1-px runs
+        else if (y < 140)
+          row[x] = (x < 100) ? 0 : ((x < 200) ? 64 : 128);
+        else
+          row[x] = (x % 17 == 0) ? 96 : 255;
+      }
+    }
+    const fs::path p = MaskCacheFile(tmp.path, 7);
+    WriteImage(p, src);
+    const Json hdr = ImageHeader(p);
+    Require(hdr.at("width") == W && hdr.at("height") == H && hdr.at("orientation") == 1 &&
+                hdr.at("mode") == "L",
+            "ImageHeader must parse .gsmk metadata");
+    const Image dec = ReadImage(p, ImageReadMode::Gray);
+    Require(dec.width == W && dec.height == H && dec.channels == 1 && dec.bytes == src.bytes,
+            "GSMK decode must match input bit-for-bit");
+
+    // Corrupt truncation must throw cleanly.
+    const fs::path bad = tmp.path / "bad.gsmk";
+    {
+      std::ifstream in(p, std::ios::binary);
+      std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), {});
+      raw.resize(raw.size() - 4);
+      std::ofstream out(bad, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size()));
+    }
+    bool threw = false;
+    try { (void)ReadImage(bad, ImageReadMode::Gray); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "Truncated GSMK file must throw");
+
+    // A .gsmk payload renamed to .png must NOT pass ImageHeader as a delivered PNG.
+    const fs::path masquerade = tmp.path / "fake.png";
+    fs::copy_file(p, masquerade);
+    threw = false;
+    try { (void)ImageHeader(masquerade); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "GSMK payload under .png extension must be rejected by ImageHeader");
+  }
+
+  // 2) ExportNormalizedJpeg source-matched subsampling + on_normalized_rgb callback + ColorHalfRgb.
+  {
+    constexpr int W = 256, H = 192;
+    Image bgr = Image::Create(W, H, 3, PixelType::U8, false);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        uint8_t* px = bgr.Row<uint8_t>(y) + 3 * x;
+        px[0] = uint8_t((x * 255) / (W - 1));
+        px[1] = uint8_t((y * 255) / (H - 1));
+        px[2] = uint8_t(((x + y) * 127) / (W + H - 2));
+      }
+    const fs::path src_jpg = tmp.path / "src_420.jpg";
+    const fs::path dst_jpg = tmp.path / "dst_420.jpg";
+    WriteImage(src_jpg, bgr);
+    Require(JpegMcuSize(src_jpg) == 16, "Source WriteImage JPEG should be 4:2:0 (MCU=16)");
+
+    PhotometricCorrection corr;
+    corr.source_camera.width = W;
+    corr.source_camera.height = H;
+    corr.source_camera.params = {120.0, 120.0, 128.0, 96.0, 0.0, 0.0, 0.0, 0.0};
+    corr.wb_gains = {1.0, 1.0, 1.0};
+    corr.pixel_ev_shift = 0.0;
+
+    Image captured_rgb;
+    ExportNormalizedJpeg(src_jpg, dst_jpg, std::nullopt, corr, 95, nullptr, nullptr,
+                         [&](ImageView rgb) {
+                           captured_rgb = Image::Create(rgb.width, rgb.height, 3, PixelType::U8, false);
+                           std::memcpy(captured_rgb.bytes.data(), rgb.data, rgb.ByteSize());
+                         });
+    Require(JpegMcuSize(dst_jpg) == 16,
+            "ExportNormalizedJpeg must preserve source 4:2:0 subsampling (MCU=16)");
+    Require(!captured_rgb.Empty() && captured_rgb.width == W && captured_rgb.height == H,
+            "on_normalized_rgb callback must receive full normalized RGB view");
+    const Image half_rgb = ReadImage(dst_jpg, ImageReadMode::ColorHalfRgb);
+    Require(half_rgb.width == W / 2 && half_rgb.height == H / 2 && half_rgb.channels == 3,
+            "ColorHalfRgb must decode JPEG at half resolution in RGB order");
+
+    // 3) SupervisionPhotoSink + RAII cleanup.
+    const fs::path scratch_dir = tmp.path / ".las_scratch";
+    const fs::path sink_file = scratch_dir / "sup_photos.bin";
+    std::array<Camera, 2> sup_cams;
+    sup_cams[0].width = 128;
+    sup_cams[0].height = 96;
+    sup_cams[1] = sup_cams[0];
+    {
+      SupervisionPhotoSink sink(sink_file, 128, sup_cams, 2);
+      sink.RecordNormalizedRgb(0, 0, captured_rgb.View());
+      SupervisionPrecomputedPhotos precomp = sink.Finish();
+      Require(fs::is_regular_file(sink_file) && precomp.records[0].valid &&
+                  !precomp.records[1].valid && precomp.records[0].prepared_bytes == 128 * 128 * 3 &&
+                  precomp.records[0].blind_bytes == (128 * 96 + 7) / 8,
+              "SupervisionPhotoSink must record prepared RGB and bit-packed blind mask");
+    }
+    Require(!fs::exists(sink_file) && !fs::exists(scratch_dir),
+            "SupervisionPrecomputedPhotos RAII must remove scratch file and empty directory");
+  }
+
+  // 4) ResizeDualAreaRgbU8 bit-exact parity vs two Resize(Area) calls on odd non-square dims.
+  {
+    constexpr int W = 313, H = 229;
+    Image src = Image::Create(W, H, 3, PixelType::U8, false);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        uint8_t* p = src.Row<uint8_t>(y) + 3 * x;
+        p[0] = uint8_t((x * 7 + y * 3) & 255);
+        p[1] = uint8_t((x * 11 + y * 5 + 41) & 255);
+        p[2] = uint8_t((x * 13 + y * 17 + 97) & 255);
+      }
+    Image d1, d2;
+    ResizeDualAreaRgbU8(src, 100, 73, 128, 96, d1, d2);
+    const Image r1 = Resize(src, 100, 73, ResizeMode::Area);
+    const Image r2 = Resize(src, 128, 96, ResizeMode::Area);
+    Require(d1.width == 100 && d1.height == 73 && d1.bytes == r1.bytes,
+            "ResizeDualAreaRgbU8 target 1 must match Resize(Area) bit-for-bit");
+    Require(d2.width == 128 && d2.height == 96 && d2.bytes == r2.bytes,
+            "ResizeDualAreaRgbU8 target 2 must match Resize(Area) bit-for-bit");
+  }
+
+  // 5) Row-major MorphRectImpl (fast path <=9 and van Herk >9) bit-exact vs brute force.
+  {
+    constexpr int W = 37, H = 31;
+    Image u8 = Image::Create(W, H, 1, PixelType::U8, false);
+    Image f32 = Image::Create(W, H, 1, PixelType::F32, false);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        const uint8_t v = uint8_t(((x * 29 + y * 47) ^ (x * y)) & 255);
+        u8.At<uint8_t>(y, x) = v;
+        f32.At<float>(y, x) = float(v) * 0.25f - 10.f;
+      }
+    auto map_idx = [](int i, int n, BorderMode bm) -> int {
+      if (i >= 0 && i < n)
+        return i;
+      if (bm == BorderMode::Constant)
+        return -1;
+      if (bm == BorderMode::Replicate)
+        return std::clamp(i, 0, n - 1);
+      while (i < 0 || i >= n) {
+        if (i < 0)
+          i = -i;
+        if (i >= n)
+          i = 2 * (n - 1) - i;
+      }
+      return i;
+    };
+    const std::array<int, 7> ks{1, 3, 5, 7, 9, 11, 15};
+    const std::array<BorderMode, 3> bms{BorderMode::Constant, BorderMode::Replicate,
+                                        BorderMode::Reflect101};
+    for (BorderMode bm : bms) {
+      for (int k : ks) {
+        const int left = k / 2, right = k - 1 - left;
+        const Image eu = Erode(u8, k, k, MorphShape::Rect, bm, 200.0);
+        const Image du = Dilate(u8, k, k, MorphShape::Rect, bm, 40.0);
+        const Image ef = Erode(f32, k, k, MorphShape::Rect, bm, 100.0);
+        const Image df = Dilate(f32, k, k, MorphShape::Rect, bm, -50.0);
+        for (int y = 0; y < H; ++y) {
+          for (int x = 0; x < W; ++x) {
+            uint8_t ref_eu = 255, ref_du = 0;
+            float ref_ef = 1e9f, ref_df = -1e9f;
+            for (int dy = -left; dy <= right; ++dy) {
+              const int sy = map_idx(y + dy, H, bm);
+              for (int dx = -left; dx <= right; ++dx) {
+                const int sx = map_idx(x + dx, W, bm);
+                const bool oob = (sy < 0 || sx < 0);
+                const uint8_t vu_e = oob ? uint8_t(200) : u8.At<uint8_t>(sy, sx);
+                const uint8_t vu_d = oob ? uint8_t(40) : u8.At<uint8_t>(sy, sx);
+                const float vf_e = oob ? 100.f : f32.At<float>(sy, sx);
+                const float vf_d = oob ? -50.f : f32.At<float>(sy, sx);
+                ref_eu = std::min(ref_eu, vu_e);
+                ref_du = std::max(ref_du, vu_d);
+                ref_ef = std::min(ref_ef, vf_e);
+                ref_df = std::max(ref_df, vf_d);
+              }
+            }
+            Require(eu.At<uint8_t>(y, x) == ref_eu, "Erode U8 Rect mismatch");
+            Require(du.At<uint8_t>(y, x) == ref_du, "Dilate U8 Rect mismatch");
+            Require(ef.At<float>(y, x) == ref_ef, "Erode F32 Rect mismatch");
+            Require(df.At<float>(y, x) == ref_df, "Dilate F32 Rect mismatch");
+          }
+        }
+      }
+    }
+  }
+
+  // 6) BuildFullResSkyRimMask multi-band active-row parity against brute force.
+  {
+    constexpr int W = 41, H = 53, R = 3;
+    Image mask = Image::Create(W, H, 1, PixelType::U8, true);
+    mask.At<uint8_t>(2, 5) = 128;
+    mask.At<uint8_t>(4, 20) = 128;
+    mask.At<uint8_t>(28, 12) = 128;  // Separated by > 2*R gap from top band
+    mask.At<uint8_t>(50, 39) = 128;
+    const Image rim = BuildFullResSkyRimMask(mask, R);
+    Require(rim.width == W && rim.height == H, "Sky rim dimensions mismatch");
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < W; ++x) {
+        bool near_sky = false;
+        for (int yy = std::max(0, y - R); yy <= std::min(H - 1, y + R) && !near_sky; ++yy)
+          for (int xx = std::max(0, x - R); xx <= std::min(W - 1, x + R); ++xx)
+            if (mask.At<uint8_t>(yy, xx) == 128)
+              near_sky = true;
+        Require((rim.At<uint8_t>(y, x) != 0) == near_sky,
+                "BuildFullResSkyRimMask active-band output mismatch");
+      }
+    }
+  }
+}
 
 }  // namespace geosun
