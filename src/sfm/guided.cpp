@@ -140,10 +140,14 @@ class PointDescriptors {
     if (pid >= valid_.size() || !valid_[pid])
       return -1.f;
     const int16_t* q = data_.data() + size_t(pid) * 256;
-    float dot = 0.f;
-    for (int i = 0; i < 256; ++i)
-      dot += float(q[i]) * unit_desc[i];
-    return dot * (1.f / 32767.f);
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (int i = 0; i < 256; i += 4) {
+      s0 += float(q[i + 0]) * unit_desc[i + 0];
+      s1 += float(q[i + 1]) * unit_desc[i + 1];
+      s2 += float(q[i + 2]) * unit_desc[i + 2];
+      s3 += float(q[i + 3]) * unit_desc[i + 3];
+    }
+    return ((s0 + s1) + (s2 + s3)) * (1.f / 32767.f);
   }
 };
 
@@ -170,8 +174,10 @@ std::vector<GuidedMatch> FindGuidedMatches(
     const fs::path& work, const Reconstruction& model, const FeatureCompaction& compaction,
     const PointDescriptors& pt_descs, const std::vector<Eigen::Vector3d>& centers,
     const std::vector<uint64_t>& candidate_pids, uint32_t u, const Pose& pose_u,
-    const GuidedMatchConfig& cfg, const ImageFeatures* preloaded_u = nullptr) {
+    const GuidedMatchConfig& cfg, const ImageFeatures* preloaded_u = nullptr, int workers = 1) {
   std::vector<GuidedMatch> proposals;
+  if (candidate_pids.empty())
+    return proposals;
   const auto& cam = model.cameras[model.images[u].camera];
   const double radius_sq = cam.Radius() * cam.Radius();
   const Eigen::Matrix3d R_u = pose_u.Rotation().toRotationMatrix();
@@ -184,90 +190,112 @@ std::vector<GuidedMatch> FindGuidedMatches(
   const int cell_rad = int(std::ceil(cfg.search_px / ImageFeatures::CellSize));
   const double max_err_sq = cfg.search_px * cfg.search_px;
 
-  std::vector<std::pair<uint32_t, double>> spatial_hits;
-  for (const uint64_t pid : candidate_pids) {
-    const auto& pt = model.points[pid];
-    if (pt.track.empty())
-      continue;
-    const Eigen::Vector3d diff_u = pt.xyz - center_u;
-    const double dist = diff_u.norm();
-    if (dist < 0.15 || dist > 60.0)
-      continue;
-    const Eigen::Vector3d v = R_u * pt.xyz + t_u;
-    if (v.z() <= 0.15)
-      continue;
-    const Eigen::Vector2d px_pred = cam.Project(v);
-    if (px_pred.x() < 0. || px_pred.y() < 0. || px_pred.x() >= cam.width ||
-        px_pred.y() >= cam.height)
-      continue;
-    const double dx_r = (px_pred.x() - cam.params[2]) / cam.params[0];
-    const double dy_r = (px_pred.y() - cam.params[3]) / cam.params[1];
-    if (dx_r * dx_r + dy_r * dy_r > radius_sq)
-      continue;
-
-    if (cfg.require_parallax) {
-      const Eigen::Vector3d dir_u = diff_u / dist;
-      bool parallax_ok = false;
-      for (const auto& o : pt.track) {
-        const Eigen::Vector3d d_o = pt.xyz - centers[o.image];
-        const double d_len = d_o.norm();
-        if (d_len > 1e-6 && dir_u.dot(d_o / d_len) <= cfg.min_parallax_cos) {
-          parallax_ok = true;
-          break;
-        }
-      }
-      if (!parallax_ok)
+  auto run_range = [&](size_t begin, size_t end, std::vector<GuidedMatch>& out) {
+    std::vector<std::pair<uint32_t, double>> spatial_hits;
+    for (size_t ci = begin; ci < end; ++ci) {
+      const uint64_t pid = candidate_pids[ci];
+      const auto& pt = model.points[pid];
+      if (pt.track.empty())
         continue;
-    }
-
-    const int cx = int(px_pred.x()) / ImageFeatures::CellSize;
-    const int cy = int(px_pred.y()) / ImageFeatures::CellSize;
-    spatial_hits.clear();
-    for (int dy = -cell_rad; dy <= cell_rad; ++dy) {
-      const int gy = cy + dy;
-      if (gy < 0 || gy >= fd_u.grid_h)
+      const Eigen::Vector3d diff_u = pt.xyz - center_u;
+      const double dist_sq = diff_u.squaredNorm();
+      if (dist_sq < 0.15 * 0.15 || dist_sq > 60.0 * 60.0)
         continue;
-      for (int dx = -cell_rad; dx <= cell_rad; ++dx) {
-        const int gx = cx + dx;
-        if (gx < 0 || gx >= fd_u.grid_w)
-          continue;
-        for (const uint32_t old_fu :
-             fd_u.cells[size_t(gy) * size_t(fd_u.grid_w) + size_t(gx)]) {
-          if (cfg.skip_assigned) {
-            const uint32_t cf = compaction.old_to_new[u][old_fu];
-            if (cf != UINT32_MAX && model.images[u].points[cf] != NoPoint)
-              continue;
+      const Eigen::Vector3d v = R_u * pt.xyz + t_u;
+      if (v.z() <= 0.15)
+        continue;
+      const Eigen::Vector2d px_pred = cam.Project(v);
+      if (px_pred.x() < 0. || px_pred.y() < 0. || px_pred.x() >= cam.width ||
+          px_pred.y() >= cam.height)
+        continue;
+      const double dx_r = (px_pred.x() - cam.params[2]) / cam.params[0];
+      const double dy_r = (px_pred.y() - cam.params[3]) / cam.params[1];
+      if (dx_r * dx_r + dy_r * dy_r > radius_sq)
+        continue;
+
+      if (cfg.require_parallax) {
+        const Eigen::Vector3d dir_u = diff_u / std::sqrt(dist_sq);
+        bool parallax_ok = false;
+        for (const auto& o : pt.track) {
+          const Eigen::Vector3d d_o = pt.xyz - centers[o.image];
+          const double d_len = d_o.norm();
+          if (d_len > 1e-6 && dir_u.dot(d_o / d_len) <= cfg.min_parallax_cos) {
+            parallax_ok = true;
+            break;
           }
-          const double err_sq = (fd_u.pixels[old_fu] - px_pred).squaredNorm();
-          if (err_sq <= max_err_sq)
-            spatial_hits.emplace_back(old_fu, err_sq);
+        }
+        if (!parallax_ok)
+          continue;
+      }
+
+      const int cx = int(px_pred.x()) / ImageFeatures::CellSize;
+      const int cy = int(px_pred.y()) / ImageFeatures::CellSize;
+      spatial_hits.clear();
+      for (int dy = -cell_rad; dy <= cell_rad; ++dy) {
+        const int gy = cy + dy;
+        if (gy < 0 || gy >= fd_u.grid_h)
+          continue;
+        for (int dx = -cell_rad; dx <= cell_rad; ++dx) {
+          const int gx = cx + dx;
+          if (gx < 0 || gx >= fd_u.grid_w)
+            continue;
+          for (const uint32_t old_fu :
+               fd_u.cells[size_t(gy) * size_t(fd_u.grid_w) + size_t(gx)]) {
+            if (cfg.skip_assigned) {
+              const uint32_t cf = compaction.old_to_new[u][old_fu];
+              if (cf != UINT32_MAX && model.images[u].points[cf] != NoPoint)
+                continue;
+            }
+            const double err_sq = (fd_u.pixels[old_fu] - px_pred).squaredNorm();
+            if (err_sq <= max_err_sq)
+              spatial_hits.emplace_back(old_fu, err_sq);
+          }
         }
       }
-    }
-    if (spatial_hits.empty())
-      continue;
+      if (spatial_hits.empty())
+        continue;
 
-    float best_cos = -1.f, second_cos = -1.f;
-    uint32_t best_fu = UINT32_MAX;
-    double best_err = cfg.search_px + 1.0;
-    for (const auto& [old_fu, err_sq] : spatial_hits) {
-      const float c = pt_descs.Cosine(pid, fd_u.Descriptor(old_fu));
-      if (c > best_cos) {
-        second_cos = best_cos;
-        best_cos = c;
-        best_fu = old_fu;
-        best_err = std::sqrt(err_sq);
-      } else if (c > second_cos) {
-        second_cos = c;
+      float best_cos = -1.f, second_cos = -1.f;
+      uint32_t best_fu = UINT32_MAX;
+      double best_err = cfg.search_px + 1.0;
+      for (const auto& [old_fu, err_sq] : spatial_hits) {
+        const float c = pt_descs.Cosine(pid, fd_u.Descriptor(old_fu));
+        if (c > best_cos) {
+          second_cos = best_cos;
+          best_cos = c;
+          best_fu = old_fu;
+          best_err = std::sqrt(err_sq);
+        } else if (c > second_cos) {
+          second_cos = c;
+        }
       }
+      if (best_fu == UINT32_MAX || best_cos < cfg.min_cos)
+        continue;
+      if (second_cos >= best_cos - cfg.margin_cos &&
+          !(best_cos >= cfg.high_cos && best_err <= cfg.high_err))
+        continue;
+      out.push_back({best_fu, pid, best_cos, best_err});
     }
-    if (best_fu == UINT32_MAX || best_cos < cfg.min_cos)
-      continue;
-    if (second_cos >= best_cos - cfg.margin_cos &&
-        !(best_cos >= cfg.high_cos && best_err <= cfg.high_err))
-      continue;
-    proposals.push_back({best_fu, pid, best_cos, best_err});
+  };
+
+  constexpr size_t kChunk = 512;
+  if (workers <= 1 || candidate_pids.size() < 2 * kChunk) {
+    run_range(0, candidate_pids.size(), proposals);
+    return proposals;
   }
+  const size_t n_chunks = (candidate_pids.size() + kChunk - 1) / kChunk;
+  std::vector<std::vector<GuidedMatch>> chunk_out(n_chunks);
+  ParallelFor(n_chunks, workers, 1, [&](size_t c) {
+    const size_t b = c * kChunk;
+    const size_t e = std::min(candidate_pids.size(), b + kChunk);
+    run_range(b, e, chunk_out[c]);
+  });
+  size_t total = 0;
+  for (const auto& v : chunk_out)
+    total += v.size();
+  proposals.reserve(total);
+  for (auto& v : chunk_out)
+    proposals.insert(proposals.end(), v.begin(), v.end());
   return proposals;
 }
 
@@ -603,6 +631,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
     }
   } loader_guard{load_mu, cv_load, stopping, loaders};
 
+  const int match_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   for (size_t ridx = 0; ridx < reg_order.size(); ++ridx) {
     const uint32_t u = reg_order[ridx];
     ImageFeatures fd_u;
@@ -674,7 +703,7 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
       continue;
 
     auto proposals = FindGuidedMatches(work, m, compaction, pt_descs, centers, candidate_pids, u,
-                                       m.images[u].pose, cfg, &fd_u);
+                                       m.images[u].pose, cfg, &fd_u, match_workers);
     std::sort(proposals.begin(), proposals.end(), [](const GuidedMatch& a, const GuidedMatch& b) {
       if (a.cos != b.cos)
         return a.cos > b.cos;
@@ -685,14 +714,26 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
       return a.old_feat < b.old_feat;
     });
 
+    // Deduplicate to strictly disjoint (old_feat, pid) proposals, pre-ensure features in deterministic
+    // order, refine & verify all disjoint tracks in parallel, then commit in deterministic order.
+    struct PendingRefine {
+      uint32_t old_feat = 0;
+      uint32_t cf = 0;
+      uint32_t prev_new = UINT32_MAX;
+      uint64_t pid = NoPoint;
+      Eigen::Vector3d candidate_xyz = Eigen::Vector3d::Zero();
+      bool ok = false;
+    };
     std::set<uint32_t> used_old_feat;
     std::set<uint64_t> used_pid;
+    std::vector<PendingRefine> batch;
+    batch.reserve(proposals.size());
     for (const auto& gm : proposals) {
       if (!used_old_feat.insert(gm.old_feat).second)
         continue;
       if (!used_pid.insert(gm.pid).second)
         continue;
-      auto& pt = m.points[gm.pid];
+      const auto& pt = m.points[gm.pid];
       bool already_in_u = false;
       for (const auto& o : pt.track)
         if (o.image == u) {
@@ -701,51 +742,69 @@ Json GuidedDensifyTracks(const fs::path& work, Reconstruction& m, const std::vec
         }
       if (already_in_u)
         continue;
-
       const uint32_t prev_new = compaction.old_to_new[u][gm.old_feat];
       if (prev_new != UINT32_MAX && m.images[u].points[prev_new] != NoPoint)
         continue;
       const uint32_t cf =
-          compaction.EnsureFeature(m, colors, graph.lookup, u, gm.old_feat, &restored_features);
-
-      Eigen::Vector3d candidate_xyz = pt.xyz;
-      pt.track.push_back({u, cf});
-      bool all_ok = true;
-      try {
-        RefinePoint(m, pt.track, candidate_xyz);
-      } catch (const std::runtime_error&) {
-        all_ok = false;
-      }
-      if (all_ok)
-        all_ok = candidate_xyz.allFinite();
-      if (all_ok) {
-        for (const auto& o : pt.track) {
-          const auto& img_o = m.images[o.image];
-          const auto v = img_o.pose.Apply(candidate_xyz);
-          if (v.z() <= 1e-4 || (min_range > 0.0 && v.norm() < min_range) ||
-              (m.cameras[img_o.camera].Project(v) - img_o.pixels[o.feature]).norm() > 4.0) {
-            all_ok = false;
-            break;
+          compaction.EnsureFeature(m, colors, graph.lookup, u, gm.old_feat);
+      batch.push_back({gm.old_feat, cf, prev_new, gm.pid, pt.xyz, false});
+    }
+    if (!batch.empty()) {
+      ParallelFor(batch.size(), match_workers, 8, [&](size_t bi) {
+        auto& item = batch[bi];
+        std::vector<Observation> trial_track = m.points[item.pid].track;
+        trial_track.push_back({u, item.cf});
+        Eigen::Vector3d cand = item.candidate_xyz;
+        bool all_ok = true;
+        try {
+          RefinePoint(m, trial_track, cand);
+        } catch (const std::runtime_error&) {
+          all_ok = false;
+        }
+        if (all_ok)
+          all_ok = cand.allFinite();
+        if (all_ok) {
+          for (const auto& o : trial_track) {
+            const auto& img_o = m.images[o.image];
+            const auto v = img_o.pose.Apply(cand);
+            if (v.z() <= 1e-4 || (min_range > 0.0 && v.norm() < min_range) ||
+                (m.cameras[img_o.camera].Project(v) - img_o.pixels[o.feature]).norm() > 4.0) {
+              all_ok = false;
+              break;
+            }
           }
         }
+        item.candidate_xyz = cand;
+        item.ok = all_ok;
+      });
+      for (const auto& item : batch) {
+        if (item.ok) {
+          auto& pt = m.points[item.pid];
+          pt.track.push_back({u, item.cf});
+          pt.xyz = item.candidate_xyz;
+          m.images[u].points[item.cf] = item.pid;
+          touched_points.insert(item.pid);
+          ++added_observations;
+          if (item.prev_new == UINT32_MAX)
+            ++restored_features;
+        }
       }
-      if (all_ok) {
-        pt.xyz = candidate_xyz;
-        m.images[u].points[cf] = gm.pid;
-        touched_points.insert(gm.pid);
-        ++added_observations;
-      } else {
-        pt.track.pop_back();
-        if (prev_new == UINT32_MAX && cf + 1 == compaction.new_to_old[u].size()) {
-          compaction.old_to_new[u][gm.old_feat] = UINT32_MAX;
+      // Roll back trailing rejected newly-restored features if any remain unused at the tail.
+      while (!batch.empty()) {
+        const auto& last = batch.back();
+        if (!last.ok && last.prev_new == UINT32_MAX &&
+            last.cf + 1 == compaction.new_to_old[u].size() &&
+            m.images[u].points[last.cf] == NoPoint) {
+          compaction.old_to_new[u][last.old_feat] = UINT32_MAX;
           compaction.new_to_old[u].pop_back();
           m.images[u].pixels.pop_back();
           m.images[u].points.pop_back();
           colors[u].pop_back();
           if (u < graph.lookup.size() && !graph.lookup[u].empty())
             graph.lookup[u].pop_back();
-          if (restored_features > 0)
-            --restored_features;
+          batch.pop_back();
+        } else {
+          break;
         }
       }
     }

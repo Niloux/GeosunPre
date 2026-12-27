@@ -98,18 +98,26 @@ __global__ void NormalizePixels(const uint8_t* input, float* output, int pixels,
 }  // namespace
 struct ImagePreprocessor::Implementation {
   cudaStream_t stream;
-  cudaEvent_t copied;
-  PinnedBuffer host;
+  std::array<cudaEvent_t, 2> copied{nullptr, nullptr};
+  std::array<PinnedBuffer, 2> host;
+  cudaEvent_t pinned_copied = nullptr;
+  size_t slot = 0;
   std::shared_ptr<DeviceBuffer> source, intermediate, normalized;
   std::map<std::array<int, 4>, std::unique_ptr<ResizePlan>> plans;
   int width = 0, height = 0;
   explicit Implementation(cudaStream_t value) : stream(value) {
     EnsureCudaDeviceOnCurrentThread();
-    CudaCheck(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
+    for (auto& ev : copied)
+      CudaCheck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+    CudaCheck(cudaEventCreateWithFlags(&pinned_copied, cudaEventDisableTiming));
   }
   ~Implementation() {
     cudaStreamSynchronize(stream);
-    cudaEventDestroy(copied);
+    for (auto& ev : copied)
+      if (ev)
+        cudaEventDestroy(ev);
+    if (pinned_copied)
+      cudaEventDestroy(pinned_copied);
   }
 };
 ImagePreprocessor::ImagePreprocessor(StreamHandle stream)
@@ -120,15 +128,34 @@ void ImagePreprocessor::Upload(ImageView rgb) {
   if (rgb.Empty() || rgb.type != PixelType::U8 || rgb.channels != 3)
     throw std::runtime_error("Expected contiguous RGB8 image");
   auto& p = *impl_;
-  CudaCheck(cudaEventSynchronize(p.copied));
+  const size_t s = p.slot;
+  p.slot ^= 1;
+  CudaCheck(cudaEventSynchronize(p.copied[s]));
   const size_t bytes = rgb.ByteSize();
-  p.host.Reserve(bytes);
+  p.host[s].Reserve(bytes);
   Reserve(p.source, bytes);
-  std::memcpy(p.host.data, rgb.data, bytes);
-  CudaCheck(cudaMemcpyAsync(p.source->data, p.host.data, bytes, cudaMemcpyHostToDevice, p.stream));
-  CudaCheck(cudaEventRecord(p.copied, p.stream));
+  std::memcpy(p.host[s].data, rgb.data, bytes);
+  CudaCheck(
+      cudaMemcpyAsync(p.source->data, p.host[s].data, bytes, cudaMemcpyHostToDevice, p.stream));
+  CudaCheck(cudaEventRecord(p.copied[s], p.stream));
   p.width = rgb.width;
   p.height = rgb.height;
+}
+void ImagePreprocessor::UploadPinned(const void* pinned_rgb, int width, int height) {
+  EnsureCudaDeviceOnCurrentThread();
+  if (!pinned_rgb || width <= 0 || height <= 0)
+    throw std::runtime_error("Expected valid pinned RGB8 image");
+  auto& p = *impl_;
+  const size_t bytes = size_t(width) * size_t(height) * 3;
+  Reserve(p.source, bytes);
+  CudaCheck(cudaMemcpyAsync(p.source->data, pinned_rgb, bytes, cudaMemcpyHostToDevice, p.stream));
+  CudaCheck(cudaEventRecord(p.pinned_copied, p.stream));
+  p.width = width;
+  p.height = height;
+}
+void ImagePreprocessor::WaitUpload() {
+  EnsureCudaDeviceOnCurrentThread();
+  CudaCheck(cudaEventSynchronize(impl_->pinned_copied));
 }
 Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<float, 3>& mean,
                                     const std::array<float, 3>& deviation) {

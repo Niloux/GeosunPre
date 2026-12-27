@@ -960,7 +960,7 @@
 
 ---
 
-## 55. Phase B 系统性能第一性原理优化（2026-12-27）
+## 59. Phase B 系统性能第一性原理优化（2026-12-27）
 
 ### B1. 导出阶段单遍 LAS 扫描与跨阶段 `LasSurfelCache` 复用（零重复扫盘/去重/法向估计）
 
@@ -1047,3 +1047,24 @@
 | | **`Q=95 4:2:0` PLY → `Q=97 4:4:4` GT** | — | **`17.9166 (-0.036)`** | **`18.0786 (-0.037)`** | **`18.7204 (-0.039)`** | **`0.5522 / 0.5650`** | **`12.3879°` / `0.0088`** |
 
   - **验收结论**：同真值（`Q=97 4:4:4`）离线交叉评测确认 `Q=95` 源采样匹配 JPEG 零视觉质量退化（PSNR 差 `-0.010.. -0.036 dB`、SSIM 差 `0.0000..-0.0003`，双景几何法向与深度误差均微幅优于基线），同时交付照片体积缩减 **`33.0%–38.8%`**（`日本` 单景直省 **`4.3 GB`**），通过 B3 强制验收门控并保留为默认导出策略。
+
+### B4. 前端流水线、SfM 热点与全量 LAS 复核系统提速
+
+- **根因诊断**：
+  1. `cleanup` / `align` 的全量 LAS 复核 `RecheckLasSupportDistances` 沿用单线程 `ScanLas` 解包每条记录的 `gps_time`/`rgb` 与 `std::unordered_map` 链表哈希查找，221M 点云（`厦门室内`）复核需 `13.85 s`。
+  2. `SfM` 启动 `LoadFeatures` 串行读取每帧 ~3.1 MB 完整特征文件（实际仅需 20 B/点像素坐标与 3 B/点颜色，97% 读取为丢弃的 float32 描述子）；`Tracks::Tracks` 在并查集合并中反复查询 `std::unordered_map`、`std::upper_bound` 并按值拷贝图像集合向量；`GuidedDensifyTracks` 单线程逐点执行 `FindGuidedMatches` 与 `RefinePoint`。
+  3. 前端 `ImageReader::LoadOne` 解码 BGR 后再对 12MP 像素做 `SwapRedBlueInPlace`、`Crop` 中间拷贝与主线程 36 MB `memcpy` 进 pinned 缓冲（并顺带发现并根治 `MakeFeatures` 第 1689 行漏掉 A4 `mv == 64` 静态可移动候选的校验不一致缺陷）；`MakeMatches` 串行阻塞等待单批 `Predict` D2H 同步，且 `FeatureCache` 上限固定 `256` 并常驻宿主 3.2 MB `FeatureSet` 引发大场景重复换出与流同步停顿。
+  4. **实测证伪的线性求解器假设（记录以防重复踩坑）**：在 `SolveGlobalPositions` 中实测替换 `DENSE_SCHUR + CUDA`（`<= 6000 cols`）为 `SPARSE_SCHUR (EIGEN_SPARSE)` 或 `ITERATIVE_SCHUR (SCHUR_JACOBI)` 后，因室内外回环轨迹造成高 Schur 填充，单线程 `SPARSE_SCHUR` 退化至 `89.24 s`（`6.2×` 慢）、`ITERATIVE_SCHUR` 退化至 `20.69 s`（`1.44×` 慢），证实原精确 FP64 `DENSE_SCHUR + CUDA`（`14.36 s` / `2.53 s` / `1.52 s`）已是最优求解路径，故保留原求解器并仅合入 `O(1)` 时间戳数组轨迹去重。
+- **架构改造（零旧路径兼容、保持确定性输出与严格异常安全）**：
+  - [src/io/las.cpp](../src/io/las.cpp)：重构 `RecheckLasSupportDistances` 为扁平开放定址 2 次幂哈希表 + CSR 连续查询索引、紧凑原始 `int32` 包围盒预剔除（`±1.5 * cell_size`）、预计算仿射矩阵 `M_scale * raw + t_local`、双缓冲异步 1M 记录原始字节流读取（仅解析 `raw[3]` + `classification`，零 `gps_time`/`rgb` 解包）、`ParallelFor`（至多 16 线程）分片扫描及全解析即刻早停。
+  - [src/io/cache.h](../src/io/cache.h) / [src/io/cache.cpp](../src/io/cache.cpp) / [src/sfm/reconstruction.cpp](../src/sfm/reconstruction.cpp)：新增 `ReadFeaturePixelsAndColors`（校验魔数/版本/维度/精确文件长度后跳过描述子与检索向量），`LoadFeatures` 改为 `ParallelFor` 并行读取；`Tracks::Tracks` 全面消除 `std::unordered_map` / `std::upper_bound` / 深拷贝，改用扁平 `feat_img`、`comp_imgs`、单复用 `merged` 缓冲与扁平 `root_to_track`。
+  - [src/sfm/global_sfm.cpp](../src/sfm/global_sfm.cpp) / [src/sfm/guided.cpp](../src/sfm/guided.cpp)：`SolveGlobalPositions` 轨迹去重由 $O(L^2)$ 改为 $O(1)$ 时间戳数组；`PointDescriptors::Cosine` 4 路展开；`FindGuidedMatches` 按 512 点确定性分块并行；`GuidedDensifyTracks` 去重互不相交 `(old_feat, pid)` 提案后多线程并行执行 `RefinePoint` + 重投影校验并按确定性顺序提交/回滚。
+  - [src/gpu/preprocessing.h](../src/gpu/preprocessing.h) / [src/gpu/preprocessing_cuda.cu](../src/gpu/preprocessing_cuda.cu) / [src/gpu/inference.h](../src/gpu/inference.h) / [src/gpu/inference_trt.cpp](../src/gpu/inference_trt.cpp) / [src/frontend/frontend.cpp](../src/frontend/frontend.cpp)：`ImagePreprocessor` 双缓冲 `host[2]/copied[2]` + `UploadPinned`/`WaitUpload`；`Models::Predict` 支持可选 `ComputeEvent* async_done` 异步 D2H 事件；`ImageReader::LoadOne` 直出 `ColorRgb`/`ColorHalfRgb` 并在后台线程直接拷入回收页锁 `HostBuffer`；`MakeFeatures` 使用 `UploadPinned` + `in_flight_pinned` + `FeatureStreamGuard` RAII 并同步修复 `mv == 255 || mv == 64` 门控；`FeatureCache` 上传后即释放宿主 `FeatureSet` 并动态扩容至 `1024`；`MakeMatches` 双缓冲 `batch_bufs[2]` + `InFlightBatch[2]` 重叠批 `k` GPU 推理与批 `k-1` CPU 提取/入队（严格 FIFO 归档顺序）。
+  - [tests/test_core_io.cpp](../tests/test_core_io.cpp) 等：新增 `CoreIo_B4RecheckLasFeaturesAndTracksParity`（覆盖 `ReadFeaturePixelsAndColors` 校验与截断报错、旋转+平移变换 LAS + 噪声/保留位 `RecheckLasSupportDistances` 暴力等价与早停、扁平 `Tracks` 冲突拒绝与合并；总单测 `119` 项，Dev & Delivery `/W4` 与 NVCC 零新增告警，CTest `2/2` PASS）。
+- **三实景端到端验证（[work/final-regression-20261227](../work/final-regression-20261227)，对照 §57 [work/review-regression-20261226](../work/review-regression-20261226) 与 §55 基线，三景 `check = PASS`）**：
+
+| 场景（图像数 / LAS） | `features` | `matches` (`wait`) | `sfm`（`cache_read` / `track` / `densify`） | `cleanup`（`recheck`） | `export` | 全流程总墙钟（相对 §57 / §55） | 注册 / 重投影 (`med/p90 px`) / 平面 `p90` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`小场景`**（296 / 24M） | `15.21 → 13.59 s` (`-10.6%`) | `18.03 → 17.72 s` (`0.16 → 0.10 s`) | `11.55 → 9.88 s` (`0.83→0.007` / `0.65→0.37` / `1.26→0.98 s`) | `4.59 → 4.05 s` (`0.90 → 0.29 s`, **`3.13×`**) | `52.04 → 46.20 s` | **`114.3 s`**（`-10.8 s` / **`1.67×`**） | `296/296` / `0.740/1.828` / `13 mm` |
+| **`篮球场`**（536 / 57M） | `25.65 → 23.49 s` (`-8.4%`) | `36.57 → 36.07 s` (`0.21 → 0.08 s`) | `19.33 → 16.64 s` (`1.55→0.010` / `2.15→1.33` / `2.62→1.98 s`) | `9.19 → 6.59 s` (`3.75 → 0.99 s`, **`3.78×`**) | `117.00 → 94.45 s` | **`213.5 s`**（`-32.0 s` / **`1.65×`**） | `536/536` / `0.618/1.660` / `14 mm` |
+| **`厦门室内`**（878 / 221M） | `42.26 → 38.45 s` (`-9.0%`) | `70.19 → 69.18 s` (`0.69 → 0.23 s`) | `53.71 → 45.11 s` (`2.58→0.015` / `3.60→2.25` / `5.48→3.39 s`) | `18.91 → 8.65 s` (`13.85 → 3.55 s`, **`3.90×`**) | `262.19 → 218.73 s` | **`445.1 s`**（`-69.6 s` / **`1.69×`**） | `878/878` / `1.012/2.234` / `40 mm` |

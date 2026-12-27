@@ -401,5 +401,6 @@ void TestA6ExtendedCloseupScaleAndHighSupportFoliageGate();
 void TestB1SinglePassSurfelReuseAndDynamicFilterParity();
 void TestB2SkyRefineCudaParityAndPoolConcurrency();
 void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos();
+void TestB4RecheckLasFeaturesAndTracksParity();
 
 }  // namespace geosun

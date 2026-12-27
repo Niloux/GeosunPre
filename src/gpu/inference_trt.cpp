@@ -356,7 +356,7 @@ int Models::MaxBatch(const std::string& name) {
   return 1;
 }
 std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<Tensor>& inputs,
-                                    bool device_output) {
+                                    bool device_output, ComputeEvent* async_done) {
   EnsureCudaDeviceOnCurrentThread();
   const auto started = Clock::now();
   impl_->Collect(impl_->pending.size() >= 32);
@@ -495,8 +495,13 @@ std::vector<Tensor> Models::Predict(const std::string& name, const std::vector<T
       CudaCheck(cudaMemcpyAsync(t.host->data, e.buffers.at(label)->data, t.host_bytes,
                                 cudaMemcpyDeviceToHost, impl_->stream));
     }
-    d2h_guard.armed = false;
-    CudaCheck(cudaStreamSynchronize(impl_->stream));
+    if (async_done) {
+      async_done->Record(FromCudaStream(impl_->stream));
+      d2h_guard.armed = false;
+    } else {
+      d2h_guard.armed = false;
+      CudaCheck(cudaStreamSynchronize(impl_->stream));
+    }
   }
   auto& timing = impl_->timings[name];
   ++timing.calls;

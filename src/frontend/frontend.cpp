@@ -55,6 +55,8 @@ struct FrontendTiming {
 struct PreparedImage {
   uint32_t id;
   Image rgb, mask, grounding, det_mask;
+  std::shared_ptr<HostBuffer> pinned_rgb;
+  int rgb_width = 0, rgb_height = 0;
   SquareInputTransform grounding_transform;
   double decode = 0, preprocess = 0;
 };
@@ -69,6 +71,7 @@ class ImageReader {
   size_t max_in_flight = 8;
   std::vector<PreparedImage> slots;
   std::vector<uint8_t> ready_flags;
+  std::vector<std::shared_ptr<HostBuffer>> pinned_pool;
   size_t next_fetch = 0, next_consume = 0;
   bool stopping = false;
   std::exception_ptr error;
@@ -76,7 +79,19 @@ class ImageReader {
   std::condition_variable cv_work, cv_ready;
   std::vector<std::thread> workers;
 
-  PreparedImage LoadOne(const Exposure& record) const {
+  std::shared_ptr<HostBuffer> AcquirePinned(size_t bytes) {
+    std::lock_guard<std::mutex> lock(mu);
+    for (size_t i = 0; i < pinned_pool.size(); ++i) {
+      if (pinned_pool[i] && pinned_pool[i].use_count() == 1 && pinned_pool[i]->bytes >= bytes) {
+        auto buf = std::move(pinned_pool[i]);
+        pinned_pool.erase(pinned_pool.begin() + std::ptrdiff_t(i));
+        return buf;
+      }
+    }
+    return nullptr;
+  }
+
+  PreparedImage LoadOne(const Exposure& record) {
     PreparedImage image;
     image.id = record.id;
     auto started = Clock::now();
@@ -88,11 +103,10 @@ class ImageReader {
         double(std::max(roi.width, roi.height)) <= 1.04 * double(std::min(roi.width, roi.height));
     const bool use_half =
         grounding > 0 && square_roi && roi.width >= 2 * grounding && roi.height >= 2 * grounding;
-    image.rgb =
-        ReadImage(record.source, use_half ? ImageReadMode::ColorHalf : ImageReadMode::Color);
+    image.rgb = ReadImage(
+        record.source, use_half ? ImageReadMode::ColorHalfRgb : ImageReadMode::ColorRgb);
     image.decode = Seconds(started);
     started = Clock::now();
-    SwapRedBlueInPlace(image.rgb);
     if (grounding) {
       Rect scaled_roi = roi;
       const Point2i cam_sz = camera_sizes[record.camera];
@@ -117,12 +131,34 @@ class ImageReader {
       image.rgb = {};
     } else {
       image.mask = ReadImage(MaskPath(work, record.id), ImageReadMode::Gray);
+      int rx0 = 0, ry0 = 0, rw = image.rgb.width, rh = image.rgb.height;
       if (!roi.Empty()) {
         if (image.rgb.width != image.mask.width || image.rgb.height != image.mask.height)
           throw std::runtime_error("Mask size differs from photo: " + record.name);
-        image.rgb = Crop(image.rgb, roi);
+        rx0 = roi.x;
+        ry0 = roi.y;
+        rw = roi.width;
+        rh = roi.height;
         image.mask = Crop(image.mask, roi);
       }
+      // Copy cropped RGB directly into a recycled pinned HostBuffer off the main GPU thread so
+      // MakeFeatures uploads with zero main-thread memcpy and zero intermediate Crop allocation.
+      const size_t rgb_bytes = size_t(rw) * size_t(rh) * 3;
+      auto buf = AcquirePinned(rgb_bytes);
+      if (!buf) {
+        EnsureCudaDeviceOnCurrentThread();
+        buf = std::make_shared<HostBuffer>(rgb_bytes);
+      }
+      auto* dst_base = static_cast<uint8_t*>(buf->data);
+      const size_t row_bytes = size_t(rw) * 3;
+      for (int y = 0; y < rh; ++y)
+        std::memcpy(dst_base + size_t(y) * row_bytes,
+                    image.rgb.Row<uint8_t>(ry0 + y) + size_t(rx0) * 3, row_bytes);
+      image.pinned_rgb = std::move(buf);
+      image.rgb_width = rw;
+      image.rgb_height = rh;
+      image.rgb = {};
+
       const auto& dsz = det_sizes[record.camera];
       if (dsz[0] > 0 && dsz[1] > 0) {
         Image static_bin =
@@ -212,6 +248,13 @@ class ImageReader {
     lock.unlock();
     cv_work.notify_all();
     return out;
+  }
+  void RecyclePinned(std::shared_ptr<HostBuffer> buf) {
+    if (!buf)
+      return;
+    std::lock_guard<std::mutex> lock(mu);
+    if (pinned_pool.size() < max_in_flight + 2)
+      pinned_pool.push_back(std::move(buf));
   }
 };
 class WriterPool {
@@ -337,7 +380,7 @@ class FeatureCache {
   const fs::path work;
   std::list<uint32_t> order;
   struct Entry {
-    FeatureSet value;
+    size_t count = 0;
     Tensor keypoints, descriptors, mask;
     std::list<uint32_t>::iterator position;
   };
@@ -356,8 +399,10 @@ class FeatureCache {
   explicit FeatureCache(fs::path path)
       : work(std::move(path)), pinned(kKeypointsBytes + kDescriptorsBytes + kMaskBytes) {
     DeviceMemoryInfo mem;
-    if (TryQueryDeviceMemory(mem) && mem.free_bytes >= (size_t(6) << 30))
-      max_entries = 256;
+    if (TryQueryDeviceMemory(mem) && mem.free_bytes >= (size_t(6) << 30)) {
+      const size_t avail = mem.free_bytes - (size_t(3) << 30);
+      max_entries = std::clamp(avail / (4ULL << 20), size_t(256), size_t(1024));
+    }
   }
   ~FeatureCache() {
     for (auto& job : pending)
@@ -401,20 +446,22 @@ class FeatureCache {
       order.pop_back();
     }
     Entry entry;
+    FeatureSet loaded_fs;
     const auto waiting = Clock::now();
     auto prefetched = pending.find(id);
     if (prefetched != pending.end()) {
       auto loaded = prefetched->second.get();
       read_seconds += loaded.seconds;
-      entry.value = std::move(loaded.value);
+      loaded_fs = std::move(loaded.value);
       pending.erase(prefetched);
     } else {
-      entry.value = ReadFeatures(FeaturePath(work, id));
+      loaded_fs = ReadFeatures(FeaturePath(work, id));
       read_seconds += Seconds(waiting);
     }
     wait_seconds += Seconds(waiting);
     const auto uploading = Clock::now();
-    const auto n = entry.value.pixels.size();
+    const auto n = loaded_fs.pixels.size();
+    entry.count = n;
     auto acquire = [](std::vector<std::shared_ptr<DeviceBuffer>>& pool, size_t bytes) {
       if (!pool.empty()) {
         auto buf = std::move(pool.back());
@@ -431,10 +478,10 @@ class FeatureCache {
         reinterpret_cast<float*>(static_cast<uint8_t*>(pinned.data) + kKeypointsBytes);
     auto* mask_host = reinterpret_cast<float*>(static_cast<uint8_t*>(pinned.data) +
                                                kKeypointsBytes + kDescriptorsBytes);
-    std::memcpy(kp_host, entry.value.normalized[0].data(), n * 2 * sizeof(float));
+    std::memcpy(kp_host, loaded_fs.normalized[0].data(), n * 2 * sizeof(float));
     if (n < kCapacity)
       std::memset(kp_host + n * 2, 0, (kCapacity - n) * 2 * sizeof(float));
-    std::memcpy(desc_host, entry.value.descriptors.data(), n * 256 * sizeof(float));
+    std::memcpy(desc_host, loaded_fs.descriptors.data(), n * 256 * sizeof(float));
     if (n < kCapacity)
       std::memset(desc_host + n * 256, 0, (kCapacity - n) * 256 * sizeof(float));
     std::fill_n(mask_host, n, 1.f);
@@ -1663,6 +1710,16 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
   }
   ImageReader reader(pending, work, 0, rois, {}, det_sizes);
   WriterPool writer;
+  std::shared_ptr<HostBuffer> in_flight_pinned;
+  struct FeatureStreamGuard {
+    StreamHandle stream;
+    ~FeatureStreamGuard() {
+      try {
+        SynchronizeStream(stream);
+      } catch (...) {
+      }
+    }
+  } stream_guard{models.Stream()};
   for (const auto& record : pending) {
     const auto& camera = scene.cameras[record.camera];
     const Rect& roi = rois[record.camera];
@@ -1674,7 +1731,8 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    pixels.Upload(image.rgb);
+    in_flight_pinned = image.pinned_rgb;
+    pixels.UploadPinned(image.pinned_rgb->data, image.rgb_width, image.rgb_height);
     const auto detected = models.Predict("detector", {pixels.Normalize(width, height)}, true)[0];
     const auto raw = keypoint_detector.Detect(detected, width, height, 12288, models.Stream(),
                                               image.det_mask.bytes.data());
@@ -1689,9 +1747,11 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
       const double dx = (x - camera.params[2]) / camera.params[0],
                    dy = (y - camera.params[3]) / camera.params[1];
       if (rx >= 0 && ry >= 0 && rx < roi.width && ry < roi.height && x >= 0 && y >= 0 &&
-          x < camera.width && y < camera.height && dx * dx + dy * dy <= radius * radius &&
-          image.mask.At<uint8_t>(ry, rx) == 255)
-        candidates.push_back({x, y, point[2]});
+          x < camera.width && y < camera.height && dx * dx + dy * dy <= radius * radius) {
+        const uint8_t mv = image.mask.At<uint8_t>(ry, rx);
+        if (mv == 255 || mv == 64)
+          candidates.push_back({x, y, point[2]});
+      }
     }
     const auto selected = Select(candidates, roi);
     if (selected.size() < 32)
@@ -1702,6 +1762,8 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     f.normalized.reserve(selected.size());
     f.scores.reserve(selected.size());
     f.colors.reserve(selected.size());
+    const auto* rgb_ptr = static_cast<const uint8_t*>(image.pinned_rgb->data);
+    const size_t rgb_stride = size_t(image.rgb_width) * 3;
     for (size_t i : selected) {
       const auto& p = candidates[i];
       const int rx = int(p[0]) - roi.x, ry = int(p[1]) - roi.y;
@@ -1709,10 +1771,12 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
       f.normalized.push_back(
           {2 * (p[0] - roi.x) / roi.width - 1, 2 * (p[1] - roi.y) / roi.height - 1});
       f.scores.push_back(p[2]);
-      f.colors.push_back(
-          {image.rgb.At<uint8_t>(ry, rx, 0), image.rgb.At<uint8_t>(ry, rx, 1),
-           image.rgb.At<uint8_t>(ry, rx, 2)});
+      const uint8_t* px = rgb_ptr + size_t(ry) * rgb_stride + size_t(rx) * 3;
+      f.colors.push_back({px[0], px[1], px[2]});
     }
+    pixels.WaitUpload();
+    in_flight_pinned.reset();
+    reader.RecyclePinned(std::move(image.pinned_rgb));
     timing.postprocess += Seconds(phase);
     phase = Clock::now();
     auto description = models.Predict(
@@ -2047,21 +2111,77 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
         max_batch = 4;
     }
     max_batch = std::max(1, max_batch);
-    cache.EnsureMinCapacity(size_t(max_batch) * 2 + 16);
+    cache.EnsureMinCapacity(size_t(max_batch) * 4 + 16);
     constexpr int64_t capacity = 3072;
     constexpr size_t kKpBytes = size_t(capacity) * 2 * sizeof(float);
     constexpr size_t kDescBytes = size_t(capacity) * 256 * sizeof(float);
     constexpr size_t kMaskBytes = size_t(capacity) * sizeof(float);
-    std::array<std::shared_ptr<DeviceBuffer>, 6> batch_bufs;
+    std::array<std::array<std::shared_ptr<DeviceBuffer>, 6>, 2> batch_bufs;
     if (max_batch > 1) {
       const size_t b = size_t(max_batch);
-      batch_bufs[0] = std::make_shared<DeviceBuffer>(b * kKpBytes);
-      batch_bufs[1] = std::make_shared<DeviceBuffer>(b * kKpBytes);
-      batch_bufs[2] = std::make_shared<DeviceBuffer>(b * kDescBytes);
-      batch_bufs[3] = std::make_shared<DeviceBuffer>(b * kDescBytes);
-      batch_bufs[4] = std::make_shared<DeviceBuffer>(b * kMaskBytes);
-      batch_bufs[5] = std::make_shared<DeviceBuffer>(b * kMaskBytes);
+      for (size_t slot = 0; slot < 2; ++slot) {
+        batch_bufs[slot][0] = std::make_shared<DeviceBuffer>(b * kKpBytes);
+        batch_bufs[slot][1] = std::make_shared<DeviceBuffer>(b * kKpBytes);
+        batch_bufs[slot][2] = std::make_shared<DeviceBuffer>(b * kDescBytes);
+        batch_bufs[slot][3] = std::make_shared<DeviceBuffer>(b * kDescBytes);
+        batch_bufs[slot][4] = std::make_shared<DeviceBuffer>(b * kMaskBytes);
+        batch_bufs[slot][5] = std::make_shared<DeviceBuffer>(b * kMaskBytes);
+      }
     }
+    struct InFlightBatch {
+      bool active = false;
+      size_t start_index = 0;
+      size_t count = 0;
+      std::vector<size_t> na_list, nb_list;
+      std::vector<Tensor> output;
+      ComputeEvent done;
+    };
+    std::array<InFlightBatch, 2> in_flight;
+    const auto stream = models.Stream();
+    struct MatcherStreamGuard {
+      StreamHandle stream;
+      ~MatcherStreamGuard() {
+        try {
+          SynchronizeStream(stream);
+        } catch (...) {
+        }
+      }
+    } stream_guard{stream};
+
+    auto drain_slot = [&](size_t slot) {
+      auto& fb = in_flight[slot];
+      if (!fb.active)
+        return;
+      auto phase_wait = Clock::now();
+      fb.done.Synchronize();
+      timing.gpu_pipeline += Seconds(phase_wait);
+      auto phase = Clock::now();
+      const int64_t bn = int64_t(fb.count);
+      if (fb.output.size() != 2 || fb.output[0].shape != std::vector<int64_t>{bn, capacity} ||
+          fb.output[1].shape != std::vector<int64_t>{bn, capacity})
+        throw std::runtime_error("Unexpected batched matcher outputs");
+      const float* confs = fb.output[1].Floats();
+      for (size_t bi = 0; bi < fb.count; ++bi) {
+        const auto [a, b] = pending[fb.start_index + bi];
+        const size_t na = fb.na_list[bi], nb = fb.nb_list[bi];
+        const size_t base = bi * size_t(capacity);
+        MatchSet m{a, b, {}};
+        for (uint32_t k = 0; k < uint32_t(na); ++k) {
+          const auto j = fb.output[0].Index(base + k);
+          if (j >= 0) {
+            if (j >= int64_t(nb))
+              throw std::runtime_error("Matcher returned invalid feature index");
+            m.matches.push_back({k, uint32_t(j), confs[base + k]});
+          }
+        }
+        writer.Submit(std::move(m));
+      }
+      fb.output.clear();
+      fb.active = false;
+      timing.postprocess += Seconds(phase);
+    };
+
+    size_t batch_seq = 0;
     for (size_t index = 0; index < pending.size();) {
       const size_t batch = std::min<size_t>(size_t(max_batch), pending.size() - index);
       for (size_t next = index + batch; next < std::min(pending.size(), index + batch + 8); ++next) {
@@ -2069,10 +2189,12 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
         cache.Prefetch(pending[next].second);
       }
       if (batch == 1) {
+        drain_slot(batch_seq & 1);
+        drain_slot((batch_seq ^ 1) & 1);
         const auto [a, b] = pending[index];
-        const auto& fa = cache.Get(a);
-        const auto& fb = cache.Get(b);
-        const auto na = int64_t(fa.value.pixels.size()), nb = int64_t(fb.value.pixels.size());
+        const auto& fa = cache.Get(a, stream);
+        const auto& fb = cache.Get(b, stream);
+        const auto na = int64_t(fa.count), nb = int64_t(fb.count);
         auto phase = Clock::now();
         const auto output = models.Predict("matcher", {fa.keypoints, fb.keypoints, fa.descriptors,
                                                        fb.descriptors, fa.mask, fb.mask});
@@ -2093,63 +2215,49 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
         timing.postprocess += Seconds(phase);
         writer.Submit(std::move(m));
       } else {
-        std::vector<size_t> na_list(batch), nb_list(batch);
-        const auto stream = models.Stream();
+        const size_t slot = batch_seq & 1;
+        // Drain this slot before reusing its input buffers; previous slot keeps running on GPU.
+        drain_slot(slot);
+        auto& cur = in_flight[slot];
+        cur.start_index = index;
+        cur.count = batch;
+        cur.na_list.resize(batch);
+        cur.nb_list.resize(batch);
         auto phase_copy = Clock::now();
         for (size_t bi = 0; bi < batch; ++bi) {
           const auto [a, b] = pending[index + bi];
           const auto& fa = cache.Get(a, stream);
           const auto& fb = cache.Get(b, stream);
-          na_list[bi] = fa.value.pixels.size();
-          nb_list[bi] = fb.value.pixels.size();
+          cur.na_list[bi] = fa.count;
+          cur.nb_list[bi] = fb.count;
           auto copy_slot = [&](const std::shared_ptr<DeviceBuffer>& dst,
                                const std::shared_ptr<DeviceBuffer>& src, size_t bytes) {
             CopyD2DAsync(static_cast<uint8_t*>(dst->data) + bi * bytes, src->data, bytes, stream);
           };
-          copy_slot(batch_bufs[0], fa.keypoints.device, kKpBytes);
-          copy_slot(batch_bufs[1], fb.keypoints.device, kKpBytes);
-          copy_slot(batch_bufs[2], fa.descriptors.device, kDescBytes);
-          copy_slot(batch_bufs[3], fb.descriptors.device, kDescBytes);
-          copy_slot(batch_bufs[4], fa.mask.device, kMaskBytes);
-          copy_slot(batch_bufs[5], fb.mask.device, kMaskBytes);
+          copy_slot(batch_bufs[slot][0], fa.keypoints.device, kKpBytes);
+          copy_slot(batch_bufs[slot][1], fb.keypoints.device, kKpBytes);
+          copy_slot(batch_bufs[slot][2], fa.descriptors.device, kDescBytes);
+          copy_slot(batch_bufs[slot][3], fb.descriptors.device, kDescBytes);
+          copy_slot(batch_bufs[slot][4], fa.mask.device, kMaskBytes);
+          copy_slot(batch_bufs[slot][5], fb.mask.device, kMaskBytes);
         }
-        timing.gpu_pipeline += Seconds(phase_copy);
-        auto make_tensor = [&](int slot, std::vector<int64_t> shape) {
+        auto make_tensor = [&](int buf_idx, std::vector<int64_t> shape) {
           Tensor t;
           t.shape = std::move(shape);
           t.type = 0;
-          t.device = batch_bufs[slot];
+          t.device = batch_bufs[slot][buf_idx];
           return t;
         };
         const int64_t bn = int64_t(batch);
-        auto phase = Clock::now();
-        const auto output = models.Predict(
+        cur.output = models.Predict(
             "matcher",
             {make_tensor(0, {bn, capacity, 2}), make_tensor(1, {bn, capacity, 2}),
              make_tensor(2, {bn, capacity, 256}), make_tensor(3, {bn, capacity, 256}),
-             make_tensor(4, {bn, capacity}), make_tensor(5, {bn, capacity})});
-        timing.gpu_pipeline += Seconds(phase);
-        phase = Clock::now();
-        if (output.size() != 2 || output[0].shape != std::vector<int64_t>{bn, capacity} ||
-            output[1].shape != std::vector<int64_t>{bn, capacity})
-          throw std::runtime_error("Unexpected batched matcher outputs");
-        const float* confs = output[1].Floats();
-        for (size_t bi = 0; bi < batch; ++bi) {
-          const auto [a, b] = pending[index + bi];
-          const size_t na = na_list[bi], nb = nb_list[bi];
-          const size_t base = bi * size_t(capacity);
-          MatchSet m{a, b, {}};
-          for (uint32_t k = 0; k < uint32_t(na); ++k) {
-            const auto j = output[0].Index(base + k);
-            if (j >= 0) {
-              if (j >= int64_t(nb))
-                throw std::runtime_error("Matcher returned invalid feature index");
-              m.matches.push_back({k, uint32_t(j), confs[base + k]});
-            }
-          }
-          writer.Submit(std::move(m));
-        }
-        timing.postprocess += Seconds(phase);
+             make_tensor(4, {bn, capacity}), make_tensor(5, {bn, capacity})},
+            false, &cur.done);
+        cur.active = true;
+        timing.gpu_pipeline += Seconds(phase_copy);
+        ++batch_seq;
       }
       const size_t prev_bucket = index / 500;
       index += batch;
@@ -2157,6 +2265,8 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
       if (index / 500 > prev_bucket)
         Log("Matches " + std::to_string(index) + "/" + std::to_string(pending.size()));
     }
+    drain_slot(batch_seq & 1);
+    drain_slot((batch_seq ^ 1) & 1);
     writer.Finish();
     timing.write = writer.seconds;
     timing.decode = cache.read_seconds;

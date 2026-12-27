@@ -15,19 +15,24 @@
 
 namespace geosun {
 namespace {
-// Cached features become the observations of a new model.
-FeatureColors LoadFeatures(const Scene& scene, const fs::path& work, Reconstruction& m) {
-  FeatureColors colors(m.images.size());
-  for (uint32_t id = 0; id < m.images.size(); ++id) {
-    auto f = ReadFeatures(FeaturePath(work, id));
+// Cached features become the observations of a new model (parallel header+pixel+color read,
+// seeking over the 3 MB float descriptors per image).
+FeatureColors LoadFeatures(const Scene& scene, const fs::path& work, Reconstruction& m,
+                           int workers) {
+  const size_t n_images = m.images.size();
+  FeatureColors colors(n_images);
+  const int load_workers =
+      std::clamp(std::max(workers, int(std::thread::hardware_concurrency()) / 2), 1, 16);
+  ParallelFor(n_images, load_workers, 8, [&](size_t idx) {
+    const uint32_t id = uint32_t(idx);
+    auto f = ReadFeaturePixelsAndColors(FeaturePath(work, id));
     if (f.image != id)
       throw std::runtime_error("Feature/image identity differs");
     m.images[id].camera = scene.images[id].camera;
-    for (const auto& p : f.pixels)
-      m.images[id].pixels.emplace_back(p[0], p[1]);
-    m.images[id].points.assign(f.pixels.size(), NoPoint);
+    m.images[id].pixels = std::move(f.pixels);
+    m.images[id].points.assign(m.images[id].pixels.size(), NoPoint);
     colors[id] = std::move(f.colors);
-  }
+  });
   return colors;
 }
 // Each point takes the colour of its feature in the first image of its track.
@@ -143,12 +148,21 @@ Reconstruction FeatureCompaction::ExpandedCopy(const Reconstruction& model) cons
 }
 
 Tracks::Tracks(const Reconstruction& model, const std::vector<Pair>& pairs) {
-  std::vector<size_t> offset{0};
-  for (const auto& image : model.images)
-    offset.push_back(offset.back() + image.pixels.size());
-  std::vector<size_t> parent(offset.back()), sizes(offset.back(), 1);
+  const size_t n_images = model.images.size();
+  std::vector<size_t> offset(n_images + 1, 0);
+  for (size_t im = 0; im < n_images; ++im)
+    offset[im + 1] = offset[im] + model.images[im].pixels.size();
+  const size_t total = offset.back();
+  std::vector<uint32_t> feat_img(total);
+  for (uint32_t im = 0; im < uint32_t(n_images); ++im)
+    std::fill(feat_img.begin() + std::ptrdiff_t(offset[im]),
+              feat_img.begin() + std::ptrdiff_t(offset[im + 1]), im);
+  std::vector<size_t> parent(total), sizes(total, 1);
   std::iota(parent.begin(), parent.end(), 0);
-  std::unordered_map<size_t, std::vector<uint32_t>> labels;
+  // Flat per-root sorted image-id lists (populated only for components with size >= 2).
+  std::vector<std::vector<uint32_t>> comp_imgs(total);
+  std::vector<uint32_t> merged;
+  merged.reserve(64);
   auto root = [&](size_t x) {
     while (parent[x] != x) {
       parent[x] = parent[parent[x]];
@@ -156,54 +170,74 @@ Tracks::Tracks(const Reconstruction& model, const std::vector<Pair>& pairs) {
     }
     return x;
   };
-  auto images = [&](size_t r) {
-    const auto it = labels.find(r);
-    return it != labels.end()
-               ? it->second
-               : std::vector<uint32_t>{uint32_t(
-                     std::upper_bound(offset.begin(), offset.end(), r) - offset.begin() - 1)};
-  };
-  for (const auto& pair : pairs)
+  for (const auto& pair : pairs) {
+    const size_t off_a = offset[pair.a], off_b = offset[pair.b];
     for (const auto& match : pair.inliers) {
-      auto a = root(offset[pair.a] + match.a), b = root(offset[pair.b] + match.b);
+      size_t a = root(off_a + match.a), b = root(off_b + match.b);
       if (a == b)
         continue;
-      auto ia = images(a), ib = images(b);
-      bool conflict = false;
-      for (uint32_t id : ia)
-        if (std::binary_search(ib.begin(), ib.end(), id)) {
-          conflict = true;
-          break;
-        }
-      if (conflict)
-        continue;
-      if (sizes[a] < sizes[b]) {
+      if (sizes[a] < sizes[b])
         std::swap(a, b);
-        std::swap(ia, ib);
+      // Now sizes[a] >= sizes[b].
+      if (sizes[a] == 1) {
+        const uint32_t img_a = feat_img[a], img_b = feat_img[b];
+        if (img_a == img_b)
+          continue;
+        parent[b] = a;
+        sizes[a] = 2;
+        comp_imgs[a] = img_a < img_b ? std::vector<uint32_t>{img_a, img_b}
+                                     : std::vector<uint32_t>{img_b, img_a};
+      } else if (sizes[b] == 1) {
+        const uint32_t img_b = feat_img[b];
+        auto& vec_a = comp_imgs[a];
+        const auto pos = std::lower_bound(vec_a.begin(), vec_a.end(), img_b);
+        if (pos != vec_a.end() && *pos == img_b)
+          continue;
+        vec_a.insert(pos, img_b);
+        parent[b] = a;
+        ++sizes[a];
+      } else {
+        auto& vec_a = comp_imgs[a];
+        auto& vec_b = comp_imgs[b];
+        bool conflict = false;
+        for (const uint32_t id : vec_b) {
+          if (std::binary_search(vec_a.begin(), vec_a.end(), id)) {
+            conflict = true;
+            break;
+          }
+        }
+        if (conflict)
+          continue;
+        merged.clear();
+        merged.reserve(vec_a.size() + vec_b.size());
+        std::merge(vec_a.begin(), vec_a.end(), vec_b.begin(), vec_b.end(),
+                   std::back_inserter(merged));
+        parent[b] = a;
+        sizes[a] += sizes[b];
+        vec_a.swap(merged);
+        std::vector<uint32_t>().swap(vec_b);
       }
-      std::vector<uint32_t> merged;
-      std::merge(ia.begin(), ia.end(), ib.begin(), ib.end(), std::back_inserter(merged));
-      parent[b] = a;
-      sizes[a] += sizes[b];
-      labels[a] = std::move(merged);
-      labels.erase(b);
     }
-  lookup.resize(model.images.size());
-  std::unordered_map<size_t, uint32_t> ids;
-  for (uint32_t im = 0; im < model.images.size(); ++im) {
-    lookup[im].assign(model.images[im].pixels.size(), UINT32_MAX);
-    for (uint32_t k = 0; k < model.images[im].pixels.size(); ++k) {
-      const auto r = root(offset[im] + k);
+  }
+  lookup.resize(n_images);
+  std::vector<uint32_t> root_to_track(total, UINT32_MAX);
+  for (uint32_t im = 0; im < uint32_t(n_images); ++im) {
+    const size_t n_feat = model.images[im].pixels.size();
+    lookup[im].assign(n_feat, UINT32_MAX);
+    const size_t base = offset[im];
+    for (uint32_t k = 0; k < uint32_t(n_feat); ++k) {
+      const size_t r = root(base + k);
       if (sizes[r] < 2)
         continue;
-      auto it = ids.find(r);
-      if (it == ids.end()) {
-        const uint32_t id = uint32_t(tracks.size());
+      uint32_t tid = root_to_track[r];
+      if (tid == UINT32_MAX) {
+        tid = uint32_t(tracks.size());
+        root_to_track[r] = tid;
         tracks.emplace_back();
-        it = ids.emplace(r, id).first;
+        tracks.back().reserve(sizes[r]);
       }
-      lookup[im][k] = it->second;
-      tracks[it->second].push_back({im, k});
+      lookup[im][k] = tid;
+      tracks[tid].push_back({im, k});
     }
   }
 }
@@ -992,7 +1026,7 @@ Reconstruction Reconstruct(const Scene& scene, const fs::path& work, int workers
 
   // --- Stage 0: Features, IMU init, Pair verification, Compaction, Soft Stereo Rig discovery ---
   FeatureCompaction compaction;
-  auto colors = LoadFeatures(scene, work, m);
+  auto colors = LoadFeatures(scene, work, m, workers);
   const double cache_read_seconds = Seconds(started);
 
   const auto catalog = ReadJson(work / "cache/pairs.json");

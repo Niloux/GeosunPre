@@ -56,7 +56,7 @@ class Models {
   std::array<int, 2> DetectorSize(int width, int height) const;
   int MaxBatch(const std::string& model);
   std::vector<Tensor> Predict(const std::string& model, const std::vector<Tensor>& inputs,
-                              bool device_output = false);
+                              bool device_output = false, ComputeEvent* async_done = nullptr);
   StreamHandle Stream() const;
   Json Profile();
 };

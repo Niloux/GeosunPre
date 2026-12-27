@@ -1933,10 +1933,16 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
   };
   std::vector<TrackCand> cands;
   cands.reserve(graph.tracks.size());
+  std::vector<uint32_t> img_seen_stamp(n_images, 0);
+  uint32_t cur_stamp = 0;
   for (size_t ti = 0; ti < graph.tracks.size(); ++ti) {
     const auto& tr = graph.tracks[ti];
     if (tr.size() < 2)
       continue;
+    if (++cur_stamp == 0) {
+      std::fill(img_seen_stamp.begin(), img_seen_stamp.end(), 0);
+      cur_stamp = 1;
+    }
     std::vector<Observation> dedup;
     dedup.reserve(tr.size());
     uint32_t min_im = UINT32_MAX, max_im = 0;
@@ -1945,14 +1951,9 @@ GlobalPositionResult SolveGlobalPositions(const Scene& scene, const Reconstructi
         continue;
       if (o.feature >= model.images[o.image].pixels.size())
         continue;
-      bool seen = false;
-      for (const auto& prev : dedup)
-        if (prev.image == o.image) {
-          seen = true;
-          break;
-        }
-      if (seen)
+      if (img_seen_stamp[o.image] == cur_stamp)
         continue;
+      img_seen_stamp[o.image] = cur_stamp;
       dedup.push_back(o);
       min_im = std::min(min_im, o.image);
       max_im = std::max(max_im, o.image);

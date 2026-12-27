@@ -820,57 +820,306 @@ void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
   if (max_tol.size() != n || !(cell_size > 0.0))
     throw std::invalid_argument("Invalid LAS recheck query parameters");
   constexpr int64_t limit = int64_t(1) << 20;
-  auto cell = [&](const Eigen::Vector3d& xyz, std::array<int64_t, 3>& index) {
-    for (int k = 0; k < 3; ++k) {
-      index[k] = int64_t(std::floor(xyz[k] / cell_size));
-      if (std::abs(index[k]) >= limit - 1)
-        return false;
-    }
-    return true;
+  const double inv_cell = 1.0 / cell_size;
+  auto cell = [&](double x, double y, double z, std::array<int64_t, 3>& index) {
+    index[0] = int64_t(std::floor(x * inv_cell));
+    index[1] = int64_t(std::floor(y * inv_cell));
+    index[2] = int64_t(std::floor(z * inv_cell));
+    return std::abs(index[0]) < limit - 1 && std::abs(index[1]) < limit - 1 &&
+           std::abs(index[2]) < limit - 1;
   };
-  auto key = [&](const std::array<int64_t, 3>& index) {
-    return uint64_t(index[0] + limit) << 42 | uint64_t(index[1] + limit) << 21 |
-           uint64_t(index[2] + limit);
+  auto pack_key = [&](int64_t cx, int64_t cy, int64_t cz) -> uint64_t {
+    return uint64_t(cx + limit) << 42 | uint64_t(cy + limit) << 21 | uint64_t(cz + limit);
   };
-  std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
+
+  // Build flat open-addressed power-of-2 hash map + CSR value list (zero pointer chasing).
+  std::vector<std::pair<uint64_t, uint32_t>> pairs;
+  pairs.reserve(n * 27);
+  Eigen::Vector3d w_lo = Eigen::Vector3d::Constant(INFINITY);
+  Eigen::Vector3d w_hi = Eigen::Vector3d::Constant(-INFINITY);
+  bool have_valid_query = false;
   for (uint32_t i = 0; i < n; ++i) {
     std::array<int64_t, 3> centre;
-    if (!cell(local_queries[i], centre))
+    if (!cell(local_queries[i].x(), local_queries[i].y(), local_queries[i].z(), centre))
       continue;
+    have_valid_query = true;
+    const Eigen::Vector3d w = origin + local_queries[i];
+    w_lo = w_lo.cwiseMin(w);
+    w_hi = w_hi.cwiseMax(w);
     for (int dz = -1; dz <= 1; ++dz)
       for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
-          grid[key({centre[0] + dx, centre[1] + dy, centre[2] + dz})].push_back(i);
+          pairs.emplace_back(pack_key(centre[0] + dx, centre[1] + dy, centre[2] + dz), i);
   }
-  if (grid.empty())
+  if (!have_valid_query || pairs.empty())
     return;
-  std::vector<double> best_sq(n, INFINITY);
-  ScanLas(las, header, [&](uint64_t, const std::vector<LasPoint>& records) {
-    for (const auto& record : records) {
-      if (!KeepLasPoint(record))
-        continue;
-      const Eigen::Vector3d xyz = LasCoordinates(header, record) - origin;
-      std::array<int64_t, 3> index;
-      if (!cell(xyz, index))
-        continue;
-      const auto found = grid.find(key(index));
-      if (found == grid.end())
-        continue;
-      for (const uint32_t i : found->second) {
-        if (out_resolved[i])
-          continue;
-        const double sq = (xyz - local_queries[i]).squaredNorm();
-        if (sq < best_sq[i])
-          best_sq[i] = sq;
-      }
-    }
-    for (uint32_t i = 0; i < n; ++i) {
-      if (!out_resolved[i] && best_sq[i] <= max_tol[i] * max_tol[i]) {
-        out_best_dist[i] = std::sqrt(best_sq[i]);
-        out_resolved[i] = 1;
-      }
-    }
+  std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+    return a.first != b.first ? a.first < b.first : a.second < b.second;
   });
+
+  struct CellSpan {
+    uint64_t key = 0;
+    uint32_t begin = 0;
+    uint32_t count = 0;  // 0 = empty slot
+  };
+  size_t unique_cells = 1;
+  for (size_t i = 1; i < pairs.size(); ++i)
+    if (pairs[i].first != pairs[i - 1].first)
+      ++unique_cells;
+  size_t cap = 1024;
+  while (cap < unique_cells * 2 + 16)
+    cap <<= 1;
+  const size_t mask = cap - 1;
+  auto hash_u64 = [](uint64_t k) -> size_t {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    return size_t(k ^ (k >> 33));
+  };
+  std::vector<CellSpan> table(cap);
+  std::vector<uint32_t> values(pairs.size());
+  for (size_t i = 0; i < pairs.size();) {
+    const uint64_t k = pairs[i].first;
+    const uint32_t begin = uint32_t(i);
+    while (i < pairs.size() && pairs[i].first == k) {
+      values[i] = pairs[i].second;
+      ++i;
+    }
+    const uint32_t cnt = uint32_t(i - begin);
+    size_t slot = hash_u64(k) & mask;
+    while (table[slot].count != 0)
+      slot = (slot + 1) & mask;
+    table[slot] = {k, begin, cnt};
+  }
+  std::vector<std::pair<uint64_t, uint32_t>>().swap(pairs);
+
+  // Tight raw int32 AABB enclosing all queries +/- 1.5 * cell_size in file coordinates.
+  const double pad = 1.5 * cell_size;
+  const Eigen::Vector3d box_lo = w_lo - Eigen::Vector3d::Constant(pad);
+  const Eigen::Vector3d box_hi = w_hi + Eigen::Vector3d::Constant(pad);
+  Eigen::Vector3d file_lo = Eigen::Vector3d::Constant(INFINITY);
+  Eigen::Vector3d file_hi = Eigen::Vector3d::Constant(-INFINITY);
+  const Eigen::Quaterniond inv_q = header.frame.rotation.conjugate();
+  for (int corner = 0; corner < 8; ++corner) {
+    const Eigen::Vector3d c((corner & 1) ? box_hi.x() : box_lo.x(),
+                            (corner & 2) ? box_hi.y() : box_lo.y(),
+                            (corner & 4) ? box_hi.z() : box_lo.z());
+    const Eigen::Vector3d f =
+        header.converted ? ((inv_q * (c - header.frame.translation)) / header.frame.scale) : c;
+    file_lo = file_lo.cwiseMin(f);
+    file_hi = file_hi.cwiseMax(f);
+  }
+  auto clamp_i32 = [](double v) -> int32_t {
+    if (!std::isfinite(v))
+      return v < 0 ? std::numeric_limits<int32_t>::lowest() : std::numeric_limits<int32_t>::max();
+    return int32_t(std::clamp(v, double(std::numeric_limits<int32_t>::lowest()),
+                              double(std::numeric_limits<int32_t>::max())));
+  };
+  int32_t raw_lo[3], raw_hi[3];
+  for (int k = 0; k < 3; ++k) {
+    const double a = (file_lo[k] - header.origin[k]) / header.scale[k];
+    const double b = (file_hi[k] - header.origin[k]) / header.scale[k];
+    raw_lo[k] = clamp_i32(std::floor(std::min(a, b)) - 2.0);
+    raw_hi[k] = clamp_i32(std::ceil(std::max(a, b)) + 2.0);
+  }
+
+  // Precompute affine map: local_xyz = M * raw + t_local (matches LasCoordinates(header, p) - origin).
+  const Eigen::Matrix3d rot =
+      header.converted
+          ? Eigen::Matrix3d(header.frame.scale * header.frame.rotation.toRotationMatrix())
+          : Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d m_scale = rot * header.scale.asDiagonal();
+  const Eigen::Vector3d t_local =
+      (header.converted ? header.frame.Apply(header.origin) : header.origin) - origin;
+  const double m00 = m_scale(0, 0), m01 = m_scale(0, 1), m02 = m_scale(0, 2);
+  const double m10 = m_scale(1, 0), m11 = m_scale(1, 1), m12 = m_scale(1, 2);
+  const double m20 = m_scale(2, 0), m21 = m_scale(2, 1), m22 = m_scale(2, 2);
+  const double tx = t_local.x(), ty = t_local.y(), tz = t_local.z();
+
+  std::vector<double> max_tol_sq(n);
+  for (size_t i = 0; i < n; ++i)
+    max_tol_sq[i] = max_tol[i] * max_tol[i];
+  std::vector<double> best_sq(n, INFINITY);
+  size_t remaining_unresolved = n;
+
+  const auto before = FileMetadata(las);
+  const int n_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  constexpr uint64_t kChunkRecords = 1000000;
+  const uint16_t rec_size = header.record_size;
+
+  // Double-buffered sequential LAS reader overlaps disk I/O with parallel spatial-hash checks.
+  struct ChunkSlot {
+    std::vector<uint8_t> bytes;
+    size_t count = 0;
+    bool ready = false;
+  };
+  std::array<ChunkSlot, 2> slots;
+  std::mutex io_mu;
+  std::condition_variable cv_io, cv_work;
+  std::atomic<bool> stop_io{false};
+  bool io_eof = false;
+  std::exception_ptr io_err;
+  std::thread reader([&] {
+    try {
+      std::vector<char> io_buf(16ULL << 20);
+      std::ifstream stream;
+      stream.rdbuf()->pubsetbuf(io_buf.data(), std::streamsize(io_buf.size()));
+      stream.open(las, std::ios::binary);
+      stream.seekg(header.offset);
+      size_t slot_idx = 0;
+      for (uint64_t start = 0; start < header.count && !stop_io.load(std::memory_order_relaxed);
+           start += kChunkRecords) {
+        const size_t cnt = size_t(std::min<uint64_t>(kChunkRecords, header.count - start));
+        const size_t nbytes = cnt * size_t(rec_size);
+        {
+          std::unique_lock<std::mutex> lock(io_mu);
+          cv_io.wait(lock, [&] {
+            return !slots[slot_idx].ready || stop_io.load(std::memory_order_relaxed);
+          });
+          if (stop_io.load(std::memory_order_relaxed))
+            break;
+        }
+        slots[slot_idx].bytes.resize(nbytes);
+        if (!stream.read(reinterpret_cast<char*>(slots[slot_idx].bytes.data()),
+                         std::streamsize(nbytes)))
+          throw std::runtime_error("LAS changed or was truncated while reading");
+        slots[slot_idx].count = cnt;
+        {
+          std::lock_guard<std::mutex> lock(io_mu);
+          slots[slot_idx].ready = true;
+        }
+        cv_work.notify_one();
+        slot_idx ^= 1;
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(io_mu);
+      io_err = std::current_exception();
+    }
+    {
+      std::lock_guard<std::mutex> lock(io_mu);
+      io_eof = true;
+    }
+    cv_work.notify_all();
+  });
+  struct ReaderGuard {
+    std::atomic<bool>& stop;
+    std::mutex& mu;
+    std::condition_variable& cv;
+    std::thread& t;
+    ~ReaderGuard() {
+      stop.store(true, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lock(mu);
+      }
+      cv.notify_all();
+      if (t.joinable())
+        t.join();
+    }
+  } reader_guard{stop_io, io_mu, cv_io, reader};
+
+  const size_t n_slices = size_t(n_workers) * 4;
+  std::vector<std::vector<std::pair<uint32_t, double>>> slice_hits(n_slices);
+  size_t cur_slot = 0;
+  for (;;) {
+    size_t count = 0;
+    {
+      std::unique_lock<std::mutex> lock(io_mu);
+      cv_work.wait(lock, [&] { return slots[cur_slot].ready || io_eof || io_err != nullptr; });
+      if (io_err)
+        std::rethrow_exception(io_err);
+      if (!slots[cur_slot].ready)
+        break;
+      count = slots[cur_slot].count;
+    }
+    const uint8_t* raw_base = slots[cur_slot].bytes.data();
+    const size_t slice_step = (count + n_slices - 1) / n_slices;
+    const size_t active_slices = slice_step > 0 ? ((count + slice_step - 1) / slice_step) : 0;
+    ParallelFor(active_slices, n_workers, 1, [&](size_t s) {
+      auto& hits = slice_hits[s];
+      hits.clear();
+      const size_t i0 = s * slice_step;
+      const size_t i1 = std::min(count, i0 + slice_step);
+      for (size_t i = i0; i < i1; ++i) {
+        const uint8_t* p = raw_base + i * size_t(rec_size);
+        const uint8_t cls = p[15];
+        if ((cls & 128u) != 0u || (cls & 31u) == 7u)
+          continue;
+        int32_t rx = 0, ry = 0, rz = 0;
+        std::memcpy(&rx, p, 4);
+        if (rx < raw_lo[0] || rx > raw_hi[0])
+          continue;
+        std::memcpy(&ry, p + 4, 4);
+        if (ry < raw_lo[1] || ry > raw_hi[1])
+          continue;
+        std::memcpy(&rz, p + 8, 4);
+        if (rz < raw_lo[2] || rz > raw_hi[2])
+          continue;
+        const double drx = double(rx), dry = double(ry), drz = double(rz);
+        const double x = m00 * drx + m01 * dry + m02 * drz + tx;
+        const double y = m10 * drx + m11 * dry + m12 * drz + ty;
+        const double z = m20 * drx + m21 * dry + m22 * drz + tz;
+        std::array<int64_t, 3> idx;
+        if (!cell(x, y, z, idx))
+          continue;
+        const uint64_t k = pack_key(idx[0], idx[1], idx[2]);
+        size_t slot = hash_u64(k) & mask;
+        for (;;) {
+          const auto& entry = table[slot];
+          if (entry.count == 0)
+            break;
+          if (entry.key == k) {
+            const uint32_t end = entry.begin + entry.count;
+            for (uint32_t vi = entry.begin; vi < end; ++vi) {
+              const uint32_t qi = values[vi];
+              if (out_resolved[qi])
+                continue;
+              const Eigen::Vector3d& q = local_queries[qi];
+              const double dx = x - q.x(), dy = y - q.y(), dz = z - q.z();
+              const double sq = dx * dx + dy * dy + dz * dz;
+              if (sq < best_sq[qi])
+                hits.emplace_back(qi, sq);
+            }
+            break;
+          }
+          slot = (slot + 1) & mask;
+        }
+      }
+    });
+    for (size_t s = 0; s < active_slices; ++s) {
+      for (const auto& [qi, sq] : slice_hits[s]) {
+        if (sq < best_sq[qi])
+          best_sq[qi] = sq;
+      }
+    }
+    remaining_unresolved = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!out_resolved[i]) {
+        if (best_sq[i] <= max_tol_sq[i]) {
+          out_best_dist[i] = std::sqrt(best_sq[i]);
+          out_resolved[i] = 1;
+        } else {
+          ++remaining_unresolved;
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(io_mu);
+      slots[cur_slot].ready = false;
+      if (remaining_unresolved == 0)
+        stop_io.store(true, std::memory_order_relaxed);
+    }
+    cv_io.notify_all();
+    cur_slot ^= 1;
+    if (remaining_unresolved == 0)
+      break;
+  }
+  if (reader.joinable())
+    reader.join();
+  if (io_err)
+    std::rethrow_exception(io_err);
+  if (before != FileMetadata(las))
+    throw std::runtime_error("LAS changed during reading");
   for (uint32_t i = 0; i < n; ++i) {
     if (!out_resolved[i] && std::isfinite(best_sq[i]))
       out_best_dist[i] = std::sqrt(best_sq[i]);

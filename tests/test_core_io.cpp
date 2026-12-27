@@ -3094,4 +3094,168 @@ void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos() {
   }
 }
 
+void TestB4RecheckLasFeaturesAndTracksParity() {
+  TempDirGuard tmp("b4_parity");
+
+  // 1) ReadFeaturePixelsAndColors bit-exact parity vs ReadFeatures + corruption guards.
+  {
+    FeatureSet expected;
+    expected.image = 42;
+    expected.dimension = 256;
+    const size_t n = 137;
+    expected.pixels.resize(n);
+    expected.normalized.resize(n);
+    expected.scores.resize(n);
+    expected.descriptors.resize(n * 256);
+    expected.colors.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      expected.pixels[i] = {float(i) * 2.5f + 13.25f, float(i) * 1.75f + 7.5f};
+      expected.normalized[i] = {float(i) / float(n) - 0.5f, 0.5f - float(i) / float(n)};
+      expected.scores[i] = 0.005f * float(i + 1);
+      expected.colors[i] = {uint8_t((i * 17) & 255), uint8_t((i * 31) & 255),
+                            uint8_t((i * 53) & 255)};
+      for (size_t d = 0; d < 256; ++d)
+        expected.descriptors[i * 256 + d] = std::sin(float(i * 7 + d * 11));
+    }
+    for (size_t d = 0; d < 256; ++d)
+      expected.retrieval[d] = std::cos(float(d * 3));
+    const fs::path fpath = tmp.path / "feat42.bin";
+    WriteFeatures(fpath, expected);
+    const FeatureSet full = ReadFeatures(fpath);
+    const FeaturePixelsAndColors fast = ReadFeaturePixelsAndColors(fpath);
+    Require(fast.image == full.image && fast.pixels.size() == full.pixels.size() &&
+                fast.colors == full.colors,
+            "ReadFeaturePixelsAndColors header/colors mismatch");
+    for (size_t i = 0; i < n; ++i) {
+      Require(fast.pixels[i].x() == double(full.pixels[i][0]) &&
+                  fast.pixels[i].y() == double(full.pixels[i][1]),
+              "ReadFeaturePixelsAndColors pixel coordinate mismatch");
+    }
+
+    // Truncated file must throw.
+    const fs::path trunc = tmp.path / "feat42_trunc.bin";
+    fs::copy_file(fpath, trunc);
+    fs::resize_file(trunc, fs::file_size(trunc) - 3);
+    bool threw = false;
+    try {
+      (void)ReadFeaturePixelsAndColors(trunc);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, "ReadFeaturePixelsAndColors must throw on truncated file");
+  }
+
+  // 2) RecheckLasSupportDistances on converted (rotated + translated) LAS with noise/withheld,
+  //    exact distance parity vs brute force, and early-exit when all queries resolve.
+  {
+    const Eigen::Vector3d las_origin(100.0, -50.0, 20.0);
+    const Eigen::Vector3d las_scale(0.001, 0.001, 0.001);
+    std::vector<LasPoint> records;
+    records.reserve(800);
+    for (int i = 0; i < 800; ++i) {
+      LasPoint p{};
+      const double x = -4.0 + 0.35 * double(i % 25);
+      const double y = -3.0 + 0.40 * double((i / 25) % 16);
+      const double z = -1.0 + 0.60 * double(i / 400);
+      p.raw = {static_cast<int32_t>(std::llround(x / las_scale.x())),
+               static_cast<int32_t>(std::llround(y / las_scale.y())),
+               static_cast<int32_t>(std::llround(z / las_scale.z()))};
+      if (i % 9 == 0)
+        p.classification = 7;  // noise
+      else if (i % 13 == 0)
+        p.classification = 128;  // withheld
+      else
+        p.classification = 2;
+      records.push_back(p);
+    }
+    const fs::path las_path = tmp.path / "converted_recheck.las";
+    WriteSyntheticLas12Format2(las_path, las_origin, las_scale, records);
+    LasHeader header = ReadLasHeader(las_path);
+    Similarity frame;
+    frame.scale = 1.0002;
+    frame.rotation = Eigen::Quaterniond(
+        Eigen::AngleAxisd(0.65, Eigen::Vector3d(0.2, -0.3, 0.93).normalized()));
+    frame.translation = Eigen::Vector3d(-12.5, 44.25, -8.75);
+    ConvertLasFrame(header, frame, "test_converted");
+
+    std::vector<Eigen::Vector3d> valid_world;
+    for (const auto& r : records)
+      if (KeepLasPoint(r))
+        valid_world.push_back(LasCoordinates(header, r));
+
+    const Eigen::Vector3d query_origin = frame.Apply(las_origin) + Eigen::Vector3d(0.3, -0.4, 0.1);
+    const double cell_size = 1.25;
+    std::vector<Eigen::Vector3d> queries;
+    std::vector<double> max_tol;
+    for (size_t i = 0; i < 12; ++i) {
+      const Eigen::Vector3d delta(0.08 * double(i % 4), -0.09 * double(i / 4), 0.05);
+      queries.push_back((valid_world[i * 19] + delta) - query_origin);
+      max_tol.push_back(i % 2 == 0 ? 0.5 : 0.03);
+    }
+    // Far out-of-range query -> stays unresolved with INFINITY.
+    queries.emplace_back(250.0, -180.0, 90.0);
+    max_tol.push_back(0.5);
+
+    std::vector<double> best_dist;
+    std::vector<uint8_t> resolved;
+    RecheckLasSupportDistances(las_path, header, query_origin, queries, cell_size, max_tol,
+                               best_dist, resolved);
+    for (size_t i = 0; i < queries.size(); ++i) {
+      double bf = INFINITY;
+      for (const auto& vw : valid_world)
+        bf = std::min(bf, ((vw - query_origin) - queries[i]).norm());
+      if (bf <= max_tol[i] - 1e-6) {
+        Require(resolved[i] == 1, "Converted LAS query within max_tol must resolve");
+        RequireNearScalar(best_dist[i], bf, 1e-8, "Converted LAS resolved distance mismatch");
+      } else if (bf > max_tol[i] + 1e-6) {
+        Require(resolved[i] == 0, "Converted LAS query beyond max_tol must stay unresolved");
+        if (bf <= cell_size - 1e-6)
+          RequireNearScalar(best_dist[i], bf, 1e-8, "Converted LAS unresolved distance mismatch");
+        else if (bf > 10.0 * cell_size)
+          Require(!std::isfinite(best_dist[i]), "Far out-of-range query must stay INFINITY");
+      }
+    }
+
+    // All-resolved early-exit path.
+    std::vector<Eigen::Vector3d> easy_q = {valid_world[0] - query_origin,
+                                           valid_world[50] - query_origin};
+    std::vector<double> easy_tol = {0.1, 0.1};
+    RecheckLasSupportDistances(las_path, header, query_origin, easy_q, cell_size, easy_tol,
+                               best_dist, resolved);
+    Require(resolved[0] == 1 && resolved[1] == 1 && best_dist[0] <= 1e-8 && best_dist[1] <= 1e-8,
+            "All-resolved early-exit RecheckLasSupportDistances failed");
+  }
+
+  // 3) Flat Tracks union-find: multi-component merge, same-image conflict rejection, singleton drop.
+  {
+    Reconstruction model;
+    model.images.resize(4);
+    for (uint32_t im = 0; im < 4; ++im)
+      model.images[im].pixels.assign(3, Eigen::Vector2d(double(im), 0.0));
+
+    // Component 1: (0,0)-(1,0)-(2,0), plus (3,0) merged via (2,0)-(3,0) -> 4-view track.
+    // Conflict test: (1,1)-(3,0) must NOT merge into Component 1 because img 1 already in comp 1!
+    // Separate component 2: (1,1)-(2,1) -> 2-view track.
+    // Singleton: (0,2) unmatched -> must not create a track.
+    std::vector<Pair> pairs;
+    pairs.push_back({0, 1, Pose{}, {{0, 0, 1.f}}, 10.0});
+    pairs.push_back({1, 2, Pose{}, {{0, 0, 1.f}, {1, 1, 1.f}}, 10.0});
+    pairs.push_back({2, 3, Pose{}, {{0, 0, 1.f}}, 10.0});
+    pairs.push_back({1, 3, Pose{}, {{1, 0, 1.f}}, 10.0});  // conflicts on image 1 and image 2!
+
+    const Tracks tr(model, pairs);
+    Require(tr.tracks.size() == 2, "Expected exactly 2 tracks after conflict rejection");
+    Require(tr.lookup[0][2] == UINT32_MAX, "Unmatched singleton must stay UINT32_MAX");
+    const uint32_t t0 = tr.lookup[0][0];
+    const uint32_t t1 = tr.lookup[1][1];
+    Require(t0 != UINT32_MAX && t1 != UINT32_MAX && t0 != t1,
+            "Conflicting component must remain distinct from main track");
+    Require(tr.tracks[t0].size() == 4 && tr.tracks[t1].size() == 2,
+            "Unexpected track sizes after union-find merge and conflict rejection");
+    Require(tr.lookup[1][0] == t0 && tr.lookup[2][0] == t0 && tr.lookup[3][0] == t0 &&
+                tr.lookup[2][1] == t1,
+            "Track lookup membership mismatch");
+  }
+}
+
 }  // namespace geosun

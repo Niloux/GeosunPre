@@ -71,8 +71,14 @@ class MatchArchiveWriter {
   void Append(const MatchSet& matches);
   void Flush();
 };
+struct FeaturePixelsAndColors {
+  uint32_t image = 0;
+  std::vector<Eigen::Vector2d> pixels;
+  std::vector<std::array<uint8_t, 3>> colors;
+};
 void WriteFeatures(const fs::path& path, const FeatureSet& features);
 FeatureSet ReadFeatures(const fs::path& path);
+FeaturePixelsAndColors ReadFeaturePixelsAndColors(const fs::path& path);
 std::array<float, 256> ReadFeatureRetrieval(const fs::path& path);
 MatchArchiveIndex IndexMatchArchive(const fs::path& path, bool truncate_incomplete);
 MatchSet ReadMatchRecord(std::ifstream& stream, uint64_t offset, uint32_t expected_a,

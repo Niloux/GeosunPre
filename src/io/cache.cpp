@@ -134,6 +134,56 @@ FeatureSet ReadFeatures(const fs::path& path) {
       throw std::runtime_error("Nonfinite cached feature");
   return f;
 }
+FeaturePixelsAndColors ReadFeaturePixelsAndColors(const fs::path& path) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream)
+    throw std::runtime_error("Cannot read: " + path.u8string());
+  const uint64_t file_size = fs::file_size(path);
+  char header[43]{};
+  if (file_size < sizeof(header) || !stream.read(header, sizeof(header)))
+    throw std::runtime_error("Truncated feature cache header: " + path.u8string());
+  uint64_t magic_len = 0;
+  std::memcpy(&magic_len, header, 8);
+  uint32_t version = 0;
+  std::memcpy(&version, header + 23, 4);
+  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0 ||
+      version != FeatureCacheVersion)
+    throw std::runtime_error("Unsupported feature cache");
+  uint32_t image = 0, dimension = 0;
+  uint64_t n = 0;
+  std::memcpy(&image, header + 27, 4);
+  std::memcpy(&dimension, header + 31, 4);
+  std::memcpy(&n, header + 35, 8);
+  if (dimension != 256 || n < 32 || n > 3072)
+    throw std::runtime_error("Invalid feature dimensions");
+  constexpr size_t kEntryBytes = sizeof(std::array<float, 2>) * 2 + sizeof(float);
+  const uint64_t kp_bytes = n * kEntryBytes;
+  const uint64_t skip_bytes =
+      n * uint64_t(dimension) * sizeof(float) + sizeof(std::array<float, 256>);
+  const uint64_t color_bytes = n * sizeof(std::array<uint8_t, 3>);
+  const uint64_t expected_size = sizeof(header) + kp_bytes + skip_bytes + color_bytes;
+  if (file_size != expected_size)
+    throw std::runtime_error("Unexpected feature cache size");
+  std::vector<uint8_t> kp_buf(static_cast<size_t>(kp_bytes));
+  if (!stream.read(reinterpret_cast<char*>(kp_buf.data()), std::streamsize(kp_bytes)))
+    throw std::runtime_error("Cannot read cached feature keypoints");
+  stream.seekg(std::streamoff(sizeof(header) + kp_bytes + skip_bytes), std::ios::beg);
+  FeaturePixelsAndColors out;
+  out.image = image;
+  out.pixels.resize(size_t(n));
+  out.colors.resize(size_t(n));
+  if (!stream.read(reinterpret_cast<char*>(out.colors.data()), std::streamsize(color_bytes)))
+    throw std::runtime_error("Cannot read cached feature colors");
+  for (size_t i = 0; i < size_t(n); ++i) {
+    float vals[5]{};
+    std::memcpy(vals, kp_buf.data() + i * kEntryBytes, kEntryBytes);
+    if (!std::isfinite(vals[0]) || !std::isfinite(vals[1]) || !std::isfinite(vals[2]) ||
+        !std::isfinite(vals[3]) || !std::isfinite(vals[4]))
+      throw std::runtime_error("Nonfinite cached feature");
+    out.pixels[i] = {double(vals[0]), double(vals[1])};
+  }
+  return out;
+}
 std::array<float, 256> ReadFeatureRetrieval(const fs::path& path) {
   std::ifstream stream(path, std::ios::binary);
   if (!stream)
