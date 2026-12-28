@@ -127,6 +127,7 @@ int main(int argc, char** argv) {
       {"CoreIo_B4RecheckLasFeaturesAndTracksParity", geosun::TestB4RecheckLasFeaturesAndTracksParity},
       {"CoreIo_SupervisionMapGsdGsnCodecAndChecks", geosun::TestSupervisionMapGsdGsnCodecAndChecks},
       {"CoreIo_InitShardsExportVerifyAndCorruptionChecks", geosun::TestInitShardsExportVerifyAndCorruptionChecks},
+      {"CoreIo_DiffuseRecolorGpuCpuRollingShutterAndPagedParity", geosun::TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity},
       {"StaticMasks_CompactBuffersAndLifecycle", geosun::TestStaticMasksCompactBuffersAndLifecycle},
   };
 

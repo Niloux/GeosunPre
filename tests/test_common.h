@@ -405,6 +405,7 @@ void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos();
 void TestB4RecheckLasFeaturesAndTracksParity();
 void TestSupervisionMapGsdGsnCodecAndChecks();
 void TestInitShardsExportVerifyAndCorruptionChecks();
+void TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity();
 void TestStaticMasksCompactBuffersAndLifecycle();
 
 }  // namespace geosun

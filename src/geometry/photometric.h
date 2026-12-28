@@ -128,6 +128,29 @@ struct DiffuseViewRecord {
 void WriteDiffuseViewsArchive(const fs::path& path, const std::array<PhotometricCamGrid, 2>& grids,
                               const std::vector<DiffuseViewRecord>& views);
 
+// Reusable single-load multi-view diffuse recoloring session.
+// Loads diffuse_views.bin once into contiguous storage and runs GPU-accelerated spatially-grouped
+// recoloring (with bounded-VRAM LRU view paging and CPU fallback only when a single sub-cell
+// exceeds physical VRAM capacity, or when force_cpu is explicitly requested in tests).
+class DiffuseRecolorer {
+ public:
+  DiffuseRecolorer(const Reconstruction& model, const ShutterMotion* motion,
+                   const fs::path& diffuse_views_path, int workers,
+                   uint32_t max_gpu_view_slots_override = 0, bool force_cpu = false);
+  ~DiffuseRecolorer();
+  DiffuseRecolorer(const DiffuseRecolorer&) = delete;
+  DiffuseRecolorer& operator=(const DiffuseRecolorer&) = delete;
+
+  Json RecolorPlyBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex_count,
+                        const fs::path& ply_path);
+  Json RecolorPlyFile(const fs::path& ply_path);
+  Json RecolorInitShards(const fs::path& shards_dir);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Stream-recolors points3D.ply vertices in-place using visibility-first calibrated multi-view
 // trimmed-mean [25%, 65%] diffuse sRGB (25 m Tier-1 + 50 m Tier-2 fallback, consistent 2-view).
 Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,

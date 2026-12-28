@@ -1157,3 +1157,26 @@
 | 15 | **`公园`** (`4,308`) | `31:46` / `4308/4308` / `0.675/1.779 px` | `4.54/20.78 mm` / `F` / `93.6%` / `18.78 GB` | `41:14` / `103k` / `23.84M` (`1546.3/269.5 MB`) | **SKIPPED**（按用户安排跳过） | — | `1:13:10` |
 
 - **未验证项**：① `公园` 的 OSGB 未执行（按用户要求提前终止以便开展开发）；② 本次全训练集回归不含 `--eval` 定量评测与人工目视抽检。
+
+---
+
+## 63. 多视角漫反射点云/分片重着色 CUDA 彻底加速与单次加载调度优化（`日本` 2035 图实景验证，2026-12-28）
+
+- **问题根因定位**：
+  - 在 `日本`（2,035 图、`diffuse_views.bin` `2,682.89 MB`、`points3D.ply` `2,490,204` 点、`init_shards` 8 瓦片 `11,228,060` 点，合计 `13.72M` 顶点）基线跑测（[output/日本](../output/日本)，`export` 阶段总耗时 `630.59 s`）中，旧实现存在四重瓶颈：① `recolor_workers` 被硬限为 `clamp(hw/4, 2, 6)`（24 核仅用 6 核），`Supervision` 结束后整机空转 `3/4` CPU；② `RecolorPlyDiffuseBuffer` 与 `RecolorInitShardsDiffuse` 各自重新从磁盘读入并构建一遍 `2.68 GB` `DiffuseContext`；③ 纯 CPU 标量逐点执行 `27/125` 桶哈希查表、排序与最坏 `256` 视角卷帘鱼眼投影；④ `init_shards` 每块 `262k` 点无缓冲 I/O 且在 `15 B ↔ 27 B` 间往返拷贝清零。
+- **核心改动**：
+  - **新增 CUDA 重着色引擎**（[src/gpu/diffuse_recolor_cuda.h](../src/gpu/diffuse_recolor_cuda.h)、[src/gpu/diffuse_recolor_cuda.cu](../src/gpu/diffuse_recolor_cuda.cu)，纳入 `geosunpre_base`）：按 `2.5 m` 空间子块（精确嵌套在 `25 m` `view_grid` 单元格内，消除逐点哈希查表并提升 L1/L2 局部性）切分 `128`-线程 `GpuWorkTile`；保留与原算法等价的两级 `25 m / 50 m` 可见性优先搜索（Phase 1 精确 Top-8 中心距早停、Phase 2 `20×20 = 400` 格八面体方向位图 O(1) 扫描、Phase 3 零显存快照重放补测、Phase 4 Tier-2、Phase 5 对向半球按需世界法向滤波 + 一致双视角检验 + `[25%, 65%]` 加权截断均值），卷帘迭代展开消除 `s=0` 冗余 Rodrigues 旋转及重复 `acos`；内置有界显存视图池（`min((free - reserve) * 3/4, 8 GiB)`）与 LRU 槽位换入换出。
+  - **单次加载与错峰调度**（[src/geometry/photometric.h](../src/geometry/photometric.h)、[src/geometry/photometric_diffuse.cpp](../src/geometry/photometric_diffuse.cpp)、[src/export/bundle_export.cpp](../src/export/bundle_export.cpp)、[docs/output.md](output.md)）：引入 `DiffuseRecolorer` 以 8 MB 缓冲（`open()` 后调用 `pubsetbuf` 确保 MSVC 生效）+ 精确文件尺寸推导一次性连续读入 `diffuse_views.bin` 并单次上传 GPU（全常驻同步后立即释放 `2.68 GB+` 主机像素数组）；直接按 `(stride, rgb_offset)` 就地重着色 `27 B` PLY 与 `15 B` `init_shards`（消除 `buf27` 转换并配 4 MB I/O 缓冲及 `.recolor.pending` 异常清理守卫）；单次 GPU dispatch 候选表严格封顶 `16M` 条目（`<= 192 MiB`）且消除 `FloorDiv10` 负数溢出与 CUDA `NaN` 门控绕过；将重着色从后台 `initialization_job` 移至 `ExportSupervision` 释放 TRT/CUDA 显存之后单次串行执行（零显存/CPU 竞争，极端单子块超物理显存时批内聚合一次性回退全核 CPU 并在日志显式输出 `cpu_fallback` 点数）。
+  - **新增单元测试**（[tests/test_core_io.cpp](../tests/test_core_io.cpp) `CoreIo_DiffuseRecolorGpuCpuRollingShutterAndPagedParity`）：覆盖三簇 22 视角（`64×64` 与 `56×48` 异构网格、Phase 1/2/3/4/5、`rs_axis=1/0` 行列卷帘、薄墙对向半球法向拆分、一致双视角、远距/`NaN`/极端坐标、`RecolorPlyFile` 与 `.recolor.pending` 清理），对比 `cpu`、`cuda` 全常驻、`cuda-paged (slots=16)` 与聚合 CPU 回退 (`slots=6`, `cpu_fallback=81`) 四模式，汇总统计完全一致、逐点 RGB 差异 `<= 2 LSB`。
+- **构建、单测与 `日本` 端到端实景对照（[work/日本-recolor-cuda-r2](../work/日本-recolor-cuda-r2) / [work/日本-recolor-cuda](../work/日本-recolor-cuda) vs 基线 [output/日本](../output/日本)，RTX 4090 24 GB / 24 核）**：
+
+| 指标 | 基线 CPU 6 核（`output/日本`） | **CUDA 单次加载终版（`work/日本-recolor-cuda-r2`）** | 变化 / 核验 |
+| --- | :---: | :---: | :---: |
+| `diffuse_views.bin`（`2,682.86 MB`, 2035 图）加载 + GPU 上传 | 读盘建上下文 **2 次** | **1 次，`1.53 s`**（`slots=2035` 全常驻，上传后即释放主机缓冲） | 修复 MSVC `pubsetbuf` 后再降 `4.04 → 1.53 s` |
+| `points3D.ply`（`2.49M` 点）重着色 + 写盘校验 | 与监督并行 ~100 s | **`0.78 s`**（首轮 `0.43 s`） | 覆盖率 `70.121% → 70.095%`，中位视角 `10 == 10` |
+| `init_shards`（8 瓦片、`11.23M` 点、`160.6 MB`）重着色 + 写盘 | ~350–400 s（阻塞主线程） | **`1.29 s`**（首轮 `1.14 s`） | 覆盖率 `69.1669% → 69.1665%`（仅差 `52/11.23M` 点），中位视角 `10 == 10` |
+| 漫反射重着色总墙钟（加载 + `13.72M` 点 + 落盘） | ~450 s 量级 | **`3.59 s`** | **>120× 端到端提速** |
+| `export` 阶段墙钟（注：基线 `state.json` 含冷 `static_masks`） | `630.59 s` | **`252.47 s`**（首轮 `239.76 s`，`check`: **PASS**） | 导出提速显著，零 `.pending` 残留 |
+| 全量 `11,228,045` 匹配分片顶点逐点 RGB 差异 | 参考真值 | `exact=70.98%`, `<=1 LSB=83.34%`, `<=3 LSB=91.84%`, `<=5 LSB=95.33%` | 均值绝对差 **`0.917 / 255`**，均值有符号偏置 **`[-0.047, -0.050, -0.056]` LSB（零偏色）** |
+
+- **未验证项**：本轮验证聚焦 `GeosunPre` 预处理与 `check` 回读验收，未在 `GeosunSplat` 上用 `work/日本-recolor-cuda-r2` 执行下游 3DGS 训练对比；低显存（8 GB）物理卡上的真实分页运行未实机测试（已通过 `max_gpu_view_slots_override = 16 / 6` 在单元测试中覆盖 LRU 换入换出与批内聚合 CPU 回退路径）。

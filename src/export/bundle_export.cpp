@@ -348,8 +348,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   };
   const int ply_workers =
       include_ply ? std::clamp(int(std::thread::hardware_concurrency()) / 3, 4, 8) : 1;
-  const int recolor_workers =
-      options.enabled ? std::clamp(int(std::thread::hardware_concurrency()) / 4, 2, 6) : workers;
   const fs::path diffuse_views_path = masks / "diffuse_views.bin";
   const bool run_recolor =
       include_ply && photometric_calibrated && fs::is_regular_file(diffuse_views_path);
@@ -364,11 +362,15 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     }
     ~RoiPromiseGuard() { Fulfill(std::nullopt); }
   };
+  struct InitJobResult {
+    Json init = nullptr;
+    std::vector<uint8_t> ply_vertices_buf;
+  };
   // Declare initialization_job before las_proj_job so las_proj_job (reach_promise) unwinds and
   // unblocks initialization_job before it joins.
-  std::future<Json> initialization_job;
+  std::future<InitJobResult> initialization_job;
   struct JoinInitialization {
-    std::future<Json>& job;
+    std::future<InitJobResult>& job;
     ~JoinInitialization() {
       if (job.valid())
         job.wait();
@@ -437,8 +439,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         [&, ply_filter = std::shared_ptr<const DynamicLasFilter>(
                 ply_needs_dynamic_filter ? dynamic_las_filter : nullptr)] {
           RoiPromiseGuard roi_guard{roi_promise};
-          Json init;
-          std::vector<uint8_t> ply_vertices_buf;
+          InitJobResult out;
           {
             const auto reach_data = reach_future.get();
             std::function<void(const LasHeader&, const std::vector<LasPoint>&,
@@ -453,30 +454,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                 ply_filter->FilterPointsConst(fh, pts, drop, near_c, sync_c, ply_workers);
               };
             }
-            init = ExportLasPly(
+            out.init = ExportLasPly(
                 scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
                 cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
-                reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr,
+                reach_data.get(), ply_workers, run_recolor ? &out.ply_vertices_buf : nullptr,
                 reach_filter, pending / "sparse/0/init_shards", 50.0, false);
           }
           roi_guard.Fulfill(std::nullopt);
-          if (run_recolor) {
-            const uint64_t total_ply_pts = init.at("points").get<uint64_t>();
-            const Json diffuse_ply = RecolorPlyDiffuseBuffer(
-                ply_vertices_buf, total_ply_pts, pending / "sparse/0/points3D.ply", selected,
-                rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
-            init["color"] = "calibrated_multi_view_diffuse_srgb";
-            init["diffuse_recoloring"] = diffuse_ply;
-            init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
-            if (init.contains("init_shards") && init.at("init_shards").is_object()) {
-              const Json diffuse_shards = RecolorInitShardsDiffuse(
-                  pending / "sparse/0/init_shards", selected,
-                  rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
-              init["init_shards"]["diffuse_recolored"] = true;
-              init["init_shards"]["diffuse_recoloring"] = diffuse_shards;
-            }
-          }
-          return init;
+          return out;
         });
   else
     roi_promise.set_value(std::nullopt);
@@ -616,9 +601,28 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     WriteJson(pending / "supervision.json", supervision);
 #endif
   }
-  Json initialization = include_ply ? initialization_job.get() : Json(nullptr);
   precomputed_photos.reset();
   precomputed_las.reset();
+  InitJobResult init_result = include_ply ? initialization_job.get() : InitJobResult{};
+  Json initialization = std::move(init_result.init);
+  if (run_recolor) {
+    // Run GPU-accelerated diffuse recoloring once ExportSupervision has released TRT/CUDA VRAM,
+    // loading diffuse_views.bin a single time for both points3D.ply and init_shards.
+    DiffuseRecolorer recolorer(selected, rolling ? &uncropped_motion : nullptr, diffuse_views_path,
+                               workers);
+    const uint64_t total_ply_pts = initialization.at("points").get<uint64_t>();
+    const Json diffuse_ply = recolorer.RecolorPlyBuffer(
+        init_result.ply_vertices_buf, total_ply_pts, pending / "sparse/0/points3D.ply");
+    std::vector<uint8_t>().swap(init_result.ply_vertices_buf);
+    initialization["color"] = "calibrated_multi_view_diffuse_srgb";
+    initialization["diffuse_recoloring"] = diffuse_ply;
+    initialization["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
+    if (initialization.contains("init_shards") && initialization.at("init_shards").is_object()) {
+      const Json diffuse_shards = recolorer.RecolorInitShards(pending / "sparse/0/init_shards");
+      initialization["init_shards"]["diffuse_recolored"] = true;
+      initialization["init_shards"]["diffuse_recoloring"] = diffuse_shards;
+    }
+  }
   if (supervision_writes_masks) {
     for (size_t i = 0; i < registered.size(); ++i) {
       const auto mask = pending / kBundleMaskDir / fs::u8path(registered[i]->name + ".png");

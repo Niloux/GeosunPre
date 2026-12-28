@@ -3612,4 +3612,392 @@ void TestInitShardsExportVerifyAndCorruptionChecks() {
   }
 }
 
+void TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity() {
+  TempDirGuard tmp("diffuse_gpu_parity");
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+
+  // Three spatially disjoint clusters across 50 m tiles (22 total views):
+  // - Cluster A (x~0, z=4): 12 front views (including near-collinear clusters) + 4 back views
+  //   -> exercises Phase 1 (top-8), Phase 2 (20x20 octahedral DirMask), Phase 3 (seen_mask fill),
+  //      and Phase 5 opposing-hemisphere split + world normal filtering.
+  // - Cluster B (x~65, z=5): 2 consistent views -> exercises two-view blend & LRU paging.
+  // - Cluster C (x~140, z=32): 4 Tier-2 views at 32 m -> exercises Phase 4 Tier-2 & t2_slots.
+  constexpr uint32_t kNumViews = 22u;
+  model.images.resize(kNumViews);
+  ShutterMotion motion;
+  motion.axis = 1;
+  motion.readout = {0.025, 0.025};
+  motion.rotation.assign(kNumViews, Eigen::Vector3d::Zero());
+  motion.velocity.assign(kNumViews, Eigen::Vector3d::Zero());
+
+  auto set_cam = [&](uint32_t id, uint32_t cam_id, const Eigen::Vector3d& center,
+                     const Eigen::Matrix3d& rot, const Eigen::Vector3d& w_rot,
+                     const Eigen::Vector3d& vel) {
+    model.images[id].camera = cam_id;
+    model.images[id].registered = true;
+    const Eigen::Quaterniond q(rot);
+    model.images[id].pose.Set(q, -(rot * center));
+    motion.rotation[id] = w_rot;
+    motion.velocity[id] = vel;
+  };
+
+  const Eigen::Matrix3d rot_front = Eigen::Matrix3d::Identity();
+  // 12 front cameras (ids 0..11): 6 close + 6 slightly farther / collinear so Phase 2 skips some
+  // and Phase 3 fills remaining slots up to 12.
+  for (uint32_t i = 0; i < 12u; ++i) {
+    const double ox = -0.8 + 0.25 * double(i % 6);
+    const double oy = (i < 6u) ? -0.15 : 0.15;
+    const double oz = (i < 6u) ? 0.0 : -0.35;
+    set_cam(i, i % 2u, Eigen::Vector3d(ox, oy, oz), rot_front,
+            Eigen::Vector3d(0.012 * (double(i % 5) - 2.0), -0.008, 0.006),
+            Eigen::Vector3d(0.6, -0.25, 0.15));
+  }
+  // 4 back cameras (ids 12..15) looking -Z from z=8.0 at the same thin wall z=4.0.
+  Eigen::Matrix3d rot_back;
+  rot_back << -1, 0, 0, 0, 1, 0, 0, 0, -1;
+  for (uint32_t i = 0; i < 4u; ++i) {
+    const double ox = -0.45 + 0.30 * double(i);
+    set_cam(12u + i, i % 2u, Eigen::Vector3d(ox, 0.05, 8.0), rot_back,
+            Eigen::Vector3d(-0.01, 0.012, 0.005), Eigen::Vector3d(-0.5, 0.2, 0.1));
+  }
+  // 2 Cluster B cameras (ids 16..17) near x=65.0 looking +Z at wall z=5.0.
+  set_cam(16u, 0u, Eigen::Vector3d(64.8, 0.0, 0.0), rot_front, Eigen::Vector3d(0.01, 0.0, 0.0),
+          Eigen::Vector3d(0.4, 0.0, 0.0));
+  set_cam(17u, 1u, Eigen::Vector3d(65.2, 0.0, 0.0), rot_front, Eigen::Vector3d(-0.01, 0.0, 0.0),
+          Eigen::Vector3d(0.4, 0.0, 0.0));
+  // 4 Cluster C Tier-2 cameras (ids 18..21) near x=140.0, z=0.0 looking +Z at wall z=32.0 (32 m).
+  for (uint32_t i = 0; i < 4u; ++i) {
+    const double ox = 138.5 + 1.0 * double(i);
+    const double oy = (i % 2 == 0) ? -0.5 : 0.5;
+    set_cam(18u + i, i % 2u, Eigen::Vector3d(ox, oy, 0.0), rot_front,
+            Eigen::Vector3d(0.005, -0.005, 0.0), Eigen::Vector3d(0.3, 0.1, 0.0));
+  }
+
+  // Heterogeneous lens grid sizes to verify packed pixel_offset and slot_stride_px_ paging.
+  std::array<PhotometricCamGrid, 2> grids{};
+  grids[0].width = 64;
+  grids[0].height = 64;
+  grids[1].width = 56;
+  grids[1].height = 48;
+  for (int c = 0; c < 2; ++c) {
+    grids[c].scale_x = double(grids[c].width) / double(model.cameras[c].width);
+    grids[c].scale_y = double(grids[c].height) / double(model.cameras[c].height);
+  }
+
+  auto build_views = [&](const ShutterMotion& mot, const fs::path& out_path) {
+    std::vector<DiffuseViewRecord> views;
+    views.reserve(kNumViews);
+    for (uint32_t id = 0; id < kNumViews; ++id) {
+      const uint32_t cid = model.images[id].camera;
+      const Camera& cam = model.cameras[cid];
+      const int gw = grids[cid].width;
+      const int gh = grids[cid].height;
+      const auto& pose = model.images[id].pose;
+      const Eigen::Matrix3d rot = pose.Rotation().toRotationMatrix();
+      const Eigen::Vector3d center = pose.Center();
+
+      DiffuseViewRecord rec;
+      rec.image_id = id;
+      rec.camera_id = cid;
+      rec.depth_mm = Image::Create(gw, gh, 1, PixelType::U16, false);
+      rec.diffuse_weight = Image::Create(gw, gh, 1, PixelType::U8, false);
+      rec.srgb_cal = Image::Create(gw, gh, 3, PixelType::U8, false);
+
+      const double plane_z = (id < 16u) ? 4.0 : (id < 18u ? 5.0 : 32.0);
+      const std::array<uint8_t, 3> color =
+          (id < 12u) ? std::array<uint8_t, 3>{uint8_t(42 + (id % 3) * 2), uint8_t(162 + (id % 3)),
+                                              76}
+          : (id < 16u) ? std::array<uint8_t, 3>{220, 40, 40}
+          : (id < 18u) ? std::array<uint8_t, 3>{uint8_t(90 + (id - 16u) * 2), 120, 210}
+                       : std::array<uint8_t, 3>{uint8_t(180 + (id - 18u)), 145, 60};
+
+      for (int y = 0; y < gh; ++y) {
+        const double py = (double(y) + 0.5) / grids[cid].scale_y;
+        for (int x = 0; x < gw; ++x) {
+          const double px = (double(x) + 0.5) / grids[cid].scale_x;
+          rec.depth_mm.At<uint16_t>(y, x) = 0u;
+          rec.diffuse_weight.At<uint8_t>(y, x) = 0u;
+          uint8_t* rgb = &rec.srgb_cal.At<uint8_t>(y, x, 0);
+          rgb[0] = color[0];
+          rgb[1] = color[1];
+          rgb[2] = color[2];
+
+          Eigen::Vector3d ray_cam;
+          try {
+            ray_cam = cam.Ray({px, py});
+          } catch (...) {
+            continue;
+          }
+          if (!ray_cam.allFinite() || ray_cam.z() <= 0.1)
+            continue;
+          const double s = mot.Fraction(cam, {px, py});
+          const Eigen::Matrix3d r_rs = RodriguesMatrix(-s * mot.rotation[id]);
+          const Eigen::Vector3d ray_ref = r_rs * ray_cam;
+          const Eigen::Vector3d ray_world = rot.transpose() * ray_ref;
+          const Eigen::Vector3d origin_world =
+              center + rot.transpose() * (s * mot.readout[cid] * mot.velocity[id]);
+          if (std::abs(ray_world.z()) < 1e-6)
+            continue;
+          const double t = (plane_z - origin_world.z()) / ray_world.z();
+          if (t <= 0.3 || t >= 60.0)
+            continue;
+          rec.depth_mm.At<uint16_t>(y, x) =
+              static_cast<uint16_t>(std::clamp(int(std::lround(t * 1000.0)), 1, 65535));
+          rec.diffuse_weight.At<uint8_t>(y, x) = 255u;
+        }
+      }
+      views.push_back(std::move(rec));
+    }
+    WriteDiffuseViewsArchive(out_path, grids, views);
+  };
+
+  const fs::path views_path = tmp.path / "diffuse_views.bin";
+  build_views(motion, views_path);
+
+  struct TestPt {
+    float x, y, z;
+    uint8_t r, g, b;
+  };
+  std::vector<TestPt> pts;
+  for (int iy = -4; iy <= 4; ++iy) {
+    for (int ix = -4; ix <= 4; ++ix) {
+      pts.push_back({0.16f * float(ix), 0.16f * float(iy), 4.0f, 11, 22, 33});
+      pts.push_back({65.0f + 0.16f * float(ix), 0.16f * float(iy), 5.0f, 44, 55, 66});
+      pts.push_back({140.0f + 0.50f * float(ix), 0.50f * float(iy), 32.0f, 77, 66, 55});
+    }
+  }
+  const size_t idx_far = pts.size();
+  pts.push_back({300.0f, 300.0f, 10.0f, 99, 88, 77});
+  const size_t idx_huge = pts.size();
+  pts.push_back({1e20f, -1e20f, 0.0f, 21, 43, 65});
+
+  auto make_ply_buf = [&]() {
+    std::vector<uint8_t> buf(pts.size() * 27u, 0u);
+    for (size_t i = 0; i < pts.size(); ++i) {
+      const float xyz[3] = {pts[i].x, pts[i].y, pts[i].z};
+      std::memcpy(buf.data() + i * 27u, xyz, 12u);
+      buf[i * 27u + 24u] = pts[i].r;
+      buf[i * 27u + 25u] = pts[i].g;
+      buf[i * 27u + 26u] = pts[i].b;
+    }
+    return buf;
+  };
+
+  auto write_raw_ply = [&](const fs::path& p, const std::vector<uint8_t>& buf) {
+    const std::string header =
+        "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(pts.size()) +
+        "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty "
+        "float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar "
+        "blue\nend_header\n";
+    std::ofstream out(p, std::ios::binary);
+    out.write(header.data(), std::streamsize(header.size()));
+    out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+    Require(bool(out), "Failed writing raw synthetic PLY");
+  };
+
+  auto make_shards = [&](const fs::path& dir) {
+    fs::create_directories(dir);
+    InitShardIndex idx;
+    idx.tile_size_m = 50.0;
+    // Shards only store bounded finite coordinates (exclude idx_huge for clean tile index).
+    std::map<std::pair<int32_t, int32_t>, std::vector<TestPt>> buckets;
+    uint64_t finite_total = 0;
+    for (size_t i = 0; i < idx_huge; ++i) {
+      const auto& p = pts[i];
+      const int32_t gx = int32_t(std::floor(double(p.x) / 50.0));
+      const int32_t gy = int32_t(std::floor(double(p.y) / 50.0));
+      buckets[{gx, gy}].push_back(p);
+      ++finite_total;
+    }
+    idx.total_points = finite_total;
+    idx.world_min = {-1.0, -1.0, 4.0};
+    idx.world_max = {300.0, 300.0, 32.0};
+    for (const auto& [coord, vec] : buckets) {
+      InitShardTileMeta tm{};
+      tm.gx = coord.first;
+      tm.gy = coord.second;
+      tm.z_min = 1e9f;
+      tm.z_max = -1e9f;
+      tm.point_count = vec.size();
+      std::ofstream out(dir / InitShardTileFilename(tm.gx, tm.gy), std::ios::binary);
+      for (const auto& p : vec) {
+        tm.z_min = std::min(tm.z_min, p.z);
+        tm.z_max = std::max(tm.z_max, p.z);
+        uint8_t rec[15]{};
+        const float xyz[3] = {p.x, p.y, p.z};
+        std::memcpy(rec, xyz, 12u);
+        rec[12] = p.r;
+        rec[13] = p.g;
+        rec[14] = p.b;
+        out.write(reinterpret_cast<const char*>(rec), 15);
+      }
+      idx.tiles.push_back(tm);
+    }
+    WriteInitShardIndex(dir / "index.bin", idx);
+  };
+
+  auto read_shard_rgb = [](const fs::path& dir) {
+    const InitShardIndex idx = VerifyInitShards(dir);
+    Require((idx.flags & InitShardIndex::kFlagDiffuseRecolored) != 0u,
+            "InitShardIndex kFlagDiffuseRecolored must be set after recoloring");
+    std::vector<uint8_t> rgb;
+    for (const auto& t : idx.tiles) {
+      std::ifstream in(dir / InitShardTileFilename(t.gx, t.gy), std::ios::binary);
+      std::vector<uint8_t> raw(size_t(t.point_count) * 15u);
+      in.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
+      Require(bool(in), "Failed reading recolored shard tile");
+      for (uint64_t i = 0; i < t.point_count; ++i) {
+        rgb.push_back(raw[size_t(i) * 15u + 12u]);
+        rgb.push_back(raw[size_t(i) * 15u + 13u]);
+        rgb.push_back(raw[size_t(i) * 15u + 14u]);
+      }
+    }
+    return rgb;
+  };
+
+  // 1) CPU reference run
+  std::vector<uint8_t> cpu_buf = make_ply_buf();
+  const fs::path cpu_shards = tmp.path / "shards_cpu";
+  make_shards(cpu_shards);
+  DiffuseRecolorer cpu_rec(model, &motion, views_path, 4, 0, /*force_cpu=*/true);
+  const Json cpu_ply_rep = cpu_rec.RecolorPlyBuffer(cpu_buf, pts.size(), tmp.path / "cpu.ply");
+  const Json cpu_sh_rep = cpu_rec.RecolorInitShards(cpu_shards);
+  const std::vector<uint8_t> cpu_sh_rgb = read_shard_rgb(cpu_shards);
+
+  // Expect Cluster A (81 pts) + Cluster B (81 pts, two-view) + Cluster C (81 pts, Tier-2) = 243 recolored.
+  Require(cpu_ply_rep.at("recolored_points").get<uint64_t>() == 243u,
+          "Expected all 3 clusters (Tier-1, two-view, Tier-2) to recolor");
+  Require(cpu_ply_rep.at("recolored_two_view").get<uint64_t>() == 81u,
+          "Expected Cluster B to exercise consistent two-view recoloring");
+  Require(cpu_ply_rep.at("fallback_points").get<uint64_t>() == 2u,
+          "Expected far and extreme-coord vertices to fall back");
+  // Cluster A front (G~162) vs red back (R=220), Cluster C Tier-2 (R~181, G=145, B=60).
+  Require(cpu_buf[24u] < 80u && cpu_buf[25u] > 140u,
+          "Expected Cluster A opposing-hemisphere split to select front-facing surface color");
+  Require(cpu_buf[2u * 27u + 24u] > 160u && cpu_buf[2u * 27u + 26u] < 90u,
+          "Expected Cluster C to recolor via Phase 4 Tier-2 (25..50 m) views");
+
+  auto check_fallbacks_preserved = [&](const std::vector<uint8_t>& buf, const char* tag) {
+    auto eq = [&](size_t idx, uint8_t r, uint8_t g, uint8_t b) {
+      return buf[idx * 27u + 24u] == r && buf[idx * 27u + 25u] == g && buf[idx * 27u + 26u] == b;
+    };
+    Require(eq(idx_far, 99, 88, 77), std::string("Far fallback RGB altered in ") + tag);
+    Require(eq(idx_huge, 21, 43, 65), std::string("Extreme-coord vertex RGB altered in ") + tag);
+  };
+  check_fallbacks_preserved(cpu_buf, "cpu");
+
+  // Verify NaN vertices neither crash nor get overwritten, and VerifyInitializationPly cleans up
+  // the temporary .recolor.pending file on rejection.
+  for (const bool nan_cpu : {true, false}) {
+    std::vector<uint8_t> nan_buf(2u * 27u, 0u);
+    const float good_xyz[3] = {0.0f, 0.0f, 4.0f};
+    const float nan_xyz[3] = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 4.0f};
+    std::memcpy(nan_buf.data(), good_xyz, 12u);
+    nan_buf[24u] = 11;
+    nan_buf[25u] = 22;
+    nan_buf[26u] = 33;
+    std::memcpy(nan_buf.data() + 27u, nan_xyz, 12u);
+    nan_buf[27u + 24u] = 12;
+    nan_buf[27u + 25u] = 34;
+    nan_buf[27u + 26u] = 56;
+    const fs::path nan_ply = tmp.path / (nan_cpu ? "nan_cpu.ply" : "nan_gpu.ply");
+    fs::path nan_pending = nan_ply;
+    nan_pending += ".recolor.pending";
+    bool threw = false;
+    try {
+      DiffuseRecolorer(model, &motion, views_path, 4, 0, nan_cpu)
+          .RecolorPlyBuffer(nan_buf, 2u, nan_ply);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    Require(threw, "NaN vertex PLY must be rejected by VerifyInitializationPly");
+    Require(!fs::exists(nan_ply) && !fs::exists(nan_pending),
+            "Rejected NaN PLY must clean up temporary .recolor.pending file");
+    Require(nan_buf[27u + 24u] == 12 && nan_buf[27u + 25u] == 34 && nan_buf[27u + 26u] == 56,
+            "NaN vertex RGB must remain untouched during recoloring");
+    Require(nan_buf[24u] < 80u && nan_buf[25u] > 140u,
+            "Valid sibling vertex alongside NaN must still recolor normally");
+  }
+
+  // 2) GPU full-resident (22 views + host RAM release),
+  // 3) GPU LRU paged (16 slots < 22 views -> cross-tile eviction while all 3 clusters run on GPU),
+  // 4) GPU sub-cell overflow -> aggregated CPU fallback for Cluster A (6 slots < 16 views) + GPU for B & C.
+  const std::array<std::pair<const char*, uint32_t>, 3> modes = {
+      {{"gpu_full", 0u}, {"gpu_paged_16", 16u}, {"gpu_fallback_6", 6u}}};
+  for (const auto& [tag, max_slots] : modes) {
+    std::vector<uint8_t> buf = make_ply_buf();
+    const fs::path sh_dir = tmp.path / (std::string("shards_") + tag);
+    make_shards(sh_dir);
+    DiffuseRecolorer rec(model, &motion, views_path, 4, max_slots, /*force_cpu=*/false);
+    const fs::path out_ply = tmp.path / (std::string(tag) + ".ply");
+    const Json ply_rep = rec.RecolorPlyBuffer(buf, pts.size(), out_ply);
+    const Json sh_rep = rec.RecolorInitShards(sh_dir);
+    const std::vector<uint8_t> sh_rgb = read_shard_rgb(sh_dir);
+
+    check_fallbacks_preserved(buf, tag);
+    Require(ply_rep.at("recolored_points") == cpu_ply_rep.at("recolored_points") &&
+                ply_rep.at("recolored_two_view") == cpu_ply_rep.at("recolored_two_view") &&
+                ply_rep.at("fallback_points") == cpu_ply_rep.at("fallback_points"),
+            std::string("PLY summary mismatch vs CPU reference for mode ") + tag);
+    Require(sh_rep.at("recolored_points") == cpu_sh_rep.at("recolored_points") &&
+                sh_rep.at("recolored_two_view") == cpu_sh_rep.at("recolored_two_view"),
+            std::string("InitShards summary mismatch vs CPU reference for mode ") + tag);
+
+    int max_ply_diff = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+      for (size_t c = 0; c < 3u; ++c) {
+        max_ply_diff = std::max(
+            max_ply_diff,
+            std::abs(int(buf[i * 27u + 24u + c]) - int(cpu_buf[i * 27u + 24u + c])));
+      }
+    }
+    Require(max_ply_diff <= 2,
+            std::string("PLY RGB diff vs CPU exceeded 2 LSB for mode ") + tag + ": " +
+                std::to_string(max_ply_diff));
+
+    int max_sh_diff = 0;
+    Require(sh_rgb.size() == cpu_sh_rgb.size(), "Shard RGB byte count mismatch");
+    for (size_t i = 0; i < sh_rgb.size(); ++i)
+      max_sh_diff = std::max(max_sh_diff, std::abs(int(sh_rgb[i]) - int(cpu_sh_rgb[i])));
+    Require(max_sh_diff <= 2,
+            std::string("InitShards RGB diff vs CPU exceeded 2 LSB for mode ") + tag + ": " +
+                std::to_string(max_sh_diff));
+
+    // Also verify RecolorPlyFile matches RecolorPlyBuffer byte-for-byte on full-resident mode.
+    if (max_slots == 0u) {
+      const fs::path file_ply = tmp.path / "gpu_file.ply";
+      write_raw_ply(file_ply, make_ply_buf());
+      const Json file_rep = rec.RecolorPlyFile(file_ply);
+      Require(file_rep.at("recolored_points") == ply_rep.at("recolored_points"),
+              "RecolorPlyFile recolored count mismatch vs RecolorPlyBuffer");
+      std::ifstream in_a(out_ply, std::ios::binary), in_b(file_ply, std::ios::binary);
+      std::vector<uint8_t> ba((std::istreambuf_iterator<char>(in_a)), {});
+      std::vector<uint8_t> bb((std::istreambuf_iterator<char>(in_b)), {});
+      Require(ba == bb, "RecolorPlyFile output must match RecolorPlyBuffer byte-for-byte");
+    }
+  }
+
+  // 5) Column rolling-shutter axis (rs_axis == 0) parity check.
+  ShutterMotion col_motion = motion;
+  col_motion.axis = 0;
+  const fs::path col_views_path = tmp.path / "diffuse_views_col.bin";
+  build_views(col_motion, col_views_path);
+  std::vector<uint8_t> col_cpu = make_ply_buf();
+  std::vector<uint8_t> col_gpu = make_ply_buf();
+  DiffuseRecolorer(model, &col_motion, col_views_path, 4, 0, true)
+      .RecolorPlyBuffer(col_cpu, pts.size(), tmp.path / "col_cpu.ply");
+  DiffuseRecolorer(model, &col_motion, col_views_path, 4, 0, false)
+      .RecolorPlyBuffer(col_gpu, pts.size(), tmp.path / "col_gpu.ply");
+  int max_col_diff = 0;
+  for (size_t i = 0; i < pts.size(); ++i)
+    for (size_t c = 0; c < 3u; ++c)
+      max_col_diff = std::max(
+          max_col_diff, std::abs(int(col_gpu[i * 27u + 24u + c]) - int(col_cpu[i * 27u + 24u + c])));
+  Require(max_col_diff <= 2,
+          "Column rolling-shutter GPU vs CPU RGB diff exceeded 2 LSB: " +
+              std::to_string(max_col_diff));
+}
+
 }  // namespace geosun
