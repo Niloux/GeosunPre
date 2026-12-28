@@ -1,4 +1,5 @@
 #include "test_common.h"
+#include "io/init_shards.h"
 
 namespace geosun {
 
@@ -3457,6 +3458,156 @@ void TestSupervisionMapGsdGsnCodecAndChecks() {
     const Image full_back = DecodeSupervisionNormalGsn(full_bytes.data(), full_bytes.size(), &hdr);
     Require(hdr.valid_pixels == norm_full.Pixels() && full_back.bytes == norm_full.bytes,
             "GSN 100%-valid normal roundtrip mismatch");
+  }
+}
+
+void TestInitShardsExportVerifyAndCorruptionChecks() {
+  TempDirGuard tmp("init_shards");
+  const Eigen::Vector3d origin(0.0, 0.0, 0.0);
+  const Eigen::Vector3d scale(0.001, 0.001, 0.001);
+  auto to_raw = [&](const Eigen::Vector3d& w) -> std::array<int32_t, 3> {
+    return {int32_t(std::llround((w.x() - origin.x()) / scale.x())),
+            int32_t(std::llround((w.y() - origin.y()) / scale.y())),
+            int32_t(std::llround((w.z() - origin.z()) / scale.z()))};
+  };
+
+  // Create points spanning 4 distinct 2.0 m XY tiles ([-2, 2) x [-2, 2)) at Z=3.0 m.
+  std::vector<LasPoint> records;
+  for (int iy = -10; iy < 10; ++iy) {
+    for (int ix = -10; ix < 10; ++ix) {
+      const double x = (ix + 0.5) * 0.20;
+      const double y = (iy + 0.5) * 0.20;
+      for (int s = 0; s < 3; ++s) {
+        LasPoint p{};
+        p.raw = to_raw(Eigen::Vector3d(x + 0.01 * (s - 1), y + 0.01 * (s - 1), 3.0 + 0.05 * (ix & 3)));
+        p.classification = 2;
+        p.rgb = {uint16_t(10000 + (ix + 10) * 1000), uint16_t(20000 + (iy + 10) * 1000), 40000};
+        records.push_back(p);
+      }
+    }
+  }
+  const fs::path las_path = tmp.path / "scene.las";
+  WriteSyntheticLas12Format2(las_path, origin, scale, records);
+  const LasHeader hdr = ReadLasHeader(las_path);
+
+  Reconstruction model;
+  model.cameras[0] = MakeFisheyeCamera(0);
+  model.cameras[1] = MakeFisheyeCamera(1);
+  model.images.resize(1);
+  model.images[0].camera = 0;
+  model.images[0].registered = true;
+  model.images[0].pose = Pose{};
+
+  // Cap PLY to 150 points (< 400 reference voxels) so init_shards auto-triggers with ALL 400 voxels.
+  const fs::path ply_path = tmp.path / "points3D.ply";
+  const fs::path shards_dir = tmp.path / "init_shards";
+  const Json rep = ExportLasPly(
+      las_path, hdr, ply_path, 0.20, &model,
+      [](uint64_t) -> uint64_t { return 150ULL; }, {}, nullptr, 2, nullptr, {},
+      shards_dir, 2.0, false);
+
+  Require(rep.at("points").get<uint64_t>() == 150ULL,
+          "Capped PLY must obey global cap");
+  const uint64_t ref_voxels = rep.at("voxel_points_before_cap").get<uint64_t>();
+  Require(ref_voxels == 400ULL, "Expected 400 reference coarse voxels");
+  Require(rep.contains("init_shards") && rep.at("init_shards").is_object(),
+          "ExportLasPly must emit init_shards when ref_voxel_vertices > cap");
+  Require(rep.at("init_shards").at("points").get<uint64_t>() == ref_voxels,
+          "init_shards must preserve all reference coarse voxels");
+  Require(rep.at("init_shards").at("tiles").get<size_t>() == 4u,
+          "Expected 4 spatial tiles for [-2,2)x[-2,2) at 2.0m tile size");
+
+  const InitShardIndex verified = VerifyInitShards(shards_dir);
+  Require(verified.total_points == ref_voxels && verified.tiles.size() == 4u &&
+              std::abs(verified.tile_size_m - 2.0) < 1e-9,
+          "VerifyInitShards metadata mismatch");
+  for (const auto& t : verified.tiles) {
+    Require(t.point_count == 100ULL && t.z_max >= t.z_min,
+            "Each 2.0m quadrant tile should contain 100 voxels with valid Z bounds");
+  }
+
+  // Tamper checksum in index.bin -> must fail verification.
+  const fs::path index_path = shards_dir / "index.bin";
+  std::vector<uint8_t> raw;
+  {
+    std::ifstream in(index_path, std::ios::binary);
+    raw.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  auto tampered = raw;
+  tampered[12] ^= 0xFFu;
+  {
+    std::ofstream out(index_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(tampered.data()),
+              static_cast<std::streamsize>(tampered.size()));
+  }
+  InitShardIndex bad_idx;
+  std::string err;
+  Require(!TryReadInitShardIndex(index_path, bad_idx, err),
+          "Corrupted init_shards index checksum must be rejected");
+  // Restore index and truncate one tile -> VerifyInitShards must throw.
+  {
+    std::ofstream out(index_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(raw.data()),
+              static_cast<std::streamsize>(raw.size()));
+  }
+  const fs::path tile0 =
+      shards_dir / InitShardTileFilename(verified.tiles[0].gx, verified.tiles[0].gy);
+  fs::resize_file(tile0, fs::file_size(tile0) - 5u);
+  bool threw_trunc = false;
+  try {
+    (void)VerifyInitShards(shards_dir);
+  } catch (const std::runtime_error&) {
+    threw_trunc = true;
+  }
+  Require(threw_trunc, "Truncated init_shard tile must throw in VerifyInitShards");
+
+  // Truncated index.bin (< 92 bytes) must be rejected cleanly.
+  const fs::path short_index = tmp.path / "short_index.bin";
+  {
+    std::ofstream out(short_index, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(raw.data()), 91);
+  }
+  Require(!TryReadInitShardIndex(short_index, bad_idx, err),
+          "Index shorter than 92 bytes must be rejected");
+
+  // Duplicate (gx, gy) tile entries in index.bin must be rejected (even with valid checksum).
+  {
+    std::vector<uint8_t> dup_buf;
+    dup_buf.insert(dup_buf.end(), InitShardIndex::kMagic.begin(), InitShardIndex::kMagic.end());
+    const uint32_t ver = InitShardIndex::kVersion;
+    const uint32_t flags = 0u;
+    const double ts = 2.0;
+    const std::array<double, 3> wmin{0.0, 0.0, 0.0};
+    const std::array<double, 3> wmax{2.0, 2.0, 3.0};
+    const uint64_t tot = 20u;
+    const uint32_t cnt = 2u;
+    detail::AppendPodLe(dup_buf, ver);
+    detail::AppendPodLe(dup_buf, flags);
+    detail::AppendPodLe(dup_buf, ts);
+    for (double v : wmin) detail::AppendPodLe(dup_buf, v);
+    for (double v : wmax) detail::AppendPodLe(dup_buf, v);
+    detail::AppendPodLe(dup_buf, tot);
+    detail::AppendPodLe(dup_buf, cnt);
+    for (int k = 0; k < 2; ++k) {
+      const int32_t gx = 1, gy = -2;
+      const float z0 = 0.0f, z1 = 3.0f;
+      const uint64_t pts = 10u;
+      detail::AppendPodLe(dup_buf, gx);
+      detail::AppendPodLe(dup_buf, gy);
+      detail::AppendPodLe(dup_buf, z0);
+      detail::AppendPodLe(dup_buf, z1);
+      detail::AppendPodLe(dup_buf, pts);
+    }
+    const uint64_t h = detail::SceneBundleFnv1a64(dup_buf.data(), dup_buf.size());
+    detail::AppendPodLe(dup_buf, h);
+    const fs::path dup_index = tmp.path / "dup_index.bin";
+    {
+      std::ofstream out(dup_index, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(dup_buf.data()),
+                static_cast<std::streamsize>(dup_buf.size()));
+    }
+    Require(!TryReadInitShardIndex(dup_index, bad_idx, err),
+            "Duplicate (gx, gy) tile entries in init_shards index must be rejected");
   }
 }
 

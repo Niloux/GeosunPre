@@ -51,6 +51,7 @@ struct SceneBundle {
     kFlagHasNormals = 1u << 11,
     kFlagHasSupervision = 1u << 12,
     kFlagHasSolidMaskBand = 1u << 13,
+    kFlagHasInitShards = 1u << 14,
   };
 
   struct RsCamera {

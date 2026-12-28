@@ -1,5 +1,6 @@
 #include "io/las.h"
 #include "io/cache.h"
+#include "io/init_shards.h"
 #include "geometry/model.h"
 
 #include <algorithm>
@@ -1132,7 +1133,8 @@ Json ExportLasPly(
     const std::function<void(const RoiCropBox&)>& on_roi_ready, const LasReachData* reach_cache,
     int workers, std::vector<uint8_t>* out_vertices_buf,
     const std::function<void(const LasHeader&, const std::vector<LasPoint>&,
-                             std::vector<uint8_t>&)>& reach_point_filter) {
+                             std::vector<uint8_t>&)>& reach_point_filter,
+    const fs::path& init_shards_dir, double init_shard_tile_m, bool force_init_shards) {
   if (!std::isfinite(voxel) || voxel <= 0 || fs::absolute(las) == fs::absolute(output))
     throw std::runtime_error("Invalid PLY voxel size or output");
   if (!out_vertices_buf && fs::exists(output))
@@ -2000,6 +2002,168 @@ Json ExportLasPly(
   std::vector<Eigen::Vector3d> roi_samples;
   std::array<uint64_t, 4> tier_points{};
   uint64_t corridor_points = 0;
+
+  Json init_shards_summary = nullptr;
+  if (model && !init_shards_dir.empty() && ref_voxel_vertices > 0 &&
+      (ref_voxel_vertices > las_cap || force_init_shards)) {
+    if (!std::isfinite(init_shard_tile_m) || init_shard_tile_m <= 0.0)
+      throw std::invalid_argument("init_shard_tile_m must be finite and positive");
+    const fs::path pending_shards = workspace / "init_shards_pending";
+    fs::create_directories(pending_shards);
+    struct TileKeyHash {
+      size_t operator()(uint64_t k) const noexcept {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        return size_t(k);
+      }
+    };
+    struct TileAcc {
+      InitShardTileMeta meta{};
+      std::vector<uint8_t> staging;
+      bool created = false;
+    };
+    std::unordered_map<uint64_t, TileAcc, TileKeyHash> tile_map;
+    size_t staged_records_total = 0;
+    constexpr size_t kPerTileFlushRecords = 4096u;
+    constexpr size_t kGlobalFlushRecords = 524288u;  // ~7.5 MiB bounded staging RAM
+
+    auto flush_tile = [&](TileAcc& acc) {
+      if (acc.staging.empty())
+        return;
+      const fs::path tile_file =
+          pending_shards / InitShardTileFilename(acc.meta.gx, acc.meta.gy);
+      const auto mode = std::ios::binary | (acc.created ? std::ios::app : std::ios::trunc);
+      std::ofstream out(tile_file, mode);
+      if (!out)
+        throw std::runtime_error("Cannot open init shard tile for write: " + tile_file.u8string());
+      out.write(reinterpret_cast<const char*>(acc.staging.data()),
+                static_cast<std::streamsize>(acc.staging.size()));
+      out.close();
+      if (!out)
+        throw std::runtime_error("Failed writing init shard tile: " + tile_file.u8string());
+      acc.created = true;
+      staged_records_total -= acc.staging.size() / kInitShardRecordBytes;
+      acc.staging.clear();
+    };
+
+    Eigen::Vector3d shard_min = Eigen::Vector3d::Constant(INFINITY);
+    Eigen::Vector3d shard_max = Eigen::Vector3d::Constant(-INFINITY);
+    uint64_t shard_total_points = 0;
+    std::vector<ScoredVertex> shard_read_buf(131072u);
+
+    auto append_scored_slice = [&](const ScoredVertex* data, size_t n) {
+      for (size_t k = 0; k < n; ++k) {
+        const uint8_t* v = data[k].vertex;
+        float xyz[3];
+        std::memcpy(xyz, v, sizeof(xyz));
+        if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+          continue;
+        const int32_t gx = static_cast<int32_t>(std::floor(double(xyz[0]) / init_shard_tile_m));
+        const int32_t gy = static_cast<int32_t>(std::floor(double(xyz[1]) / init_shard_tile_m));
+        const uint64_t key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(gx)) << 32) |
+            static_cast<uint64_t>(static_cast<uint32_t>(gy));
+        auto it = tile_map.find(key);
+        if (it == tile_map.end()) {
+          TileAcc acc;
+          acc.meta.gx = gx;
+          acc.meta.gy = gy;
+          acc.meta.z_min = xyz[2];
+          acc.meta.z_max = xyz[2];
+          acc.meta.point_count = 0;
+          it = tile_map.emplace(key, std::move(acc)).first;
+        }
+        auto& acc = it->second;
+        acc.meta.z_min = std::min(acc.meta.z_min, xyz[2]);
+        acc.meta.z_max = std::max(acc.meta.z_max, xyz[2]);
+        ++acc.meta.point_count;
+        const size_t off = acc.staging.size();
+        acc.staging.resize(off + kInitShardRecordBytes);
+        std::memcpy(acc.staging.data() + off, v, 12u);
+        std::memcpy(acc.staging.data() + off + 12u, v + 24u, 3u);
+        ++staged_records_total;
+        ++shard_total_points;
+        for (int axis = 0; axis < 3; ++axis) {
+          shard_min[axis] = std::min(shard_min[axis], double(xyz[axis]));
+          shard_max[axis] = std::max(shard_max[axis], double(xyz[axis]));
+        }
+        if (acc.staging.size() >= kPerTileFlushRecords * kInitShardRecordBytes)
+          flush_tile(acc);
+        if (staged_records_total >= kGlobalFlushRecords) {
+          std::vector<TileAcc*> dirty;
+          dirty.reserve(tile_map.size());
+          for (auto& kv : tile_map) {
+            if (!kv.second.staging.empty())
+              dirty.push_back(&kv.second);
+          }
+          std::sort(dirty.begin(), dirty.end(), [](const TileAcc* a, const TileAcc* b) {
+            return a->staging.size() > b->staging.size();
+          });
+          const size_t target_records = kGlobalFlushRecords / 2u;
+          for (TileAcc* acc_ptr : dirty) {
+            if (staged_records_total <= target_records)
+              break;
+            flush_tile(*acc_ptr);
+          }
+        }
+      }
+    };
+
+    for (const StreamKind sk : {StreamKind::CoarseL0, StreamKind::CoarseRest}) {
+      for (size_t i = 0; i < kPlyBuckets; ++i) {
+        const auto& st = bucket_results[i].streams[size_t(sk)];
+        if (!st.spilled) {
+          if (!st.mem.empty())
+            append_scored_slice(st.mem.data(), st.mem.size());
+        } else {
+          const uint64_t bytes = fs::file_size(st.disk_path);
+          if (bytes % sizeof(ScoredVertex) != 0)
+            throw std::runtime_error("Truncated scored PLY vertex cache during shard export");
+          uint64_t remaining = bytes / sizeof(ScoredVertex);
+          std::ifstream in(st.disk_path, std::ios::binary);
+          while (remaining > 0) {
+            const size_t chunk_n = size_t(std::min<uint64_t>(remaining, shard_read_buf.size()));
+            if (!in.read(reinterpret_cast<char*>(shard_read_buf.data()),
+                         std::streamsize(chunk_n * sizeof(ScoredVertex))))
+              throw std::runtime_error("Cannot read scored PLY vertex cache during shard export");
+            remaining -= chunk_n;
+            append_scored_slice(shard_read_buf.data(), chunk_n);
+          }
+        }
+      }
+    }
+    InitShardIndex shard_index;
+    shard_index.tile_size_m = init_shard_tile_m;
+    shard_index.total_points = shard_total_points;
+    if (shard_total_points > 0) {
+      shard_index.world_min = {shard_min.x(), shard_min.y(), shard_min.z()};
+      shard_index.world_max = {shard_max.x(), shard_max.y(), shard_max.z()};
+    }
+    shard_index.tiles.reserve(tile_map.size());
+    for (auto& kv : tile_map) {
+      flush_tile(kv.second);
+      if (kv.second.meta.point_count > 0)
+        shard_index.tiles.push_back(kv.second.meta);
+    }
+    std::sort(shard_index.tiles.begin(), shard_index.tiles.end(),
+              [](const InitShardTileMeta& a, const InitShardTileMeta& b) {
+                return a.gx < b.gx || (a.gx == b.gx && a.gy < b.gy);
+              });
+    if (shard_total_points > 0) {
+      WriteInitShardIndex(pending_shards / "index.bin", shard_index);
+      if (const auto parent = init_shards_dir.parent_path(); !parent.empty())
+        fs::create_directories(parent);
+      RemoveAll(init_shards_dir);
+      PublishDirectory(pending_shards, init_shards_dir);
+      init_shards_summary = {{"format", "gsis_v1"},
+                             {"tile_size_m", init_shard_tile_m},
+                             {"tiles", shard_index.tiles.size()},
+                             {"points", shard_index.total_points},
+                             {"diffuse_recolored", false}};
+    }
+  }
+
   if (model) {
     // Release unused stream buffers before allocating the output vertex buffer.
     for (auto& br : bucket_results) {
@@ -2278,6 +2442,8 @@ Json ExportLasPly(
     result["tier_points"] = {tier_points[0], tier_points[1], tier_points[2], tier_points[3]};
     result["max_range_m"] = MaxPlyRange;
     result["max_points"] = effective_max_points;
+    if (!init_shards_summary.is_null())
+      result["init_shards"] = std::move(init_shards_summary);
     if (!roi.is_null())
       result["roi_cropbox"] = std::move(roi);
   }

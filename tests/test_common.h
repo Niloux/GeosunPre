@@ -404,5 +404,6 @@ void TestB2SkyRefineCudaParityAndPoolConcurrency();
 void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos();
 void TestB4RecheckLasFeaturesAndTracksParity();
 void TestSupervisionMapGsdGsnCodecAndChecks();
+void TestInitShardsExportVerifyAndCorruptionChecks();
 
 }  // namespace geosun

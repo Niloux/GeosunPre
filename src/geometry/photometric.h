@@ -89,4 +89,8 @@ Json RecolorPlyDiffuseBuffer(std::vector<uint8_t>& vertices_buf, uint64_t vertex
                              const fs::path& ply_path, const Reconstruction& model,
                              const ShutterMotion* motion, const fs::path& diffuse_views_path,
                              int workers);
+// Stream-recolors spatial init shards (GSIS0001) in bounded RAM chunks and marks index.bin recolored.
+Json RecolorInitShardsDiffuse(const fs::path& shards_dir, const Reconstruction& model,
+                              const ShutterMotion* motion, const fs::path& diffuse_views_path,
+                              int workers);
 }  // namespace geosun

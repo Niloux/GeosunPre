@@ -93,6 +93,8 @@ Json ExportLasPly(
     const LasReachData* reach_cache = nullptr, int workers = 0,
     std::vector<uint8_t>* out_vertices_buf = nullptr,
     const std::function<void(const LasHeader&, const std::vector<LasPoint>&,
-                             std::vector<uint8_t>&)>& reach_point_filter = {});
+                             std::vector<uint8_t>&)>& reach_point_filter = {},
+    const fs::path& init_shards_dir = {}, double init_shard_tile_m = 50.0,
+    bool force_init_shards = false);
 void VerifyInitializationPly(const fs::path& path, uint64_t points);
 }  // namespace geosun

@@ -3,6 +3,7 @@
 #include "io/cache.h"
 #include "io/colmap.h"
 #include "io/crop.h"
+#include "io/init_shards.h"
 #include "io/las.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
@@ -456,7 +457,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                 scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
                 cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
                 reach_data.get(), ply_workers, run_recolor ? &ply_vertices_buf : nullptr,
-                reach_filter);
+                reach_filter, pending / "sparse/0/init_shards", 50.0, false);
           }
           roi_guard.Fulfill(std::nullopt);
           if (run_recolor) {
@@ -467,6 +468,13 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
             init["color"] = "calibrated_multi_view_diffuse_srgb";
             init["diffuse_recoloring"] = diffuse_ply;
             init["ply_size_bytes"] = fs::file_size(pending / "sparse/0/points3D.ply");
+            if (init.contains("init_shards") && init.at("init_shards").is_object()) {
+              const Json diffuse_shards = RecolorInitShardsDiffuse(
+                  pending / "sparse/0/init_shards", selected,
+                  rolling ? &uncropped_motion : nullptr, diffuse_views_path, recolor_workers);
+              init["init_shards"]["diffuse_recolored"] = true;
+              init["init_shards"]["diffuse_recoloring"] = diffuse_shards;
+            }
           }
           return init;
         });
@@ -644,6 +652,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     ApplyRoiCropBoxToBundle(initialization, bundle);
     bundle.init_point_count = initialization.at("points").get<uint64_t>();
     bundle.geom_point_count = initialization.at("voxel_points_before_cap").get<uint64_t>();
+    if (initialization.contains("init_shards") && initialization.at("init_shards").is_object())
+      bundle.flags |= SceneBundle::kFlagHasInitShards;
   }
   bundle.registered_images = static_cast<uint32_t>(registration.at("registered_images").get<size_t>());
   bundle.selected_images = static_cast<uint32_t>(registration.at("selected_images").get<size_t>());
@@ -881,6 +891,8 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
 
   if (bundle.init_point_count > 0)
     VerifyInitializationPly(sparse / "points3D.ply", bundle.init_point_count);
+  if ((bundle.flags & SceneBundle::kFlagHasInitShards) != 0)
+    (void)VerifyInitShards(sparse / "init_shards");
 
   Json delivery_supervision = nullptr;
   if (has_supervision && has_manifest && fs::is_regular_file(output / "supervision.json")) {

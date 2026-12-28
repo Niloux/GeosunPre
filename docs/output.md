@@ -10,6 +10,7 @@ OUTPUT/
   normals/{L,R}/**.JPG.gsn      # 默认生成，--no-las-supervision 省略（交付态位于 .gs/c2；GSSUP01 Zstd Oct16）
   sparse/0/{cameras,images,points3D,rigs,frames}.bin
   sparse/0/points3D.ply
+  sparse/0/init_shards/         # 可选（仅当基准体素点数超出 points3D.ply 上限时生成，GSIS0001 索引 + 50 m 空间瓦片高密初值）
   scene.dat                     # GSB1 v2 二进制场景包（ROI 裁剪框、点云统计、卷帘、深度范围与模糊权重）
   manifest.json                 # 以下明文 JSON 边车在交付态（GEOSUN_DELIVERY_MODE）省略
   quality.json
@@ -112,6 +113,7 @@ images         [{image_id, camera_id, name, rotation_rad[3], velocity_m_s[3], tr
 
 导出编排（[bundle_export.cpp](../src/export/bundle_export.cpp)）在写出 `sparse/0` 与监督产物后，同步写入带 FNV-1a-64 校验的二进制 `scene.dat`（魔数 `GSB1`、v2，定义见 [scene_bundle.h](../src/io/scene_bundle.h)）；`GeosunPre` 不再生成 `<output>/trainer.json`，也不再保留 `trainer-config` 旁路命令，训练超参数与自适应上限统一由 `GeosunSplat` 在加载数据集时通过运行时 `scene_policy` 以 `GeosunSplat` 内置调优默认值（`mrnf_defaults()`，GUI / headless / 交付构建同源）为基线，结合 `scene.dat` 与当前 GPU 总显存动态推导：
 
-- **写入 `scene.dat` 的场景与相机元数据**：`flags`（含 `kFlagHasCropbox`、`kFlagHasSolidMaskBand` 等 14 个能力标志位）、`registered_images`、`selected_images`、`init_point_count`、`geom_point_count`（抽稀前 `voxel_points_before_cap`）、可选定向 `roi_cropbox`（`cropbox` 6 边界与 `cropbox_rotation` `[rx, ry, rz]` 度，水平 ROI 为 `[0, 0, yaw]`）、卷帘开关与 L/R `readout_s`、每张已注册图像的 `camera_id`、`image_id`、相对路径名、`depth_range [min_distance_m, max_distance_m]`、卷帘运动参数与帧级光度权重 `blur_weight`。
+- **写入 `scene.dat` 的场景与相机元数据**：`flags`（含 `kFlagHasCropbox`、`kFlagHasSolidMaskBand`、`kFlagHasInitShards` 等 15 个能力标志位）、`registered_images`、`selected_images`、`init_point_count`、`geom_point_count`（抽稀前 `voxel_points_before_cap`）、可选定向 `roi_cropbox`（`cropbox` 6 边界与 `cropbox_rotation` `[rx, ry, rz]` 度，水平 ROI 为 `[0, 0, yaw]`）、卷帘开关与 L/R `readout_s`、每张已注册图像的 `camera_id`、`image_id`、相对路径名、`depth_range [min_distance_m, max_distance_m]`、卷帘运动参数与帧级光度权重 `blur_weight`。
+- **空间分块高密初值瓦片（`sparse/0/init_shards/`，`GSIS0001`）**：当基准参考体素点数 `voxel_points_before_cap` 超出 `points3D.ply` 上限时自动生成（并在 `scene.dat` 置位 `kFlagHasInitShards`，定义见 [init_shards.h](../src/io/init_shards.h)），供下游 `GeosunSplat` 分块训练按块边界流式按需加载未抽稀的 5 cm 高密初值点云而不爆显存/内存；目录包含 `index.bin`（84 字节小端文件头：8 B 魔数 `GSIS0001`、uint32 版本 `1`、uint32 `flags` 含 `kFlagDiffuseRecolored`、float64 `tile_size_m` 默认 `50.0`、float64 `world_min[3]`/`world_max[3]`、uint64 `total_points`、uint32 `tile_count`；随后 `tile_count` 条 24 字节瓦片记录 `int32 gx, gy`、`float32 z_min, z_max`、`uint64 point_count`；末尾 8 字节 FNV-1a-64 校验和，最小文件长度 92 字节，拒绝重复 `(gx, gy)` 与点数溢出）及各瓦片二进制文件 `t_%+05d_%+05d.bin`（每点紧凑 15 字节小端：`float32 x, y, z` + `uint8 r, g, b`）；启用多视角去反光漫反射重着色时同步逐瓦片原子重着色并置位 `kFlagDiffuseRecolored`，`check` 回读核验索引校验和、瓦片字节长度与全量坐标有限性。
 - **训练器侧 `scene_policy` 运行时推导**：下游 `GeosunSplat` 按 `registered_images` 与 `test_every` 计算 `N_train`，按 `(N_train / 550)^0.6` 缩放 `iterations` 与细化/重排序/评估步数调度，同步将 `sb_start_iter` 推迟至不早于 `min(grid_start + 3 * N_train, 30% * iterations)`，按 `geom_point_count`、视角数与本机 GPU 总显存推导 `max_cap`，并在启用裁剪盒时自动注入定向 `cropbox`；`scene.dat` 未声明监督或掩码时分别关闭深度/法向损失与掩码训练。
 - **交付态脱敏与独立复训**：在 `GEOSUN_DELIVERY_MODE` 下，交付包移除 `manifest.json`、`quality.json`、`initialization.json`、`supervision.json`、`rolling_shutter.json` 等明文 JSON 边车，并将 `masks/`、`depths/`、`normals/` 存入 `.gs/c0..c2`；已导出的交付包可直接脱离 `work/` 多次复用于独立训练。

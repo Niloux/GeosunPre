@@ -1,5 +1,6 @@
 #include "geometry/photometric_internal.h"
 #include "io/cache.h"
+#include "io/init_shards.h"
 #include "io/las.h"
 #include <cstring>
 #include <fstream>
@@ -835,5 +836,79 @@ Json RecolorPlyDiffuse(const fs::path& ply_path, const Reconstruction& model,
   VerifyInitializationPly(ply_path, vertex_count);
   return BuildRecolorSummary(vertex_count, recolored_points, fallback_points, recolored_two_view,
                              view_hist);
+}
+
+Json RecolorInitShardsDiffuse(const fs::path& shards_dir, const Reconstruction& model,
+                              const ShutterMotion* motion, const fs::path& diffuse_views_path,
+                              int workers) {
+  InitShardIndex idx = VerifyInitShards(shards_dir);
+  const DiffuseContext ctx = BuildDiffuseContext(model, diffuse_views_path);
+
+  uint64_t recolored_points = 0;
+  uint64_t fallback_points = 0;
+  uint64_t recolored_two_view = 0;
+  std::vector<uint32_t> view_hist(65, 0);
+
+  constexpr uint64_t kChunkVertices = 262144;
+  std::vector<uint8_t> raw15;
+  std::vector<uint8_t> buf27;
+  struct PendingCleanup {
+    fs::path path;
+    bool active = true;
+    ~PendingCleanup() {
+      if (active) {
+        std::error_code ec;
+        fs::remove(path, ec);
+      }
+    }
+  };
+  for (const auto& t : idx.tiles) {
+    const fs::path tile_path = shards_dir / InitShardTileFilename(t.gx, t.gy);
+    fs::path pending = tile_path;
+    pending += ".recolor.pending";
+    PendingCleanup pending_cleanup{pending, true};
+    {
+      std::ifstream in(tile_path, std::ios::binary);
+      std::ofstream out(pending, std::ios::binary | std::ios::trunc);
+      if (!in || !out)
+        throw std::runtime_error("Cannot open init shard for diffuse recoloring: " +
+                                 tile_path.u8string());
+      uint64_t remaining = t.point_count;
+      while (remaining > 0) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkVertices, remaining));
+        raw15.resize(n * kInitShardRecordBytes);
+        buf27.assign(n * 27ULL, 0u);
+        if (!in.read(reinterpret_cast<char*>(raw15.data()),
+                     static_cast<std::streamsize>(raw15.size())))
+          throw std::runtime_error("Failed reading init shard chunk in RecolorInitShardsDiffuse");
+        for (size_t i = 0; i < n; ++i) {
+          std::memcpy(buf27.data() + i * 27ULL, raw15.data() + i * kInitShardRecordBytes, 12u);
+          std::memcpy(buf27.data() + i * 27ULL + 24u,
+                      raw15.data() + i * kInitShardRecordBytes + 12u, 3u);
+        }
+        RecolorVertexRange(ctx, model, motion, buf27.data(), n, workers, recolored_points,
+                           fallback_points, recolored_two_view, view_hist);
+        for (size_t i = 0; i < n; ++i) {
+          std::memcpy(raw15.data() + i * kInitShardRecordBytes + 12u,
+                      buf27.data() + i * 27ULL + 24u, 3u);
+        }
+        out.write(reinterpret_cast<const char*>(raw15.data()),
+                  static_cast<std::streamsize>(raw15.size()));
+        if (!out)
+          throw std::runtime_error("Failed writing recolored init shard chunk");
+        remaining -= n;
+      }
+      in.close();
+      out.close();
+      if (!out)
+        throw std::runtime_error("Incomplete recolored init shard write");
+    }
+    PublishFile(pending, tile_path);
+    pending_cleanup.active = false;
+  }
+  idx.flags |= InitShardIndex::kFlagDiffuseRecolored;
+  WriteInitShardIndex(shards_dir / "index.bin", idx);
+  return BuildRecolorSummary(idx.total_points, recolored_points, fallback_points,
+                             recolored_two_view, view_hist);
 }
 }  // namespace geosun
