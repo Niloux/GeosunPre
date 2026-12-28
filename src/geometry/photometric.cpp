@@ -1053,6 +1053,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
   double worst_new_clip_rate = 0.0;
   std::string worst_new_clip_name;
 
+  const auto& lin_lut = SrgbU16ToLinLut();
   std::vector<double> lum_vals, max_corr_vals;
   for (const uint32_t id : written) {
     if (!cal.exposure_valid[id])
@@ -1066,24 +1067,25 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     max_corr_vals.clear();
     size_t static_unmasked = 0, sat_unmasked = 0;
     for (int y = 0; y < g.height; ++y) {
-      const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
-      const float* sr = view.lum_srgb.Row<float>(y);
-      const float* mr = view.max_srgb.Row<float>(y);
-      const float* rp = view.rgb_lin.Row<float>(y);
+      const uint8_t* fp = view.flags.Row<uint8_t>(y);
+      const uint16_t* rp = view.rgb_srgb_u16.Row<uint16_t>(y);
       const float* iv0 = inv_vig_maps[cid][0].Row<float>(y);
       const float* iv1 = inv_vig_maps[cid][1].Row<float>(y);
       const float* iv2 = inv_vig_maps[cid][2].Row<float>(y);
       for (int x = 0; x < g.width; ++x) {
-        if (!mp[x])
+        const uint8_t fl = fp[x];
+        if (!(fl & kPhotoFlagStatic))
           continue;
         ++static_unmasked;
-        lum_vals.push_back(double(sr[x]));
-        if (sr[x] >= 0.94f && mr[x] >= 0.975f) {
+        const uint16_t* px = rp + 3 * x;
+        const float sr = SrgbU16Luminance(px);
+        lum_vals.push_back(double(sr));
+        if (sr >= 0.94f && (fl & kPhotoFlagMaxSat)) {
           ++sat_unmasked;
         } else {
-          const double mx_c = std::max({double(rp[3 * x]) * iv0[x] * wb[0],
-                                        double(rp[3 * x + 1]) * iv1[x] * wb[1],
-                                        double(rp[3 * x + 2]) * iv2[x] * wb[2]});
+          const double mx_c = std::max({double(lin_lut[px[0]]) * iv0[x] * wb[0],
+                                        double(lin_lut[px[1]]) * iv1[x] * wb[1],
+                                        double(lin_lut[px[2]]) * iv2[x] * wb[2]});
           max_corr_vals.push_back(mx_c);
         }
       }
@@ -1147,22 +1149,23 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
     const float g2 = float(exp_gain * wb[2]);
     uint64_t img_static = 0, img_new_clip = 0;
     for (int y = 0; y < g.height; ++y) {
-      const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
-      const float* sr = view.lum_srgb.Row<float>(y);
-      const float* mr = view.max_srgb.Row<float>(y);
-      const float* rp = view.rgb_lin.Row<float>(y);
+      const uint8_t* fp = view.flags.Row<uint8_t>(y);
+      const uint16_t* rp = view.rgb_srgb_u16.Row<uint16_t>(y);
       const float* iv0 = inv_vig_maps[cid][0].Row<float>(y);
       const float* iv1 = inv_vig_maps[cid][1].Row<float>(y);
       const float* iv2 = inv_vig_maps[cid][2].Row<float>(y);
       for (int x = 0; x < g.width; ++x) {
-        if (!mp[x])
+        const uint8_t fl = fp[x];
+        if (!(fl & kPhotoFlagStatic))
           continue;
         ++img_static;
-        const bool orig_sat = (sr[x] >= 0.94f && mr[x] >= 0.975f);
+        const uint16_t* px = rp + 3 * x;
+        const float sr = SrgbU16Luminance(px);
+        const bool orig_sat = (sr >= 0.94f && (fl & kPhotoFlagMaxSat));
         if (!orig_sat) {
-          const float r_out = rp[3 * x] * iv0[x] * g0;
-          const float g_out = rp[3 * x + 1] * iv1[x] * g1;
-          const float b_out = rp[3 * x + 2] * iv2[x] * g2;
+          const float r_out = lin_lut[px[0]] * iv0[x] * g0;
+          const float g_out = lin_lut[px[1]] * iv1[x] * g1;
+          const float b_out = lin_lut[px[2]] * iv2[x] * g2;
           const float lum_clamped = 0.2126f * std::min(1.0f, r_out) +
                                     0.7152f * std::min(1.0f, g_out) +
                                     0.0722f * std::min(1.0f, b_out);

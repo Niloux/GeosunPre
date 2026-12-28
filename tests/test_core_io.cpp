@@ -621,7 +621,8 @@ void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth() {
         d1024.At<float>(y, x) = 2.0f;
     d1024.At<float>(95, 95) = 12.0f;  // 1-px poke-through leak
 
-    Image depth_mm, bimodal;
+    Image depth_mm;
+    static_masks_internal::BitMask2D bimodal;
     static_masks_internal::BuildDiffuseDepth(d1024, 64, 64, depth_mm, bimodal);
     Require(depth_mm.width == 64 && depth_mm.height == 64 && depth_mm.type == PixelType::U16,
             "BuildDiffuseDepth output shape/type mismatch");
@@ -632,17 +633,17 @@ void TestA5RecolorVisibilityFirstTier2AndDiffuseDepth() {
     Require(near_stalk_mm >= 4250u && near_stalk_mm <= 4400u,
             "Background 2 px from 1-px stalk must survive 3x3 guard without 5x5 halo wipeout");
     const uint16_t obl_mm = depth_mm.At<uint16_t>(10, 32);
-    Require(obl_mm >= 4640u && obl_mm <= 4655u && bimodal.At<uint8_t>(10, 32) == 0,
+    Require(obl_mm >= 4640u && obl_mm <= 4655u && !bimodal.Get(10, 32),
             "Oblique continuous surface must preserve cell median and not flag bimodal");
 
     Image d_bm = Image::Create(16, 16, 1, PixelType::F32, true);
     for (int y = 0; y < 16; ++y)
       for (int x = 0; x < 16; ++x)
         d_bm.At<float>(y, x) = (x < 6) ? 2.0f : 6.0f;
-    Image bm_mm, bm_flag;
+    Image bm_mm;
+    static_masks_internal::BitMask2D bm_flag;
     static_masks_internal::BuildDiffuseDepth(d_bm, 4, 4, bm_mm, bm_flag);
-    Require(bm_flag.At<uint8_t>(2, 1) == 1,
-            "Depth-discontinuity cell must be marked bimodal");
+    Require(bm_flag.Get(2, 1), "Depth-discontinuity cell must be marked bimodal");
   }
 
   // Part 2: Visibility-first search recovers vertex occluded in nearest 30 views (+ Tier-2 35 m

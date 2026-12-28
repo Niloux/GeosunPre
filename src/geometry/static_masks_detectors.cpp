@@ -168,7 +168,14 @@ void CleanAndDownsampleLasDepth(const Image& depth_1024, int gw, int gh, Image& 
         sp[x] = 255;
     }
   }
-  depth_out_img = std::move(depth_out);
+  Image depth_mm = Image::Create(gw, gh, 1, PixelType::U16, true);
+  for (int y = 0; y < gh; ++y) {
+    const float* src = depth_out.Row<float>(y);
+    uint16_t* dst = depth_mm.Row<uint16_t>(y);
+    for (int x = 0; x < gw; ++x)
+      dst[x] = PhotoDepthToMm(src[x]);
+  }
+  depth_out_img = std::move(depth_mm);
   smooth_out_img = std::move(smooth_out);
 }
 
@@ -279,7 +286,7 @@ void ComputeMotionBlurWeights(Context& context, const std::vector<uint32_t>& wri
 }  // namespace
 
 void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_out,
-                       Image& bimodal_out) {
+                       BitMask2D& bimodal_out) {
   const int h1024 = depth_1024.height, w1024 = depth_1024.width;
   Image las_inf = Image::Create(w1024, h1024, 1, PixelType::F32, false);
   for (int y = 0; y < h1024; ++y) {
@@ -305,14 +312,13 @@ void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_
   }
 
   Image pooled = Image::Create(dw, dh, 1, PixelType::F32, true);
-  Image bimodal = Image::Create(dw, dh, 1, PixelType::U8, true);
+  BitMask2D bimodal = BitMask2D::Create(dw, dh);
   std::vector<float> block_vals;
   block_vals.reserve(16);
   for (int gy = 0; gy < dh; ++gy) {
     const int y0 = (gy * h1024) / dh;
     const int y1 = std::max(y0 + 1, ((gy + 1) * h1024) / dh);
     float* dst = pooled.Row<float>(gy);
-    uint8_t* bm = bimodal.Row<uint8_t>(gy);
     for (int gx = 0; gx < dw; ++gx) {
       const int x0 = (gx * w1024) / dw;
       const int x1 = std::max(x0 + 1, ((gx + 1) * w1024) / dw);
@@ -332,7 +338,7 @@ void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_
       if (block_vals.empty())
         continue;
       if (d_max - d_min > std::max(0.30f, 0.15f * d_min))
-        bm[gx] = 1;
+        bimodal.Set(gy, gx);
       // Majority median eliminates nearest-corner oblique-surface bias and matches the
       // dominant surface contributing to the Area-downsampled pixel RGB.
       const size_t mid = block_vals.size() / 2;
@@ -375,13 +381,8 @@ void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_
   for (int y = 0; y < dh; ++y) {
     const float* src = depth_m.Row<float>(y);
     uint16_t* dst = depth_mm.Row<uint16_t>(y);
-    for (int x = 0; x < dw; ++x) {
-      const float d = src[x];
-      if (d > 0.f && std::isfinite(d)) {
-        const long mm = std::lround(double(d) * 1000.0);
-        dst[x] = uint16_t(std::clamp<long>(mm, 1L, 65535L));
-      }
-    }
+    for (int x = 0; x < dw; ++x)
+      dst[x] = PhotoDepthToMm(src[x]);
   }
   depth_mm_out = std::move(depth_mm);
   bimodal_out = std::move(bimodal);
@@ -394,7 +395,8 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
   const auto& dgrid = context.diffuse_grids[cid];
   PhotometricViewData data;
   PhotoView view;
-  CleanAndDownsampleLasDepth(depth_1024, grid.width, grid.height, data.depth, data.depth_smooth);
+  Image depth_smooth;
+  CleanAndDownsampleLasDepth(depth_1024, grid.width, grid.height, data.depth_mm, depth_smooth);
   BuildDiffuseDepth(depth_1024, dgrid.width, dgrid.height, view.diffuse_depth_mm,
                     view.diffuse_bimodal);
 
@@ -447,15 +449,16 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
 
   view.diffuse_bgr = Resize(bgr, dgrid.width, dgrid.height, ResizeMode::Area);
   const Image small_bgr = Resize(bgr, grid.width, grid.height, ResizeMode::Area);
-  data.max_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
+  data.flags = Image::Create(grid.width, grid.height, 1, PixelType::U8, true);
   Image rgb_f = Image::Create(grid.width, grid.height, 3, PixelType::F32, false);
   for (int y = 0; y < grid.height; ++y) {
     const uint8_t* sp = small_bgr.Row<uint8_t>(y);
-    float* mp = data.max_srgb.Row<float>(y);
+    uint8_t* flp = data.flags.Row<uint8_t>(y);
     float* fp = rgb_f.Row<float>(y);
     for (int x = 0; x < grid.width; ++x) {
       const uint8_t b = sp[3 * x], g = sp[3 * x + 1], r = sp[3 * x + 2];
-      mp[x] = float(std::max({b, g, r})) / 255.0f;
+      if (float(std::max({b, g, r})) / 255.0f >= kPhotoMaxSatSrgbThresh)
+        flp[x] |= kPhotoFlagMaxSat;
       fp[3 * x] = float(b) / 255.0f;
       fp[3 * x + 1] = float(g) / 255.0f;
       fp[3 * x + 2] = float(r) / 255.0f;
@@ -463,34 +466,53 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
   }
   rgb_f = GaussianBlurF32(rgb_f, 3, 3, 0.7);
 
-  data.lum_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
-  data.rgb_lin = Image::Create(grid.width, grid.height, 3, PixelType::F32, false);
+  Image lum_srgb = Image::Create(grid.width, grid.height, 1, PixelType::F32, false);
+  data.rgb_srgb_u16 = Image::Create(grid.width, grid.height, 3, PixelType::U16, false);
   for (int y = 0; y < grid.height; ++y) {
     const float* sp = rgb_f.Row<float>(y);
-    float* ps = data.lum_srgb.Row<float>(y);
-    float* rl = data.rgb_lin.Row<float>(y);
+    float* ps = lum_srgb.Row<float>(y);
+    uint16_t* dst16 = data.rgb_srgb_u16.Row<uint16_t>(y);
     for (int x = 0; x < grid.width; ++x) {
       const float b = std::clamp(sp[3 * x], 0.f, 1.f);
       const float g = std::clamp(sp[3 * x + 1], 0.f, 1.f);
       const float r = std::clamp(sp[3 * x + 2], 0.f, 1.f);
-      const float bl = SrgbToLin(b), gl = SrgbToLin(g), rl_v = SrgbToLin(r);
       ps[x] = 0.114f * b + 0.587f * g + 0.299f * r;
-      rl[3 * x] = rl_v;
-      rl[3 * x + 1] = gl;
-      rl[3 * x + 2] = bl;  // RGB order
+      dst16[3 * x] = SrgbFloatToU16(r);
+      dst16[3 * x + 1] = SrgbFloatToU16(g);
+      dst16[3 * x + 2] = SrgbFloatToU16(b);  // RGB order
     }
   }
   Image gx, gy;
-  Sobel3x3F32(data.lum_srgb, gx, gy);
-  data.grad_srgb = MagnitudeF32(gx, gy);
+  Sobel3x3F32(lum_srgb, gx, gy);
+  const Image grad_srgb = MagnitudeF32(gx, gy);
 
   const Image& grid_domain = grid.domain;
   const Image static_resized =
       DownsampleMaskPredicateArea(full_mask, &full_domain, 255, true, grid.width, grid.height);
-  data.static_mask = AndU8(GeU8(static_resized, 252), grid_domain);
   const Image sky_resized =
       DownsampleMaskPredicateArea(full_mask, &full_domain, 128, true, grid.width, grid.height);
-  view.raw_sky_small = AndU8(GeU8(sky_resized, 128), grid_domain);
+  for (int y = 0; y < grid.height; ++y) {
+    const uint8_t* dp = grid_domain.Row<uint8_t>(y);
+    const uint8_t* stp = static_resized.Row<uint8_t>(y);
+    const uint8_t* skp = sky_resized.Row<uint8_t>(y);
+    const uint8_t* dsm = depth_smooth.Row<uint8_t>(y);
+    const float* gp = grad_srgb.Row<float>(y);
+    uint8_t* flp = data.flags.Row<uint8_t>(y);
+    for (int x = 0; x < grid.width; ++x) {
+      uint8_t f = flp[x];
+      if (dp[x] && stp[x] >= 252)
+        f |= kPhotoFlagStatic;
+      if (dsm[x])
+        f |= kPhotoFlagDepthSmooth;
+      if (gp[x] < float(kPhotoMaxSeedGrad))
+        f |= kPhotoFlagLowSeedGrad;
+      if (gp[x] < float(kPhotoMaxTrackGrad))
+        f |= kPhotoFlagLowTrackGrad;
+      if (dp[x] && skp[x] >= 128)
+        f |= kPhotoFlagRawSky;
+      flp[x] = f;
+    }
+  }
 
   context.photo_data[id] = std::move(data);
   context.photo_views[id] = std::move(view);
@@ -501,7 +523,7 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     std::vector<uint32_t> cam_ids;
     for (const uint32_t id : written) {
       if (context.model.images[id].camera == uint32_t(c) &&
-          !context.photo_data[id].lum_srgb.Empty())
+          !context.photo_data[id].rgb_srgb_u16.Empty())
         cam_ids.push_back(id);
     }
     auto pick_separated = [&](double min_dist_m) {
@@ -545,9 +567,17 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
     Image sum_gx = Image::Create(pg.width, pg.height, 1, PixelType::F32, true);
     Image sum_gy = Image::Create(pg.width, pg.height, 1, PixelType::F32, true);
     Image sum_gn = Image::Create(pg.width, pg.height, 1, PixelType::F32, true);
+    Image lum = Image::Create(pg.width, pg.height, 1, PixelType::F32, false);
     Image gx, gy;
     for (const uint32_t id : selected) {
-      Sobel3x3F32(context.photo_data[id].lum_srgb, gx, gy);
+      const Image& rgb16 = context.photo_data[id].rgb_srgb_u16;
+      for (int y = 0; y < pg.height; ++y) {
+        const uint16_t* rp = rgb16.Row<uint16_t>(y);
+        float* lp = lum.Row<float>(y);
+        for (int x = 0; x < pg.width; ++x)
+          lp[x] = SrgbU16Luminance(rp + 3 * x);
+      }
+      Sobel3x3F32(lum, gx, gy);
       const Image gn = MagnitudeF32(gx, gy);
       AddF32InPlace(sum_gx, gx);
       AddF32InPlace(sum_gy, gy);
@@ -626,23 +656,42 @@ void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& writ
 
   for (const uint32_t id : written) {
     const uint32_t cid = context.model.images[id].camera;
-    if (context.rig_masks[cid].Empty())
+    if (context.rig_masks[cid].Empty() || context.photo_data[id].flags.Empty())
       continue;
-    SetMaskWhere(context.photo_data[id].static_mask, context.rig_masks[cid], 0);
+    uint8_t* fp = context.photo_data[id].flags.Data<uint8_t>();
+    const uint8_t* rp = context.rig_masks[cid].Data<uint8_t>();
+    const size_t n = context.photo_data[id].flags.Pixels();
+    for (size_t i = 0; i < n; ++i)
+      if (rp[i])
+        fp[i] &= uint8_t(~kPhotoFlagStatic);
   }
 }
 
 void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& written,
                                  int workers) {
   const auto started = Clock::now();
-  if (written.size() < 2)
+  if (written.size() < 2) {
+    for (const uint32_t id : written) {
+      context.photo_data[id].rgb_srgb_u16 = {};
+      context.photo_data[id].flags = {};
+      context.photo_views[id].diffuse_bgr = {};
+      context.photo_views[id].diffuse_bimodal = {};
+      context.photo_views[id].diffuse_depth_mm = {};
+    }
     return;
+  }
 
-  for (const uint32_t id : written) {
-    auto& view = context.photo_views[id];
-    if (!context.keep_sky && !view.raw_sky_small.Empty())
-      OrMaskInPlace(context.photo_data[id].static_mask, view.raw_sky_small);
-    view.raw_sky_small = {};
+  if (!context.keep_sky) {
+    for (const uint32_t id : written) {
+      auto& flags = context.photo_data[id].flags;
+      if (flags.Empty())
+        continue;
+      uint8_t* fp = flags.Data<uint8_t>();
+      const size_t n = flags.Pixels();
+      for (size_t i = 0; i < n; ++i)
+        if (fp[i] & kPhotoFlagRawSky)
+          fp[i] |= kPhotoFlagStatic;
+    }
   }
 
   context.photo_cal = SolvePhotometricCalibration(
@@ -662,10 +711,13 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
     PlanSafeHomogenization(context.model, written, context.photo_grids, context.photo_data,
                            context.photo_cal);
 
+    // Release calibration RGB grids BEFORE allocating diffuse_weight so peak RAM never overlaps
+    // the coarse calibration images with diffuse outputs.
+    for (const uint32_t id : written)
+      context.photo_data[id].rgb_srgb_u16 = {};
+
     auto lin_to_srgb_u8 = [](float lin) -> uint8_t {
-      const float c = std::clamp(lin, 0.0f, 1.0f);
-      const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
-      return uint8_t(std::clamp(int(std::lround(s * 255.0f)), 0, 255));
+      return uint8_t(std::clamp(int(std::lround(double(LinToSrgb(lin)) * 255.0)), 0, 255));
     };
     const bool comp_active_light = context.photo_cal.active_light;
     const double ref_dist_m = std::max(0.25, context.photo_cal.active_light_ref_dist_m);
@@ -674,7 +726,7 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const uint32_t cid = context.model.images[id].camera;
       const auto& grid = context.photo_grids[cid];
       const auto& dgrid = context.diffuse_grids[cid];
-      const auto& data = context.photo_data[id];
+      auto& data = context.photo_data[id];
       auto& view = context.photo_views[id];
       const auto& wb = context.photo_cal.wb_gains[id];
       const auto& vc = context.photo_cal.vig_coeffs_rgb[cid];
@@ -693,27 +745,38 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const uint8_t frame_w = uint8_t(std::clamp(
           int(std::lround(std::clamp(view.blur_weight, 0.0f, 1.0f) * 255.0f)), 0, 255));
       const double frame_w_norm = double(frame_w) / 255.0;
+      if (data.flags.Empty() || data.flags.width != grid.width || data.flags.height != grid.height ||
+          data.flags.channels != 1 || data.flags.type != PixelType::U8)
+        throw std::runtime_error("Invalid photometric flags grid during calibration");
       for (int y = 0; y < grid.height; ++y) {
         const uint8_t* dp = grid.domain.Row<uint8_t>(y);
-        const uint8_t* sp = data.static_mask.Row<uint8_t>(y);
+        const uint8_t* fp = data.flags.Row<uint8_t>(y);
         for (int x = 0; x < grid.width; ++x) {
-          if (dp[x] && sp[x]) {
+          if (dp[x] && (fp[x] & kPhotoFlagStatic)) {
             ++view.static_grid_px;
             view.weight_sum += frame_w_norm;
           }
         }
       }
+      data.flags = {};
 
-      view.srgb_cal = Image::Create(dgrid.width, dgrid.height, 3, PixelType::U8, false);
+      if (view.diffuse_bgr.Empty() || view.diffuse_bgr.width != dgrid.width ||
+          view.diffuse_bgr.height != dgrid.height || view.diffuse_bgr.channels != 3 ||
+          view.diffuse_bgr.type != PixelType::U8)
+        throw std::runtime_error("Invalid diffuse_bgr for in-place photometric calibration");
+      // Transform diffuse_bgr -> srgb_cal in-place (identical 3ch U8 layout) to save 2+ GiB peak.
+      view.srgb_cal = std::move(view.diffuse_bgr);
+      view.diffuse_bgr = {};
       view.diffuse_weight = Image::Create(dgrid.width, dgrid.height, 1, PixelType::U8, false);
       const uint8_t bimodal_w = uint8_t(frame_w / 2);
+      const bool has_bimodal = !view.diffuse_bimodal.Empty();
+      if (has_bimodal &&
+          (view.diffuse_bimodal.width != dgrid.width || view.diffuse_bimodal.height != dgrid.height))
+        throw std::runtime_error("Invalid diffuse_bimodal dimensions during photometric calibration");
 
       for (int y = 0; y < dgrid.height; ++y) {
-        const uint8_t* bp = view.diffuse_bgr.Row<uint8_t>(y);
         const uint16_t* drow = apply_dist_comp ? view.diffuse_depth_mm.Row<uint16_t>(y) : nullptr;
         const uint8_t* dp = dgrid.domain.Row<uint8_t>(y);
-        const uint8_t* bmp =
-            view.diffuse_bimodal.Empty() ? nullptr : view.diffuse_bimodal.Row<uint8_t>(y);
         uint8_t* calp = view.srgb_cal.Row<uint8_t>(y);
         uint8_t* wp = view.diffuse_weight.Row<uint8_t>(y);
         for (int x = 0; x < dgrid.width; ++x) {
@@ -727,9 +790,9 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
             dist_gain = std::clamp(std::pow(dm / ref_dist_m, gamma_i), 0.5, 2.0);
           }
           const double scale = ev_scale * dist_gain;
-          const float bl = SrgbToLin(float(bp[3 * x]) * (1.0f / 255.0f));
-          const float gl = SrgbToLin(float(bp[3 * x + 1]) * (1.0f / 255.0f));
-          const float rl = SrgbToLin(float(bp[3 * x + 2]) * (1.0f / 255.0f));
+          const float bl = SrgbToLin(float(calp[3 * x]) * (1.0f / 255.0f));
+          const float gl = SrgbToLin(float(calp[3 * x + 1]) * (1.0f / 255.0f));
+          const float rl = SrgbToLin(float(calp[3 * x + 2]) * (1.0f / 255.0f));
           const float cr = float(double(rl) / vr * wb[0] * scale);
           const float cg = float(double(gl) / vg * wb[1] * scale);
           const float cb = float(double(bl) / vb * wb[2] * scale);
@@ -739,26 +802,20 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           if (!dp[x]) {
             wp[x] = 0;
           } else {
-            wp[x] = (bmp && bmp[x]) ? bimodal_w : frame_w;
+            wp[x] = (has_bimodal && view.diffuse_bimodal.Get(y, x)) ? bimodal_w : frame_w;
           }
         }
       }
+      view.diffuse_bimodal = {};
     });
-  }
-
-  for (const uint32_t id : written) {
-    auto& data = context.photo_data[id];
-    auto& view = context.photo_views[id];
-    data.rgb_lin = {};
-    data.lum_srgb = {};
-    data.max_srgb = {};
-    data.grad_srgb = {};
-    data.depth_smooth = {};
-    data.static_mask = {};
-    view.diffuse_bgr = {};
-    view.diffuse_bimodal = {};
-    if (!context.photo_cal.calibrated)
-      view.diffuse_depth_mm = {};
+  } else {
+    for (const uint32_t id : written) {
+      context.photo_data[id].rgb_srgb_u16 = {};
+      context.photo_data[id].flags = {};
+      context.photo_views[id].diffuse_bgr = {};
+      context.photo_views[id].diffuse_bimodal = {};
+      context.photo_views[id].diffuse_depth_mm = {};
+    }
   }
   context.photo_seconds = Seconds(started);
 }

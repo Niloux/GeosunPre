@@ -14,8 +14,8 @@ inline constexpr double kVigMinGain = 0.40;
 inline constexpr double kVigMaxGain = 1.05;
 inline constexpr double kMinSrgb = 0.12;
 inline constexpr double kMaxSrgb = 0.76;
-inline constexpr double kMaxSeedGrad = 0.10;
-inline constexpr double kMaxTrackGrad = 0.12;
+inline constexpr double kMaxSeedGrad = kPhotoMaxSeedGrad;
+inline constexpr double kMaxTrackGrad = kPhotoMaxTrackGrad;
 inline constexpr double kMinViewCos = 0.35;
 inline constexpr double kLasVoxelSizeM = 0.20;
 inline constexpr double kLasMaxProjectDistM = 15.0;
@@ -117,20 +117,21 @@ inline bool IsHoldoutBlock(const Eigen::Vector3d& world) {
   return (h % 10ULL) == 0ULL;
 }
 
-inline std::array<float, 3> SampleBilinearRgb(const Image& img, double u, double v) {
+inline std::array<float, 3> SampleBilinearRgbLin(const Image& rgb_srgb_u16, double u, double v) {
+  const auto& lut = SrgbU16ToLinLut();
   const int x0 = int(std::floor(u)), y0 = int(std::floor(v));
   const float fx = float(u - x0), fy = float(v - y0);
-  const float* r0 = img.Row<float>(y0);
-  const float* r1 = img.Row<float>(y0 + 1);
-  const float* p00 = r0 + 3 * x0;
-  const float* p01 = p00 + 3;
-  const float* p10 = r1 + 3 * x0;
-  const float* p11 = p10 + 3;
+  const uint16_t* r0 = rgb_srgb_u16.Row<uint16_t>(y0);
+  const uint16_t* r1 = rgb_srgb_u16.Row<uint16_t>(y0 + 1);
+  const uint16_t* p00 = r0 + 3 * x0;
+  const uint16_t* p01 = p00 + 3;
+  const uint16_t* p10 = r1 + 3 * x0;
+  const uint16_t* p11 = p10 + 3;
   const float w00 = (1.f - fx) * (1.f - fy), w01 = fx * (1.f - fy), w10 = (1.f - fx) * fy,
               w11 = fx * fy;
-  return {p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11,
-          p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11,
-          p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11};
+  return {lut[p00[0]] * w00 + lut[p01[0]] * w01 + lut[p10[0]] * w10 + lut[p11[0]] * w11,
+          lut[p00[1]] * w00 + lut[p01[1]] * w01 + lut[p10[1]] * w10 + lut[p11[1]] * w11,
+          lut[p00[2]] * w00 + lut[p01[2]] * w01 + lut[p10[2]] * w10 + lut[p11[2]] * w11};
 }
 
 struct TrackObs {

@@ -76,6 +76,7 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
     int workers, size_t& out_las_tracks, size_t& out_sfm_tracks) {
   const float lin_min = SrgbToLin(float(kMinSrgb));
   const float lin_max = SrgbToLin(float(kMaxSrgb));
+  const auto& lin_lut = SrgbU16ToLinLut();
   const size_t n = written.size();
 
   // 1. Collect spatially-stratified LAS surface seeds across all registered images and radial bands.
@@ -88,26 +89,28 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
     const auto& view = views[i];
     const Eigen::Matrix3d rt = rotations[i].transpose();
 
+    constexpr uint8_t kSeedMask = kPhotoFlagStatic | kPhotoFlagDepthSmooth | kPhotoFlagLowSeedGrad;
     std::array<std::vector<LasSeed>, 3> bands;
     for (int y = 1; y < grid.height - 1; ++y) {
-      const uint8_t* mp = view.static_mask.Row<uint8_t>(y);
-      const uint8_t* sp = view.depth_smooth.Row<uint8_t>(y);
-      const float* gp = view.grad_srgb.Row<float>(y);
-      const float* rp = view.rgb_lin.Row<float>(y);
-      const float* dp = view.depth.Row<float>(y);
-      const float* d_prev = view.depth.Row<float>(y - 1);
-      const float* d_next = view.depth.Row<float>(y + 1);
+      const uint8_t* fp = view.flags.Row<uint8_t>(y);
+      const uint16_t* rp = view.rgb_srgb_u16.Row<uint16_t>(y);
+      const uint16_t* dp = view.depth_mm.Row<uint16_t>(y);
+      const uint16_t* d_prev = view.depth_mm.Row<uint16_t>(y - 1);
+      const uint16_t* d_next = view.depth_mm.Row<uint16_t>(y + 1);
       for (int x = 1; x < grid.width - 1; ++x) {
-        if (!mp[x] || !sp[x] || gp[x] >= float(kMaxSeedGrad))
+        if ((fp[x] & kSeedMask) != kSeedMask)
           continue;
         const size_t gidx = size_t(y) * size_t(grid.width) + size_t(x);
         const float rho = grid.rho[gidx];
         if (rho <= 0.f || rho >= float(kMaxProjRho))
           continue;
-        const float* c = rp + 3 * x;
-        if (std::min({c[0], c[1], c[2]}) <= lin_min || std::max({c[0], c[1], c[2]}) >= lin_max)
+        const uint16_t* c16 = rp + 3 * x;
+        const float c0 = lin_lut[c16[0]], c1 = lin_lut[c16[1]], c2 = lin_lut[c16[2]];
+        if (std::min({c0, c1, c2}) <= lin_min || std::max({c0, c1, c2}) >= lin_max)
           continue;
-        const float d0 = dp[x], dl = dp[x - 1], dr = dp[x + 1], du = d_prev[x], dd = d_next[x];
+        const float d0 = PhotoDepthMeters(dp[x]), dl = PhotoDepthMeters(dp[x - 1]),
+                    dr = PhotoDepthMeters(dp[x + 1]), du = PhotoDepthMeters(d_prev[x]),
+                    dd = PhotoDepthMeters(d_next[x]);
         if (d0 <= 0.35f || dl <= 0.35f || dr <= 0.35f || du <= 0.35f || dd <= 0.35f)
           continue;
         const Eigen::Vector3d p_c = CamPointForPixel(cam, grid, motion, i, cid, x, y, double(d0));
@@ -229,14 +232,13 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
       if (rho_j >= float(kMaxProjRho))
         continue;
       const int ui = int(std::lround(u)), vi = int(std::lround(v));
-      if (!view_j.static_mask.At<uint8_t>(vi, ui))
+      constexpr uint8_t kTrackMask = kPhotoFlagStatic | kPhotoFlagLowTrackGrad;
+      if ((view_j.flags.At<uint8_t>(vi, ui) & kTrackMask) != kTrackMask)
         continue;
-      const float d_j = view_j.depth.At<float>(vi, ui);
+      const float d_j = PhotoDepthMeters(view_j.depth_mm.At<uint16_t>(vi, ui));
       if (d_j <= 0.30f || std::abs(d_proj - double(d_j)) > std::max(0.08, 0.05 * d_proj))
         continue;
-      if (view_j.grad_srgb.At<float>(vi, ui) >= float(kMaxTrackGrad))
-        continue;
-      const auto c_lin = SampleBilinearRgb(view_j.rgb_lin, u, v);
+      const auto c_lin = SampleBilinearRgbLin(view_j.rgb_srgb_u16, u, v);
       if (std::min({c_lin[0], c_lin[1], c_lin[2]}) <= lin_min ||
           std::max({c_lin[0], c_lin[1], c_lin[2]}) >= lin_max)
         continue;
@@ -321,8 +323,8 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
             v >= double(grid.height) - 2.0)
           continue;
         const int ui = int(std::lround(u)), vi = int(std::lround(v));
-        if (!view.static_mask.At<uint8_t>(vi, ui) ||
-            view.grad_srgb.At<float>(vi, ui) >= float(kMaxTrackGrad))
+        constexpr uint8_t kTrackMask = kPhotoFlagStatic | kPhotoFlagLowTrackGrad;
+        if ((view.flags.At<uint8_t>(vi, ui) & kTrackMask) != kTrackMask)
           continue;
         const float rho = grid.rho[size_t(vi) * size_t(grid.width) + size_t(ui)];
         if (rho <= 0.f || rho >= float(kMaxProjRho))
@@ -330,7 +332,7 @@ std::vector<PhotometricTrack> BuildPhotometricTracks(
         const double dist = (pt.xyz - centers[o.image]).norm();
         if (!(dist > 0.25) || !std::isfinite(dist))
           continue;
-        const auto c_lin = SampleBilinearRgb(view.rgb_lin, u, v);
+        const auto c_lin = SampleBilinearRgbLin(view.rgb_srgb_u16, u, v);
         if (std::min({c_lin[0], c_lin[1], c_lin[2]}) <= lin_min ||
             std::max({c_lin[0], c_lin[1], c_lin[2]}) >= lin_max)
           continue;

@@ -1,7 +1,11 @@
 #pragma once
+#include "core/runtime.h"
 #include "geometry/model.h"
 #include "io/scene.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace geosun {
@@ -15,16 +19,61 @@ struct PhotometricCamGrid {
   Image domain;            // PixelType::U8, 1ch
 };
 
-// Per-image coarse grid buffers; rgb_lin is strictly in RGB channel order (0=R, 1=G, 2=B) in
-// un-devignetted IEC linear sRGB space.
+// Bit flags stored per coarse photometric grid pixel in PhotometricViewData::flags.
+inline constexpr uint8_t kPhotoFlagStatic = 0x01;
+inline constexpr uint8_t kPhotoFlagDepthSmooth = 0x02;
+inline constexpr uint8_t kPhotoFlagLowSeedGrad = 0x04;
+inline constexpr uint8_t kPhotoFlagLowTrackGrad = 0x08;
+inline constexpr uint8_t kPhotoFlagMaxSat = 0x10;
+inline constexpr uint8_t kPhotoFlagRawSky = 0x20;
+inline constexpr double kPhotoMaxSeedGrad = 0.10;
+inline constexpr double kPhotoMaxTrackGrad = 0.12;
+inline constexpr float kPhotoMaxSatSrgbThresh = 0.975f;
+
+// IEC 61966-2-1 linear <-> 16-bit sRGB and millimeter depth helpers for compact photometric views.
+inline float LinToSrgb(float lin) {
+  if (!(lin > 0.0f))
+    return 0.0f;
+  if (lin >= 1.0f)
+    return 1.0f;
+  return lin <= 0.0031308f ? lin * 12.92f : 1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f;
+}
+inline uint16_t SrgbFloatToU16(float srgb) {
+  if (!(srgb > 0.0f))
+    return 0;
+  if (srgb >= 1.0f)
+    return 65535u;
+  return uint16_t(std::clamp(int(std::lround(double(srgb) * 65535.0)), 0, 65535));
+}
+inline uint16_t LinFloatToSrgbU16(float lin) { return SrgbFloatToU16(LinToSrgb(lin)); }
+inline const std::array<float, 65536>& SrgbU16ToLinLut() {
+  static const std::array<float, 65536> kLut = [] {
+    std::array<float, 65536> t{};
+    for (int i = 0; i < 65536; ++i)
+      t[size_t(i)] = SrgbToLin(float(double(i) / 65535.0));
+    return t;
+  }();
+  return kLut;
+}
+inline float SrgbU16Luminance(const uint16_t* rgb) {
+  return (0.299f * float(rgb[0]) + 0.587f * float(rgb[1]) + 0.114f * float(rgb[2])) *
+         (1.0f / 65535.0f);
+}
+inline float PhotoDepthMeters(uint16_t mm) { return float(mm) * 0.001f; }
+inline uint16_t PhotoDepthToMm(float meters) {
+  if (!(meters > 0.0f) || !std::isfinite(meters))
+    return 0;
+  if (meters >= 65.535f)
+    return 65535u;
+  return uint16_t(std::clamp<long>(std::lround(double(meters) * 1000.0), 1L, 65535L));
+}
+
+// Per-image coarse grid buffers (9 B/px vs 30 B/px F32); rgb_srgb_u16 is strictly in RGB channel
+// order (0=R, 1=G, 2=B) in un-devignetted blurred IEC sRGB space quantized to [0, 65535].
 struct PhotometricViewData {
-  Image rgb_lin;       // PixelType::F32, 3ch, RGB
-  Image lum_srgb;      // PixelType::F32, 1ch, blurred sRGB luminance
-  Image max_srgb;      // PixelType::F32, 1ch, unblurred max(R, G, B) in [0, 1]
-  Image grad_srgb;     // PixelType::F32, 1ch, sRGB gradient magnitude
-  Image depth;         // PixelType::F32, 1ch, cleaned LAS ray depth (m)
-  Image depth_smooth;  // PixelType::U8, 1ch
-  Image static_mask;   // PixelType::U8, 1ch
+  Image rgb_srgb_u16;  // PixelType::U16, 3ch, RGB in [0, 65535]
+  Image depth_mm;      // PixelType::U16, 1ch, cleaned LAS ray depth in millimeters (0 = invalid)
+  Image flags;         // PixelType::U8, 1ch, bitmask of kPhotoFlag*
 };
 
 struct PhotometricCalibration {

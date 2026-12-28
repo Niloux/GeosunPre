@@ -123,13 +123,81 @@ struct SkyImage {
   std::vector<SkyComponent> components;
 };
 
+// Compact 1-bit binary mask (1 bit per pixel, 8x smaller than U8 Image).
+struct BitMask2D {
+  int width = 0, height = 0;
+  std::vector<uint8_t> bits;
+
+  bool Empty() const { return bits.empty() || width <= 0 || height <= 0; }
+  static BitMask2D Create(int w, int h) {
+    BitMask2D out;
+    if (w <= 0 || h <= 0)
+      return out;
+    out.width = w;
+    out.height = h;
+    out.bits.assign((size_t(w) * size_t(h) + 7u) / 8u, 0);
+    return out;
+  }
+  bool Get(int y, int x) const {
+    const size_t idx = size_t(y) * size_t(width) + size_t(x);
+    return ((bits[idx >> 3] >> (idx & 7u)) & 1u) != 0;
+  }
+  void Set(int y, int x) {
+    const size_t idx = size_t(y) * size_t(width) + size_t(x);
+    bits[idx >> 3] |= uint8_t(1u << (idx & 7u));
+  }
+  static BitMask2D PackGeU8(ImageView src, uint8_t threshold) {
+    if (src.Empty())
+      return {};
+    if (src.type != PixelType::U8 || src.channels != 1)
+      throw std::runtime_error("BitMask2D::PackGeU8 requires 1-channel U8 image");
+    BitMask2D out = Create(src.width, src.height);
+    const uint8_t* p = src.TypedData<uint8_t>();
+    const size_t n = src.Pixels();
+    for (size_t i = 0; i < n; ++i)
+      if (p[i] >= threshold)
+        out.bits[i >> 3] |= uint8_t(1u << (i & 7u));
+    return out;
+  }
+};
+
+// Compact 2-bit per-pixel LAS sky guard (4x smaller than U8 Image; bits: LasGuardValid, LasGuardInterior).
+struct LasSkyGuard {
+  int width = 0, height = 0;
+  std::vector<uint8_t> packed;
+
+  bool Empty() const { return packed.empty() || width <= 0 || height <= 0; }
+  static LasSkyGuard Create(int w, int h) {
+    LasSkyGuard out;
+    if (w <= 0 || h <= 0)
+      return out;
+    out.width = w;
+    out.height = h;
+    out.packed.assign((size_t(w) * size_t(h) + 3u) / 4u, 0);
+    return out;
+  }
+  uint8_t At(int y, int x) const {
+    const size_t idx = size_t(y) * size_t(width) + size_t(x);
+    return uint8_t((packed[idx >> 2] >> ((idx & 3u) * 2u)) & 0x03u);
+  }
+  void Set(int y, int x, uint8_t flags) {
+    const size_t idx = size_t(y) * size_t(width) + size_t(x);
+    const unsigned shift = unsigned((idx & 3u) * 2u);
+    packed[idx >> 2] =
+        uint8_t((packed[idx >> 2] & ~(0x03u << shift)) | ((flags & 0x03u) << shift));
+  }
+  void Or(int y, int x, uint8_t flags) {
+    const size_t idx = size_t(y) * size_t(width) + size_t(x);
+    packed[idx >> 2] |= uint8_t((flags & 0x03u) << ((idx & 3u) * 2u));
+  }
+};
+
 struct PhotoView {
-  Image diffuse_depth_mm;  // PixelType::U16, 1ch, millimeters on diffuse_grids
-  Image diffuse_bimodal;   // PixelType::U8, 1ch, freed after Pass 2.5
-  Image diffuse_bgr;       // PixelType::U8, 3ch, unblurred Area BGR on diffuse_grids, freed after Pass 2.5
+  Image diffuse_depth_mm;     // PixelType::U16, 1ch, millimeters on diffuse_grids
+  BitMask2D diffuse_bimodal;  // 1-bit per pixel on diffuse_grids, freed during Pass 2.5
+  Image diffuse_bgr;          // PixelType::U8, 3ch, unblurred Area BGR, transformed in-place to srgb_cal
   Image diffuse_weight;
   Image srgb_cal;
-  Image raw_sky_small;
   uint64_t static_grid_px = 0;
   double weight_sum = 0.0;
   float sharpness_p80 = -1.0f;
@@ -150,9 +218,9 @@ struct Context {
   std::vector<Eigen::Matrix3d> rotations;
   std::vector<Eigen::Vector3d> translations, centers;
   std::vector<double> seconds;
-  std::vector<Image> thumbs;
-  std::vector<Image> movable_thumbs;
-  std::vector<Image> las_sky_guard;
+  std::vector<BitMask2D> thumbs;
+  std::vector<BitMask2D> movable_thumbs;
+  std::vector<LasSkyGuard> las_sky_guard;
   std::vector<std::vector<Candidate>> candidates;
   std::vector<std::vector<MovableCandidate>> movable_candidates;
   std::array<int, 2> full_domain_grid_pixels{0, 0};
@@ -269,13 +337,6 @@ inline void SetMaskWhere(Image& dst, ImageView mask, uint8_t val) {
       dst.bytes[i] = val;
 }
 
-inline void OrMaskInPlace(Image& dst, ImageView mask) {
-  const uint8_t* mp = mask.TypedData<uint8_t>();
-  const size_t n = dst.Pixels();
-  for (size_t i = 0; i < n; ++i)
-    dst.bytes[i] |= mp[i];
-}
-
 inline void AndMaskInPlace(Image& dst, ImageView mask) {
   const uint8_t* mp = mask.TypedData<uint8_t>();
   const size_t n = dst.Pixels();
@@ -307,11 +368,11 @@ std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_
 std::string ClassifyMovableCandidate(size_t seen_time_sep, size_t flagged_time_sep,
                                      size_t unflagged_unoccluded, size_t photo_diff_cells);
 int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h);
-Image BuildLasSkyGuard(ImageView depth);
-uint64_t RescueLasInteriorSky(ImageView las_sky_guard, Image& mask);
+LasSkyGuard BuildLasSkyGuard(ImageView depth);
+uint64_t RescueLasInteriorSky(const LasSkyGuard& las_sky_guard, Image& mask);
 
 void BuildDiffuseDepth(const Image& depth_1024, int dw, int dh, Image& depth_mm_out,
-                       Image& bimodal_out);
+                       BitMask2D& bimodal_out);
 void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
                     const Image& depth_1024);
 void DetectFixedRigOccluders(Context& context, const std::vector<uint32_t>& written);

@@ -204,28 +204,25 @@ PhotometricFixture BuildPhotometricFixture(int n_frames, const std::vector<doubl
       const double ev = (side == 0) ? ev_l[size_t(f)] : ev_r[size_t(f)];
       const bool is_outlier = (int(id) == outlier_img);
       auto& v = fx.views[id];
-      v.rgb_lin = Image::Create(kGrid, kGrid, 3, PixelType::F32, false);
-      v.lum_srgb = Image::Create(kGrid, kGrid, 1, PixelType::F32, false);
-      v.max_srgb = Image::Create(kGrid, kGrid, 1, PixelType::F32, false);
-      v.grad_srgb = Image::Create(kGrid, kGrid, 1, PixelType::F32, true);
-      v.depth = Image::Create(kGrid, kGrid, 1, PixelType::F32, true);
-      v.depth_smooth = Image::Create(kGrid, kGrid, 1, PixelType::U8, true);
-      v.static_mask = Image::Create(kGrid, kGrid, 1, PixelType::U8, false);
-      std::memset(v.static_mask.bytes.data(), 255, v.static_mask.bytes.size());
+      v.rgb_srgb_u16 = Image::Create(kGrid, kGrid, 3, PixelType::U16, false);
+      v.depth_mm = Image::Create(kGrid, kGrid, 1, PixelType::U16, true);
+      v.flags = Image::Create(kGrid, kGrid, 1, PixelType::U8, false);
+      std::memset(v.flags.bytes.data(),
+                  kPhotoFlagStatic | kPhotoFlagLowSeedGrad | kPhotoFlagLowTrackGrad,
+                  v.flags.bytes.size());
       for (int y = 0; y < kGrid; ++y) {
-        float* rp = v.rgb_lin.Row<float>(y);
-        float* lp = v.lum_srgb.Row<float>(y);
-        float* mp = v.max_srgb.Row<float>(y);
+        uint16_t* rp = v.rgb_srgb_u16.Row<uint16_t>(y);
+        uint8_t* flp = v.flags.Row<uint8_t>(y);
         for (int x = 0; x < kGrid; ++x) {
           const double px_ev =
               is_outlier ? (y < kGrid / 2 ? ev + outlier_ev_bias : ev - outlier_ev_bias) : ev;
           const float val = float(0.10 * std::exp2(px_ev));
-          rp[3 * x + 0] = val;
-          rp[3 * x + 1] = val;
-          rp[3 * x + 2] = val;
-          const float sr = std::clamp(std::pow(val, 1.0f / 2.2f), 0.0f, 1.0f);
-          lp[x] = sr;
-          mp[x] = sr;
+          const uint16_t u16 = LinFloatToSrgbU16(val);
+          rp[3 * x + 0] = u16;
+          rp[3 * x + 1] = u16;
+          rp[3 * x + 2] = u16;
+          if (LinToSrgb(val) >= kPhotoMaxSatSrgbThresh)
+            flp[x] |= kPhotoFlagMaxSat;
         }
       }
     }
@@ -465,21 +462,19 @@ void TestPhotometricActiveLightInverseSquareDecoupling() {
       const Eigen::Matrix3d rt = fx.rotations[id].transpose();
       auto& v = fx.views[id];
       for (int y = 0; y < kGrid; ++y) {
-        float* rp = v.rgb_lin.Row<float>(y);
-        float* lp = v.lum_srgb.Row<float>(y);
-        float* mp = v.max_srgb.Row<float>(y);
-        float* dp = v.depth.Row<float>(y);
-        uint8_t* sp = v.depth_smooth.Row<uint8_t>(y);
+        uint16_t* rp = v.rgb_srgb_u16.Row<uint16_t>(y);
+        uint16_t* dp = v.depth_mm.Row<uint16_t>(y);
+        uint8_t* flp = v.flags.Row<uint8_t>(y);
         for (int x = 0; x < kGrid; ++x) {
           const size_t idx = size_t(y) * size_t(kGrid) + size_t(x);
-          dp[x] = 0.f;
-          sp[x] = 0;
+          dp[x] = 0;
+          flp[x] &= uint8_t(~(kPhotoFlagDepthSmooth | kPhotoFlagMaxSat));
           if (!g.domain.bytes[idx])
             continue;
           double d = 0.0, cos_inc = 1.0;
           if (!intersect_tunnel(fx.centers[id], rt * g.rays[idx], d, cos_inc))
             continue;
-          dp[x] = float(d);
+          dp[x] = PhotoDepthToMm(float(d));
           const double rho = double(g.rho[idx]);
           const double vig = std::exp2(kVigC0 * rho * rho);
           const double d_eff = d / std::sqrt(std::max(cos_inc, 0.4226));
@@ -487,26 +482,28 @@ void TestPhotometricActiveLightInverseSquareDecoupling() {
               true_gamma > 0.0 ? std::pow(d_eff / ref_d, -true_gamma) : 1.0;
           const float val =
               float(std::clamp(0.16 * std::exp2(0.5 * ev) * vig * active_scale, 0.005, 0.85));
-          rp[3 * x + 0] = val;
-          rp[3 * x + 1] = val;
-          rp[3 * x + 2] = val;
-          const float sr = std::clamp(std::pow(val, 1.0f / 2.2f), 0.0f, 1.0f);
-          lp[x] = sr;
-          mp[x] = sr;
+          const uint16_t u16 = LinFloatToSrgbU16(val);
+          rp[3 * x + 0] = u16;
+          rp[3 * x + 1] = u16;
+          rp[3 * x + 2] = u16;
+          if (LinToSrgb(val) >= kPhotoMaxSatSrgbThresh)
+            flp[x] |= kPhotoFlagMaxSat;
         }
       }
       // Mark smooth interior depth pixels for LAS track extraction.
       for (int y = 2; y < kGrid - 2; ++y) {
         for (int x = 2; x < kGrid - 2; ++x) {
-          const float d0 = v.depth.At<float>(y, x);
+          const float d0 = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y, x));
           if (d0 <= 0.5f)
             continue;
-          const float dl = v.depth.At<float>(y, x - 1), dr = v.depth.At<float>(y, x + 1);
-          const float du = v.depth.At<float>(y - 1, x), dd = v.depth.At<float>(y + 1, x);
+          const float dl = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y, x - 1)),
+                      dr = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y, x + 1));
+          const float du = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y - 1, x)),
+                      dd = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y + 1, x));
           if (dl > 0.5f && dr > 0.5f && du > 0.5f && dd > 0.5f &&
               std::max({std::abs(dl - d0), std::abs(dr - d0), std::abs(du - d0),
                         std::abs(dd - d0)}) < 0.25f * d0) {
-            v.depth_smooth.At<uint8_t>(y, x) = 255;
+            v.flags.At<uint8_t>(y, x) |= kPhotoFlagDepthSmooth;
           }
         }
       }
@@ -682,21 +679,19 @@ void TestPhotometricActiveLightInverseSquareDecoupling() {
       const Eigen::Matrix3d rt = fx.rotations[id].transpose();
       auto& v = fx.views[id];
       for (int y = 0; y < kGrid; ++y) {
-        float* rp = v.rgb_lin.Row<float>(y);
-        float* lp = v.lum_srgb.Row<float>(y);
-        float* mp = v.max_srgb.Row<float>(y);
-        float* dp = v.depth.Row<float>(y);
-        uint8_t* sp = v.depth_smooth.Row<uint8_t>(y);
+        uint16_t* rp = v.rgb_srgb_u16.Row<uint16_t>(y);
+        uint16_t* dp = v.depth_mm.Row<uint16_t>(y);
+        uint8_t* flp = v.flags.Row<uint8_t>(y);
         for (int x = 0; x < kGrid; ++x) {
           const size_t idx = size_t(y) * size_t(kGrid) + size_t(x);
-          dp[x] = 0.f;
-          sp[x] = 0;
+          dp[x] = 0;
+          flp[x] &= uint8_t(~(kPhotoFlagDepthSmooth | kPhotoFlagMaxSat));
           if (!g.domain.bytes[idx])
             continue;
           double d = 0.0, cos_inc = 1.0;
           if (!intersect_tunnel(fx.centers[id], rt * g.rays[idx], d, cos_inc))
             continue;
-          dp[x] = float(d);
+          dp[x] = PhotoDepthToMm(float(d));
           const double rho = double(g.rho[idx]);
           const double vig = std::exp2(kVigC0 * rho * rho);
           const double beam = (in_tunnel && cid == 1) ? std::exp2(kBeamRC0 * rho * rho) : 1.0;
@@ -707,25 +702,26 @@ void TestPhotometricActiveLightInverseSquareDecoupling() {
           const float r_v = float(std::clamp(base * illum_rgb[0], 0.005, 0.85));
           const float g_v = float(std::clamp(base * illum_rgb[1], 0.005, 0.85));
           const float b_v = float(std::clamp(base * illum_rgb[2], 0.005, 0.85));
-          rp[3 * x + 0] = r_v;
-          rp[3 * x + 1] = g_v;
-          rp[3 * x + 2] = b_v;
-          const float lum = 0.2126f * r_v + 0.7152f * g_v + 0.0722f * b_v;
-          lp[x] = std::clamp(std::pow(lum, 1.0f / 2.2f), 0.0f, 1.0f);
-          mp[x] = std::clamp(std::pow(std::max({r_v, g_v, b_v}), 1.0f / 2.2f), 0.0f, 1.0f);
+          rp[3 * x + 0] = LinFloatToSrgbU16(r_v);
+          rp[3 * x + 1] = LinFloatToSrgbU16(g_v);
+          rp[3 * x + 2] = LinFloatToSrgbU16(b_v);
+          if (LinToSrgb(std::max({r_v, g_v, b_v})) >= kPhotoMaxSatSrgbThresh)
+            flp[x] |= kPhotoFlagMaxSat;
         }
       }
       for (int y = 2; y < kGrid - 2; ++y) {
         for (int x = 2; x < kGrid - 2; ++x) {
-          const float d0 = v.depth.At<float>(y, x);
+          const float d0 = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y, x));
           if (d0 <= 0.5f)
             continue;
-          const float dl = v.depth.At<float>(y, x - 1), dr = v.depth.At<float>(y, x + 1);
-          const float du = v.depth.At<float>(y - 1, x), dd = v.depth.At<float>(y + 1, x);
+          const float dl = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y, x - 1)),
+                      dr = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y, x + 1));
+          const float du = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y - 1, x)),
+                      dd = PhotoDepthMeters(v.depth_mm.At<uint16_t>(y + 1, x));
           if (dl > 0.5f && dr > 0.5f && du > 0.5f && dd > 0.5f &&
               std::max({std::abs(dl - d0), std::abs(dr - d0), std::abs(du - d0),
                         std::abs(dd - d0)}) < 0.25f * d0) {
-            v.depth_smooth.At<uint8_t>(y, x) = 255;
+            v.flags.At<uint8_t>(y, x) |= kPhotoFlagDepthSmooth;
           }
         }
       }
@@ -2243,20 +2239,30 @@ void TestStaticMasksRigOccluderUnitSobelScale() {
       model.images[id0].registered = true;
       ctx.centers[id0] = Eigen::Vector3d(double(f) * 1.0, 0.0, 0.0);
       const float phase = float(2.0 * Pi * double(f) / double(frames_per_cam));
-      Image lum0 = Image::Create(S, S, 1, PixelType::F32, false);
+      Image rgb0 = Image::Create(S, S, 3, PixelType::U16, false);
+      Image flags0 = Image::Create(S, S, 1, PixelType::U8, true);
       for (int y = 0; y < S; ++y) {
-        float* row = lum0.Row<float>(y);
+        uint16_t* row = rgb0.Row<uint16_t>(y);
+        uint8_t* fl = flags0.Row<uint8_t>(y);
+        const uint8_t* dr = domain.Row<uint8_t>(y);
         for (int x = 0; x < S; ++x) {
+          float v = 0.0f;
           if (y <= 22) {
-            row[x] = 0.20f + 0.014f * float(std::max(0, y - 10));
+            v = 0.20f + 0.014f * float(std::max(0, y - 10));
           } else {
-            row[x] = 0.368f + 0.20f * std::sin(0.23f * float(x) + phase) *
-                                  std::cos(0.19f * float(y));
+            v = 0.368f + 0.20f * std::sin(0.23f * float(x) + phase) *
+                             std::cos(0.19f * float(y));
           }
+          const uint16_t u16 = SrgbFloatToU16(v);
+          row[3 * x + 0] = u16;
+          row[3 * x + 1] = u16;
+          row[3 * x + 2] = u16;
+          if (dr[x])
+            fl[x] = kPhotoFlagStatic;
         }
       }
-      ctx.photo_data[id0].lum_srgb = std::move(lum0);
-      ctx.photo_data[id0].static_mask = domain;
+      ctx.photo_data[id0].rgb_srgb_u16 = std::move(rgb0);
+      ctx.photo_data[id0].flags = std::move(flags0);
       written.push_back(id0);
 
       // Camera 1: dynamic background + real fixed dark rim occluder (left rim) + isolated interior
@@ -2265,9 +2271,12 @@ void TestStaticMasksRigOccluderUnitSobelScale() {
       model.images[id1].camera = 1;
       model.images[id1].registered = true;
       ctx.centers[id1] = Eigen::Vector3d(double(f) * 1.0, 5.0, 0.0);
-      Image lum1 = Image::Create(S, S, 1, PixelType::F32, false);
+      Image rgb1 = Image::Create(S, S, 3, PixelType::U16, false);
+      Image flags1 = Image::Create(S, S, 1, PixelType::U8, true);
       for (int y = 0; y < S; ++y) {
-        float* row = lum1.Row<float>(y);
+        uint16_t* row = rgb1.Row<uint16_t>(y);
+        uint8_t* fl = flags1.Row<uint8_t>(y);
+        const uint8_t* dr = domain.Row<uint8_t>(y);
         for (int x = 0; x < S; ++x) {
           float v = 0.60f + 0.25f * std::sin(0.21f * float(x) + 1.29f * float(f)) *
                                 std::cos(0.17f * float(y) - 1.07f * float(f));
@@ -2275,24 +2284,29 @@ void TestStaticMasksRigOccluderUnitSobelScale() {
             v = 0.05f;
           if (x >= 76 && x <= 84 && y >= 76 && y <= 84)
             v = 0.05f;
-          row[x] = v;
+          const uint16_t u16 = SrgbFloatToU16(v);
+          row[3 * x + 0] = u16;
+          row[3 * x + 1] = u16;
+          row[3 * x + 2] = u16;
+          if (dr[x])
+            fl[x] = kPhotoFlagStatic;
         }
       }
-      ctx.photo_data[id1].lum_srgb = std::move(lum1);
-      ctx.photo_data[id1].static_mask = domain;
+      ctx.photo_data[id1].rgb_srgb_u16 = std::move(rgb1);
+      ctx.photo_data[id1].flags = std::move(flags1);
       written.push_back(id1);
     }
 
     DetectFixedRigOccluders(ctx, written);
     return std::tuple<std::array<Image, 2>, std::array<double, 2>, std::array<size_t, 2>, Image>{
         std::move(ctx.rig_masks), ctx.rig_mask_share, ctx.rig_selected_frames,
-        std::move(ctx.photo_data[frames_per_cam].static_mask)};
+        std::move(ctx.photo_data[frames_per_cam].flags)};
   };
 
   // 1) Normal 16-frame sequence: smooth ceiling ramp on cam 0 must produce 0 mask; sharp rim
   //    occluder on cam 1 must be detected while isolated interior patch stays unmasked.
   {
-    const auto [rig_masks, rig_shares, selected, cam1_static] = run_fixture(16);
+    const auto [rig_masks, rig_shares, selected, cam1_flags] = run_fixture(16);
     Require(selected[0] == 16 && selected[1] == 16,
             "DetectFixedRigOccluders must select all 16 separated frames per camera");
     Require(rig_masks[0].Empty() && rig_shares[0] == 0.0,
@@ -2307,8 +2321,9 @@ void TestStaticMasksRigOccluderUnitSobelScale() {
             "Dynamic background center pixel must not be masked");
     Require(rig_shares[1] > 0.005 && rig_shares[1] < 0.08,
             "Rim occluder mask share out of expected range");
-    Require(cam1_static.At<uint8_t>(80, 20) == 0 && cam1_static.At<uint8_t>(80, 120) == 255,
-            "DetectFixedRigOccluders must clear static_mask on rig pixels only");
+    Require((cam1_flags.At<uint8_t>(80, 20) & kPhotoFlagStatic) == 0 &&
+                (cam1_flags.At<uint8_t>(80, 120) & kPhotoFlagStatic) != 0,
+            "DetectFixedRigOccluders must clear static flag on rig pixels only");
   }
 
   // 2) Fewer than RigMinFrames (11 < 12): skip detection cleanly.
@@ -2387,20 +2402,20 @@ void TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires() {
     for (int y = 36; y < 56; ++y)
       for (int x = 36; x < 56; ++x)
         depth.At<float>(y, x) = (((x / 2) + (y / 2)) % 2 == 0) ? 3.0f : 8.0f;
-    const Image guard = BuildLasSkyGuard(depth);
-    Require(guard.At<uint8_t>(18, 18) == LasGuardInterior,
+    const LasSkyGuard guard = BuildLasSkyGuard(depth);
+    Require(guard.At(18, 18) == LasGuardInterior,
             "Isolated 1-px pinhole must heal LasGuardInterior while keeping raw LasGuardValid == 0");
-    Require((guard.At<uint8_t>(16, 16) & (LasGuardValid | LasGuardInterior)) ==
+    Require((guard.At(16, 16) & (LasGuardValid | LasGuardInterior)) ==
                 (LasGuardValid | LasGuardInterior),
             "Solid LAS block interior must set both LasGuardValid and LasGuardInterior");
-    Require(guard.At<uint8_t>(8, 18) == LasGuardValid && guard.At<uint8_t>(9, 18) == LasGuardValid,
+    Require(guard.At(8, 18) == LasGuardValid && guard.At(9, 18) == LasGuardValid,
             "Outer 2 grid-px border of LAS block must set LasGuardValid only (not Interior)");
-    Require(guard.At<uint8_t>(40, 12) == LasGuardValid,
+    Require(guard.At(40, 12) == LasGuardValid,
             "Isolated 1-px LAS return must set LasGuardValid only");
     int foliage_interior = 0;
     for (int y = 36; y < 56; ++y)
       for (int x = 36; x < 56; ++x)
-        if (guard.At<uint8_t>(y, x) & LasGuardInterior)
+        if (guard.At(y, x) & LasGuardInterior)
           ++foliage_interior;
     Require(foliage_interior == 0, "Depth-discontinuous foliage must never set LasGuardInterior");
 
@@ -2428,7 +2443,7 @@ void TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires() {
     constexpr int W = 400, H = 400;
     Image bgr = Image::Create(W, H, 3, PixelType::U8, false);
     Image mask = Image::Create(W, H, 1, PixelType::U8, false);
-    Image guard = Image::Create(W, H, 1, PixelType::U8, true);
+    LasSkyGuard guard = LasSkyGuard::Create(W, H);
     for (int y = 0; y < H; ++y) {
       uint8_t* bp = bgr.Row<uint8_t>(y);
       uint8_t* mp = mask.Row<uint8_t>(y);
@@ -2491,12 +2506,12 @@ void TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires() {
         bp[3 * x] = 245;
         bp[3 * x + 1] = 245;
         bp[3 * x + 2] = 245;
-        guard.At<uint8_t>(y, x) = LasGuardValid;
+        guard.Set(y, x, LasGuardValid);
       }
     }
     // Isolated 1-px LAS return inside flat white sky (e.g., stray hit on thin cable junction)
     // must NOT box-blur a 128->255 halo into surrounding empty white sky.
-    guard.At<uint8_t>(215, 25) = LasGuardValid;
+    guard.Set(215, 25, LasGuardValid);
     const fs::path photo_path = tmp.path / "synthetic_sky.png";
     WriteImage(photo_path, bgr, 1);
 
@@ -2576,7 +2591,7 @@ void TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires() {
     constexpr int W = 2240, H = 320;
     Image bgr = Image::Create(W, H, 3, PixelType::U8, false);
     Image mask = Image::Create(W, H, 1, PixelType::U8, false);
-    Image guard = Image::Create(W / 2, H / 2, 1, PixelType::U8, true);
+    LasSkyGuard guard = LasSkyGuard::Create(W / 2, H / 2);
     for (int y = 0; y < H; ++y) {
       uint8_t* bp = bgr.Row<uint8_t>(y);
       uint8_t* mp = mask.Row<uint8_t>(y);
@@ -2637,11 +2652,11 @@ void TestStaticMasksSkyBoundaryProtectsWhitePillarsAndRescuesWires() {
         bp[3 * x] = 245;
         bp[3 * x + 1] = 245;
         bp[3 * x + 2] = 245;
-        guard.At<uint8_t>(y / 2, x / 2) = LasGuardValid;
+        guard.Set(y / 2, x / 2, LasGuardValid);
       }
     }
     // Stray 1-px raw LAS hit in flat white sky.
-    guard.At<uint8_t>(175 / 2, 1500 / 2) = LasGuardValid;
+    guard.Set(175 / 2, 1500 / 2, LasGuardValid);
 
     const fs::path photo_path = tmp.path / "synthetic_sky_half.png";
     WriteImage(photo_path, bgr, 1);
@@ -5617,6 +5632,201 @@ void TestB2SkyRefineCudaParityAndPoolConcurrency() {
         failures.fetch_add(1);
     });
     Require(failures.load() == 0, "SkyRefineGpuPool must be bit-exact across concurrent workers");
+  }
+}
+
+void TestStaticMasksCompactBuffersAndLifecycle() {
+  using namespace static_masks_internal;
+  // 1) BitMask2D: 8x smaller than U8, bit-exact on non-multiple-of-8 dimensions, validates input.
+  {
+    constexpr int W = 13, H = 11;
+    Image u8 = Image::Create(W, H, 1, PixelType::U8, true);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x)
+        u8.At<uint8_t>(y, x) = ((x * 5 + y * 3) % 7 == 0) ? uint8_t(80) : uint8_t(79);
+    BitMask2D bm = BitMask2D::PackGeU8(u8, 80);
+    Require(bm.bits.size() == (size_t(W * H) + 7u) / 8u, "BitMask2D must pack 8 pixels per byte");
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x)
+        Require(bm.Get(y, x) == (u8.At<uint8_t>(y, x) >= 80),
+                "BitMask2D::PackGeU8 bit mismatch");
+    Image moved_from = std::move(u8);
+    (void)moved_from;
+    Require(BitMask2D::PackGeU8(u8.View(), 80).Empty(),
+            "BitMask2D::PackGeU8 on moved-from/empty image must return empty");
+    bool bad_type_threw = false;
+    try {
+      Image f32 = Image::Create(4, 4, 1, PixelType::F32, true);
+      (void)BitMask2D::PackGeU8(f32, 80);
+    } catch (const std::runtime_error&) {
+      bad_type_threw = true;
+    }
+    Require(bad_type_threw, "BitMask2D::PackGeU8 must reject non-U8/multi-channel images");
+  }
+
+  // 2) LasSkyGuard: 4x smaller than U8, isolated 2-bit slots on non-multiple-of-4 dimensions.
+  {
+    constexpr int W = 13, H = 11;
+    LasSkyGuard g = LasSkyGuard::Create(W, H);
+    Require(g.packed.size() == (size_t(W * H) + 3u) / 4u,
+            "LasSkyGuard must pack 4 pixels per byte");
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x)
+        g.Set(y, x, uint8_t((y * W + x) & 3));
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x)
+        Require(g.At(y, x) == uint8_t((y * W + x) & 3),
+                "LasSkyGuard::Set/At bit-slot mismatch");
+    // Verify Set clears previously set high bit (pixel (5, 6) was 3) before Or sets it back.
+    Require(g.At(5, 6) == 3, "Precondition: pixel (5, 6) must start with both bits set");
+    g.Set(5, 6, LasGuardValid);
+    Require(g.At(5, 6) == LasGuardValid,
+            "LasSkyGuard::Set must clear previously set bits in the slot");
+    g.Set(5, 6, 0);
+    Require(g.At(5, 6) == 0, "LasSkyGuard::Set(0) must clear all bits in the slot");
+    g.Set(5, 6, 0xFF);
+    Require(g.At(5, 6) == 0x03 && g.At(5, 5) == uint8_t((5 * W + 5) & 3) &&
+                g.At(5, 7) == uint8_t((5 * W + 7) & 3),
+            "LasSkyGuard::Set must mask high bits without corrupting neighbor slots");
+    g.Set(5, 6, LasGuardValid);
+    g.Or(5, 6, LasGuardInterior);
+    Require(g.At(5, 6) == (LasGuardValid | LasGuardInterior),
+            "LasSkyGuard::Or must combine flags without disturbing neighbors");
+    Require(g.At(5, 5) == uint8_t((5 * W + 5) & 3) && g.At(5, 7) == uint8_t((5 * W + 7) & 3),
+            "LasSkyGuard::Or must not corrupt adjacent pixels in same byte");
+  }
+
+  // 3) Compact sRGB U16 + millimeter depth roundtrip & non-finite / saturation edge cases.
+  {
+    const auto& lut = SrgbU16ToLinLut();
+    for (float lin : {0.005f, 0.0137f, 0.18f, 0.539f, 0.99f}) {
+      const uint16_t u16 = LinFloatToSrgbU16(lin);
+      const float back = lut[u16];
+      RequireNearScalar(back, lin, 1.5e-4, "LinFloatToSrgbU16 -> SrgbU16ToLinLut roundtrip drift");
+    }
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    Require(LinToSrgb(nan_f) == 0.0f && LinToSrgb(-0.5f) == 0.0f && LinToSrgb(2.0f) == 1.0f,
+            "LinToSrgb must clamp NaN/negative to 0 and >1 to 1");
+    Require(SrgbFloatToU16(nan_f) == 0 && SrgbFloatToU16(-1.0f) == 0 &&
+                SrgbFloatToU16(1.5f) == 65535 && SrgbFloatToU16(inf_f) == 65535,
+            "SrgbFloatToU16 must saturate NaN/negative to 0 and >=1/+inf to 65535");
+    const uint16_t rgb_non_gray[3] = {SrgbFloatToU16(0.80f), SrgbFloatToU16(0.40f),
+                                      SrgbFloatToU16(0.10f)};
+    const double expected_lum = 0.299 * 0.80 + 0.587 * 0.40 + 0.114 * 0.10;
+    RequireNearScalar(SrgbU16Luminance(rgb_non_gray), expected_lum, 1e-4,
+                      "SrgbU16Luminance non-gray RGB channel-weight mismatch");
+    Require(PhotoDepthToMm(0.0f) == 0 && PhotoDepthToMm(-1.0f) == 0 &&
+                PhotoDepthToMm(nan_f) == 0 && PhotoDepthToMm(inf_f) == 0,
+            "Non-positive and non-finite depths must encode to 0 mm");
+    Require(PhotoDepthToMm(65.535f) == 65535 && PhotoDepthToMm(100.0f) == 65535 &&
+                PhotoDepthToMm(1e9f) == 65535,
+            "Large finite depths (>= 65.535 m, including 1e9 m) must saturate to 65535 mm");
+    RequireNearScalar(PhotoDepthMeters(PhotoDepthToMm(12.345f)), 12.345, 0.001,
+                      "PhotoDepthToMm roundtrip mismatch");
+  }
+
+  // 4) DetectPhotometricTransients: calibrated in-place diffuse_bgr -> srgb_cal + early frees,
+  //    indoor !keep_sky kPhotoFlagRawSky promotion, and <2 / uncalibrated cleanup branches.
+  {
+    constexpr int n_frames = 12;
+    std::vector<double> ev_l(n_frames), ev_r(n_frames), times(n_frames);
+    for (int f = 0; f < n_frames; ++f) {
+      ev_l[size_t(f)] = 0.25 * std::sin(double(f) * 0.6);
+      ev_r[size_t(f)] = ev_l[size_t(f)] + 0.10;
+      times[size_t(f)] = double(f) * 0.5;
+    }
+    auto fx = BuildPhotometricFixture(n_frames, ev_l, ev_r, times);
+    std::function<fs::path(uint32_t)> dummy = [](uint32_t) { return fs::path{}; };
+    Context ctx{fx.scene, fx.model, nullptr, dummy, dummy};
+    ctx.rotations = fx.rotations;
+    ctx.translations = fx.translations;
+    ctx.centers = fx.centers;
+    ctx.seconds = fx.seconds;
+    ctx.photo_grids = fx.grids;
+    ctx.diffuse_grids = fx.grids;
+    ctx.photo_data = std::move(fx.views);
+    ctx.photo_views.resize(fx.model.images.size());
+    ctx.keep_sky = false;  // indoor: verify kPhotoFlagRawSky promotes to kPhotoFlagStatic
+    const int gw = ctx.diffuse_grids[0].width, gh = ctx.diffuse_grids[0].height;
+    for (const uint32_t id : fx.written) {
+      auto& pv = ctx.photo_views[id];
+      pv.diffuse_depth_mm = Image::Create(gw, gh, 1, PixelType::U16, true);
+      pv.diffuse_bimodal = BitMask2D::Create(gw, gh);
+      pv.diffuse_bimodal.Set(gh / 2, gw / 2);
+      pv.diffuse_bgr = Image::Create(gw, gh, 3, PixelType::U8, false);
+      for (int y = 0; y < gh; ++y) {
+        uint8_t* p = pv.diffuse_bgr.Row<uint8_t>(y);
+        for (int x = 0; x < gw; ++x) {
+          p[3 * x + 0] = 60;   // B
+          p[3 * x + 1] = 120;  // G
+          p[3 * x + 2] = 180;  // R
+        }
+      }
+      pv.blur_weight = 1.0f;
+      ctx.photo_data[id].depth_mm.At<uint16_t>(gh / 2, gw / 2) = 3500;
+      // Clear kPhotoFlagStatic on (gh/2, gw/2) and set kPhotoFlagRawSky so !keep_sky promotes it.
+      uint8_t& fl = ctx.photo_data[id].flags.At<uint8_t>(gh / 2, gw / 2);
+      fl = uint8_t((fl & ~kPhotoFlagStatic) | kPhotoFlagRawSky);
+    }
+
+    DetectPhotometricTransients(ctx, fx.written, 2);
+    Require(ctx.photo_cal.calibrated, "Compact PhotometricViewData fixture must calibrate");
+    for (const uint32_t id : fx.written) {
+      const auto& pd = ctx.photo_data[id];
+      const auto& pv = ctx.photo_views[id];
+      const uint64_t expected_dom_px = CountNonZero(ctx.photo_grids[ctx.model.images[id].camera].domain);
+      Require(pd.rgb_srgb_u16.Empty() && pd.flags.Empty(),
+              "DetectPhotometricTransients must release calibration rgb_srgb_u16 and flags");
+      Require(!pd.depth_mm.Empty() && pd.depth_mm.At<uint16_t>(gh / 2, gw / 2) == 3500,
+              "DetectPhotometricTransients must preserve depth_mm for JudgeMovable");
+      Require(pv.diffuse_bgr.Empty() && pv.diffuse_bgr.width == 0 && pv.diffuse_bimodal.Empty(),
+              "DetectPhotometricTransients must reset diffuse_bgr and free diffuse_bimodal");
+      Require(!pv.srgb_cal.Empty() && !pv.diffuse_weight.Empty(),
+              "DetectPhotometricTransients must produce srgb_cal and diffuse_weight");
+      Require(pv.static_grid_px == expected_dom_px,
+              "Indoor !keep_sky must promote kPhotoFlagRawSky pixel into static_grid_px");
+      // BGR (60, 120, 180) transformed in-place to RGB must have R > G > B.
+      const uint8_t* px = &pv.srgb_cal.At<uint8_t>(gh / 2, gw / 2, 0);
+      Require(px[0] > px[1] && px[1] > px[2],
+              "In-place diffuse_bgr -> srgb_cal must preserve BGR->RGB channel swap");
+      Require(pv.diffuse_weight.At<uint8_t>(gh / 2, gw / 2) == 127,
+              "Bimodal cell bit in BitMask2D must halve diffuse_weight (255/2 = 127)");
+      Require(pv.diffuse_weight.At<uint8_t>(gh / 2, gw / 2 + 1) == 255,
+              "Non-bimodal interior cell must retain full diffuse_weight (255)");
+    }
+
+    // 4b) Early-return (< 2 written images) and uncalibrated paths must release transient buffers.
+    for (size_t mode = 0; mode < 2; ++mode) {
+      auto fx2 = BuildPhotometricFixture(2, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.5});
+      if (mode == 1)
+        fx2.model.points.clear();  // 2 images with zero tracks -> uncalibrated else branch
+      Context c2{fx2.scene, fx2.model, nullptr, dummy, dummy};
+      c2.rotations = fx2.rotations;
+      c2.translations = fx2.translations;
+      c2.centers = fx2.centers;
+      c2.seconds = fx2.seconds;
+      c2.photo_grids = fx2.grids;
+      c2.diffuse_grids = fx2.grids;
+      c2.photo_data = std::move(fx2.views);
+      c2.photo_views.resize(fx2.model.images.size());
+      const std::vector<uint32_t> sub_written =
+          (mode == 0) ? std::vector<uint32_t>{0} : std::vector<uint32_t>{0, 1};
+      for (const uint32_t id : sub_written) {
+        c2.photo_views[id].diffuse_bgr = Image::Create(gw, gh, 3, PixelType::U8, true);
+        c2.photo_views[id].diffuse_depth_mm = Image::Create(gw, gh, 1, PixelType::U16, true);
+        c2.photo_views[id].diffuse_bimodal = BitMask2D::Create(gw, gh);
+      }
+      DetectPhotometricTransients(c2, sub_written, 2);
+      Require(!c2.photo_cal.calibrated, "Single-frame / trackless fixture must remain uncalibrated");
+      for (const uint32_t id : sub_written) {
+        Require(c2.photo_data[id].rgb_srgb_u16.Empty() && c2.photo_data[id].flags.Empty() &&
+                    c2.photo_views[id].diffuse_bgr.Empty() &&
+                    c2.photo_views[id].diffuse_bimodal.Empty() &&
+                    c2.photo_views[id].diffuse_depth_mm.Empty(),
+                "Uncalibrated / <2-frame DetectPhotometricTransients must release transient buffers");
+      }
+    }
   }
 }
 

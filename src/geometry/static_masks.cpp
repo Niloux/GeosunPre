@@ -358,7 +358,7 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
   const Image& domain = context.domains[model.images[id].camera];
   const Image transient = DownsampleMaskPredicateArea(
       labelled.mask, &domain, 0, true, camera.width / ThumbScale, camera.height / ThumbScale);
-  context.thumbs[id] = GeU8(transient, 80);
+  context.thumbs[id] = BitMask2D::PackGeU8(transient, 80);
   std::vector<Candidate> found;
   for (int k = 1; k < labelled.cc.count; ++k) {
     const auto& st = labelled.cc.stats[size_t(k)];
@@ -421,7 +421,7 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
     const Image mov_thumb = DownsampleMaskPredicateArea(
         labelled.mask, &domain, RawMaskMovable, true, camera.width / ThumbScale,
         camera.height / ThumbScale);
-    context.movable_thumbs[id] = GeU8(mov_thumb, 80);
+    context.movable_thumbs[id] = BitMask2D::PackGeU8(mov_thumb, 80);
     const Image mov_grid = SampleMaskPredicateNearest(
         labelled.mask, &domain, RawMaskMovable, true, depth.width, depth.height);
     const ConnectedComponents mov_cc = ConnectedComponentsWithStats(mov_grid, 8);
@@ -612,16 +612,18 @@ void Judge(Context& context, const CameraSpatialGrid& cam_grid, Candidate& c) {
               pixel.x() < 0 || pixel.y() < 0 || pixel.x() >= other.width ||
               pixel.y() >= other.height)
             continue;
-          const Image& thumb = context.thumbs[b];
-          const int tx = int(pixel.x() / ThumbScale), ty = int(pixel.y() / ThumbScale);
+          const BitMask2D& thumb = context.thumbs[b];
           bool flagged = false;
-          for (int y = std::max(0, ty - 1); y <= std::min(thumb.height - 1, ty + 1) && !flagged;
-               ++y)
-            for (int x = std::max(0, tx - 1); x <= std::min(thumb.width - 1, tx + 1); ++x)
-              if (thumb.At<uint8_t>(y, x)) {
-                flagged = true;
-                break;
-              }
+          if (!thumb.Empty()) {
+            const int tx = int(pixel.x() / ThumbScale), ty = int(pixel.y() / ThumbScale);
+            for (int y = std::max(0, ty - 1); y <= std::min(thumb.height - 1, ty + 1) && !flagged;
+                 ++y)
+              for (int x = std::max(0, tx - 1); x <= std::min(thumb.width - 1, tx + 1); ++x)
+                if (thumb.Get(y, x)) {
+                  flagged = true;
+                  break;
+                }
+          }
           const Eigen::Vector3d& cam_pos = context.centers[b];
           const std::tuple<int, int, int> cell_key{int(std::floor(cam_pos.x() / JudgeCellSizeM)),
                                                    int(std::floor(cam_pos.y() / JudgeCellSizeM)),
@@ -712,8 +714,8 @@ bool MinCalibratedRgbDiff3x3(const Context& context, uint32_t img_id, const Eige
 
 bool IsOccludedByForegroundLas(const Context& context, uint32_t img_id,
                                const Eigen::Vector2d& full_px, double d_proj) {
-  const auto& depth = context.photo_data[img_id].depth;
-  if (depth.Empty())
+  const auto& depth_mm = context.photo_data[img_id].depth_mm;
+  if (depth_mm.Empty())
     return false;
   const uint32_t cid = context.model.images[img_id].camera;
   const auto& pg = context.photo_grids[cid];
@@ -723,10 +725,10 @@ bool IsOccludedByForegroundLas(const Context& context, uint32_t img_id,
     return false;
   const double occ_margin = std::max(0.35, 0.08 * d_proj);
   for (int y = std::max(0, gy - 1); y <= std::min(pg.height - 1, gy + 1); ++y) {
-    const float* dp = depth.Row<float>(y);
+    const uint16_t* dp = depth_mm.Row<uint16_t>(y);
     for (int x = std::max(0, gx - 1); x <= std::min(pg.width - 1, gx + 1); ++x) {
-      const float d = dp[x];
-      if (d > 0.20f && std::isfinite(d) && double(d) < d_proj - occ_margin)
+      const float d = PhotoDepthMeters(dp[x]);
+      if (d > 0.20f && double(d) < d_proj - occ_margin)
         return true;
     }
   }
@@ -788,7 +790,7 @@ void JudgeMovable(const Context& context, const CameraSpatialGrid& cam_grid, Mov
             continue;
           const uint32_t other_cam_id = model.images[b].camera;
           const auto& other = model.cameras[other_cam_id];
-          const Image& mthumb = context.movable_thumbs[b];
+          const BitMask2D& mthumb = context.movable_thumbs[b];
 
           size_t visible = 0, flagged_pts = 0, occluded_pts = 0;
           l1_diffs.clear();
@@ -811,7 +813,7 @@ void JudgeMovable(const Context& context, const CameraSpatialGrid& cam_grid, Mov
               for (int y = std::max(0, ty - 1);
                    y <= std::min(mthumb.height - 1, ty + 1) && !pt_flagged; ++y)
                 for (int x = std::max(0, tx - 1); x <= std::min(mthumb.width - 1, tx + 1); ++x)
-                  if (mthumb.At<uint8_t>(y, x)) {
+                  if (mthumb.Get(y, x)) {
                     pt_flagged = true;
                     break;
                   }
@@ -1022,7 +1024,7 @@ ApplyCounts Apply(Context& context, const std::array<Image, 2>& rig_full_masks, 
       // Also rescue mask == 128 pixels backed by solid depth-continuous LAS interior (2 grid-px
       // inset from any LAS edge/discontinuity), recovering sunlit white concrete surfaces that
       // merged into the main open-sky component without spilling into open sky or foliage pores.
-      if (!context.las_sky_guard[id].Empty())
+      if (id < context.las_sky_guard.size() && !context.las_sky_guard[id].Empty())
         cleared += RescueLasInteriorSky(context.las_sky_guard[id], mask);
       counts.sky_cleared = cleared;
     }
@@ -1047,6 +1049,8 @@ ApplyCounts Apply(Context& context, const std::array<Image, 2>& rig_full_masks, 
     RefineOutdoorSkyBoundary(context, id, mask, counts);
     pass3_timing.sky_us.fetch_add(ElapsedUs(sky_started), std::memory_order_relaxed);
   }
+  if (id < context.las_sky_guard.size())
+    context.las_sky_guard[id] = {};
   for (int y = 0; y < mask.height; ++y) {
     const uint8_t* row = mask.Row<uint8_t>(y);
     int left = 0;
@@ -1248,6 +1252,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   ParallelFor(work.size(), workers, 4, [&](size_t i) {
     Judge(context, cam_grid, context.candidates[work[i].first][work[i].second]);
   });
+  context.thumbs.clear();
+  context.thumbs.shrink_to_fit();
   // Scene-level sky decision before Pass 2.5 and Pass 3.
   std::vector<uint32_t> written;
   for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -1269,6 +1275,10 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   context.keep_sky =
       open_sky_images >= min_open_images &&
       double(open_sky_images) >= SkySceneMinImageShare * double(written.size());
+  if (!context.keep_sky) {
+    context.las_sky_guard.clear();
+    context.las_sky_guard.shrink_to_fit();
+  }
   const double pass2_seconds = Seconds(pass2_started);
   // Pass 2.25: per-lens fixed rig self-occlusion detection before photometric calibration.
   const auto rig_started = Clock::now();
@@ -1294,6 +1304,10 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
                    context.movable_candidates[mov_work[i].first][mov_work[i].second]);
     });
   }
+  context.movable_thumbs.clear();
+  context.movable_thumbs.shrink_to_fit();
+  context.photo_data.clear();
+  context.photo_data.shrink_to_fit();
   const double mov_seconds = Seconds(mov_started);
   // Pass 3: the new masks, on the same grid as pass 1.
   const auto pass3_started = Clock::now();

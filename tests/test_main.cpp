@@ -127,6 +127,7 @@ int main(int argc, char** argv) {
       {"CoreIo_B4RecheckLasFeaturesAndTracksParity", geosun::TestB4RecheckLasFeaturesAndTracksParity},
       {"CoreIo_SupervisionMapGsdGsnCodecAndChecks", geosun::TestSupervisionMapGsdGsnCodecAndChecks},
       {"CoreIo_InitShardsExportVerifyAndCorruptionChecks", geosun::TestInitShardsExportVerifyAndCorruptionChecks},
+      {"StaticMasks_CompactBuffersAndLifecycle", geosun::TestStaticMasksCompactBuffersAndLifecycle},
   };
 
   std::string filter;
