@@ -1,5 +1,9 @@
 #include "test_common.h"
 #include "io/init_shards.h"
+#include <csetjmp>
+extern "C" {
+#include <jpeglib.h>
+}
 
 namespace geosun {
 
@@ -4383,6 +4387,513 @@ void TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject() {
       }
       Require(threw_compact, "ReadFeaturesCompactFp16 must reject FP16 NaN/Inf bit pattern");
     }
+  }
+}
+
+namespace {
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct UtJpegErr {
+  jpeg_error_mgr mgr;
+  std::jmp_buf jmp;
+  char msg[JMSG_LENGTH_MAX];
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+void UtJpegErrExit(j_common_ptr info) {
+  auto* e = reinterpret_cast<UtJpegErr*>(info->err);
+  (*info->err->format_message)(info, e->msg);
+  std::longjmp(e->jmp, 1);
+}
+
+struct UtJpegCompState {
+  UtJpegErr err{};
+  jpeg_compress_struct cinfo{};
+  bool created = false;
+  unsigned char* buf = nullptr;
+  unsigned long buf_size = 0;
+  ~UtJpegCompState() {
+    if (created)
+      jpeg_destroy_compress(&cinfo);
+    if (buf)
+      std::free(buf);
+  }
+};
+
+struct UtJpegDecompState {
+  UtJpegErr err{};
+  jpeg_decompress_struct cinfo{};
+  bool created = false;
+  ~UtJpegDecompState() {
+    if (created)
+      jpeg_destroy_decompress(&cinfo);
+  }
+};
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4611)
+#endif
+__declspec(noinline) bool UtEncodeJpeg(UtJpegCompState* st, const uint8_t* pixels, int w, int h,
+                                       int comps, int quality, const std::array<int, 3>& hs,
+                                       const std::array<int, 3>& vs,
+                                       const std::vector<JpegAppMarker>& markers) {
+  st->cinfo.err = jpeg_std_error(&st->err.mgr);
+  st->err.mgr.error_exit = UtJpegErrExit;
+  if (setjmp(st->err.jmp))
+    return false;
+  jpeg_create_compress(&st->cinfo);
+  st->created = true;
+  jpeg_mem_dest(&st->cinfo, &st->buf, &st->buf_size);
+  st->cinfo.image_width = JDIMENSION(w);
+  st->cinfo.image_height = JDIMENSION(h);
+  st->cinfo.input_components = comps;
+  st->cinfo.in_color_space = (comps == 1) ? JCS_GRAYSCALE : JCS_RGB;
+  jpeg_set_defaults(&st->cinfo);
+  jpeg_set_quality(&st->cinfo, quality, TRUE);
+  if (comps == 3 && st->cinfo.comp_info) {
+    for (int ci = 0; ci < 3; ++ci) {
+      st->cinfo.comp_info[ci].h_samp_factor = hs[size_t(ci)];
+      st->cinfo.comp_info[ci].v_samp_factor = vs[size_t(ci)];
+    }
+  }
+  jpeg_start_compress(&st->cinfo, TRUE);
+  for (const auto& m : markers) {
+    jpeg_write_marker(&st->cinfo, m.marker, m.data.data(), static_cast<unsigned int>(m.data.size()));
+  }
+  const size_t row_bytes = size_t(w) * size_t(comps);
+  while (st->cinfo.next_scanline < st->cinfo.image_height) {
+    JSAMPROW row = const_cast<uint8_t*>(pixels + size_t(st->cinfo.next_scanline) * row_bytes);
+    jpeg_write_scanlines(&st->cinfo, &row, 1);
+  }
+  jpeg_finish_compress(&st->cinfo);
+  return true;
+}
+
+__declspec(noinline) bool UtDecodeJpegRgb(UtJpegDecompState* st, const uint8_t* data, size_t size,
+                                          int* out_w, int* out_h, std::vector<uint8_t>* out_rgb) {
+  st->cinfo.err = jpeg_std_error(&st->err.mgr);
+  st->err.mgr.error_exit = UtJpegErrExit;
+  if (setjmp(st->err.jmp))
+    return false;
+  jpeg_create_decompress(&st->cinfo);
+  st->created = true;
+  jpeg_mem_src(&st->cinfo, data, static_cast<unsigned long>(size));
+  if (jpeg_read_header(&st->cinfo, TRUE) != JPEG_HEADER_OK)
+    return false;
+  st->cinfo.out_color_space = JCS_RGB;
+  jpeg_start_decompress(&st->cinfo);
+  *out_w = int(st->cinfo.output_width);
+  *out_h = int(st->cinfo.output_height);
+  out_rgb->resize(size_t(*out_w) * size_t(*out_h) * 3);
+  const size_t row_bytes = size_t(*out_w) * 3;
+  while (st->cinfo.output_scanline < st->cinfo.output_height) {
+    JSAMPROW row = out_rgb->data() + size_t(st->cinfo.output_scanline) * row_bytes;
+    jpeg_read_scanlines(&st->cinfo, &row, 1);
+  }
+  jpeg_finish_decompress(&st->cinfo);
+  return true;
+}
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+JpegAppMarker MakeExifApp1TestMarker() {
+  // ExposureTime = 1/100, FNumber = 28/10 (2.8), ISO = 200.
+  std::vector<uint8_t> app1(106, 0);
+  std::memcpy(app1.data(), "Exif\0\0", 6);
+  uint8_t* t = app1.data() + 6;
+  t[0] = 'I';
+  t[1] = 'I';
+  auto put_u16 = [&](size_t off, uint16_t v) {
+    t[off] = uint8_t(v & 0xFFu);
+    t[off + 1] = uint8_t((v >> 8) & 0xFFu);
+  };
+  auto put_u32 = [&](size_t off, uint32_t v) {
+    t[off] = uint8_t(v & 0xFFu);
+    t[off + 1] = uint8_t((v >> 8) & 0xFFu);
+    t[off + 2] = uint8_t((v >> 16) & 0xFFu);
+    t[off + 3] = uint8_t((v >> 24) & 0xFFu);
+  };
+  auto put_entry = [&](size_t off, uint16_t tag, uint16_t type, uint32_t count, uint32_t val) {
+    put_u16(off, tag);
+    put_u16(off + 2, type);
+    put_u32(off + 4, count);
+    put_u32(off + 8, val);
+  };
+  put_u16(2, 42);
+  put_u32(4, 8);
+  put_u16(8, 2);
+  put_entry(10, 0x0112, 3, 1, 1);
+  put_entry(22, 0x8769, 4, 1, 38);
+  put_u32(34, 0);
+  put_u16(38, 3);
+  put_entry(40, 0x829A, 5, 1, 80);   // ExposureTime
+  put_entry(52, 0x829D, 5, 1, 88);   // FNumber
+  put_entry(64, 0x8827, 3, 1, 200);  // ISO = 200
+  put_u32(76, 0);
+  put_u32(80, 1);
+  put_u32(84, 100);
+  put_u32(88, 28);
+  put_u32(92, 10);
+  return JpegAppMarker{0xE1, std::move(app1)};
+}
+
+std::pair<double, double> ComputePsnrAndMae(const std::vector<uint8_t>& a,
+                                            const std::vector<uint8_t>& b) {
+  Require(a.size() == b.size() && !a.empty(), "Image size mismatch for PSNR");
+  double mse = 0.0;
+  double mae = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const double d = std::abs(double(a[i]) - double(b[i]));
+    mae += d;
+    mse += d * d;
+  }
+  mae /= double(a.size());
+  mse /= double(a.size());
+  const double psnr = (mse <= 1e-12) ? 99.0 : 10.0 * std::log10((255.0 * 255.0) / mse);
+  return {psnr, mae};
+}
+
+int CountJfifApp0(const std::vector<uint8_t>& jpeg) {
+  Require(jpeg.size() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8, "Invalid JPEG SOI");
+  int count = 0;
+  size_t pos = 2;
+  while (pos < jpeg.size()) {
+    Require(jpeg[pos] == 0xFF, "Invalid marker prefix");
+    while (pos < jpeg.size() && jpeg[pos] == 0xFF)
+      ++pos;
+    if (pos >= jpeg.size())
+      break;
+    const uint8_t m = jpeg[pos++];
+    if (m == 0xDA || m == 0xD9)
+      break;
+    if (m == 0x01 || (m >= 0xD0 && m <= 0xD7))
+      continue;
+    Require(pos + 2 <= jpeg.size(), "Truncated segment length");
+    const size_t seg_len = (size_t(jpeg[pos]) << 8) | size_t(jpeg[pos + 1]);
+    Require(seg_len >= 2 && pos + seg_len <= jpeg.size(), "Truncated segment payload");
+    if (m == 0xE0 && seg_len >= 7 && std::memcmp(jpeg.data() + pos + 2, "JFIF\0", 5) == 0)
+      ++count;
+    pos += seg_len;
+  }
+  return count;
+}
+
+std::vector<JpegAppMarker> CollectAllAppAndCom(const std::vector<uint8_t>& jpeg) {
+  std::vector<JpegAppMarker> out;
+  size_t pos = 2;
+  while (pos < jpeg.size()) {
+    if (jpeg[pos] != 0xFF)
+      break;
+    while (pos < jpeg.size() && jpeg[pos] == 0xFF)
+      ++pos;
+    if (pos >= jpeg.size())
+      break;
+    const uint8_t m = jpeg[pos++];
+    if (m == 0xDA || m == 0xD9)
+      break;
+    if (m == 0x01 || (m >= 0xD0 && m <= 0xD7))
+      continue;
+    const size_t seg_len = (size_t(jpeg[pos]) << 8) | size_t(jpeg[pos + 1]);
+    const size_t payload_len = seg_len - 2;
+    if ((m >= 0xE0 && m <= 0xEF) || m == 0xFE) {
+      JpegAppMarker am;
+      am.marker = m;
+      am.data.assign(jpeg.data() + pos + 2, jpeg.data() + pos + 2 + payload_len);
+      out.push_back(std::move(am));
+    }
+    pos += seg_len;
+  }
+  return out;
+}
+
+void WriteRawBytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
+  std::ofstream out(p, std::ios::binary);
+  Require(bool(out), "Failed to open output file");
+  out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  Require(bool(out), "Failed to write output file");
+}
+
+}  // namespace
+
+void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
+  TempDirGuard tmp("nvjpeg_codec");
+  constexpr int kW = 640;
+  constexpr int kH = 480;
+  std::vector<uint8_t> src_rgb(size_t(kW) * size_t(kH) * 3);
+  for (int y = 0; y < kH; ++y) {
+    for (int x = 0; x < kW; ++x) {
+      const double u = double(x) / double(kW - 1);
+      const double v = double(y) / double(kH - 1);
+      const double wave = 0.5 + 0.5 * std::sin(u * 18.0) * std::cos(v * 14.0);
+      const size_t off = (size_t(y) * size_t(kW) + size_t(x)) * 3;
+      src_rgb[off + 0] = static_cast<uint8_t>(std::clamp(std::lround(30.0 + 185.0 * u + 20.0 * wave), 0L, 255L));
+      src_rgb[off + 1] = static_cast<uint8_t>(std::clamp(std::lround(25.0 + 175.0 * v + 30.0 * wave), 0L, 255L));
+      src_rgb[off + 2] = static_cast<uint8_t>(std::clamp(std::lround(215.0 - 150.0 * u + 25.0 * (1.0 - wave)), 0L, 255L));
+    }
+  }
+
+  const JpegAppMarker exif_marker = MakeExifApp1TestMarker();
+  JpegAppMarker icc_marker;
+  icc_marker.marker = 0xE2;  // APP2 ICC_PROFILE
+  {
+    const char tag[] = "ICC_PROFILE\0";
+    icc_marker.data.insert(icc_marker.data.end(), tag, tag + sizeof(tag) - 1);
+    icc_marker.data.push_back(1);
+    icc_marker.data.push_back(1);
+    for (int i = 0; i < 32; ++i)
+      icc_marker.data.push_back(uint8_t((i * 13 + 7) & 0xFF));
+  }
+  JpegAppMarker com_marker;
+  com_marker.marker = 0xFE;  // COM
+  {
+    const char txt[] = "SyntheticColorMarker-v1";
+    com_marker.data.assign(txt, txt + sizeof(txt) - 1);
+  }
+  const std::vector<JpegAppMarker> all_markers = {exif_marker, icc_marker, com_marker};
+
+  auto make_jpeg = [&](const std::array<int, 3>& hs, const std::array<int, 3>& vs, int comps,
+                       const uint8_t* px, int q, const std::vector<JpegAppMarker>& markers) {
+    UtJpegCompState st;
+    Require(UtEncodeJpeg(&st, px, kW, kH, comps, q, hs, vs, markers),
+            "Synthetic libjpeg-turbo encode failed");
+    return std::vector<uint8_t>(st.buf, st.buf + st.buf_size);
+  };
+
+  // 1) Synthetic 640x480 4:2:0, 4:4:4, and 4:2:2 baseline JPEGs carrying EXIF + APP2 + COM.
+  const auto jpg_420 = make_jpeg({2, 1, 1}, {2, 1, 1}, 3, src_rgb.data(), 95, all_markers);
+  const auto jpg_444 = make_jpeg({1, 1, 1}, {1, 1, 1}, 3, src_rgb.data(), 95, all_markers);
+  const auto jpg_422 = make_jpeg({2, 1, 1}, {1, 1, 1}, 3, src_rgb.data(), 95, all_markers);
+  const fs::path src_420_path = tmp.path / "src_420.jpg";
+  WriteRawBytes(src_420_path, jpg_420);
+  const auto ev_src = ReadJpegExifEv(src_420_path);
+  Require(ev_src.has_value(), "Synthetic 4:2:0 source must carry readable EXIF EV");
+  const double expected_ev = std::log2((0.01 / (2.8 * 2.8)) * 200.0);
+  RequireNearScalar(*ev_src, expected_ev, 1e-4, "Synthetic EXIF EV mismatch");
+
+  // 2) ScanJpegHeaderAndMarkers extracts exact dimensions, sampling, APP2/COM, and strips EXIF.
+  auto verify_scan = [&](const std::vector<uint8_t>& bytes, const std::array<int, 3>& exp_h,
+                         const std::array<int, 3>& exp_v, const char* label) {
+    const JpegHeaderScan scan = ScanJpegHeaderAndMarkers(bytes.data(), bytes.size());
+    Require(scan.width == kW && scan.height == kH && scan.components == 3,
+            std::string(label) + ": scanned dimensions/components mismatch");
+    Require(scan.h_samp == exp_h && scan.v_samp == exp_v,
+            std::string(label) + ": scanned sampling factors mismatch");
+    Require(scan.supported_by_nvjpeg_encode,
+            std::string(label) + ": expected supported_by_nvjpeg_encode == true");
+    bool saw_icc = false, saw_com = false;
+    for (const auto& m : scan.non_exif_markers) {
+      Require(!(m.marker == 0xE1 && m.data.size() >= 6 &&
+                std::memcmp(m.data.data(), "Exif\0\0", 6) == 0),
+              std::string(label) + ": EXIF APP1 must be stripped by ScanJpegHeaderAndMarkers");
+      if (m.marker == icc_marker.marker && m.data == icc_marker.data)
+        saw_icc = true;
+      if (m.marker == com_marker.marker && m.data == com_marker.data)
+        saw_com = true;
+    }
+    Require(saw_icc && saw_com, std::string(label) + ": APP2 ICC and COM markers must be preserved");
+    return scan;
+  };
+  const JpegHeaderScan scan_420 = verify_scan(jpg_420, {2, 1, 1}, {2, 1, 1}, "4:2:0");
+  const JpegHeaderScan scan_444 = verify_scan(jpg_444, {1, 1, 1}, {1, 1, 1}, "4:4:4");
+  const JpegHeaderScan scan_422 = verify_scan(jpg_422, {2, 1, 1}, {1, 1, 1}, "4:2:2");
+
+  // 3) NvJpegPool decode + encode parity & marker hygiene.
+  NvJpegPool pool(2);
+  Require(pool.GpuAvailable(), "Expected nvJPEG GPU codec available in test environment");
+  Require(pool.SlotCount() == 2, "Expected requested 2 pool slots");
+
+  auto run_color_case = [&](const std::vector<uint8_t>& jpg_in, const JpegHeaderScan& scan,
+                            const std::array<int, 3>& exp_h, const std::array<int, 3>& exp_v,
+                            const char* label) {
+    int ref_w = 0, ref_h = 0;
+    std::vector<uint8_t> ref_rgb;
+    {
+      UtJpegDecompState ds;
+      Require(UtDecodeJpegRgb(&ds, jpg_in.data(), jpg_in.size(), &ref_w, &ref_h, &ref_rgb),
+              std::string(label) + ": libjpeg-turbo reference decode failed");
+    }
+
+    auto guard = pool.AcquireSlot();
+    int dec_w = 0, dec_h = 0;
+    uint8_t* d_rgb = nullptr;
+    const bool used_gpu_dec =
+        pool.DecodeToDeviceRgb(*guard, jpg_in.data(), jpg_in.size(), dec_w, dec_h, d_rgb);
+    Require(used_gpu_dec && d_rgb != nullptr && dec_w == kW && dec_h == kH,
+            std::string(label) + ": expected GPU decode with exact dimensions");
+    std::vector<uint8_t> gpu_rgb(size_t(dec_w) * size_t(dec_h) * 3);
+    CopyD2HAsync(gpu_rgb.data(), d_rgb, gpu_rgb.size(), guard.Stream());
+    SynchronizeStream(guard.Stream());
+
+    const auto [dec_psnr, dec_mae] = ComputePsnrAndMae(gpu_rgb, ref_rgb);
+    std::array<double, 3> dec_bias{0.0, 0.0, 0.0};
+    for (size_t i = 0; i < gpu_rgb.size(); ++i)
+      dec_bias[i % 3] += double(gpu_rgb[i]) - double(ref_rgb[i]);
+    const double npx = double(dec_w) * double(dec_h);
+    for (double& b : dec_bias)
+      b /= npx;
+    Require(dec_psnr > 48.0 && dec_mae < 0.5,
+            std::string(label) + ": nvJPEG decode drift (PSNR=" + std::to_string(dec_psnr) +
+                ", MAE=" + std::to_string(dec_mae) + ")");
+    Require(std::abs(dec_bias[0]) < 0.05 && std::abs(dec_bias[1]) < 0.05 &&
+                std::abs(dec_bias[2]) < 0.05,
+            std::string(label) + ": nvJPEG decode channel bias too large");
+
+    // Encode back from device RGB via nvJPEG + marker splicing.
+    std::vector<uint8_t> out_jpeg;
+    const bool used_gpu_enc =
+        pool.EncodeFromDeviceRgb(*guard, d_rgb, dec_w, dec_h, 95, scan, out_jpeg);
+    Require(used_gpu_enc && !out_jpeg.empty(),
+            std::string(label) + ": expected GPU encode success");
+
+    const fs::path out_path = tmp.path / (std::string("out_") + label + ".jpg");
+    WriteRawBytes(out_path, out_jpeg);
+    Require(!ReadJpegExifEv(out_path).has_value(),
+            std::string(label) + ": output JPEG must have EXIF stripped");
+    Require(CountJfifApp0(out_jpeg) <= 1,
+            std::string(label) + ": output JPEG must not duplicate JFIF APP0");
+
+    const JpegHeaderScan out_scan = ScanJpegHeaderAndMarkers(out_jpeg.data(), out_jpeg.size());
+    Require(out_scan.width == kW && out_scan.height == kH && out_scan.components == 3 &&
+                out_scan.h_samp == exp_h && out_scan.v_samp == exp_v,
+            std::string(label) + ": encoded chroma subsampling or dimensions mismatch");
+    bool out_icc = false, out_com = false;
+    for (const auto& m : CollectAllAppAndCom(out_jpeg)) {
+      Require(!(m.marker == 0xE1 && m.data.size() >= 6 &&
+                std::memcmp(m.data.data(), "Exif\0\0", 6) == 0),
+              std::string(label) + ": raw output JPEG must not contain EXIF APP1");
+      if (m.marker == icc_marker.marker && m.data == icc_marker.data)
+        out_icc = true;
+      if (m.marker == com_marker.marker && m.data == com_marker.data)
+        out_com = true;
+    }
+    Require(out_icc && out_com,
+            std::string(label) + ": APP2 ICC and COM markers must survive encode splice");
+
+    // Re-encode the same reference pixels with libjpeg-turbo and compare PSNR vs source pixels.
+    const auto cpu_enc = make_jpeg(exp_h, exp_v, 3, ref_rgb.data(), 95, scan.non_exif_markers);
+    int w_gpu_rt = 0, h_gpu_rt = 0, w_cpu_rt = 0, h_cpu_rt = 0;
+    std::vector<uint8_t> gpu_rt_rgb, cpu_rt_rgb;
+    {
+      UtJpegDecompState ds1, ds2;
+      Require(UtDecodeJpegRgb(&ds1, out_jpeg.data(), out_jpeg.size(), &w_gpu_rt, &h_gpu_rt, &gpu_rt_rgb),
+              std::string(label) + ": output JPEG failed libjpeg-turbo roundtrip decode");
+      Require(UtDecodeJpegRgb(&ds2, cpu_enc.data(), cpu_enc.size(), &w_cpu_rt, &h_cpu_rt, &cpu_rt_rgb),
+              std::string(label) + ": CPU ref JPEG failed libjpeg-turbo roundtrip decode");
+    }
+    const auto [psnr_gpu, mae_gpu] = ComputePsnrAndMae(gpu_rt_rgb, src_rgb);
+    const auto [psnr_cpu, mae_cpu] = ComputePsnrAndMae(cpu_rt_rgb, src_rgb);
+    std::array<double, 3> enc_bias{0.0, 0.0, 0.0};
+    for (size_t i = 0; i < gpu_rt_rgb.size(); ++i)
+      enc_bias[i % 3] += double(gpu_rt_rgb[i]) - double(src_rgb[i]);
+    for (double& b : enc_bias)
+      b /= npx;
+    Require(std::abs(psnr_gpu - psnr_cpu) < 0.05,
+            std::string(label) + ": encoded PSNR differs >= 0.05 dB (gpu=" + std::to_string(psnr_gpu) +
+                ", cpu=" + std::to_string(psnr_cpu) + ", mae_gpu=" + std::to_string(mae_gpu) +
+                ", mae_cpu=" + std::to_string(mae_cpu) + ")");
+    Require(std::abs(enc_bias[0]) < 0.05 && std::abs(enc_bias[1]) < 0.05 &&
+                std::abs(enc_bias[2]) < 0.05,
+            std::string(label) + ": encoded roundtrip channel bias too large");
+  };
+
+  run_color_case(jpg_420, scan_420, {2, 1, 1}, {2, 1, 1}, "420");
+  run_color_case(jpg_444, scan_444, {1, 1, 1}, {1, 1, 1}, "444");
+  run_color_case(jpg_422, scan_422, {2, 1, 1}, {1, 1, 1}, "422");
+  Require(pool.GpuDecoded() >= 2 && pool.GpuEncoded() >= 2,
+          "Expected GpuDecoded() >= 2 and GpuEncoded() >= 2");
+
+  // 4) Direct SpliceNonExifMarkersIntoJpeg defense-in-depth: strips forged EXIF and avoids duplicate JFIF/Adobe.
+  {
+    const auto clean_base = make_jpeg({2, 1, 1}, {2, 1, 1}, 3, src_rgb.data(), 95, {});
+    JpegAppMarker forged_jfif{0xE0, {'J', 'F', 'I', 'F', '\0', 1, 1, 0, 0, 1, 0, 1, 0, 0}};
+    JpegAppMarker forged_adobe{0xEE, {'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 1}};
+    std::vector<uint8_t> base_with_adobe;
+    SpliceNonExifMarkersIntoJpeg(clean_base, {forged_adobe}, base_with_adobe);
+    std::vector<uint8_t> spliced;
+    SpliceNonExifMarkersIntoJpeg(base_with_adobe,
+                                 {forged_jfif, forged_adobe, exif_marker, icc_marker, com_marker},
+                                 spliced);
+    Require(CountJfifApp0(spliced) == 1, "Splice must not duplicate JFIF APP0");
+    int adobe_count = 0;
+    bool got_icc = false, got_com = false;
+    for (const auto& m : CollectAllAppAndCom(spliced)) {
+      Require(!(m.marker == 0xE1 && m.data.size() >= 6 &&
+                std::memcmp(m.data.data(), "Exif\0\0", 6) == 0),
+              "Splice must strictly strip forged EXIF APP1");
+      if (m.marker == 0xEE && m.data.size() >= 5 && std::memcmp(m.data.data(), "Adobe", 5) == 0)
+        ++adobe_count;
+      if (m.marker == icc_marker.marker && m.data == icc_marker.data)
+        got_icc = true;
+      if (m.marker == com_marker.marker && m.data == com_marker.data)
+        got_com = true;
+    }
+    Require(adobe_count == 1 && got_icc && got_com,
+            "Splice must deduplicate Adobe APP14 and preserve APP2/COM");
+  }
+
+  // 5) Grayscale JPEG cleanly falls back to libjpeg-turbo decode with valid pixels.
+  std::vector<uint8_t> gray_src(size_t(kW) * size_t(kH));
+  for (int y = 0; y < kH; ++y)
+    for (int x = 0; x < kW; ++x)
+      gray_src[size_t(y) * size_t(kW) + size_t(x)] = uint8_t((x * 255) / (kW - 1));
+  const auto jpg_gray = make_jpeg({1, 1, 1}, {1, 1, 1}, 1, gray_src.data(), 92, {com_marker});
+  const JpegHeaderScan scan_gray = ScanJpegHeaderAndMarkers(jpg_gray.data(), jpg_gray.size());
+  Require(scan_gray.width == kW && scan_gray.height == kH && scan_gray.components == 1 &&
+              !scan_gray.supported_by_nvjpeg_encode,
+          "Grayscale scan metadata mismatch");
+  {
+    auto guard = pool.AcquireSlot();
+    int gw = 0, gh = 0;
+    uint8_t* d_gray_rgb = nullptr;
+    const bool used_gpu =
+        pool.DecodeToDeviceRgb(*guard, jpg_gray.data(), jpg_gray.size(), gw, gh, d_gray_rgb);
+    Require(!used_gpu && pool.CpuFallbackDecoded() >= 1 && gw == kW && gh == kH && d_gray_rgb,
+            "Grayscale JPEG must fall back to CPU decoder");
+    std::vector<uint8_t> out_rgb(size_t(gw) * size_t(gh) * 3);
+    CopyD2HAsync(out_rgb.data(), d_gray_rgb, out_rgb.size(), guard.Stream());
+    SynchronizeStream(guard.Stream());
+    const uint8_t left = out_rgb[size_t(kH / 2) * size_t(kW) * 3];
+    const uint8_t right = out_rgb[(size_t(kH / 2) * size_t(kW) + size_t(kW - 1)) * 3];
+    Require(left < 16 && right > 235, "Grayscale fallback pixels invalid");
+
+    // Unsupported encode fallback (grayscale header scan) also succeeds cleanly via CPU.
+    std::vector<uint8_t> fb_enc;
+    const bool used_gpu_enc =
+        pool.EncodeFromDeviceRgb(*guard, d_gray_rgb, gw, gh, 92, scan_gray, fb_enc);
+    Require(!used_gpu_enc && pool.CpuFallbackEncoded() >= 1 && !fb_enc.empty(),
+            "Unsupported subsampling encode must fall back to CPU encoder");
+  }
+
+  // 6) Truncated / corrupt bytes throw immediately.
+  {
+    auto guard = pool.AcquireSlot();
+    std::vector<uint8_t> truncated(jpg_420.begin(), jpg_420.begin() + 64);
+    int w = 0, h = 0;
+    uint8_t* d_ptr = nullptr;
+    bool threw_trunc = false;
+    try {
+      (void)pool.DecodeToDeviceRgb(*guard, truncated.data(), truncated.size(), w, h, d_ptr);
+    } catch (const std::exception&) {
+      threw_trunc = true;
+    }
+    Require(threw_trunc, "Truncated JPEG must throw immediately");
+
+    const std::vector<uint8_t> garbage = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+    bool threw_garbage = false;
+    try {
+      (void)pool.DecodeToDeviceRgb(*guard, garbage.data(), garbage.size(), w, h, d_ptr);
+    } catch (const std::exception&) {
+      threw_garbage = true;
+    }
+    Require(threw_garbage, "Corrupt JPEG garbage must throw immediately");
   }
 }
 

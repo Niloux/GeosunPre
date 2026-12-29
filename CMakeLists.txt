@@ -76,8 +76,8 @@ endfunction()
 add_library(geosunpre_base STATIC
   src/core/runtime.cpp src/core/hardware_profile.cpp src/core/image.cpp src/core/image_ops.cpp
   src/gpu/device_cuda.cpp src/gpu/diffuse_recolor_cuda.cu src/gpu/inference_trt.cpp
-  src/gpu/keypoints_cuda.cu src/gpu/preprocessing_cuda.cu src/gpu/sky_refine_cuda.cu
-  src/gpu/supervision_cuda.cu
+  src/gpu/keypoints_cuda.cu src/gpu/nvjpeg_codec.cpp src/gpu/nvjpeg_codec_cuda.cu
+  src/gpu/preprocessing_cuda.cu src/gpu/sky_refine_cuda.cu src/gpu/supervision_cuda.cu
   "${GEOSUN_BUILD_INFO}"
   "${CMAKE_BINARY_DIR}/generated/default_settings.cpp")
 target_include_directories(geosunpre_base PUBLIC src ${tensorrt_SOURCE_DIR}/include)
@@ -86,7 +86,7 @@ target_include_directories(geosunpre_base SYSTEM PUBLIC ${CMAKE_BINARY_DIR}
   ${libpng_SOURCE_DIR} ${libpng_BINARY_DIR}
   ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
 target_link_libraries(geosunpre_base PUBLIC Eigen3::Eigen nlohmann_json::nlohmann_json
-  jpeg-static png_static zlibstatic CUDA::cudart
+  jpeg-static png_static zlibstatic CUDA::cudart CUDA::nvjpeg
   $<$<PLATFORM_ID:Windows>:psapi> $<$<PLATFORM_ID:Linux>:dl>)
 if(WIN32)
   target_compile_definitions(geosunpre_base PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)

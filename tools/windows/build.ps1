@@ -64,7 +64,8 @@ try {
         Copy-Item -LiteralPath $Source -Destination $dst -Force
     }
     foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll',
-                       'cusolver64_11.dll', 'cusparse64_12.dll', 'nvJitLink_120_0.dll')) {
+                       'cusolver64_11.dll', 'cusparse64_12.dll', 'nvJitLink_120_0.dll',
+                       'nvjpeg64_12.dll')) {
         Copy-IfChanged (Join-Path $env:CUDA_PATH "bin\$dll") $bin
     }
     $crt = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Directory | Where-Object Name -Match '^\d' | Sort-Object Name -Descending | Select-Object -First 1

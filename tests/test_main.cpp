@@ -135,6 +135,8 @@ int main(int argc, char** argv) {
        geosun::TestFrontendFusedComposeFullMaskBitExactParity},
       {"CoreIo_FeatureCacheV2Fp16RoundTripAndV1Reject",
        geosun::TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject},
+      {"Gpu_NvJpegDecodeEncodeFallbackAndMarkerHygiene",
+       geosun::TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene},
   };
 
   std::string filter;
