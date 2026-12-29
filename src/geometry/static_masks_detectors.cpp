@@ -430,8 +430,23 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
     struct ScratchRelease {
       GpuScratchPool& pool;
       std::unique_ptr<GpuScratchItem> item;
-      ~ScratchRelease() { pool.Release(std::move(item)); }
-    } scratch_guard{context.gpu_scratch, std::move(scratch)};
+      StreamHandle stream{};
+      bool completed = false;
+      ~ScratchRelease() {
+        if (!item)
+          return;
+        bool sync_ok = true;
+        if (!completed) {
+          try {
+            SynchronizeStream(stream);
+          } catch (...) {
+            sync_ok = false;
+          }
+        }
+        if (sync_ok && !HasFatalCudaError())
+          pool.Release(std::move(item));
+      }
+    } scratch_guard{context.gpu_scratch, std::move(scratch), slot.Stream(), false};
     auto ensure_buf = [](std::unique_ptr<DeviceBuffer>& buf, size_t bytes) {
       if (!buf || buf->bytes < bytes)
         buf = std::make_unique<DeviceBuffer>(bytes);
@@ -494,6 +509,7 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
     CopyD2HAsync(small_bgr.bytes.data(), scratch_guard.item->b->data, photo_bytes, slot.Stream());
     CopyD2HAsync(&sharp_out, scratch_guard.item->f->data, sizeof(sharp_out), slot.Stream());
     SynchronizeStream(slot.Stream());
+    scratch_guard.completed = true;
     view.sharpness_p80 = sharp_out.sharpness_p80;
     used_gpu = true;
   }

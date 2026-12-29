@@ -143,6 +143,25 @@ void CudaCheck(cudaError_t e) {
     throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(e));
 }
 
+bool IsFatalCudaError(cudaError_t err) noexcept {
+  switch (err) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorLaunchFailure:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorAssert:
+    case cudaErrorHardwareStackError:
+    case cudaErrorUnknown:
+    case cudaErrorDeviceUninitialized:
+    case cudaErrorContextIsDestroyed:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasFatalCudaError() noexcept { return IsFatalCudaError(cudaPeekAtLastError()); }
+
 ComputeEvent::ComputeEvent() {
   EnsureCudaDeviceOnCurrentThread();
   cudaEvent_t ev = nullptr;

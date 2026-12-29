@@ -26,9 +26,13 @@ struct HardwareProfile {
   Json ToJson() const;
 };
 
-const HardwareProfile& ActiveHardwareProfile();
+HardwareProfile ActiveHardwareProfile();
 HardwareProfile RefreshHardwareProfile();
 int ResolveWorkers(int configured, const HardwareProfile& profile);
 int ResolveBaWorkers(int configured, const HardwareProfile& profile);
+#ifdef _WIN32
+bool ParseWin32ProcessorCoreBuffer(const uint8_t* data, uint32_t len, int& out_logical,
+                                   int& out_physical);
+#endif
 
 }  // namespace geosun

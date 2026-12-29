@@ -1,9 +1,18 @@
 #include "test_common.h"
 #include "io/init_shards.h"
 #include <csetjmp>
+#include <cstddef>
+#include <cstring>
+#include <thread>
 extern "C" {
 #include <jpeglib.h>
 }
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 
 namespace geosun {
 
@@ -4160,11 +4169,59 @@ void TestHardwareProfileAdaptiveBudgetsAndResolution() {
     Require(real.gpu_sm_count >= 1 && real.gpu_total_vram_bytes > 0,
             "Real host GPU compute/memory probe failed");
 
-    const HardwareProfile& active = ActiveHardwareProfile();
+    const unsigned hw_conc = std::thread::hardware_concurrency();
+    if (hw_conc > 0) {
+      Require(real.logical_cores == static_cast<int>(hw_conc),
+              "Real host logical_cores (" + std::to_string(real.logical_cores) +
+                  ") must match hardware_concurrency (" + std::to_string(hw_conc) + ")");
+    }
+
+    const HardwareProfile active = ActiveHardwareProfile();
     Require(active.total_ram_bytes == real.total_ram_bytes &&
                 active.logical_cores == real.logical_cores &&
                 active.physical_cores == real.physical_cores,
             "ActiveHardwareProfile must reflect RefreshHardwareProfile");
+
+#ifdef _WIN32
+    // Regression test for packed RelationProcessorCore records (48 B vs 80 B union size).
+    {
+      constexpr size_t kHeaderSize = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+      constexpr size_t kGroupMaskOffset = offsetof(PROCESSOR_RELATIONSHIP, GroupMask);
+      constexpr size_t kCoreRecordSize = kHeaderSize + kGroupMaskOffset + sizeof(GROUP_AFFINITY);
+      static_assert(kCoreRecordSize < sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                    "Packed core record must be smaller than union sizeof");
+      std::vector<uint8_t> buf(16 * kCoreRecordSize, 0u);
+      for (int i = 0; i < 16; ++i) {
+        auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+            buf.data() + size_t(i) * kCoreRecordSize);
+        rec->Relationship = RelationProcessorCore;
+        rec->Size = static_cast<DWORD>(kCoreRecordSize);
+        rec->Processor.GroupCount = 1;
+        rec->Processor.GroupMask[0].Group = 0;
+        if (i < 8)
+          rec->Processor.GroupMask[0].Mask = KAFFINITY(0x3ULL << (2 * i));
+        else
+          rec->Processor.GroupMask[0].Mask = KAFFINITY(1ULL << (16 + (i - 8)));
+      }
+      int parsed_log = 0;
+      int parsed_phys = 0;
+      Require(ParseWin32ProcessorCoreBuffer(buf.data(), static_cast<uint32_t>(buf.size()),
+                                            parsed_log, parsed_phys),
+              "ParseWin32ProcessorCoreBuffer failed on valid 16C/24T packed buffer");
+      Require(parsed_phys == 16 && parsed_log == 24,
+              "Expected 16C/24T from packed buffer, got " + std::to_string(parsed_phys) + "C/" +
+                  std::to_string(parsed_log) + "T");
+      // Truncated tail record must stop cleanly without reading past len.
+      int trunc_log = 0;
+      int trunc_phys = 0;
+      Require(ParseWin32ProcessorCoreBuffer(
+                  buf.data(), static_cast<uint32_t>(buf.size() - 8), trunc_log, trunc_phys),
+              "ParseWin32ProcessorCoreBuffer failed on truncated tail buffer");
+      Require(trunc_phys == 15 && trunc_log == 23,
+              "Truncated tail should yield 15C/23T, got " + std::to_string(trunc_phys) + "C/" +
+                  std::to_string(trunc_log) + "T");
+    }
+#endif
 
     const Json j = real.ToJson();
     for (const char* key : {"logical_cores", "physical_cores", "total_ram_bytes", "avail_ram_bytes",

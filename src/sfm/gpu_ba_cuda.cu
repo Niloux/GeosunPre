@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace geosun {
@@ -1811,6 +1813,15 @@ struct CgPinnedStatus {
   int stop_iter = 0;
 };
 
+static_assert(std::is_standard_layout_v<CgDeviceScalars> &&
+                  std::is_standard_layout_v<CgPinnedStatus> &&
+                  sizeof(CgPinnedStatus) == 2 * sizeof(int) &&
+                  offsetof(CgDeviceScalars, stop_iter) - offsetof(CgDeviceScalars, stop_flag) ==
+                      sizeof(int) &&
+                  offsetof(CgPinnedStatus, stop_flag) == 0 &&
+                  offsetof(CgPinnedStatus, stop_iter) == sizeof(int),
+              "CgDeviceScalars::{stop_flag, stop_iter} must stay contiguous with CgPinnedStatus");
+
 struct CublasPointerModeGuard {
   cublasHandle_t handle = nullptr;
   cublasPointerMode_t prev = CUBLAS_POINTER_MODE_HOST;
@@ -2901,13 +2912,26 @@ bool GpuBaInitStaticAndBuildUpperCsr(GpuBaCudaState* st, const GpuBaCudaInitDesc
   st->num_upper_blocks = total_blocks;
   st->s_nnz_upper = scalar_nnz;
 
-  // Post-bitset VRAM capacity check (with 512 MiB margin + Path 2 BCJ scratch when > 6000 cols).
+  // Post-bitset VRAM capacity check (with 512 MiB margin + Path 2 BCJ & 2-level coarse scratch).
   size_t free_b = 0, total_b = 0;
   CheckCuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+  size_t coarse_est_bytes = 0;
+  if (desc.total_f_tangent_dim > 6000) {
+    const size_t d_max = (free_b >= (size_t(1024) << 20)) ? 3072u : 2048u;
+    const size_t z_pose_bytes =
+        size_t(desc.num_f_blocks) * (36 * sizeof(double) + 2 * sizeof(int)) +
+        (d_max / 6) * (9 * sizeof(double) + sizeof(int));
+    const size_t coarse_mat_bytes =
+        d_max * d_max * sizeof(double) + d_max * sizeof(double) + sizeof(int);
+    const size_t coarse_work_margin = size_t(32) << 20;
+    coarse_est_bytes = z_pose_bytes + coarse_mat_bytes + coarse_work_margin;
+  }
   const size_t bcj_est_bytes =
       (desc.total_f_tangent_dim > 6000)
           ? size_t(desc.total_f_tangent_dim) *
-                (192 * (sizeof(int) + sizeof(double)) + 48 * sizeof(double) + 192 * sizeof(double))
+                    (192 * (sizeof(int) + sizeof(double)) + 48 * sizeof(double) +
+                     192 * sizeof(double)) +
+                coarse_est_bytes
           : 0;
   const size_t need_bytes =
       size_t(scalar_nnz) * sizeof(double) +
@@ -3538,6 +3562,9 @@ bool GpuBaUpdateCoarseFactor(GpuBaCudaState* st) {
                             st->stream),
             "D2H coarse info");
   CheckCuda(cudaStreamSynchronize(st->stream), "UpdateCoarseFactor sync");
+  if (h_info < 0)
+    throw std::runtime_error("GPU BA coarse cusolverDnDpotrf invalid arg: " +
+                             std::to_string(h_info));
   st->coarse_ready = (h_info == 0);
   return st->coarse_ready;
 }

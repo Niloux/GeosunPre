@@ -1,6 +1,7 @@
 #include "core/hardware_profile.h"
 #include "gpu/device.h"
 #include <algorithm>
+#include <cstddef>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -45,25 +46,12 @@ void ProbeCpuTopology(int& logical_cores, int& physical_cores) {
     if (GetLogicalProcessorInformationEx(
             RelationProcessorCore,
             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &len)) {
-      int phys = 0;
-      int log = 0;
-      DWORD offset = 0;
-      while (offset + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len) {
-        const auto* info =
-            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
-        if (info->Size == 0 || offset + info->Size > len)
-          break;
-        if (info->Relationship == RelationProcessorCore) {
-          ++phys;
-          for (WORD g = 0; g < info->Processor.GroupCount; ++g)
-            log += PopcountMask(static_cast<uint64_t>(info->Processor.GroupMask[g].Mask));
-        }
-        offset += info->Size;
+      int parsed_log = 0;
+      int parsed_phys = 0;
+      if (ParseWin32ProcessorCoreBuffer(buffer.data(), len, parsed_log, parsed_phys)) {
+        physical_cores = parsed_phys;
+        logical_cores = parsed_log;
       }
-      if (phys > 0)
-        physical_cores = phys;
-      if (log > 0)
-        logical_cores = std::max(log, physical_cores);
     }
   }
 #else
@@ -193,7 +181,7 @@ HardwareProfile RefreshHardwareProfile() {
   return probed;
 }
 
-const HardwareProfile& ActiveHardwareProfile() {
+HardwareProfile ActiveHardwareProfile() {
   {
     std::lock_guard<std::mutex> lock(g_profile_mutex);
     if (g_profile_initialized)
@@ -207,6 +195,40 @@ const HardwareProfile& ActiveHardwareProfile() {
   }
   return g_active_profile;
 }
+
+#ifdef _WIN32
+bool ParseWin32ProcessorCoreBuffer(const uint8_t* data, uint32_t len, int& out_logical,
+                                   int& out_physical) {
+  if (!data || len == 0)
+    return false;
+  constexpr size_t kHeaderSize = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+  constexpr size_t kGroupMaskOffset = offsetof(PROCESSOR_RELATIONSHIP, GroupMask);
+  int phys = 0;
+  int log = 0;
+  size_t offset = 0;
+  while (offset + kHeaderSize <= size_t(len)) {
+    const auto* info =
+        reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(data + offset);
+    if (info->Size < kHeaderSize || offset + size_t(info->Size) > size_t(len))
+      break;
+    if (info->Relationship == RelationProcessorCore) {
+      const size_t min_core_size =
+          kHeaderSize + kGroupMaskOffset + size_t(info->Processor.GroupCount) * sizeof(GROUP_AFFINITY);
+      if (size_t(info->Size) < min_core_size)
+        break;
+      ++phys;
+      for (WORD g = 0; g < info->Processor.GroupCount; ++g)
+        log += PopcountMask(static_cast<uint64_t>(info->Processor.GroupMask[g].Mask));
+    }
+    offset += size_t(info->Size);
+  }
+  if (phys <= 0 || log <= 0)
+    return false;
+  out_physical = phys;
+  out_logical = std::max(log, phys);
+  return true;
+}
+#endif
 
 int ResolveWorkers(int configured, const HardwareProfile& profile) {
   if (configured <= 0)

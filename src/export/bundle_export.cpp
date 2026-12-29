@@ -452,6 +452,38 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     fs::create_directories(
         (pending / kBundleMaskDir / fs::u8path(e->name + kBundleMaskExt)).parent_path());
   }
+  struct ExportNormScratch {
+    std::unique_ptr<DeviceBuffer> d_norm_rgb;
+    std::unique_ptr<DeviceBuffer> d_prepared_rgb;
+    std::unique_ptr<DeviceBuffer> d_grid_rgb;
+    std::unique_ptr<DeviceBuffer> d_packed_blind;
+    std::vector<uint8_t> h_prepared_rgb;
+    std::vector<uint8_t> h_packed_blind;
+    std::vector<uint8_t> out_jpeg;
+    void Ensure(std::unique_ptr<DeviceBuffer>& buf, size_t bytes) {
+      if (!buf || buf->bytes < bytes)
+        buf = std::make_unique<DeviceBuffer>(bytes);
+    }
+  };
+  // Declare free_scratch before nvjpeg_pool so nvjpeg_pool tears down first during unwinding.
+  std::mutex scratch_mu;
+  std::deque<std::unique_ptr<ExportNormScratch>> free_scratch;
+  auto acquire_scratch = [&]() {
+    std::lock_guard<std::mutex> lock(scratch_mu);
+    if (!free_scratch.empty()) {
+      auto s = std::move(free_scratch.back());
+      free_scratch.pop_back();
+      return s;
+    }
+    return std::make_unique<ExportNormScratch>();
+  };
+  auto release_scratch = [&](std::unique_ptr<ExportNormScratch> s) {
+    if (!s)
+      return;
+    std::lock_guard<std::mutex> lock(scratch_mu);
+    free_scratch.push_back(std::move(s));
+  };
+
   std::array<VignettingLut, 2> vig_luts;
   std::array<GpuVignettingData, 2> gpu_vig;
   std::unique_ptr<PhotometricNormTables> norm_tables;
@@ -509,19 +541,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                                    windows[c], &vig_luts[size_t(c)]);
   }
 
-  struct ExportNormScratch {
-    std::unique_ptr<DeviceBuffer> d_norm_rgb;
-    std::unique_ptr<DeviceBuffer> d_prepared_rgb;
-    std::unique_ptr<DeviceBuffer> d_grid_rgb;
-    std::unique_ptr<DeviceBuffer> d_packed_blind;
-    std::vector<uint8_t> h_prepared_rgb;
-    std::vector<uint8_t> h_packed_blind;
-    std::vector<uint8_t> out_jpeg;
-    void Ensure(std::unique_ptr<DeviceBuffer>& buf, size_t bytes) {
-      if (!buf || buf->bytes < bytes)
-        buf = std::make_unique<DeviceBuffer>(bytes);
-    }
-  };
   class AsyncPhotoWriter {
     std::deque<std::function<void()>> queue_;
     std::mutex mu_;
@@ -601,21 +620,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const int photo_workers = use_gpu_export
                                 ? std::clamp(int(nvjpeg_pool->SlotCount()), 1, 32)
                                 : io_writer_workers;
-  std::mutex scratch_mu;
-  std::deque<std::unique_ptr<ExportNormScratch>> free_scratch;
-  auto acquire_scratch = [&]() {
-    std::lock_guard<std::mutex> lock(scratch_mu);
-    if (!free_scratch.empty()) {
-      auto s = std::move(free_scratch.back());
-      free_scratch.pop_back();
-      return s;
-    }
-    return std::make_unique<ExportNormScratch>();
-  };
-  auto release_scratch = [&](std::unique_ptr<ExportNormScratch> s) {
-    std::lock_guard<std::mutex> lock(scratch_mu);
-    free_scratch.push_back(std::move(s));
-  };
 
   std::vector<Json> rows(registered.size());
   uint64_t export_nvjpeg_decoded = 0, export_cpu_decoded = 0;
@@ -640,16 +644,31 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           wb_gains = cal_it->second.wb_gains;
           pixel_ev_shift = cal_it->second.pixel_ev_shift;
         }
-        auto scratch = acquire_scratch();
-        struct ScratchGuard {
-          decltype(release_scratch)& rel;
-          std::unique_ptr<ExportNormScratch> s;
-          ~ScratchGuard() { rel(std::move(s)); }
-        } scratch_guard{release_scratch, std::move(scratch)};
-        auto& s = *scratch_guard.s;
         std::vector<uint8_t> jpeg_to_write;
         {
           auto slot = nvjpeg_pool->AcquireSlot();
+          auto scratch = acquire_scratch();
+          struct ScratchGuard {
+            decltype(release_scratch)& rel;
+            std::unique_ptr<ExportNormScratch> s;
+            StreamHandle stream{};
+            bool completed = false;
+            ~ScratchGuard() {
+              if (!s)
+                return;
+              bool sync_ok = true;
+              if (!completed) {
+                try {
+                  SynchronizeStream(stream);
+                } catch (...) {
+                  sync_ok = false;
+                }
+              }
+              if (sync_ok && !HasFatalCudaError())
+                rel(std::move(s));
+            }
+          } scratch_guard{release_scratch, std::move(scratch), slot.Stream(), false};
+          auto& s = *scratch_guard.s;
           int src_w = 0, src_h = 0;
           uint8_t* d_src_rgb = nullptr;
           nvjpeg_pool->DecodeToDeviceRgb(*slot, raw_bytes->data(), raw_bytes->size(), src_w, src_h,
@@ -703,6 +722,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           nvjpeg_pool->EncodeFromDeviceRgb(*slot, static_cast<const uint8_t*>(s.d_norm_rgb->data),
                                            win.width, win.height, 95, hdr, s.out_jpeg);
           SynchronizeStream(slot.Stream());
+          scratch_guard.completed = true;
           photo_sink->RecordPrecomputed(
               e.id, tr,
               ImageView{s.h_prepared_rgb.data(), geo_input_size, geo_input_size, 3, PixelType::U8},

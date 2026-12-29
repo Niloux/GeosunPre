@@ -2323,7 +2323,7 @@ std::set<std::pair<uint32_t, uint32_t>> CandidatePairs(const Scene& scene, const
                                                        const std::set<uint32_t>& repair,
                                                        size_t& navigation_added_pairs) {
   const uint32_t n = uint32_t(scene.images.size());
-  const int cp_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  const int cp_workers = ActiveHardwareProfile().AutoWorkers();
   Eigen::Matrix<float, Eigen::Dynamic, 256, Eigen::RowMajor> retrieval_mat(n, 256);
   ParallelFor(n, cp_workers, 16, [&](size_t id) {
     const auto r = ReadFeatureRetrieval(FeaturePath(work, uint32_t(id)));

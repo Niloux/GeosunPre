@@ -4,6 +4,7 @@
 
 namespace geosun {
 void CudaCheck(cudaError_t error);
+bool IsFatalCudaError(cudaError_t error) noexcept;
 
 inline cudaStream_t ToCudaStream(StreamHandle stream) {
   return static_cast<cudaStream_t>(stream.native);

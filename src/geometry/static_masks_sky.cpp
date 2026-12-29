@@ -386,8 +386,23 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       struct ScratchRelease {
         GpuScratchPool& pool;
         std::unique_ptr<GpuScratchItem> item;
-        ~ScratchRelease() { pool.Release(std::move(item)); }
-      } scratch_guard{context.gpu_scratch, std::move(scratch)};
+        StreamHandle stream{};
+        bool completed = false;
+        ~ScratchRelease() {
+          if (!item)
+            return;
+          bool sync_ok = true;
+          if (!completed) {
+            try {
+              SynchronizeStream(stream);
+            } catch (...) {
+              sync_ok = false;
+            }
+          }
+          if (sync_ok && !HasFatalCudaError())
+            pool.Release(std::move(item));
+        }
+      } scratch_guard{context.gpu_scratch, std::move(scratch), slot.Stream(), false};
       const size_t roi_bytes = size_t(roi.width) * size_t(roi.height) * 3u;
       if (!scratch_guard.item->a || scratch_guard.item->a->bytes < roi_bytes)
         scratch_guard.item->a = std::make_unique<DeviceBuffer>(roi_bytes);
@@ -411,6 +426,7 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
         bgr_roi = Image::Create(roi.width, roi.height, 3, PixelType::U8, false);
         CopyD2HAsync(bgr_roi.bytes.data(), scratch_guard.item->a->data, roi_bytes, slot.Stream());
         SynchronizeStream(slot.Stream());
+        scratch_guard.completed = true;
       }
     } else {
       const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
@@ -572,8 +588,23 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     struct ScratchRelease {
       GpuScratchPool& pool;
       std::unique_ptr<GpuScratchItem> item;
-      ~ScratchRelease() { pool.Release(std::move(item)); }
-    } scratch_guard{context.gpu_scratch, std::move(scratch)};
+      StreamHandle stream{};
+      bool completed = false;
+      ~ScratchRelease() {
+        if (!item)
+          return;
+        bool sync_ok = true;
+        if (!completed) {
+          try {
+            SynchronizeStream(stream);
+          } catch (...) {
+            sync_ok = false;
+          }
+        }
+        if (sync_ok && !HasFatalCudaError())
+          pool.Release(std::move(item));
+      }
+    } scratch_guard{context.gpu_scratch, std::move(scratch), slot.Stream(), false};
     const size_t roi_bytes = size_t(roi_w.width) * size_t(roi_w.height) * 3u;
     if (!scratch_guard.item->a || scratch_guard.item->a->bytes < roi_bytes)
       scratch_guard.item->a = std::make_unique<DeviceBuffer>(roi_bytes);
@@ -599,6 +630,7 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
       bgr_roi_w = Image::Create(roi_w.width, roi_w.height, 3, PixelType::U8, false);
       CopyD2HAsync(bgr_roi_w.bytes.data(), scratch_guard.item->a->data, roi_bytes, slot.Stream());
       SynchronizeStream(slot.Stream());
+      scratch_guard.completed = true;
     }
   } else {
     bgr_roi_w = Crop(bgr_half_cpu, roi_w);

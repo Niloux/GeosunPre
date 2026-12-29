@@ -103,6 +103,7 @@ struct CudaDeviceSelection {
 DeviceMemoryInfo QueryDeviceMemory();
 bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept;
 bool TryQueryDeviceComputeInfo(int& sm_count, int& sm_arch) noexcept;
+bool HasFatalCudaError() noexcept;
 Json GpuInfo();
 
 std::optional<int> ParseGpuDeviceArg(const Arguments& args);

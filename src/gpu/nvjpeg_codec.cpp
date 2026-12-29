@@ -119,23 +119,6 @@ bool IsEncodeFallbackStatus(nvjpegStatus_t status) noexcept {
          status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED;
 }
 
-bool IsFatalCudaError(cudaError_t err) noexcept {
-  switch (err) {
-    case cudaErrorIllegalAddress:
-    case cudaErrorLaunchFailure:
-    case cudaErrorIllegalInstruction:
-    case cudaErrorMisalignedAddress:
-    case cudaErrorAssert:
-    case cudaErrorHardwareStackError:
-    case cudaErrorUnknown:
-    case cudaErrorDeviceUninitialized:
-    case cudaErrorContextIsDestroyed:
-      return true;
-    default:
-      return false;
-  }
-}
-
 void ThrowIfFatalCuda() {
   const cudaError_t err = cudaPeekAtLastError();
   if (IsFatalCudaError(err))
@@ -741,8 +724,12 @@ struct NvJpegPool::Slot::Impl {
       return;
     }
     if (stream) {
-      (void)cudaStreamSynchronize(stream);
+      const cudaError_t sync_err = cudaStreamSynchronize(stream);
       event_pending = false;
+      if (IsFatalCudaError(sync_err) || IsFatalCudaError(cudaPeekAtLastError())) {
+        ClearNvJpegPointers();
+        return;
+      }
     }
     if (enc_params) {
       (void)nvjpegEncoderParamsDestroy(enc_params);
@@ -823,6 +810,17 @@ struct NvJpegPool::Slot::Impl {
       (void)cudaGetLastError();
     }
     DestroyNvJpeg();
+    if (IsFatalCudaError(cudaPeekAtLastError())) {
+      ClearNvJpegPointers();
+      d_rgb = nullptr;
+      d_rgb_cap = 0;
+      d_yuv = nullptr;
+      d_yuv_cap = 0;
+      ready_event = nullptr;
+      event_pending = false;
+      stream = nullptr;
+      return;
+    }
     if (d_rgb) {
       (void)cudaFree(d_rgb);
       d_rgb = nullptr;
