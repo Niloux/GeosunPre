@@ -110,7 +110,8 @@ const char* NvJpegStatusString(nvjpegStatus_t status) noexcept {
 
 bool IsDecodeFallbackStatus(nvjpegStatus_t status) noexcept {
   return status == NVJPEG_STATUS_JPEG_NOT_SUPPORTED ||
-         status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED || status == NVJPEG_STATUS_BAD_JPEG;
+         status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED ||
+         status == NVJPEG_STATUS_BAD_JPEG || status == NVJPEG_STATUS_INCOMPLETE_BITSTREAM;
 }
 
 bool IsEncodeFallbackStatus(nvjpegStatus_t status) noexcept {
@@ -248,7 +249,9 @@ struct CpuJpegError {
   std::jmp_buf jmp;
   char message[JMSG_LENGTH_MAX];
   char warn_message[JMSG_LENGTH_MAX];
-  bool corrupt_warning = false;
+  bool fatal_warning = false;
+  bool saw_eof = false;
+  JDIMENSION first_eof_scanline = 0;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -267,11 +270,25 @@ void CpuJpegEmitMessage(j_common_ptr info, int msg_level) {
     return;
   auto* err = reinterpret_cast<CpuJpegError*>(info->err);
   const int code = info->err->msg_code;
-  if (code == JWRN_JPEG_EOF || code == JWRN_HIT_MARKER || code == JWRN_HUFF_BAD_CODE ||
-      code == JWRN_ARITH_BAD_CODE || code == JWRN_MUST_RESYNC) {
-    if (!err->corrupt_warning) {
-      err->corrupt_warning = true;
+  // fill_mem_input_buffer appends a synthetic 0xFF 0xD9 (JPEG_EOI) immediately after emitting
+  // JWRN_JPEG_EOF, which causes jdhuff/jdmarker to emit JWRN_HIT_MARKER / JWRN_MUST_RESYNC with
+  // unread_marker == JPEG_EOI; treat only pre-EOF or non-EOI marker warnings as fatal.
+  const bool synthetic_eof_eoi =
+      err->saw_eof && info->is_decompressor &&
+      reinterpret_cast<j_decompress_ptr>(info)->unread_marker == JPEG_EOI;
+  if (code == JWRN_HUFF_BAD_CODE || code == JWRN_ARITH_BAD_CODE ||
+      ((code == JWRN_HIT_MARKER || code == JWRN_MUST_RESYNC) && !synthetic_eof_eoi)) {
+    if (!err->fatal_warning) {
+      err->fatal_warning = true;
       (*info->err->format_message)(info, err->warn_message);
+    }
+  } else if (code == JWRN_JPEG_EOF) {
+    if (!err->saw_eof) {
+      err->saw_eof = true;
+      err->first_eof_scanline =
+          info->is_decompressor ? reinterpret_cast<j_decompress_ptr>(info)->output_scanline : 0;
+      if (!err->fatal_warning)
+        (*info->err->format_message)(info, err->warn_message);
     }
   }
 }
@@ -311,7 +328,9 @@ GEOSUN_NVJPEG_NOINLINE bool CpuDecodeRgbRaw(CpuDecompGuard* guard, const uint8_t
     std::snprintf(err_buf, JMSG_LENGTH_MAX, "JPEG buffer exceeds libjpeg limit");
     return false;
   }
-  guard->err.corrupt_warning = false;
+  guard->err.fatal_warning = false;
+  guard->err.saw_eof = false;
+  guard->err.first_eof_scanline = 0;
   guard->err.warn_message[0] = '\0';
   guard->cinfo.err = jpeg_std_error(&guard->err.mgr);
   guard->err.mgr.error_exit = CpuJpegErrorExit;
@@ -341,6 +360,22 @@ GEOSUN_NVJPEG_NOINLINE bool CpuDecodeRgbRaw(CpuDecompGuard* guard, const uint8_t
   *out_h = h;
   const size_t row_bytes = size_t(w) * 3;
   out_rgb->resize(row_bytes * size_t(h));
+  const uint64_t min_intact_scanline = (uint64_t(guard->cinfo.output_height) * 4u) / 5u;
+  auto has_rejected_warning = [&]() -> bool {
+    if (guard->err.fatal_warning) {
+      std::memcpy(err_buf, guard->err.warn_message, JMSG_LENGTH_MAX);
+      return true;
+    }
+    if (guard->err.saw_eof && uint64_t(guard->err.first_eof_scanline) <= min_intact_scanline) {
+      std::snprintf(err_buf, JMSG_LENGTH_MAX, "%.160s (scanline %u/%u)", guard->err.warn_message,
+                    static_cast<unsigned>(guard->err.first_eof_scanline),
+                    static_cast<unsigned>(guard->cinfo.output_height));
+      return true;
+    }
+    return false;
+  };
+  if (has_rejected_warning())
+    return false;
   JSAMPROW rows[16]{};
   while (guard->cinfo.output_scanline < guard->cinfo.output_height) {
     const JDIMENSION batch =
@@ -348,15 +383,17 @@ GEOSUN_NVJPEG_NOINLINE bool CpuDecodeRgbRaw(CpuDecompGuard* guard, const uint8_t
     for (JDIMENSION k = 0; k < batch; ++k)
       rows[k] = out_rgb->data() + size_t(guard->cinfo.output_scanline + k) * row_bytes;
     jpeg_read_scanlines(&guard->cinfo, rows, batch);
-    if (guard->err.corrupt_warning) {
-      std::memcpy(err_buf, guard->err.warn_message, JMSG_LENGTH_MAX);
+    if (has_rejected_warning())
       return false;
-    }
   }
   jpeg_finish_decompress(&guard->cinfo);
-  if (guard->err.corrupt_warning) {
-    std::memcpy(err_buf, guard->err.warn_message, JMSG_LENGTH_MAX);
+  if (has_rejected_warning())
     return false;
+  if (guard->err.saw_eof) {
+    DeliveryLog("WARNING: JPEG trailing EOF at scanline " +
+                std::to_string(guard->err.first_eof_scanline) + "/" +
+                std::to_string(guard->cinfo.output_height) +
+                " (>80% intact); decoded via CPU fallback");
   }
   return true;
 }
@@ -365,7 +402,9 @@ GEOSUN_NVJPEG_NOINLINE bool CpuEncodeRgbRaw(CpuCompGuard* guard, const uint8_t* 
                                             int quality, const std::array<int, 3>& h_samp,
                                             const std::array<int, 3>& v_samp, bool custom_samp,
                                             char* err_buf) {
-  guard->err.corrupt_warning = false;
+  guard->err.fatal_warning = false;
+  guard->err.saw_eof = false;
+  guard->err.first_eof_scanline = 0;
   guard->err.warn_message[0] = '\0';
   guard->cinfo.err = jpeg_std_error(&guard->err.mgr);
   guard->err.mgr.error_exit = CpuJpegErrorExit;

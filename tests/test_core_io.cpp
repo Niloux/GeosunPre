@@ -4892,17 +4892,19 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
     Require(threw_trunc, "Header-truncated JPEG must throw immediately");
 
     // Mid-scan truncation (past SOS): must throw explicitly, never silently pad with gray.
-    std::vector<uint8_t> mid_trunc(jpg_420.begin(),
-                                   jpg_420.begin() + std::ptrdiff_t((jpg_420.size() * 3) / 4));
-    bool threw_mid = false;
-    bool mid_used_gpu = false;
-    try {
-      mid_used_gpu = pool.DecodeToDeviceRgb(*guard, mid_trunc.data(), mid_trunc.size(), w, h, d_ptr);
-    } catch (const std::exception&) {
-      threw_mid = true;
+    for (const size_t cut_size : {jpg_420.size() / 2, (jpg_420.size() * 3) / 4}) {
+      std::vector<uint8_t> mid_trunc(jpg_420.begin(), jpg_420.begin() + std::ptrdiff_t(cut_size));
+      bool threw_mid = false;
+      bool mid_used_gpu = false;
+      try {
+        mid_used_gpu = pool.DecodeToDeviceRgb(*guard, mid_trunc.data(), mid_trunc.size(), w, h, d_ptr);
+      } catch (const std::exception&) {
+        threw_mid = true;
+      }
+      Require(threw_mid, std::string("Mid-scan truncated JPEG (size=") + std::to_string(cut_size) +
+                             ") must throw explicitly (used_gpu=" +
+                             (mid_used_gpu ? "true" : "false") + ")");
     }
-    Require(threw_mid, std::string("Mid-scan truncated JPEG (past SOS) must throw explicitly (used_gpu=") +
-                           (mid_used_gpu ? "true" : "false") + ")");
 
     const std::vector<uint8_t> garbage = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
     bool threw_garbage = false;
@@ -4912,6 +4914,39 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
       threw_garbage = true;
     }
     Require(threw_garbage, "Corrupt JPEG garbage must throw immediately");
+
+    // 6b) Trailing-EOF (>80% scanlines intact) and missing-EOI (minus trailing FF D9) fall back
+    //     to libjpeg-turbo CPU decode with exact pixel parity.
+    Require(jpg_420.size() > 64 && jpg_420[jpg_420.size() - 2] == 0xFF && jpg_420.back() == 0xD9,
+            "Expected synthetic 4:2:0 JPEG to terminate with EOI FF D9");
+    const std::array<std::pair<size_t, const char*>, 2> tail_cases = {{
+        {jpg_420.size() - 2, "missing_eoi"},
+        {(jpg_420.size() * 92) / 100, "trailing_92pct"},
+    }};
+    for (const auto& [cut_size, case_label] : tail_cases) {
+      std::vector<uint8_t> tail_jpg(jpg_420.begin(), jpg_420.begin() + std::ptrdiff_t(cut_size));
+      int ref_w = 0, ref_h = 0;
+      std::vector<uint8_t> ref_rgb;
+      {
+        UtJpegDecompState ds;
+        Require(UtDecodeJpegRgb(&ds, tail_jpg.data(), tail_jpg.size(), &ref_w, &ref_h, &ref_rgb),
+                std::string(case_label) + ": libjpeg-turbo reference decode failed");
+      }
+      const uint64_t fb_before = pool.CpuFallbackDecoded();
+      int tw = 0, th = 0;
+      uint8_t* d_tail = nullptr;
+      const bool used_gpu =
+          pool.DecodeToDeviceRgb(*guard, tail_jpg.data(), tail_jpg.size(), tw, th, d_tail);
+      Require(!used_gpu && pool.CpuFallbackDecoded() == fb_before + 1 && tw == kW && th == kH &&
+                  d_tail != nullptr,
+              std::string(case_label) + ": expected logged CPU fallback decode");
+      std::vector<uint8_t> out_rgb(size_t(tw) * size_t(th) * 3);
+      CopyD2HAsync(out_rgb.data(), d_tail, out_rgb.size(), guard.Stream());
+      SynchronizeStream(guard.Stream());
+      Require(out_rgb.size() == ref_rgb.size() &&
+                  std::memcmp(out_rgb.data(), ref_rgb.data(), out_rgb.size()) == 0,
+              std::string(case_label) + ": CPU fallback pixels must match libjpeg-turbo exactly");
+    }
   }
 
   // 7) Unusual subsampling (4:1:1) cleanly falls back to libjpeg-turbo with exact pixel parity.
@@ -4953,6 +4988,20 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
     Require(enc_411_scan.h_samp == std::array<int, 3>{4, 1, 1} &&
                 enc_411_scan.v_samp == std::array<int, 3>{1, 1, 1},
             "4:1:1 CPU fallback encode must preserve source subsampling");
+
+    // Pre-EOF corrupt EOI marker injected at 92% on CPU-fallback path must still throw.
+    std::vector<uint8_t> corrupt_411 = jpg_411;
+    const size_t pos = (corrupt_411.size() * 92) / 100;
+    corrupt_411[pos] = 0x00;
+    corrupt_411[pos + 1] = 0xFF;
+    corrupt_411[pos + 2] = 0xD9;
+    bool threw_marker = false;
+    try {
+      (void)pool.DecodeToDeviceRgb(*guard, corrupt_411.data(), corrupt_411.size(), w, h, d_rgb);
+    } catch (const std::exception&) {
+      threw_marker = true;
+    }
+    Require(threw_marker, "Pre-EOF corrupt EOI marker at 92% offset on CPU path must throw");
   }
 
   // 8) Odd dimensions (641x481) across 4:2:0, 4:2:2, and 4:4:4 decode+encode on GPU.
