@@ -1,6 +1,7 @@
 #include "sfm/shutter_internal.h"
 #include "sfm/sfm_internal.h"
 #include "alignment/alignment.h"
+#include "core/hardware_profile.h"
 #include "geometry/solvers.h"
 #include "io/cache.h"
 #include <Eigen/Eigenvalues>
@@ -586,10 +587,11 @@ Json MergeShutterTracks(const fs::path& work, Reconstruction& model, const Shutt
 // between exposed and reference-pose projections.
 Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMotion& motion,
                                     int workers, std::vector<double>& shift) {
+  const int effective_workers = workers > 0 ? workers : ActiveHardwareProfile().AutoWorkers();
   Reconstruction finalized = model;
   const size_t n = model.images.size();
   std::vector<std::vector<double>> shifts(n);
-  ParallelFor(n, workers, 4, [&](size_t i) {
+  ParallelFor(n, effective_workers, 4, [&](size_t i) {
     const auto& image = model.images[i];
     if (!image.registered)
       return;
@@ -608,10 +610,11 @@ Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMo
       }
     }
   });
-  for (auto& p : finalized.points) {
+  auto prune_point = [&](size_t idx) {
+    auto& p = finalized.points[idx];
     if (p.track.empty()) {
       p.error = 0.;
-      continue;
+      return;
     }
     p.track.erase(std::remove_if(p.track.begin(), p.track.end(),
                                  [&](const Observation& o) {
@@ -627,8 +630,14 @@ Reconstruction FinalizeShutterModel(const Reconstruction& model, const ShutterMo
       p.track.clear();
       p.error = 0.;
     }
+  };
+  if (finalized.points.size() >= 1024 && effective_workers > 1) {
+    ParallelFor(finalized.points.size(), effective_workers, 1024, prune_point);
+  } else {
+    for (size_t idx = 0; idx < finalized.points.size(); ++idx)
+      prune_point(idx);
   }
-  finalized.Filter(6., .5, workers, &motion);
+  finalized.Filter(6., .5, effective_workers, &motion);
   shift.clear();
   for (const auto& rows : shifts)
     shift.insert(shift.end(), rows.begin(), rows.end());
@@ -1125,9 +1134,10 @@ EvaluatedAxis CorrectAlongAxis(const Scene& scene, const Reconstruction& source,
   std::vector<double> shift;
   auto& finalized = result.candidate;
   finalized = FinalizeShutterModel(model, motion, workers, shift);
-  const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);
-  const auto plane_before = PlaneErrors(source, planes),
-             plane_after = PlaneErrors(finalized, planes);
+  const auto quality =
+      ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion, workers);
+  const auto plane_before = PlaneErrors(source, planes, workers),
+             plane_after = PlaneErrors(finalized, planes, workers);
   bool consistent = false;
   const auto consistency =
       ReadoutConsistency(scene, finalized, motion, inputs.imu_omega, consistent);
@@ -1279,9 +1289,9 @@ void GlobalRigFallback(const Scene& scene, const Reconstruction& source,
     }
   if (cleared)
     model.RebuildReferences();
-  const auto quality = ModelQuality(model, scene, limits.median_px, limits.p90_px);
-  const auto plane_before = PlaneErrors(source, inputs.planes);
-  const auto plane_after = PlaneErrors(model, inputs.planes);
+  const auto quality = ModelQuality(model, scene, limits.median_px, limits.p90_px, nullptr, workers);
+  const auto plane_before = PlaneErrors(source, inputs.planes, workers);
+  const auto plane_after = PlaneErrors(model, inputs.planes, workers);
   const Json checks = StructuralChecks(source, model, inputs.source_quality, quality, inputs.planes,
                                        plane_before, plane_after);
   const auto failed = FailedChecks(checks);
@@ -1377,9 +1387,34 @@ bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool p
   return plane_improved || merged_points >= PolishMinExtraMerges(total_tracks);
 }
 
-bool PolishPlaneFitImproved(double before_p90, double after_p90) {
-  return std::isfinite(before_p90) && std::isfinite(after_p90) && after_p90 > .02 &&
-         (before_p90 - after_p90) > .003;
+bool PolishPlaneFitImproved(double best_p90, double after_p90) {
+  return std::isfinite(best_p90) && std::isfinite(after_p90) && after_p90 > 0.02 &&
+         after_p90 < best_p90 - std::max(0.003, 0.05 * best_p90);
+}
+
+std::set<uint64_t> CollectPolishTracks(Reconstruction& model, const ShutterMotion& motion,
+                                       int workers) {
+  const int effective_workers = workers > 0 ? workers : ActiveHardwareProfile().AutoWorkers();
+  const size_t n = model.points.size();
+  std::vector<uint8_t> keep(n, 0);
+  auto scan_point = [&](size_t id) {
+    auto& point = model.points[id];
+    if (point.track.size() < 2 || !HasPositiveShutterDepth(model, motion, point))
+      return;
+    point.error = ShutterPointError(model, motion, point);
+    keep[id] = 1;
+  };
+  if (n >= 1024 && effective_workers > 1) {
+    ParallelFor(n, effective_workers, 1024, scan_point);
+  } else {
+    for (size_t id = 0; id < n; ++id)
+      scan_point(id);
+  }
+  std::set<uint64_t> all_tracks;
+  for (uint64_t id = 0; id < n; ++id)
+    if (keep[id])
+      all_tracks.insert(all_tracks.end(), id);
+  return all_tracks;
 }
 double PerImageValidationLimit(double before_median, double allowance, double scene_before_median,
                                double scene_after_median) {
@@ -1525,17 +1560,20 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
   PolishPlaneState polish_plane_state;
   Json polish_opt;
   Json track_merge_rounds = Json::array();
+  Json polish_rounds = Json::array();
   size_t total_merged_points = 0, total_merged_components = 0;
   auto plane_p90_of = [](const Json& stats) {
     const auto& v = stats.at("p90");
     return v.is_number() ? v.get<double>() : INFINITY;
   };
+  double best_plane_p90 = INFINITY;
   bool plane_improved = false;
   for (int round = 0; round < MaxPolishMergeRounds; ++round) {
     const Json track_merge =
         MergeShutterTracksWithIndex(matches_path, match_index, model, motion, workers);
     const size_t merged_points = track_merge.at("merged_points").get<size_t>();
     const size_t merged_components = track_merge.at("merged_components").get<size_t>();
+    const double merge_seconds = track_merge.at("seconds").get<double>();
     total_merged_points += merged_points;
     total_merged_components += merged_components;
     track_merge_rounds.push_back(track_merge);
@@ -1549,18 +1587,13 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
           it = model.points[*it].track.empty() ? all_tracks.erase(it) : std::next(it);
       break;
     }
-    all_tracks.clear();
-    for (uint64_t id = 0; id < model.points.size(); ++id) {
-      const auto& point = model.points[id];
-      if (point.track.size() < 2 || !HasPositiveShutterDepth(model, motion, point))
-        continue;
-      all_tracks.insert(id);
-      model.points[id].error = ShutterPointError(model, motion, model.points[id]);
-    }
+    all_tracks = CollectPolishTracks(model, motion, workers);
     polish_ba_tracks = SelectShutterBaTracks(model, all_tracks, motion.axis);
     polish_planes = UpdatePolishPlanes(inputs.las_surface, model, all_tracks,
                                        inputs.plane_max_distance, polish_plane_state);
-    const double before_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
+    const double before_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes, workers));
+    if (!std::isfinite(best_plane_p90) && std::isfinite(before_plane_p90))
+      best_plane_p90 = before_plane_p90;
     Log("Rolling-shutter polish (round " + std::to_string(round + 1) + "): " +
         std::to_string(polish_ba_tracks.size()) + "/" + std::to_string(all_tracks.size()) +
         " BA tracks, " + std::to_string(polish_planes.size()) + " LAS planes");
@@ -1591,20 +1624,37 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
     std::vector<Pose> pre_polish_poses(model.images.size());
     for (size_t i = 0; i < model.images.size(); ++i)
       pre_polish_poses[i] = model.images[i].pose;
+    const auto ba_started = Clock::now();
     polish_opt = Optimize(model, scene.cameras, "principal", polish_cfg);
+    const double ba_seconds = Seconds(ba_started);
+    const auto refit_started = Clock::now();
     RefitExcludedShutterTracks(pre_polish_poses, model, motion, all_tracks, polish_ba_tracks,
                                workers);
-    const double after_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes));
-    plane_improved = PolishPlaneFitImproved(before_plane_p90, after_plane_p90);
+    const double refit_seconds = Seconds(refit_started);
+    const double after_plane_p90 = plane_p90_of(PlaneErrors(model, polish_planes, workers));
+    plane_improved = PolishPlaneFitImproved(best_plane_p90, after_plane_p90);
+    if (std::isfinite(after_plane_p90))
+      best_plane_p90 = std::min(best_plane_p90, after_plane_p90);
+    polish_rounds.push_back(
+        {{"round", round + 1},
+         {"ba_seconds", ba_seconds},
+         {"merge_seconds", merge_seconds},
+         {"refit_seconds", refit_seconds},
+         {"merged_points", merged_points},
+         {"plane_p90_before",
+          std::isfinite(before_plane_p90) ? Json(before_plane_p90) : Json(nullptr)},
+         {"plane_p90_after",
+          std::isfinite(after_plane_p90) ? Json(after_plane_p90) : Json(nullptr)}});
   }
   const Json track_merge = {{"merged_points", total_merged_points},
                             {"merged_components", total_merged_components},
                             {"rounds", track_merge_rounds}};
   std::vector<double> shift;
   auto finalized = FinalizeShutterModel(model, motion, workers, shift);
-  const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);
-  const auto plane_after = PlaneErrors(finalized, inputs.planes);
-  const auto polish_plane_fit = PlaneErrors(finalized, polish_planes);
+  const auto quality =
+      ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion, workers);
+  const auto plane_after = PlaneErrors(finalized, inputs.planes, workers);
+  const auto polish_plane_fit = PlaneErrors(finalized, polish_planes, workers);
   bool consistent = false;
   const auto consistency =
       ReadoutConsistency(scene, finalized, motion, polish_omega, consistent);
@@ -1631,6 +1681,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
                         {"tracks", all_tracks.size()},
                         {"ba_tracks", polish_ba_tracks.size()},
                         {"track_merge", track_merge},
+                        {"rounds", polish_rounds},
                         {"surface_constraints", polish_planes.size()},
                         {"readout_s", motion.readout},
                         {"max_rotation_rad", max_rot},
@@ -1665,6 +1716,7 @@ void PolishAcceptedShutter(const Scene& scene, const fs::path& work, const Recon
                       {"tracks", all_tracks.size()},
                       {"ba_tracks", polish_ba_tracks.size()},
                       {"track_merge", track_merge},
+                      {"rounds", polish_rounds},
                       {"surface_constraints", polish_planes.size()},
                       {"half_window_ms", hw_ms},
                       {"imu_shutter_sigma_deg", sigma_deg},
@@ -1685,7 +1737,7 @@ ShutterCorrection CorrectRollingShutter(const Scene& scene, const Reconstruction
   const auto started = Clock::now();
   ShutterInputs inputs;
   const fs::path las_sample_cache = work / "cache/las_sample.bin";
-  inputs.source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px);
+  inputs.source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px, nullptr, workers);
   if (!inputs.source_quality.at("passed").get<bool>())
     throw std::runtime_error("Rolling-shutter source reconstruction failed visual acceptance");
   Json time_offset_report;

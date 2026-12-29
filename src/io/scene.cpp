@@ -1,4 +1,5 @@
 #include "io/scene.h"
+#include "core/hardware_profile.h"
 #include "core/image_ops.h"
 #include "geometry/model.h"
 #include <algorithm>
@@ -1643,7 +1644,8 @@ Json ModelRegistration(const Reconstruction& model, const Scene& scene) {
           {"unregistered_images", missing}};
 }
 Json ModelQuality(const Reconstruction& model, const Scene& scene, double median_limit,
-                  double p90_limit, const ShutterMotion* motion) {
+                  double p90_limit, const ShutterMotion* motion, int workers) {
+  const int effective_workers = workers > 0 ? workers : ActiveHardwareProfile().AutoWorkers();
   Json rows = Json::array(), failures = Json::array();
   std::vector<double> errors;
   std::array<std::vector<double>, 2> by_camera;
@@ -1660,21 +1662,34 @@ Json ModelQuality(const Reconstruction& model, const Scene& scene, double median
       long_tracks += p.track.size() >= 3;
       extended_tracks += p.track.size() >= 8;
     }
-  for (uint32_t id = 0; id < model.images.size(); ++id) {
+  struct ImageQualityItem {
+    Json row;
+    std::vector<double> errors;
+    std::array<std::vector<double>, 4> by_angle;
+    uint64_t invalid = 0;
+    std::vector<std::string> failures;
+    bool registered = false;
+    uint32_t camera = 0;
+  };
+  std::vector<ImageQualityItem> items(model.images.size());
+  auto eval_image = [&](size_t idx) {
+    const uint32_t id = static_cast<uint32_t>(idx);
+    auto& item = items[idx];
     const auto& image = model.images[id];
-    const auto& c = model.cameras[image.camera];
-    std::vector<double> e;
-    std::set<int> cells;
+    item.registered = image.registered;
+    item.camera = image.camera;
     if (!image.registered) {
-      rows.push_back({{"image_index", id},
-                      {"name", scene.images[id].name},
-                      {"registered", false},
-                      {"observations", 0},
-                      {"occupied_cells", 0},
-                      {"reprojection_px", Statistics(e)}});
-      continue;
+      item.row = {{"image_index", id},
+                  {"name", scene.images[id].name},
+                  {"registered", false},
+                  {"observations", 0},
+                  {"occupied_cells", 0},
+                  {"reprojection_px", Statistics(item.errors)}};
+      return;
     }
-    ++camera_images[image.camera];
+    const auto& c = model.cameras[image.camera];
+    std::set<int> cells;
+    item.errors.reserve(image.points.size());
     for (size_t k = 0; k < image.points.size(); ++k)
       if (image.points[k] != NoPoint) {
         auto xyz = image.pose.Apply(model.points.at(image.points[k]).xyz);
@@ -1682,29 +1697,48 @@ Json ModelQuality(const Reconstruction& model, const Scene& scene, double median
           xyz = motion->Apply(id, image.camera, motion->Fraction(c, image.pixels[k]), xyz);
         const double r = (c.Project(xyz) - image.pixels[k]).norm();
         if (!xyz.allFinite() || xyz.z() <= 0 || !std::isfinite(r)) {
-          ++invalid;
+          ++item.invalid;
           continue;
         }
-        e.push_back(r);
-        errors.push_back(r);
-        by_camera[image.camera].push_back(r);
+        item.errors.push_back(r);
         const auto& xy = image.pixels[k];
         const double angle =
             std::acos(std::clamp(scene.cameras[image.camera].Ray(xy).z(), -1., 1.));
         const int bin = std::clamp(int(angle * 180 / Pi / 20), 0, 3);
-        by_angle[image.camera][bin].push_back(r);
+        item.by_angle[bin].push_back(r);
         cells.insert(c.CoverageCell(xy));
       }
-    rows.push_back({{"image_index", id},
-                    {"name", scene.images[id].name},
-                    {"registered", true},
-                    {"observations", e.size()},
-                    {"occupied_cells", cells.size()},
-                    {"reprojection_px", Statistics(e)}});
-    if (e.size() < MinimumImageObservations || cells.size() < MinimumImageCells)
-      failures.push_back("Insufficient image coverage: " + scene.images[id].name);
-    if (!e.empty() && Quantile(e, .9) > 2 * p90_limit)
-      failures.push_back("Image reprojection error exceeds limit: " + scene.images[id].name);
+    item.row = {{"image_index", id},
+                {"name", scene.images[id].name},
+                {"registered", true},
+                {"observations", item.errors.size()},
+                {"occupied_cells", cells.size()},
+                {"reprojection_px", Statistics(item.errors)}};
+    if (item.errors.size() < MinimumImageObservations || cells.size() < MinimumImageCells)
+      item.failures.push_back("Insufficient image coverage: " + scene.images[id].name);
+    if (!item.errors.empty() && Quantile(item.errors, .9) > 2 * p90_limit)
+      item.failures.push_back("Image reprojection error exceeds limit: " + scene.images[id].name);
+  };
+  if (model.images.size() >= 8 && effective_workers > 1) {
+    ParallelFor(model.images.size(), effective_workers, 4, eval_image);
+  } else {
+    for (size_t idx = 0; idx < model.images.size(); ++idx)
+      eval_image(idx);
+  }
+  for (auto& item : items) {
+    rows.push_back(std::move(item.row));
+    if (!item.registered)
+      continue;
+    ++camera_images[item.camera];
+    invalid += item.invalid;
+    errors.insert(errors.end(), item.errors.begin(), item.errors.end());
+    by_camera[item.camera].insert(by_camera[item.camera].end(), item.errors.begin(),
+                                  item.errors.end());
+    for (int bin = 0; bin < 4; ++bin)
+      by_angle[item.camera][bin].insert(by_angle[item.camera][bin].end(),
+                                        item.by_angle[bin].begin(), item.by_angle[bin].end());
+    for (auto& f : item.failures)
+      failures.push_back(std::move(f));
   }
   if (invalid)
     failures.push_back("Nonpositive depth or nonfinite projection");

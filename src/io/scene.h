@@ -94,5 +94,5 @@ double EstimateImuOmegaTimeOffset(const Scene& scene, const Reconstruction& mode
 Json ModelRegistration(const Reconstruction& model, const Scene& scene);
 // Reprojection uses the rolling-shutter projection when motion is given.
 Json ModelQuality(const Reconstruction& model, const Scene& scene, double median_limit,
-                  double p90_limit, const ShutterMotion* motion = nullptr);
+                  double p90_limit, const ShutterMotion* motion = nullptr, int workers = 0);
 }  // namespace geosun

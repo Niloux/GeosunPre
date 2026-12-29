@@ -551,7 +551,8 @@ StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& 
                                       const ShutterMotion* motion,
                                       const fs::path& matches_path) {
   const auto started = Clock::now();
-  const auto source_quality = ModelQuality(source, scene, limits.median_px, limits.p90_px, motion);
+  const auto source_quality =
+      ModelQuality(source, scene, limits.median_px, limits.p90_px, motion, workers);
   if (!source_quality.at("passed").get<bool>())
     throw std::runtime_error("Cleanup source reconstruction failed visual acceptance");
   StructureCleanup cleanup;
@@ -574,14 +575,14 @@ StructureCleanup CleanSparseStructure(const Scene& scene, const Reconstruction& 
           : Json(nullptr);
   report = FilterSparseStructure(scene, cleanup.candidate, limits, las_sample_cache, motion);
   const auto quality =
-      ModelQuality(cleanup.candidate, scene, limits.median_px, limits.p90_px, motion);
+      ModelQuality(cleanup.candidate, scene, limits.median_px, limits.p90_px, motion, workers);
   report["coverage"] = StructureCoverage(source, cleanup.candidate, planes);
   std::vector<PlaneConstraint> retained_planes;
   for (const auto& plane : planes)
     if (!cleanup.candidate.points[plane.point].track.empty())
       retained_planes.push_back(plane);
-  report["plane_before_m"] = PlaneErrors(source, retained_planes);
-  report["plane_after_m"] = PlaneErrors(cleanup.candidate, retained_planes);
+  report["plane_before_m"] = PlaneErrors(source, retained_planes, workers);
+  report["plane_after_m"] = PlaneErrors(cleanup.candidate, retained_planes, workers);
   auto checks = report.at("coverage").at("checks");
   checks["visual_acceptance"] = quality.at("passed");
   checks["full_reprojection"] =

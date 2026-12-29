@@ -2721,6 +2721,132 @@ void TestShutterPolishPlaneHysteresisAndMergeGate() {
           "Exact 2 cm plane fit must not trigger extra polish round");
   Require(!PolishPlaneFitImproved(std::numeric_limits<double>::infinity(), 0.03),
           "Nonfinite plane p90 must not report improvement");
+
+  // Monotonic relative guard for bent-SLAM floor vs rigid improvement.
+  Require(!PolishPlaneFitImproved(0.062, 0.060),
+          "2 mm (3.2%) jitter on 62 mm bent-SLAM floor must not trigger extra polish rounds");
+  Require(!PolishPlaneFitImproved(0.080, 0.0765),
+          "3.5 mm (< 5% of 80 mm) drop on bent SLAM must not trigger extra polish rounds");
+  Require(PolishPlaneFitImproved(0.062, 0.058),
+          "4 mm (> max(3 mm, 5% * 62 mm)) drop must trigger polish round");
+  Require(PolishPlaneFitImproved(0.025, 0.021),
+          "4 mm (> 3 mm) drop on rigid scene above 2 cm must trigger polish round");
+  Require(!PolishPlaneFitImproved(0.019, 0.014),
+          "Plane p90 <= 2 cm must stop cleanly");
+
+  // Multi-threaded determinism (workers = 1 vs workers = 8) on >1024 points.
+  {
+    Reconstruction det_model;
+    det_model.cameras = scene.cameras;
+    const uint32_t det_imgs = 10;
+    det_model.images.resize(det_imgs);
+    ShutterMotion det_motion;
+    det_motion.axis = 1;
+    det_motion.readout = {0.028, -0.028};
+    det_motion.rotation.resize(det_imgs);
+    det_motion.velocity.resize(det_imgs);
+    for (uint32_t i = 0; i < det_imgs; ++i) {
+      det_model.images[i].camera = i % 2;
+      det_model.images[i].registered = true;
+      const double x = -1.8 + 0.4 * double(i);
+      det_model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-x, 0.0, 0.0));
+      det_motion.rotation[i] = Eigen::Vector3d(0.002 * double(i % 3), -0.003, 0.001);
+      det_motion.velocity[i] = Eigen::Vector3d(1.2, 0.1 * double(i % 2), -0.05);
+    }
+    constexpr int kDetPoints = 1500;
+    det_model.points.reserve(kDetPoints);
+    for (int p = 0; p < kDetPoints; ++p) {
+      ModelPoint pt;
+      const double gx = -1.5 + 0.05 * double(p % 60);
+      const double gy = -0.8 + 0.06 * double((p / 60) % 25);
+      const double gz = (p % 17 == 0) ? 0.05 : (3.5 + 0.2 * double(p % 5));
+      pt.xyz = Eigen::Vector3d(gx, gy, gz);
+      for (uint32_t v = 0; v < det_imgs; ++v) {
+        const Eigen::Vector3d v_ref = det_model.images[v].pose.Apply(pt.xyz);
+        if (v_ref.z() <= 0.1)
+          continue;
+        const auto& cam = det_model.cameras[det_model.images[v].camera];
+        Eigen::Vector2d px = cam.Project(v_ref);
+        for (int it = 0; it < 3; ++it) {
+          const double s = det_motion.Fraction(cam, px);
+          const Eigen::Vector3d v_exp =
+              det_motion.Apply(v, det_model.images[v].camera, s, v_ref);
+          if (v_exp.z() > 0.1)
+            px = cam.Project(v_exp);
+        }
+        if (px.x() >= 0.0 && px.x() < cam.width && px.y() >= 0.0 && px.y() < cam.height) {
+          const uint32_t feat = uint32_t(det_model.images[v].pixels.size());
+          det_model.images[v].pixels.push_back(px);
+          det_model.images[v].points.push_back(NoPoint);
+          pt.track.push_back({v, feat});
+        }
+      }
+      det_model.points.push_back(std::move(pt));
+    }
+    det_model.RebuildReferences();
+
+    std::vector<double> shift_1, shift_8;
+    const Reconstruction fin_1 = FinalizeShutterModel(det_model, det_motion, 1, shift_1);
+    const Reconstruction fin_8 = FinalizeShutterModel(det_model, det_motion, 8, shift_8);
+    Require(fin_1.points.size() == fin_8.points.size(),
+            "FinalizeShutterModel point vector size must match across workers=1 vs 8");
+    Require(shift_1.size() == shift_8.size() && !shift_1.empty(),
+            "FinalizeShutterModel shift count must match across workers=1 vs 8");
+    for (size_t i = 0; i < shift_1.size(); ++i)
+      Require(shift_1[i] == shift_8[i],
+              "FinalizeShutterModel shift values must be bit-identical across workers=1 vs 8");
+    for (size_t i = 0; i < fin_1.points.size(); ++i) {
+      Require(fin_1.points[i].track.size() == fin_8.points[i].track.size(),
+              "FinalizeShutterModel track sizes must match across workers=1 vs 8");
+      Require(fin_1.points[i].error == fin_8.points[i].error,
+              "FinalizeShutterModel point errors must be bit-identical across workers=1 vs 8");
+    }
+    Require(Statistics(shift_1) == Statistics(shift_8),
+            "FinalizeShutterModel shift statistics must be identical across workers=1 vs 8");
+
+    // CollectPolishTracks determinism (workers = 1 vs 8).
+    Reconstruction track_m1 = det_model;
+    Reconstruction track_m8 = det_model;
+    const auto tracks_1 = CollectPolishTracks(track_m1, det_motion, 1);
+    const auto tracks_8 = CollectPolishTracks(track_m8, det_motion, 8);
+    Require(tracks_1 == tracks_8 && !tracks_1.empty(),
+            "CollectPolishTracks track IDs must match across workers=1 vs 8");
+    for (size_t i = 0; i < track_m1.points.size(); ++i)
+      Require(track_m1.points[i].error == track_m8.points[i].error,
+              "CollectPolishTracks point errors must be bit-identical across workers=1 vs 8");
+
+    // PlaneErrors determinism (workers = 1 vs 8 vs default AutoWorkers) on >1024 planes.
+    std::vector<PlaneConstraint> det_planes;
+    det_planes.reserve(kDetPoints);
+    for (int p = 0; p < kDetPoints; ++p) {
+      PlaneConstraint pc;
+      pc.point = uint64_t(p);
+      pc.center = det_model.points[p].xyz - Eigen::Vector3d(0.0, 0.0, 0.015 + 0.002 * (p % 7));
+      pc.normal = Eigen::Vector3d::UnitZ();
+      pc.sigma = 0.02;
+      det_planes.push_back(pc);
+    }
+    const Json pe_1 = PlaneErrors(fin_1, det_planes, 1);
+    const Json pe_8 = PlaneErrors(fin_1, det_planes, 8);
+    const Json pe_auto = PlaneErrors(fin_1, det_planes);
+    Require(pe_1 == pe_8 && pe_1 == pe_auto,
+            "PlaneErrors must be bit-identical across workers=1, 8, and AutoWorkers");
+
+    // ModelQuality determinism (workers = 1 vs 8 vs default AutoWorkers) under rolling shutter.
+    Scene det_scene;
+    det_scene.cameras = det_model.cameras;
+    det_scene.images.resize(det_imgs);
+    for (uint32_t i = 0; i < det_imgs; ++i) {
+      det_scene.images[i].id = i;
+      det_scene.images[i].camera = i % 2;
+      det_scene.images[i].name = "det_" + std::to_string(i) + ".JPG";
+    }
+    const Json mq_1 = ModelQuality(fin_1, det_scene, 2.0, 4.0, &det_motion, 1);
+    const Json mq_8 = ModelQuality(fin_1, det_scene, 2.0, 4.0, &det_motion, 8);
+    const Json mq_auto = ModelQuality(fin_1, det_scene, 2.0, 4.0, &det_motion);
+    Require(mq_1 == mq_8 && mq_1 == mq_auto,
+            "ModelQuality must be bit-identical across workers=1, 8, and AutoWorkers");
+  }
 }
 
 

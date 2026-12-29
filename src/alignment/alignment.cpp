@@ -1,4 +1,5 @@
 #include "alignment/alignment.h"
+#include "core/hardware_profile.h"
 #include "io/las.h"
 #include "sfm/optimization.h"
 #include <nanoflann.hpp>
@@ -797,11 +798,29 @@ Json EvaluateAlignmentAcceptance(const std::vector<AlignmentResidual>& rows,
             {"median_m", limits.median_m},
             {"p90_m", limits.p90_m}}}};
 }
-Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>& planes) {
+Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>& planes,
+                 int workers) {
+  const int effective_workers = workers > 0 ? workers : ActiveHardwareProfile().AutoWorkers();
+  std::vector<uint8_t> valid(planes.size(), 0);
+  std::vector<double> raw(planes.size(), 0.0);
+  auto eval_plane = [&](size_t i) {
+    const auto& plane = planes[i];
+    if (!model.points[plane.point].track.empty()) {
+      valid[i] = 1;
+      raw[i] = std::abs((model.points[plane.point].xyz - plane.center).dot(plane.normal));
+    }
+  };
+  if (planes.size() >= 1024 && effective_workers > 1) {
+    ParallelFor(planes.size(), effective_workers, 1024, eval_plane);
+  } else {
+    for (size_t i = 0; i < planes.size(); ++i)
+      eval_plane(i);
+  }
   std::vector<double> errors;
-  for (const auto& plane : planes)
-    if (!model.points[plane.point].track.empty())
-      errors.push_back(std::abs((model.points[plane.point].xyz - plane.center).dot(plane.normal)));
+  errors.reserve(planes.size());
+  for (size_t i = 0; i < planes.size(); ++i)
+    if (valid[i])
+      errors.push_back(raw[i]);
   return Statistics(errors);
 }
 Json FailedChecks(const Json& checks) {

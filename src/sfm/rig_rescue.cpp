@@ -927,7 +927,8 @@ void RescueRigFrames(const Scene& scene, const fs::path& work, const ShutterInpu
 
   std::vector<double> shift;
   auto finalized = FinalizeShutterModel(model, motion, workers, shift);
-  const auto quality = ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion);
+  const auto quality =
+      ModelQuality(finalized, scene, limits.median_px, limits.p90_px, &motion, workers);
   bool consistent = false;
   const auto consistency =
       ReadoutConsistency(scene, finalized, motion, inputs.imu_omega, consistent);

@@ -79,7 +79,11 @@ Json MergeShutterTracks(const std::filesystem::path& work, Reconstruction& model
                         const ShutterMotion& motion, int workers);
 size_t PolishMinExtraMerges(size_t total_tracks);
 bool ShouldRunExtraPolishRound(size_t merged_points, size_t total_tracks, bool plane_improved);
-bool PolishPlaneFitImproved(double before_p90, double after_p90);
+bool PolishPlaneFitImproved(double best_p90, double after_p90);
+// Collects all valid rolling-shutter tracks (>=2 observations, positive depth/range under
+// motion) and updates each kept point's rolling-shutter reprojection error deterministically.
+std::set<uint64_t> CollectPolishTracks(Reconstruction& model, const ShutterMotion& motion,
+                                       int workers);
 double PerImageValidationLimit(double before_median, double allowance, double scene_before_median,
                                double scene_after_median);
 std::set<uint64_t> SelectShutterBaTracks(const Reconstruction& model,

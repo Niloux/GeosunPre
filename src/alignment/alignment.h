@@ -46,7 +46,8 @@ std::vector<PlaneConstraint> LasPlaneConstraints(const Scene& scene, const Recon
                                                  double max_distance = .3,
                                                  double max_error = 2.);
 // Absolute point-to-plane distances of the constrained points that still have tracks.
-Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>& planes);
+Json PlaneErrors(const Reconstruction& model, const std::vector<PlaneConstraint>& planes,
+                 int workers = 0);
 // Names of the boolean checks that failed.
 Json FailedChecks(const Json& checks);
 // Local fixed-camera position uncertainty proxy (meters) from multi-view projection Jacobians.
