@@ -4697,11 +4697,70 @@ void TestA4GroundingMovableMirrorAndStaticMotionJudge() {
   Require(ClassifyMovableCandidate(10, 1, 8, 5) == "static_movable",
           "Partial RGB mismatch (< 75% of unflagged views) must stay static to protect glossy parked cars");
 
-  // 3) StaticMaskRules exports movable parameters for cache invalidation.
+  // 3) StaticMaskRules exports movable parameters and v2 judge version for cache invalidation.
   const Json rules = StaticMaskRules();
   Require(rules.contains("movable_max_range_m") && rules.contains("movable_photo_diff_l1") &&
-              rules.contains("movable_min_photo_diff_share"),
-          "StaticMaskRules must export movable motion-judge parameters");
+              rules.contains("movable_min_photo_diff_share") &&
+              rules.value("movable_judge_version", 0) == 2 &&
+              !rules.contains("movable_max_domain_share"),
+          "StaticMaskRules must export v2 movable motion-judge parameters without 15% area cap");
+
+  // 4) SelectMovableSurfacePixels: interior core + p25 foreground band + 4x4 stratification must
+  // lock onto a close moving truck wall (2.8m) instead of dense static road pixels (4.2m) at bottom
+  // or guardrail leakage on the silhouette border.
+  {
+    Image depth_grid = Image::Create(128, 128, 1, PixelType::F32, true);
+    Image comp_patch = Image::Create(64, 64, 1, PixelType::U8, false);
+    std::fill(comp_patch.bytes.begin(), comp_patch.bytes.end(), uint8_t(255));
+    const Rect box{20, 20, 64, 64};
+    for (int y = 0; y < 64; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        if (y < 4 || y >= 60 || x < 4 || x >= 60) {
+          // Outer border leakage onto close foreground guardrail (1.6m)
+          depth_grid.At<float>(box.y + y, box.x + x) = 1.6f;
+        } else if (y < 36) {
+          // Upper/mid truck body wall (sparse moving LAS: every 2nd pixel has 2.8m hit)
+          depth_grid.At<float>(box.y + y, box.x + x) = ((x + y) % 2 == 0) ? 2.8f : 0.0f;
+        } else {
+          // Bottom asphalt road / shadow under wheels (100% dense static LAS at 4.3m)
+          depth_grid.At<float>(box.y + y, box.x + x) = 4.3f;
+        }
+      }
+    }
+    const auto samples = static_masks_internal::SelectMovableSurfacePixels(comp_patch, depth_grid, box);
+    Require(samples.size() >= 6 && samples.size() <= static_masks_internal::MovableMaxSurfaceSamples,
+            "SelectMovableSurfacePixels should stratify across multiple interior 4x4 cells");
+    int on_truck = 0;
+    for (const auto& s : samples) {
+      Require(s.x >= 4 && s.x < 60 && s.y >= 4 && s.y < 60,
+              "Interior core sampling must exclude outer border guardrail leakage");
+      if (std::abs(s.depth_m - 2.8) < 0.05)
+        ++on_truck;
+    }
+    Require(on_truck == int(samples.size()),
+            "Foreground p25 band + interior core must lock onto 2.8m truck wall instead of 4.3m road");
+  }
+
+  // 5) IsMovableViewFlagged: 1 stray hit out of 12 must not flag the whole view, while >= 1/3 does.
+  Require(!static_masks_internal::IsMovableViewFlagged(1, 12),
+          "Single stray overlap with another passing vehicle must not flag entire view");
+  Require(!static_masks_internal::IsMovableViewFlagged(3, 12),
+          "Minor (<1/3) overlap must not flag entire view");
+  Require(static_masks_internal::IsMovableViewFlagged(4, 12),
+          "Parked vehicle overlapping >=1/3 of visible surface points must flag view");
+
+  // 6) IsMovableDepthFreeSpace: all valid 3x3 depths strictly behind d_proj + max(0.5, 0.2*d_proj).
+  {
+    Image dmm = Image::Create(16, 16, 1, PixelType::U16, true);
+    for (int y = 4; y <= 6; ++y)
+      for (int x = 4; x <= 6; ++x)
+        dmm.At<uint16_t>(y, x) = uint16_t(12000);  // 12.0 m background
+    Require(static_masks_internal::IsMovableDepthFreeSpace(dmm, 5, 5, 3.0),
+            "All 3x3 depths at 12m must prove free-space disappearance for d_proj=3m");
+    dmm.At<uint16_t>(5, 5) = uint16_t(3100);  // 3.1 m static surface hit
+    Require(!static_masks_internal::IsMovableDepthFreeSpace(dmm, 5, 5, 3.0),
+            "Any matching surface depth inside 3x3 must reject free-space disappearance");
+  }
 }
 
 void TestA4SeeThroughBlocksThroughGlassLasAndPreservesOpaque() {

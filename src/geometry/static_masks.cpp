@@ -145,6 +145,164 @@ std::string ClassifyMovableCandidate(size_t seen_time_sep, size_t flagged_time_s
   return "static_movable";
 }
 
+std::vector<MovableSurfaceSample> SelectMovableSurfacePixels(const Image& comp_patch,
+                                                             const Image& depth_grid,
+                                                             const Rect& box) {
+  std::vector<MovableSurfaceSample> out;
+  if (comp_patch.Empty() || comp_patch.type != PixelType::U8 || comp_patch.channels != 1 ||
+      depth_grid.Empty() || depth_grid.type != PixelType::F32 || depth_grid.channels != 1)
+    return out;
+  const int bw = comp_patch.width;
+  const int bh = comp_patch.height;
+  if (bw <= 0 || bh <= 0 || box.x < 0 || box.y < 0 || box.x + bw > depth_grid.width ||
+      box.y + bh > depth_grid.height)
+    return out;
+
+  // 2-pass L1 Manhattan distance transform inside the component silhouette so surface samples stay
+  // inside the object interior and avoid mask-boundary leakage onto adjacent guardrail/road shadow.
+  const int kInf = bw + bh + 1;
+  std::vector<int> dist(size_t(bw) * size_t(bh), 0);
+  for (int y = 0; y < bh; ++y) {
+    const uint8_t* row = comp_patch.Row<uint8_t>(y);
+    int* drow = dist.data() + size_t(y) * size_t(bw);
+    for (int x = 0; x < bw; ++x) {
+      if (!row[x])
+        continue;
+      int d = kInf;
+      if (y == 0 || x == 0 || y == bh - 1 || x == bw - 1)
+        d = 1;
+      if (y > 0)
+        d = std::min(d, dist[size_t(y - 1) * size_t(bw) + size_t(x)] + 1);
+      if (x > 0)
+        d = std::min(d, drow[x - 1] + 1);
+      drow[x] = d;
+    }
+  }
+  int max_dist = 0;
+  for (int y = bh - 1; y >= 0; --y) {
+    int* drow = dist.data() + size_t(y) * size_t(bw);
+    for (int x = bw - 1; x >= 0; --x) {
+      int d = drow[x];
+      if (d == 0)
+        continue;
+      if (y + 1 < bh)
+        d = std::min(d, dist[size_t(y + 1) * size_t(bw) + size_t(x)] + 1);
+      if (x + 1 < bw)
+        d = std::min(d, drow[x + 1] + 1);
+      drow[x] = d;
+      if (d > max_dist)
+        max_dist = d;
+    }
+  }
+
+  const int core_min_dist = std::max(1, max_dist / 4);
+  std::vector<MovableSurfaceSample> core_hits;
+  std::vector<MovableSurfaceSample> all_hits;
+  size_t total_pixels = 0;
+  for (int y = 0; y < bh; ++y) {
+    const uint8_t* mrow = comp_patch.Row<uint8_t>(y);
+    const float* drow = depth_grid.Row<float>(y + box.y) + box.x;
+    const int* dtrow = dist.data() + size_t(y) * size_t(bw);
+    for (int x = 0; x < bw; ++x) {
+      if (!mrow[x])
+        continue;
+      ++total_pixels;
+      const double d = double(drow[x]);
+      if (d <= 0.3 || d > MovableMaxRangeM)
+        continue;
+      const MovableSurfaceSample sample{x, y, d};
+      all_hits.push_back(sample);
+      if (dtrow[x] >= core_min_dist)
+        core_hits.push_back(sample);
+    }
+  }
+  if (all_hits.size() < size_t(MinSamples) || all_hits.size() * 10 < total_pixels * 3)
+    return out;
+
+  const auto& pool = core_hits.size() >= size_t(MinSamples) ? core_hits : all_hits;
+  std::vector<double> ds;
+  ds.reserve(pool.size());
+  for (const auto& s : pool)
+    ds.push_back(s.depth_m);
+  const size_t q25_idx = ds.size() / 4;
+  std::nth_element(ds.begin(), ds.begin() + std::ptrdiff_t(q25_idx), ds.end());
+  const double d_fg = ds[q25_idx];
+  const double band_tol = std::max(0.35, 0.25 * d_fg);
+
+  std::vector<MovableSurfaceSample> band;
+  band.reserve(pool.size());
+  for (const auto& s : pool) {
+    if (std::abs(s.depth_m - d_fg) <= band_tol)
+      band.push_back(s);
+  }
+  const auto& chosen = band.size() >= MovableMinSurfaceSamples ? band : pool;
+  if (chosen.size() < MovableMinSurfaceSamples)
+    return out;
+
+  int min_x = INT_MAX, max_x = INT_MIN, min_y = INT_MAX, max_y = INT_MIN;
+  for (const auto& s : chosen) {
+    min_x = std::min(min_x, s.x);
+    max_x = std::max(max_x, s.x);
+    min_y = std::min(min_y, s.y);
+    max_y = std::max(max_y, s.y);
+  }
+  const double span_x = double(max_x - min_x + 1);
+  const double span_y = double(max_y - min_y + 1);
+  std::array<std::vector<MovableSurfaceSample>, MovableSampleGrid * MovableSampleGrid> cells;
+  for (const auto& s : chosen) {
+    const int gx = std::clamp(int(double(s.x - min_x) * MovableSampleGrid / span_x), 0,
+                              MovableSampleGrid - 1);
+    const int gy = std::clamp(int(double(s.y - min_y) * MovableSampleGrid / span_y), 0,
+                              MovableSampleGrid - 1);
+    cells[size_t(gy * MovableSampleGrid + gx)].push_back(s);
+  }
+  out.reserve(MovableMaxSurfaceSamples);
+  for (auto& cell : cells) {
+    if (cell.empty())
+      continue;
+    const size_t mid = cell.size() / 2;
+    std::nth_element(cell.begin(), cell.begin() + std::ptrdiff_t(mid), cell.end(),
+                     [](const MovableSurfaceSample& a, const MovableSurfaceSample& b) {
+                       return a.depth_m < b.depth_m;
+                     });
+    out.push_back(cell[mid]);
+  }
+  if (out.size() < MovableMinSurfaceSamples) {
+    out.clear();
+    const size_t n_pick = std::min(MovableMaxSurfaceSamples, chosen.size());
+    for (size_t i = 0; i < n_pick; ++i) {
+      const size_t idx = (i * chosen.size() + chosen.size() / (2 * n_pick)) / n_pick;
+      out.push_back(chosen[std::min(idx, chosen.size() - 1)]);
+    }
+  }
+  return out;
+}
+
+bool IsMovableViewFlagged(size_t flagged_pts, size_t visible_pts) {
+  return visible_pts > 0 && flagged_pts * 3 >= visible_pts;
+}
+
+bool IsMovableDepthFreeSpace(const Image& depth_mm, int gx, int gy, double d_proj) {
+  if (depth_mm.Empty() || depth_mm.type != PixelType::U16 || depth_mm.channels != 1 ||
+      gx < 0 || gy < 0 || gx >= depth_mm.width || gy >= depth_mm.height)
+    return false;
+  const double behind_margin = std::max(0.50, 0.20 * d_proj);
+  const double min_behind = d_proj + behind_margin;
+  int valid_count = 0;
+  for (int y = std::max(0, gy - 1); y <= std::min(depth_mm.height - 1, gy + 1); ++y) {
+    const uint16_t* dp = depth_mm.Row<uint16_t>(y);
+    for (int x = std::max(0, gx - 1); x <= std::min(depth_mm.width - 1, gx + 1); ++x) {
+      const float d = PhotoDepthMeters(dp[x]);
+      if (d > 0.20f) {
+        if (double(d) <= min_behind)
+          return false;
+        ++valid_count;
+      }
+    }
+  }
+  return valid_count >= 5;
+}
+
 int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h) {
   const double sx = grid_w > 0 ? double(full_w) / double(grid_w) : 1.0;
   const double sy = grid_h > 0 ? double(full_h) / double(grid_h) : 1.0;
@@ -440,66 +598,29 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
       mc.x = st.cx;
       mc.y = st.cy;
       const uint32_t cid = model.images[id].camera;
-      if (double(mc.area) > MovableMaxDomainShare * double(context.full_domain_grid_pixels[cid])) {
-        mc.reason = "too_large";
-        mov_found.push_back(std::move(mc));
-        continue;
-      }
       const Rect box{st.left, st.top, st.width, st.height};
       const Image comp_patch = CropLabelEq(mov_cc, box, k);
-      const auto pixels = FindNonZero(comp_patch);
-      struct DepthSample {
-        double d = 0.0;
-        Eigen::Vector3d world = Eigen::Vector3d::Zero();
-      };
-      std::vector<DepthSample> dsamples;
-      dsamples.reserve(pixels.size());
-      for (const auto& p : pixels) {
-        const double d = depth.At<float>(p.y + box.y, p.x + box.x);
-        if (d <= 0.3 || d > MovableMaxRangeM)
-          continue;
-        const Eigen::Vector2d pixel{(p.x + box.x + .5) * scale_x, (p.y + box.y + .5) * scale_y};
-        const auto ray = camera.Ray(pixel);
-        const Eigen::Vector3d moved = ray * d;
-        const Eigen::Vector3d cam_point =
-            context.motion ? context.motion->Reference(
-                                 id, cid, context.motion->Fraction(camera, pixel), moved)
-                           : moved;
-        const Eigen::Vector3d world =
-            context.rotations[id].transpose() * (cam_point - context.translations[id]);
-        dsamples.push_back({d, world});
-      }
-      if (dsamples.size() < size_t(MinSamples) || dsamples.size() < pixels.size() * 3 / 10) {
+      const auto selected = SelectMovableSurfacePixels(comp_patch, depth, box);
+      if (selected.size() < MovableMinSurfaceSamples) {
         mc.reason = "no_las";
       } else {
-        std::vector<double> ds;
-        ds.reserve(dsamples.size());
-        for (const auto& s : dsamples)
-          ds.push_back(s.d);
-        std::nth_element(ds.begin(), ds.begin() + ds.size() / 2, ds.end());
-        const double d_med = ds[ds.size() / 2];
-        // Retain only actual measured LAS surface points near the component's dominant depth so
-        // non-convex silhouettes (scooters, merged rows) never synthesize empty-air centroids.
-        std::vector<Eigen::Vector3d> band;
-        band.reserve(dsamples.size());
-        for (const auto& s : dsamples) {
-          if (std::abs(s.d - d_med) <= std::max(0.25, 0.15 * d_med))
-            band.push_back(s.world);
+        mc.samples.reserve(selected.size());
+        Eigen::Vector3d mean_p = Eigen::Vector3d::Zero();
+        for (const auto& s : selected) {
+          const Eigen::Vector2d pixel{(s.x + box.x + .5) * scale_x, (s.y + box.y + .5) * scale_y};
+          const auto ray = camera.Ray(pixel);
+          const Eigen::Vector3d moved = ray * s.depth_m;
+          const Eigen::Vector3d cam_point =
+              context.motion ? context.motion->Reference(
+                                   id, cid, context.motion->Fraction(camera, pixel), moved)
+                             : moved;
+          const Eigen::Vector3d world =
+              context.rotations[id].transpose() * (cam_point - context.translations[id]);
+          mc.samples.push_back(world);
+          mean_p += world;
         }
-        if (band.size() < MovableMinSurfaceSamples) {
-          mc.reason = "no_las";
-        } else {
-          const size_t n_pick = std::min(MovableMaxSurfaceSamples, band.size());
-          mc.samples.reserve(n_pick);
-          Eigen::Vector3d mean_p = Eigen::Vector3d::Zero();
-          for (size_t s = 0; s < n_pick; ++s) {
-            const size_t idx_pick = (s * band.size() + band.size() / (2 * n_pick)) / n_pick;
-            mc.samples.push_back(band[std::min(idx_pick, band.size() - 1)]);
-            mean_p += mc.samples.back();
-          }
-          mc.place = mean_p / double(n_pick);
-          mc.located = true;
-        }
+        mc.place = mean_p / double(mc.samples.size());
+        mc.located = true;
       }
       mov_found.push_back(std::move(mc));
     }
@@ -515,6 +636,7 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
     const ConnectedComponents sky_cc = ConnectedComponentsWithStats(GtU8(sky_down, 0), 8);
     const int k_sky = 2 * SkyCoreErosion + 1;
     context.las_sky_guard[id] = BuildLasSkyGuard(depth);
+    std::vector<uint8_t> is_open_sky_label(size_t(std::max(1, sky_cc.count)), 0);
     for (int k = 1; k < sky_cc.count; ++k) {
       const auto& st = sky_cc.stats[size_t(k)];
       SkyComponent comp;
@@ -537,9 +659,23 @@ void Collect(Context& context, uint32_t id, const Image& depth) {
             comp.surface = true;
         }
       }
-      if (!comp.surface)
+      if (!comp.surface) {
         sky_info.open_sky_grid_pixels += comp.area;
+        is_open_sky_label[size_t(k)] = 1;
+      }
       sky_info.components.push_back(comp);
+    }
+    if (sky_info.open_sky_grid_pixels > 0) {
+      Image open_sky_grid = Image::Create(depth.width, depth.height, 1, PixelType::U8, false);
+      const size_t n_lbl = sky_cc.labels.size();
+      for (size_t i = 0; i < n_lbl; ++i) {
+        const int32_t lbl = sky_cc.labels[i];
+        open_sky_grid.bytes[i] =
+            (lbl > 0 && is_open_sky_label[size_t(lbl)] != 0) ? uint8_t(255) : uint8_t(0);
+      }
+      const auto& pg = context.photo_grids[model.images[id].camera];
+      const Image open_sky_small = Resize(open_sky_grid, pg.width, pg.height, ResizeMode::Area);
+      context.open_sky_thumbs[id] = BitMask2D::PackGeU8(open_sky_small, 200);
     }
     context.skies[id] = std::move(sky_info);
   }
@@ -738,8 +874,36 @@ bool IsOccludedByForegroundLas(const Context& context, uint32_t img_id,
   return false;
 }
 
+bool IsDisappearedIntoOpenSkyOrFreeSpace(const Context& context, uint32_t img_id,
+                                         const Eigen::Vector2d& full_px, double d_proj) {
+  const uint32_t cid = context.model.images[img_id].camera;
+  const auto& pg = context.photo_grids[cid];
+  const int gx = int(std::floor(full_px.x() * pg.scale_x));
+  const int gy = int(std::floor(full_px.y() * pg.scale_y));
+  if (gx < 0 || gy < 0 || gx >= pg.width || gy >= pg.height)
+    return false;
+  if (context.keep_sky && img_id < context.open_sky_thumbs.size()) {
+    const BitMask2D& sky_thumb = context.open_sky_thumbs[img_id];
+    if (!sky_thumb.Empty() && sky_thumb.width == pg.width && sky_thumb.height == pg.height) {
+      bool all_sky = true;
+      for (int y = std::max(0, gy - 1); y <= std::min(pg.height - 1, gy + 1) && all_sky; ++y) {
+        for (int x = std::max(0, gx - 1); x <= std::min(pg.width - 1, gx + 1); ++x) {
+          if (!sky_thumb.Get(y, x)) {
+            all_sky = false;
+            break;
+          }
+        }
+      }
+      if (all_sky)
+        return true;
+    }
+  }
+  return IsMovableDepthFreeSpace(context.photo_data[img_id].depth_mm, gx, gy, d_proj);
+}
+
 // Pass 2.75: judge movable (vehicle/animal) candidates via multi-point actual LAS surface samples
-// and 3x3 minimum calibrated RGB discrepancy, eliminating non-convex centroid & specular false hits.
+// and 3x3 minimum calibrated RGB discrepancy (or verified open-sky / free-space disappearance),
+// eliminating non-convex centroid & specular false hits.
 void JudgeMovable(const Context& context, const CameraSpatialGrid& cam_grid, MovableCandidate& c) {
   const auto& model = context.model;
   if (c.samples.size() < MovableMinSurfaceSamples ||
@@ -825,6 +989,8 @@ void JudgeMovable(const Context& context, const CameraSpatialGrid& cam_grid, Mov
               ++flagged_pts;
             } else if (IsOccludedByForegroundLas(context, b, pixel, d_proj)) {
               ++occluded_pts;
+            } else if (IsDisappearedIntoOpenSkyOrFreeSpace(context, b, pixel, d_proj)) {
+              l1_diffs.push_back(1.0);
             } else {
               double min_l1 = 0.0;
               if (MinCalibratedRgbDiff3x3(context, b, pixel, rgb_ref, min_l1))
@@ -834,7 +1000,7 @@ void JudgeMovable(const Context& context, const CameraSpatialGrid& cam_grid, Mov
 
           if (visible < MovableMinSurfaceSamples)
             continue;
-          const bool view_flagged = (flagged_pts > 0);
+          const bool view_flagged = IsMovableViewFlagged(flagged_pts, visible);
           if (!view_flagged && (occluded_pts * 2 >= visible || l1_diffs.size() < MovableMinSurfaceSamples))
             continue;
           bool view_photo_diff = false;
@@ -1142,7 +1308,7 @@ Json StaticMaskRules() {
           {"movable_min_photo_diff_cells", MovableMinPhotoDiffCells},
           {"movable_min_photo_diff_share", MovableMinPhotoDiffShare},
           {"movable_photo_diff_l1", MovablePhotoDiffL1},
-          {"movable_max_domain_share", MovableMaxDomainShare},
+          {"movable_judge_version", MovableJudgeVersion},
           {"photometric_calibration", PhotometricRules()}};
 }
 
@@ -1158,6 +1324,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   context.nvjpeg_pool = nvjpeg_pool->GpuAvailable() ? nvjpeg_pool.get() : nullptr;
   context.thumbs.resize(model.images.size());
   context.movable_thumbs.resize(model.images.size());
+  context.open_sky_thumbs.resize(model.images.size());
   context.las_sky_guard.resize(model.images.size());
   context.candidates.resize(model.images.size());
   context.movable_candidates.resize(model.images.size());
@@ -1284,6 +1451,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   if (!context.keep_sky) {
     context.las_sky_guard.clear();
     context.las_sky_guard.shrink_to_fit();
+    context.open_sky_thumbs.clear();
+    context.open_sky_thumbs.shrink_to_fit();
   }
   const double pass2_seconds = Seconds(pass2_started);
   // Pass 2.25: per-lens fixed rig self-occlusion detection before photometric calibration.
@@ -1312,6 +1481,8 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   }
   context.movable_thumbs.clear();
   context.movable_thumbs.shrink_to_fit();
+  context.open_sky_thumbs.clear();
+  context.open_sky_thumbs.shrink_to_fit();
   context.photo_data.clear();
   context.photo_data.shrink_to_fit();
   const double mov_seconds = Seconds(mov_started);

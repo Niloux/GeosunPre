@@ -73,8 +73,9 @@ inline constexpr double MovableMaxFlaggedRatio = 0.20;
 inline constexpr size_t MovableMinPhotoDiffCells = 4;
 inline constexpr double MovableMinPhotoDiffShare = 0.75;
 inline constexpr double MovablePhotoDiffL1 = 0.22;
-inline constexpr double MovableMaxDomainShare = 0.15;
-inline constexpr size_t MovableMaxSurfaceSamples = 7;
+inline constexpr int MovableJudgeVersion = 2;
+inline constexpr int MovableSampleGrid = 4;
+inline constexpr size_t MovableMaxSurfaceSamples = 16;
 inline constexpr size_t MovableMinSurfaceSamples = 3;
 inline constexpr int MovableMaskMarginPx = 4;
 inline constexpr int MapSize = 1024;
@@ -267,6 +268,7 @@ struct Context {
   std::vector<double> seconds;
   std::vector<BitMask2D> thumbs;
   std::vector<BitMask2D> movable_thumbs;
+  std::vector<BitMask2D> open_sky_thumbs;
   std::vector<LasSkyGuard> las_sky_guard;
   std::vector<std::vector<Candidate>> candidates;
   std::vector<std::vector<MovableCandidate>> movable_candidates;
@@ -416,6 +418,18 @@ std::string ClassifyStaticCandidate(size_t seen, size_t flagged, double flagged_
                                     double total_seen_span, double flagged_spread_m);
 std::string ClassifyMovableCandidate(size_t seen_time_sep, size_t flagged_time_sep,
                                      size_t unflagged_unoccluded, size_t photo_diff_cells);
+struct MovableSurfaceSample {
+  int x = 0;  // local offset within component bounding box
+  int y = 0;
+  double depth_m = 0.0;
+};
+// Selects up to MovableMaxSurfaceSamples actual LAS surface pixels from the interior core of a
+// movable component using a foreground depth band (p25) and 4x4 spatial grid stratification.
+std::vector<MovableSurfaceSample> SelectMovableSurfacePixels(const Image& comp_patch,
+                                                             const Image& depth_grid,
+                                                             const Rect& box);
+bool IsMovableViewFlagged(size_t flagged_pts, size_t visible_pts);
+bool IsMovableDepthFreeSpace(const Image& depth_mm, int gx, int gy, double d_proj);
 int AdaptiveRestoreDilateRadius(int full_w, int full_h, int grid_w, int grid_h);
 LasSkyGuard BuildLasSkyGuard(ImageView depth);
 uint64_t RescueLasInteriorSky(const LasSkyGuard& las_sky_guard, Image& mask);
