@@ -11,6 +11,7 @@
 #include <string>
 extern "C" {
 #include <jpeglib.h>
+#include <jerror.h>
 }
 
 #ifdef _MSC_VER
@@ -109,8 +110,7 @@ const char* NvJpegStatusString(nvjpegStatus_t status) noexcept {
 
 bool IsDecodeFallbackStatus(nvjpegStatus_t status) noexcept {
   return status == NVJPEG_STATUS_JPEG_NOT_SUPPORTED ||
-         status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED ||
-         status == NVJPEG_STATUS_BAD_JPEG || status == NVJPEG_STATUS_INCOMPLETE_BITSTREAM;
+         status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED || status == NVJPEG_STATUS_BAD_JPEG;
 }
 
 bool IsEncodeFallbackStatus(nvjpegStatus_t status) noexcept {
@@ -144,20 +144,26 @@ void ThrowIfFatalCuda() {
 class ScopedCudaDevice {
  public:
   explicit ScopedCudaDevice(int target_device) : prev_device_(target_device) {
+    const cudaError_t prior = cudaPeekAtLastError();
+    if (IsFatalCudaError(prior))
+      throw std::runtime_error(std::string("Fatal CUDA error: ") + cudaGetErrorString(prior));
     int cur = -1;
-    if (cudaGetDevice(&cur) == cudaSuccess) {
+    const cudaError_t get_err = cudaGetDevice(&cur);
+    if (get_err == cudaSuccess) {
       prev_device_ = cur;
       if (cur != target_device) {
         CudaCheck(cudaSetDevice(target_device));
         restore_ = true;
       }
     } else {
+      if (IsFatalCudaError(get_err))
+        throw std::runtime_error(std::string("Fatal CUDA error: ") + cudaGetErrorString(get_err));
       (void)cudaGetLastError();
       CudaCheck(cudaSetDevice(target_device));
     }
   }
   ~ScopedCudaDevice() {
-    if (restore_)
+    if (restore_ && !IsFatalCudaError(cudaPeekAtLastError()))
       (void)cudaSetDevice(prev_device_);
   }
   ScopedCudaDevice(const ScopedCudaDevice&) = delete;
@@ -241,6 +247,8 @@ struct CpuJpegError {
   jpeg_error_mgr mgr;
   std::jmp_buf jmp;
   char message[JMSG_LENGTH_MAX];
+  char warn_message[JMSG_LENGTH_MAX];
+  bool corrupt_warning = false;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -253,6 +261,20 @@ void CpuJpegErrorExit(j_common_ptr info) {
 }
 
 void CpuJpegOutputMessageNoOp(j_common_ptr) {}
+
+void CpuJpegEmitMessage(j_common_ptr info, int msg_level) {
+  if (msg_level >= 0)
+    return;
+  auto* err = reinterpret_cast<CpuJpegError*>(info->err);
+  const int code = info->err->msg_code;
+  if (code == JWRN_JPEG_EOF || code == JWRN_HIT_MARKER || code == JWRN_HUFF_BAD_CODE ||
+      code == JWRN_ARITH_BAD_CODE || code == JWRN_MUST_RESYNC) {
+    if (!err->corrupt_warning) {
+      err->corrupt_warning = true;
+      (*info->err->format_message)(info, err->warn_message);
+    }
+  }
+}
 
 struct CpuDecompGuard {
   CpuJpegError err{};
@@ -289,9 +311,12 @@ GEOSUN_NVJPEG_NOINLINE bool CpuDecodeRgbRaw(CpuDecompGuard* guard, const uint8_t
     std::snprintf(err_buf, JMSG_LENGTH_MAX, "JPEG buffer exceeds libjpeg limit");
     return false;
   }
+  guard->err.corrupt_warning = false;
+  guard->err.warn_message[0] = '\0';
   guard->cinfo.err = jpeg_std_error(&guard->err.mgr);
   guard->err.mgr.error_exit = CpuJpegErrorExit;
   guard->err.mgr.output_message = CpuJpegOutputMessageNoOp;
+  guard->err.mgr.emit_message = CpuJpegEmitMessage;
   if (setjmp(guard->err.jmp)) {
     std::memcpy(err_buf, guard->err.message, JMSG_LENGTH_MAX);
     return false;
@@ -323,8 +348,16 @@ GEOSUN_NVJPEG_NOINLINE bool CpuDecodeRgbRaw(CpuDecompGuard* guard, const uint8_t
     for (JDIMENSION k = 0; k < batch; ++k)
       rows[k] = out_rgb->data() + size_t(guard->cinfo.output_scanline + k) * row_bytes;
     jpeg_read_scanlines(&guard->cinfo, rows, batch);
+    if (guard->err.corrupt_warning) {
+      std::memcpy(err_buf, guard->err.warn_message, JMSG_LENGTH_MAX);
+      return false;
+    }
   }
   jpeg_finish_decompress(&guard->cinfo);
+  if (guard->err.corrupt_warning) {
+    std::memcpy(err_buf, guard->err.warn_message, JMSG_LENGTH_MAX);
+    return false;
+  }
   return true;
 }
 
@@ -332,9 +365,12 @@ GEOSUN_NVJPEG_NOINLINE bool CpuEncodeRgbRaw(CpuCompGuard* guard, const uint8_t* 
                                             int quality, const std::array<int, 3>& h_samp,
                                             const std::array<int, 3>& v_samp, bool custom_samp,
                                             char* err_buf) {
+  guard->err.corrupt_warning = false;
+  guard->err.warn_message[0] = '\0';
   guard->cinfo.err = jpeg_std_error(&guard->err.mgr);
   guard->err.mgr.error_exit = CpuJpegErrorExit;
   guard->err.mgr.output_message = CpuJpegOutputMessageNoOp;
+  guard->err.mgr.emit_message = CpuJpegEmitMessage;
   if (setjmp(guard->err.jmp)) {
     std::memcpy(err_buf, guard->err.message, JMSG_LENGTH_MAX);
     return false;
@@ -572,6 +608,8 @@ void SpliceNonExifMarkersIntoJpeg(const std::vector<uint8_t>& raw_jpeg,
 struct NvJpegPool::Slot::Impl {
   int device_index = 0;
   cudaStream_t stream = nullptr;
+  cudaEvent_t ready_event = nullptr;
+  bool event_pending = false;
   nvjpegHandle_t handle = nullptr;
   nvjpegJpegDecoder_t dec_hybrid = nullptr;
   nvjpegJpegDecoder_t dec_gpu = nullptr;
@@ -590,12 +628,35 @@ struct NvJpegPool::Slot::Impl {
   std::vector<uint8_t> h_rgb_scratch;
   std::vector<uint8_t> raw_jpeg_scratch;
 
+  void WaitReady() {
+    if (event_pending && ready_event) {
+      CudaCheck(cudaEventSynchronize(ready_event));
+      event_pending = false;
+    }
+  }
+
+  void RecordReady() {
+    if (ready_event && stream) {
+      CudaCheck(cudaEventRecord(ready_event, stream));
+      event_pending = true;
+    }
+  }
+
+  void RecordReadyNoThrow() noexcept {
+    if (!ready_event || !stream || IsFatalCudaError(cudaPeekAtLastError()))
+      return;
+    if (cudaEventRecord(ready_event, stream) == cudaSuccess)
+      event_pending = true;
+  }
+
   void EnsureDeviceRgb(size_t needed) {
     if (needed <= d_rgb_cap && d_rgb != nullptr)
       return;
     if (d_rgb) {
-      if (stream)
-        (void)cudaStreamSynchronize(stream);
+      if (stream) {
+        CudaCheck(cudaStreamSynchronize(stream));
+        event_pending = false;
+      }
       (void)cudaFree(d_rgb);
       d_rgb = nullptr;
       d_rgb_cap = 0;
@@ -608,8 +669,10 @@ struct NvJpegPool::Slot::Impl {
     if (needed <= d_yuv_cap && d_yuv != nullptr)
       return;
     if (d_yuv) {
-      if (stream)
-        (void)cudaStreamSynchronize(stream);
+      if (stream) {
+        CudaCheck(cudaStreamSynchronize(stream));
+        event_pending = false;
+      }
       (void)cudaFree(d_yuv);
       d_yuv = nullptr;
       d_yuv_cap = 0;
@@ -618,9 +681,30 @@ struct NvJpegPool::Slot::Impl {
     d_yuv_cap = needed;
   }
 
+  void ClearNvJpegPointers() noexcept {
+    enc_params = nullptr;
+    enc_state = nullptr;
+    decode_params = nullptr;
+    state_gpu = nullptr;
+    state_hybrid = nullptr;
+    dec_gpu = nullptr;
+    dec_hybrid = nullptr;
+    jpeg_stream = nullptr;
+    device_buf = nullptr;
+    pinned_buf = nullptr;
+    handle = nullptr;
+  }
+
   void DestroyNvJpeg() noexcept {
-    if (stream)
+    if (IsFatalCudaError(cudaPeekAtLastError())) {
+      ClearNvJpegPointers();
+      event_pending = false;
+      return;
+    }
+    if (stream) {
       (void)cudaStreamSynchronize(stream);
+      event_pending = false;
+    }
     if (enc_params) {
       (void)nvjpegEncoderParamsDestroy(enc_params);
       enc_params = nullptr;
@@ -668,12 +752,35 @@ struct NvJpegPool::Slot::Impl {
   }
 
   void DestroyAll() noexcept {
+    if (IsFatalCudaError(cudaPeekAtLastError())) {
+      ClearNvJpegPointers();
+      d_rgb = nullptr;
+      d_rgb_cap = 0;
+      d_yuv = nullptr;
+      d_yuv_cap = 0;
+      ready_event = nullptr;
+      event_pending = false;
+      stream = nullptr;
+      return;
+    }
     int prev = device_index;
     bool restore = false;
-    if (cudaGetDevice(&prev) == cudaSuccess && prev != device_index) {
+    const cudaError_t get_err = cudaGetDevice(&prev);
+    if (get_err == cudaSuccess && prev != device_index) {
       if (cudaSetDevice(device_index) == cudaSuccess)
         restore = true;
-    } else {
+    } else if (get_err != cudaSuccess) {
+      if (IsFatalCudaError(get_err)) {
+        ClearNvJpegPointers();
+        d_rgb = nullptr;
+        d_rgb_cap = 0;
+        d_yuv = nullptr;
+        d_yuv_cap = 0;
+        ready_event = nullptr;
+        event_pending = false;
+        stream = nullptr;
+        return;
+      }
       (void)cudaGetLastError();
     }
     DestroyNvJpeg();
@@ -687,11 +794,16 @@ struct NvJpegPool::Slot::Impl {
       d_yuv = nullptr;
       d_yuv_cap = 0;
     }
+    if (ready_event) {
+      (void)cudaEventDestroy(ready_event);
+      ready_event = nullptr;
+      event_pending = false;
+    }
     if (stream) {
       (void)cudaStreamDestroy(stream);
       stream = nullptr;
     }
-    if (restore)
+    if (restore && !IsFatalCudaError(cudaPeekAtLastError()))
       (void)cudaSetDevice(prev);
   }
 
@@ -699,10 +811,13 @@ struct NvJpegPool::Slot::Impl {
     device_index = dev_idx;
     if (!stream)
       CudaCheck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (!ready_event)
+      CudaCheck(cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming));
   }
 
   nvjpegStatus_t InitNvJpeg() {
-    nvjpegStatus_t st = nvjpegCreateEx(NVJPEG_BACKEND_DEFAULT, nullptr, nullptr, 0, &handle);
+    nvjpegStatus_t st =
+        nvjpegCreateEx(NVJPEG_BACKEND_DEFAULT, nullptr, nullptr, NVJPEG_FLAGS_BITSTREAM_STRICT, &handle);
     if (st != NVJPEG_STATUS_SUCCESS)
       return st;
     st = nvjpegDecoderCreate(handle, NVJPEG_BACKEND_HYBRID, &dec_hybrid);
@@ -884,6 +999,7 @@ NvJpegPool::SlotGuard NvJpegPool::AcquireSlot() {
 }
 
 void NvJpegPool::ReleaseSlot(size_t index) noexcept {
+  slots_[index].impl->RecordReadyNoThrow();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     free_slots_.push_back(index);
@@ -905,10 +1021,12 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
     if (!CpuDecodeRgbRaw(&guard, bytes, size, &w, &h, &s.h_rgb_scratch, err))
       throw std::runtime_error(std::string("Cannot decode JPEG: ") + err);
     const size_t rgb_bytes = CheckedRgbBytes(w, h);
+    s.WaitReady();
     s.EnsureDeviceRgb(rgb_bytes);
     CudaCheck(cudaMemcpyAsync(s.d_rgb, s.h_rgb_scratch.data(), rgb_bytes, cudaMemcpyHostToDevice,
                               s.stream));
     CudaCheck(cudaStreamSynchronize(s.stream));
+    s.event_pending = false;
     out_w = w;
     out_h = h;
     d_rgb_out = s.d_rgb;
@@ -919,8 +1037,10 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
   if (!gpu_available_ || !s.handle || HasUnsupportedNvJpegDecodeHeader(bytes, size))
     return run_cpu_fallback();
 
+  // save_stream = 1 copies the compressed bitstream into s.jpeg_stream so callers may safely
+  // free or reuse `bytes` immediately after DecodeToDeviceRgb returns.
   const nvjpegStatus_t parse_st =
-      nvjpegJpegStreamParse(s.handle, bytes, size, 0, 0, s.jpeg_stream);
+      nvjpegJpegStreamParse(s.handle, bytes, size, 0, 1, s.jpeg_stream);
   ThrowIfFatalCuda();
   if (parse_st != NVJPEG_STATUS_SUCCESS) {
     if (IsDecodeFallbackStatus(parse_st))
@@ -939,9 +1059,10 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
     ThrowIfFatalCuda();
     return run_cpu_fallback();
   }
-  if (comps != 3 || precision != 8 || css == NVJPEG_CSS_GRAY || css == NVJPEG_CSS_UNKNOWN ||
-      enc == NVJPEG_ENCODING_UNKNOWN || enc == NVJPEG_ENCODING_LOSSLESS_HUFFMAN || fw == 0 ||
-      fh == 0) {
+  const bool supported_css = (css == NVJPEG_CSS_444 || css == NVJPEG_CSS_422 ||
+                              css == NVJPEG_CSS_420 || css == NVJPEG_CSS_440);
+  if (comps != 3 || precision != 8 || !supported_css || enc == NVJPEG_ENCODING_UNKNOWN ||
+      enc == NVJPEG_ENCODING_LOSSLESS_HUFFMAN || fw == 0 || fh == 0) {
     return run_cpu_fallback();
   }
 
@@ -984,8 +1105,14 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
     }
     const int h_ratio = (cw[1] == fw) ? 1 : (cw[1] == (fw + 1) / 2 ? 2 : 0);
     const int v_ratio = (ch[1] == fh) ? 1 : (ch[1] == (fh + 1) / 2 ? 2 : 0);
+    if (h_ratio == 0 || v_ratio == 0) {
+      unsupported = true;
+      return false;
+    }
     const size_t y_bytes = size_t(fw) * size_t(fh);
     const size_t c_bytes = size_t(cw[1]) * size_t(ch[1]);
+    // Fence prior async stream work before nvjpegDecodeJpegHost overwrites shared pinned/device buffers.
+    s.WaitReady();
     s.EnsureDeviceRgb(rgb_bytes);
     s.EnsureDeviceYuv(y_bytes + 2 * c_bytes);
 
@@ -1001,13 +1128,24 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
                                NvJpegStatusString(st));
     }
 
+    bool submitted_gpu = true;
+    auto drain_after_submit = [&]() {
+      if (submitted_gpu) {
+        CudaCheck(cudaStreamSynchronize(s.stream));
+        s.event_pending = false;
+        submitted_gpu = false;
+      }
+    };
+
     st = nvjpegDecodeJpegTransferToDevice(s.handle, decoder, state, s.jpeg_stream, s.stream);
     ThrowIfFatalCuda();
     if (st != NVJPEG_STATUS_SUCCESS) {
       if (IsDecodeFallbackStatus(st)) {
+        drain_after_submit();
         unsupported = true;
         return false;
       }
+      drain_after_submit();
       throw std::runtime_error(std::string("GPU JPEG transfer failed: ") + NvJpegStatusString(st));
     }
 
@@ -1025,9 +1163,11 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
     ThrowIfFatalCuda();
     if (st != NVJPEG_STATUS_SUCCESS) {
       if (IsDecodeFallbackStatus(st)) {
+        drain_after_submit();
         unsupported = true;
         return false;
       }
+      drain_after_submit();
       throw std::runtime_error(std::string("GPU JPEG device decode failed: ") +
                                NvJpegStatusString(st));
     }
@@ -1035,6 +1175,7 @@ bool NvJpegPool::DecodeToDeviceRgb(Slot& slot, const uint8_t* bytes, size_t size
     // internal truncating RGBI conversion (which introduces a -0.5 LSB systematic bias).
     nvjpeg_cuda::LaunchYuvToRgbi(y_ptr, int(fw), cb_ptr, int(cw[1]), int(ch[1]), cr_ptr, int(cw[1]),
                                  int(ch[1]), s.d_rgb, int(fw), int(fh), h_ratio, v_ratio, s.stream);
+    s.RecordReady();
     return true;
   };
 
@@ -1064,6 +1205,7 @@ bool NvJpegPool::EncodeFromDeviceRgb(Slot& slot, const uint8_t* d_rgb, int w, in
     CudaCheck(
         cudaMemcpyAsync(s.h_rgb_scratch.data(), d_rgb, rgb_bytes, cudaMemcpyDeviceToHost, s.stream));
     CudaCheck(cudaStreamSynchronize(s.stream));
+    s.event_pending = false;
     CpuCompGuard guard;
     char err[JMSG_LENGTH_MAX]{};
     const bool custom_samp = (hdr.components == 3 && hdr.h_samp[0] > 0 && hdr.v_samp[0] > 0);
@@ -1141,6 +1283,7 @@ bool NvJpegPool::EncodeFromDeviceRgb(Slot& slot, const uint8_t* d_rgb, int w, in
     return fallback ? run_cpu_fallback() : false;
   }
   s.raw_jpeg_scratch.resize(bs_size);
+  s.RecordReady();
   SpliceNonExifMarkersIntoJpeg(s.raw_jpeg_scratch, hdr.non_exif_markers, out_jpeg);
   gpu_encoded_.fetch_add(1, std::memory_order_relaxed);
   return true;

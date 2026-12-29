@@ -4659,12 +4659,17 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
   }
   const std::vector<JpegAppMarker> all_markers = {exif_marker, icc_marker, com_marker};
 
-  auto make_jpeg = [&](const std::array<int, 3>& hs, const std::array<int, 3>& vs, int comps,
-                       const uint8_t* px, int q, const std::vector<JpegAppMarker>& markers) {
+  auto make_jpeg_sz = [&](int w, int h, const std::array<int, 3>& hs, const std::array<int, 3>& vs,
+                          int comps, const uint8_t* px, int q,
+                          const std::vector<JpegAppMarker>& markers) {
     UtJpegCompState st;
-    Require(UtEncodeJpeg(&st, px, kW, kH, comps, q, hs, vs, markers),
+    Require(UtEncodeJpeg(&st, px, w, h, comps, q, hs, vs, markers),
             "Synthetic libjpeg-turbo encode failed");
     return std::vector<uint8_t>(st.buf, st.buf + st.buf_size);
+  };
+  auto make_jpeg = [&](const std::array<int, 3>& hs, const std::array<int, 3>& vs, int comps,
+                       const uint8_t* px, int q, const std::vector<JpegAppMarker>& markers) {
+    return make_jpeg_sz(kW, kH, hs, vs, comps, px, q, markers);
   };
 
   // 1) Synthetic 640x480 4:2:0, 4:4:4, and 4:2:2 baseline JPEGs carrying EXIF + APP2 + COM.
@@ -4872,7 +4877,7 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
             "Unsupported subsampling encode must fall back to CPU encoder");
   }
 
-  // 6) Truncated / corrupt bytes throw immediately.
+  // 6) Truncated (header and mid-scan past SOS) / corrupt bytes throw immediately.
   {
     auto guard = pool.AcquireSlot();
     std::vector<uint8_t> truncated(jpg_420.begin(), jpg_420.begin() + 64);
@@ -4884,7 +4889,20 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
     } catch (const std::exception&) {
       threw_trunc = true;
     }
-    Require(threw_trunc, "Truncated JPEG must throw immediately");
+    Require(threw_trunc, "Header-truncated JPEG must throw immediately");
+
+    // Mid-scan truncation (past SOS): must throw explicitly, never silently pad with gray.
+    std::vector<uint8_t> mid_trunc(jpg_420.begin(),
+                                   jpg_420.begin() + std::ptrdiff_t((jpg_420.size() * 3) / 4));
+    bool threw_mid = false;
+    bool mid_used_gpu = false;
+    try {
+      mid_used_gpu = pool.DecodeToDeviceRgb(*guard, mid_trunc.data(), mid_trunc.size(), w, h, d_ptr);
+    } catch (const std::exception&) {
+      threw_mid = true;
+    }
+    Require(threw_mid, std::string("Mid-scan truncated JPEG (past SOS) must throw explicitly (used_gpu=") +
+                           (mid_used_gpu ? "true" : "false") + ")");
 
     const std::vector<uint8_t> garbage = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
     bool threw_garbage = false;
@@ -4894,6 +4912,212 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene() {
       threw_garbage = true;
     }
     Require(threw_garbage, "Corrupt JPEG garbage must throw immediately");
+  }
+
+  // 7) Unusual subsampling (4:1:1) cleanly falls back to libjpeg-turbo with exact pixel parity.
+  {
+    const auto jpg_411 = make_jpeg({4, 1, 1}, {1, 1, 1}, 3, src_rgb.data(), 95, {com_marker});
+    const JpegHeaderScan scan_411 = ScanJpegHeaderAndMarkers(jpg_411.data(), jpg_411.size());
+    Require(scan_411.width == kW && scan_411.height == kH && scan_411.components == 3 &&
+                scan_411.h_samp == std::array<int, 3>{4, 1, 1} &&
+                scan_411.v_samp == std::array<int, 3>{1, 1, 1} &&
+                !scan_411.supported_by_nvjpeg_encode,
+            "4:1:1 scan metadata mismatch");
+    int ref_w = 0, ref_h = 0;
+    std::vector<uint8_t> ref_411;
+    {
+      UtJpegDecompState ds;
+      Require(UtDecodeJpegRgb(&ds, jpg_411.data(), jpg_411.size(), &ref_w, &ref_h, &ref_411),
+              "4:1:1 libjpeg-turbo reference decode failed");
+    }
+    const uint64_t dec_fb_before = pool.CpuFallbackDecoded();
+    const uint64_t enc_fb_before = pool.CpuFallbackEncoded();
+    auto guard = pool.AcquireSlot();
+    int w = 0, h = 0;
+    uint8_t* d_rgb = nullptr;
+    const bool used_gpu_dec =
+        pool.DecodeToDeviceRgb(*guard, jpg_411.data(), jpg_411.size(), w, h, d_rgb);
+    Require(!used_gpu_dec && pool.CpuFallbackDecoded() == dec_fb_before + 1 && w == kW && h == kH,
+            "4:1:1 JPEG must fall back to CPU decoder");
+    std::vector<uint8_t> out_411(size_t(w) * size_t(h) * 3);
+    CopyD2HAsync(out_411.data(), d_rgb, out_411.size(), guard.Stream());
+    SynchronizeStream(guard.Stream());
+    Require(out_411 == ref_411, "4:1:1 CPU fallback pixels must match libjpeg-turbo exactly");
+
+    std::vector<uint8_t> enc_411;
+    const bool used_gpu_enc =
+        pool.EncodeFromDeviceRgb(*guard, d_rgb, w, h, 95, scan_411, enc_411);
+    Require(!used_gpu_enc && pool.CpuFallbackEncoded() == enc_fb_before + 1 && !enc_411.empty(),
+            "4:1:1 JPEG encode must fall back to CPU encoder");
+    const JpegHeaderScan enc_411_scan = ScanJpegHeaderAndMarkers(enc_411.data(), enc_411.size());
+    Require(enc_411_scan.h_samp == std::array<int, 3>{4, 1, 1} &&
+                enc_411_scan.v_samp == std::array<int, 3>{1, 1, 1},
+            "4:1:1 CPU fallback encode must preserve source subsampling");
+  }
+
+  // 8) Odd dimensions (641x481) across 4:2:0, 4:2:2, and 4:4:4 decode+encode on GPU.
+  {
+    constexpr int kOddW = 641;
+    constexpr int kOddH = 481;
+    std::vector<uint8_t> odd_src(size_t(kOddW) * size_t(kOddH) * 3);
+    for (int y = 0; y < kOddH; ++y) {
+      for (int x = 0; x < kOddW; ++x) {
+        const double u = double(x) / double(kOddW - 1);
+        const double v = double(y) / double(kOddH - 1);
+        const double wave = 0.5 + 0.5 * std::sin(u * 17.0) * std::cos(v * 13.0);
+        const size_t off = (size_t(y) * size_t(kOddW) + size_t(x)) * 3;
+        odd_src[off + 0] = static_cast<uint8_t>(std::clamp(std::lround(25.0 + 190.0 * u + 20.0 * wave), 0L, 255L));
+        odd_src[off + 1] = static_cast<uint8_t>(std::clamp(std::lround(30.0 + 170.0 * v + 25.0 * wave), 0L, 255L));
+        odd_src[off + 2] = static_cast<uint8_t>(std::clamp(std::lround(210.0 - 145.0 * u + 25.0 * (1.0 - wave)), 0L, 255L));
+      }
+    }
+    struct OddCase {
+      std::array<int, 3> hs;
+      std::array<int, 3> vs;
+      const char* label;
+    };
+    const std::array<OddCase, 3> odd_cases = {{{{2, 1, 1}, {2, 1, 1}, "odd_420"},
+                                               {{2, 1, 1}, {1, 1, 1}, "odd_422"},
+                                               {{1, 1, 1}, {1, 1, 1}, "odd_444"}}};
+    for (const auto& oc : odd_cases) {
+      const auto jpg_odd = make_jpeg_sz(kOddW, kOddH, oc.hs, oc.vs, 3, odd_src.data(), 95, all_markers);
+      const JpegHeaderScan scan_odd = ScanJpegHeaderAndMarkers(jpg_odd.data(), jpg_odd.size());
+      Require(scan_odd.width == kOddW && scan_odd.height == kOddH &&
+                  scan_odd.supported_by_nvjpeg_encode,
+              std::string(oc.label) + ": scan mismatch");
+      int rw = 0, rh = 0;
+      std::vector<uint8_t> ref_odd;
+      {
+        UtJpegDecompState ds;
+        Require(UtDecodeJpegRgb(&ds, jpg_odd.data(), jpg_odd.size(), &rw, &rh, &ref_odd),
+                std::string(oc.label) + ": reference decode failed");
+      }
+      auto guard = pool.AcquireSlot();
+      int dw = 0, dh = 0;
+      uint8_t* d_odd = nullptr;
+      Require(pool.DecodeToDeviceRgb(*guard, jpg_odd.data(), jpg_odd.size(), dw, dh, d_odd) &&
+                  dw == kOddW && dh == kOddH && d_odd != nullptr,
+              std::string(oc.label) + ": expected GPU decode");
+      std::vector<uint8_t> gpu_odd(size_t(dw) * size_t(dh) * 3);
+      CopyD2HAsync(gpu_odd.data(), d_odd, gpu_odd.size(), guard.Stream());
+      SynchronizeStream(guard.Stream());
+      const auto [dec_psnr, dec_mae] = ComputePsnrAndMae(gpu_odd, ref_odd);
+      Require(dec_psnr > 48.0 && dec_mae < 0.5,
+              std::string(oc.label) + ": decode drift (PSNR=" + std::to_string(dec_psnr) +
+                  ", MAE=" + std::to_string(dec_mae) + ")");
+
+      std::vector<uint8_t> out_odd_jpg;
+      Require(pool.EncodeFromDeviceRgb(*guard, d_odd, dw, dh, 95, scan_odd, out_odd_jpg) &&
+                  !out_odd_jpg.empty(),
+              std::string(oc.label) + ": expected GPU encode");
+      const auto cpu_odd_jpg =
+          make_jpeg_sz(kOddW, kOddH, oc.hs, oc.vs, 3, ref_odd.data(), 95, scan_odd.non_exif_markers);
+      int wg = 0, hg = 0, wc = 0, hc = 0;
+      std::vector<uint8_t> rt_gpu, rt_cpu;
+      {
+        UtJpegDecompState ds1, ds2;
+        Require(UtDecodeJpegRgb(&ds1, out_odd_jpg.data(), out_odd_jpg.size(), &wg, &hg, &rt_gpu) &&
+                    UtDecodeJpegRgb(&ds2, cpu_odd_jpg.data(), cpu_odd_jpg.size(), &wc, &hc, &rt_cpu),
+                std::string(oc.label) + ": roundtrip decode failed");
+      }
+      Require(wg == kOddW && hg == kOddH, std::string(oc.label) + ": roundtrip dimensions mismatch");
+      const auto [psnr_g, mae_g] = ComputePsnrAndMae(rt_gpu, odd_src);
+      const auto [psnr_c, mae_c] = ComputePsnrAndMae(rt_cpu, odd_src);
+      Require(std::abs(psnr_g - psnr_c) < 0.05,
+              std::string(oc.label) + ": encoded PSNR differs >= 0.05 dB (gpu=" +
+                  std::to_string(psnr_g) + ", cpu=" + std::to_string(psnr_c) +
+                  ", mae_g=" + std::to_string(mae_g) + ", mae_c=" + std::to_string(mae_c) + ")");
+      const fs::path odd_path = tmp.path / (std::string(oc.label) + ".jpg");
+      WriteRawBytes(odd_path, out_odd_jpg);
+      Require(!ReadJpegExifEv(odd_path).has_value() && CountJfifApp0(out_odd_jpg) <= 1,
+              std::string(oc.label) + ": marker hygiene failed");
+    }
+  }
+
+  // 9) Multi-threaded concurrent AcquireSlot() stress: verifies event fencing, save_stream=1
+  //    bitstream lifetime safety, zero races, and pixel parity across contended pool slots.
+  {
+    NvJpegPool stress_pool(3);
+    Require(stress_pool.GpuAvailable() && stress_pool.SlotCount() == 3,
+            "Stress pool initialization failed");
+    const std::array<const std::vector<uint8_t>*, 3> jpgs = {&jpg_420, &jpg_444, &jpg_422};
+    const std::array<const JpegHeaderScan*, 3> scans = {&scan_420, &scan_444, &scan_422};
+    std::array<std::vector<uint8_t>, 3> refs;
+    for (size_t i = 0; i < 3; ++i) {
+      int rw = 0, rh = 0;
+      UtJpegDecompState ds;
+      Require(UtDecodeJpegRgb(&ds, jpgs[i]->data(), jpgs[i]->size(), &rw, &rh, &refs[i]),
+              "Stress reference decode failed");
+    }
+
+    constexpr int kThreads = 6;
+    constexpr int kIters = 12;
+    std::atomic<int> failures{0};
+    std::mutex err_mu;
+    std::string first_err;
+    auto record_err = [&](const std::string& msg) {
+      failures.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lock(err_mu);
+      if (first_err.empty())
+        first_err = msg;
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t]() {
+        try {
+          for (int it = 0; it < kIters; ++it) {
+            const size_t ci = size_t((t + it) % 3);
+            // Copy into a transient buffer freed immediately after DecodeToDeviceRgb returns
+            // to validate save_stream=1 lifetime safety.
+            std::vector<uint8_t> transient_bytes = *jpgs[ci];
+            auto guard = stress_pool.AcquireSlot();
+            int dw = 0, dh = 0;
+            uint8_t* d_rgb = nullptr;
+            const bool used_dec = stress_pool.DecodeToDeviceRgb(
+                *guard, transient_bytes.data(), transient_bytes.size(), dw, dh, d_rgb);
+            transient_bytes.assign(transient_bytes.size(), 0xAA);
+            transient_bytes.clear();
+            transient_bytes.shrink_to_fit();
+            if (!used_dec || dw != kW || dh != kH || !d_rgb) {
+              record_err("Stress decode failed or fell back unexpectedly");
+              return;
+            }
+            if ((it % 3) == 0) {
+              // Deliberately release slot without syncing to exercise ready_event fencing.
+              continue;
+            }
+            std::vector<uint8_t> gpu_rgb(size_t(dw) * size_t(dh) * 3);
+            CopyD2HAsync(gpu_rgb.data(), d_rgb, gpu_rgb.size(), guard.Stream());
+            SynchronizeStream(guard.Stream());
+            const auto [psnr, mae] = ComputePsnrAndMae(gpu_rgb, refs[ci]);
+            if (!(psnr > 48.0 && mae < 0.5)) {
+              record_err("Stress decode parity drift");
+              return;
+            }
+            std::vector<uint8_t> enc_out;
+            if (!stress_pool.EncodeFromDeviceRgb(*guard, d_rgb, dw, dh, 95, *scans[ci], enc_out) ||
+                enc_out.empty() || CountJfifApp0(enc_out) > 1) {
+              record_err("Stress encode failed");
+              return;
+            }
+          }
+        } catch (const std::exception& e) {
+          record_err(e.what());
+        }
+      });
+    }
+    for (auto& th : threads)
+      th.join();
+    Require(failures.load() == 0, "Multi-threaded nvJPEG stress failed: " + first_err);
+    constexpr uint64_t kExpectedDec = uint64_t(kThreads) * uint64_t(kIters);
+    constexpr uint64_t kExpectedEnc = uint64_t(kThreads) * uint64_t((kIters * 2) / 3);
+    Require(stress_pool.GpuDecoded() == kExpectedDec &&
+                stress_pool.CpuFallbackDecoded() == 0 &&
+                stress_pool.GpuEncoded() == kExpectedEnc &&
+                stress_pool.CpuFallbackEncoded() == 0,
+            "Stress pool counters mismatch");
   }
 }
 
