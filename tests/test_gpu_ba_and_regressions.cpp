@@ -2420,8 +2420,11 @@ void TestGpuBaDeviceSidePcgParityAndBreakdownGuard() {
             "72-image GPU_ITERATIVE_SCHUR must converge (" + stage + ")");
     const auto& timing = rep.at("timing");
     Require(timing.contains("bcj_rho") && timing.contains("bcj_alpha") &&
-                timing.contains("bcj_global_dim"),
-            "BA timing JSON must log bcj_rho, bcj_alpha, bcj_global_dim");
+                timing.contains("bcj_global_dim") && timing.contains("coarse_dim") &&
+                timing.contains("coarse_ready"),
+            "BA timing JSON must log bcj_rho, bcj_alpha, bcj_global_dim, coarse_dim, coarse_ready");
+    Require(timing.at("coarse_dim").get<int>() > 0 && timing.at("coarse_ready").get<bool>(),
+            "72-image GPU_ITERATIVE_SCHUR should activate 2-level coarse preconditioner");
     Require(std::isfinite(timing.at("bcj_rho").get<double>()) &&
                 timing.at("bcj_rho").get<double>() >= 0.0,
             "bcj_rho must be finite non-negative");
@@ -2510,7 +2513,7 @@ void TestGpuBaDeviceSidePcgParityAndBreakdownGuard() {
   }
 
   // 3. Dynamic forcing sequence must converge in strictly fewer total CG iterations than
-  //    r_tolerance = 0.0 while reaching the same final cost (<= 1e-6 relative diff).
+  //    exact CG (q_tol=0, r_tol=0) while reaching the same final cost (<= 1e-6 relative diff).
   {
     Reconstruction m_no_force = pert;
     GpuBaTestHooks h_no_force;
@@ -2536,8 +2539,73 @@ void TestGpuBaDeviceSidePcgParityAndBreakdownGuard() {
     const double c_f = rep_f->at("final_cost").get<double>();
     const double c_rel = std::abs(c_f - c_nf) / std::max(1.0, std::abs(c_nf));
     Require(c_rel <= 1e-6,
-            "Dynamic forcing final cost diff vs r_tol=0 must be <= 1e-6, got " +
+            "Dynamic forcing final cost diff vs exact CG (q_tol=0, r_tol=0) must be <= 1e-6, got " +
                 std::to_string(c_rel));
+  }
+
+  // 4. Adaptive cluster_dim / coarse_dim selection must keep 2-level coarse space active on
+  //    large 6D (4,308 images) and 12D rolling-shutter scenes, and fall back to cluster_dim=192
+  //    (never regressing below baseline 192) when even 384 exceeds the VRAM-aware coarse cap.
+  {
+    constexpr size_t kLowVram = size_t(512) << 20;
+    constexpr size_t kHighVram = size_t(4096) << 20;
+    Require(ResolveGpuBaMaxCoarseDim(kLowVram) == 2048, "Low VRAM coarse cap must be 2048");
+    Require(ResolveGpuBaMaxCoarseDim(kHighVram) == 3072, "High VRAM coarse cap must be 3072");
+
+    // 2,035-image 6D: ~130 clusters at c96 -> D = 828 <= 2048 (stays at c96).
+    const GpuBaCoarsePlan p_jp6d =
+        SelectAdaptiveBcjCoarsePlan(kHighVram, [](int cdim) -> std::pair<int, int> {
+          if (cdim == 96)
+            return {130, 48};
+          return {65, 48};
+        });
+    Require(p_jp6d.use_coarse && p_jp6d.cluster_dim == 96 && p_jp6d.coarse_dim == 828,
+            "2035-image 6D plan must keep c96 with coarse_dim=828");
+
+    // 4,308-image 6D (~390 clusters at c96 -> 2,388; ~200 at c192 -> 1,248):
+    // low VRAM escalates to c192, high VRAM keeps c96 within 3,072 cap.
+    auto park_6d = [](int cdim) -> std::pair<int, int> {
+      if (cdim == 96)
+        return {390, 48};
+      if (cdim == 192)
+        return {200, 48};
+      return {135, 48};
+    };
+    const GpuBaCoarsePlan p_park_low = SelectAdaptiveBcjCoarsePlan(kLowVram, park_6d);
+    Require(p_park_low.use_coarse && p_park_low.cluster_dim == 192 &&
+                p_park_low.coarse_dim == 1248 && p_park_low.coarse_dim <= p_park_low.max_coarse_dim,
+            "4308-image 6D under low VRAM must escalate to c192 with coarse active");
+    const GpuBaCoarsePlan p_park_high = SelectAdaptiveBcjCoarsePlan(kHighVram, park_6d);
+    Require(p_park_high.use_coarse && p_park_high.cluster_dim == 96 &&
+                p_park_high.coarse_dim == 2388 &&
+                p_park_high.coarse_dim <= p_park_high.max_coarse_dim,
+            "4308-image 6D under high VRAM must stay active at c96 with cap 3072");
+
+    // 4,308-image 12D rolling shutter (~680@96, ~340@192, ~230@288, ~175@384, g=48):
+    // low VRAM escalates to c288 (1,428 <= 2,048), high VRAM escalates to c192 (2,088 <= 3,072).
+    auto rs_12d = [](int cdim) -> std::pair<int, int> {
+      if (cdim == 96)
+        return {680, 48};
+      if (cdim == 192)
+        return {340, 48};
+      if (cdim == 288)
+        return {230, 48};
+      return {175, 48};
+    };
+    const GpuBaCoarsePlan p_rs_low = SelectAdaptiveBcjCoarsePlan(kLowVram, rs_12d);
+    Require(p_rs_low.use_coarse && p_rs_low.cluster_dim == 288 && p_rs_low.coarse_dim == 1428,
+            "Large 12D shutter under low VRAM must escalate to c288 with coarse active");
+    const GpuBaCoarsePlan p_rs_high = SelectAdaptiveBcjCoarsePlan(kHighVram, rs_12d);
+    Require(p_rs_high.use_coarse && p_rs_high.cluster_dim == 192 && p_rs_high.coarse_dim == 2088,
+            "Large 12D shutter under high VRAM must escalate to c192 with coarse active");
+
+    // Pathological graph where even c384 exceeds cap -> 1-level fallback must use cluster_dim=192.
+    const GpuBaCoarsePlan p_over =
+        SelectAdaptiveBcjCoarsePlan(kHighVram, [](int) -> std::pair<int, int> {
+          return {600, 48};
+        });
+    Require(!p_over.use_coarse && p_over.cluster_dim == 192 && p_over.coarse_dim == 0,
+            "Over-cap coarse plan must fall back to 1-level BCJ cluster_dim=192");
   }
 }
 

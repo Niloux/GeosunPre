@@ -3456,11 +3456,12 @@ void GpuBaUploadBcjValues(GpuBaCudaState* st, const double* csr_values, const do
 
 void GpuBaInitCoarseSpace(GpuBaCudaState* st, const int* block_cluster_ids,
                           int num_coarse_clusters, const int* global_coarse_offsets,
-                          int global_dim) {
+                          int global_dim, int max_coarse_dim) {
   EnsureCudaDeviceOnCurrentThread();
   st->coarse_ready = false;
+  const int cap = std::clamp(max_coarse_dim, 0, 3072);
   const int D = num_coarse_clusters * 6 + global_dim;
-  if (D <= 0 || st->num_f_blocks <= 0 || D > 2048) {
+  if (D <= 0 || st->num_f_blocks <= 0 || D > cap) {
     st->coarse_num_clusters = 0;
     st->coarse_global_dim = 0;
     st->coarse_dim = 0;
@@ -3491,12 +3492,12 @@ void GpuBaInitCoarseSpace(GpuBaCudaState* st, const int* block_cluster_ids,
   CheckCuda(cudaStreamSynchronize(st->stream), "InitCoarseSpace sync");
 }
 
-void GpuBaUpdateCoarseFactor(GpuBaCudaState* st) {
+bool GpuBaUpdateCoarseFactor(GpuBaCudaState* st) {
   EnsureCudaDeviceOnCurrentThread();
   st->coarse_ready = false;
   const int D = st->coarse_dim;
   if (D <= 0 || st->num_f_blocks <= 0)
-    return;
+    return false;
   const int img_stride = st->shutter ? 13 : 7;
   const int grid_f = (st->num_f_blocks + 255) / 256;
   if (st->coarse_num_clusters > 0) {
@@ -3538,6 +3539,7 @@ void GpuBaUpdateCoarseFactor(GpuBaCudaState* st) {
             "D2H coarse info");
   CheckCuda(cudaStreamSynchronize(st->stream), "UpdateCoarseFactor sync");
   st->coarse_ready = (h_info == 0);
+  return st->coarse_ready;
 }
 
 namespace {

@@ -790,6 +790,47 @@ size_t GpuBaPriorSubproblem::RelativeRotationCount() const {
 size_t GpuBaPriorSubproblem::RigFrames() const { return impl_->stats.rig_frames; }
 bool GpuBaPriorSubproblem::HasResiduals() const { return impl_->problem.NumResidualBlocks() > 0; }
 
+int ResolveGpuBaMaxCoarseDim(size_t free_vram_bytes) {
+  constexpr size_t kLargeCoarseVramThreshold = size_t(1024) << 20;  // 1 GiB free VRAM margin
+  return free_vram_bytes >= kLargeCoarseVramThreshold ? 3072 : 2048;
+}
+
+GpuBaCoarsePlan SelectAdaptiveBcjCoarsePlan(
+    size_t free_vram_bytes,
+    const std::function<std::pair<int, int>(int cluster_dim)>& build_and_measure) {
+  constexpr std::array<int, 4> kCandidateClusterDims = {96, 192, 288, 384};
+  constexpr int kOneLevelFallbackClusterDim = 192;
+  const int max_coarse_dim = ResolveGpuBaMaxCoarseDim(free_vram_bytes);
+  GpuBaCoarsePlan plan;
+  plan.max_coarse_dim = max_coarse_dim;
+  for (int cdim : kCandidateClusterDims) {
+    const auto [num_coarse_clusters, global_dim] = build_and_measure(cdim);
+    const int coarse_dim = num_coarse_clusters > 0 ? (num_coarse_clusters * 6 + global_dim) : 0;
+    if (num_coarse_clusters <= 0) {
+      plan.cluster_dim = cdim;
+      plan.coarse_clusters = 0;
+      plan.global_dim = global_dim;
+      plan.coarse_dim = 0;
+      plan.use_coarse = false;
+      return plan;
+    }
+    if (coarse_dim <= max_coarse_dim) {
+      plan.cluster_dim = cdim;
+      plan.coarse_clusters = num_coarse_clusters;
+      plan.global_dim = global_dim;
+      plan.coarse_dim = coarse_dim;
+      plan.use_coarse = true;
+      return plan;
+    }
+  }
+  plan.cluster_dim = kOneLevelFallbackClusterDim;
+  plan.coarse_clusters = 0;
+  plan.global_dim = 0;
+  plan.coarse_dim = 0;
+  plan.use_coarse = false;
+  return plan;
+}
+
 namespace {
 
 struct GpuBaCudaDeleter {
@@ -1255,7 +1296,43 @@ class GpuBaBcjBridge {
         }
       }
     }
-    core_.BuildStructureFromEdges(f_blk_size, f_blk_pos, edges, 96, 48);
+    DeviceMemoryInfo mem;
+    const size_t free_vram_bytes = TryQueryDeviceMemory(mem) ? mem.free_bytes : 0;
+    int last_built_cdim = -1;
+    std::vector<int> block_cluster_ids;
+    std::vector<int> block_global_off;
+    int num_coarse_clusters = 0;
+    int g_off = 0;
+    auto build_and_measure = [&](int cdim) -> std::pair<int, int> {
+      core_.BuildStructureFromEdges(f_blk_size, f_blk_pos, edges, cdim, 48);
+      last_built_cdim = cdim;
+      block_cluster_ids.assign(size_t(n_blocks), -1);
+      block_global_off.assign(size_t(n_blocks), -1);
+      num_coarse_clusters = 0;
+      for (const auto& c : core_.Clusters()) {
+        int pose_count = 0;
+        for (int bi : c.blocks)
+          if (f_blk_is_pose_img[size_t(bi)] != 0)
+            ++pose_count;
+        if (pose_count == 0)
+          continue;
+        const int cid = num_coarse_clusters++;
+        for (int bi : c.blocks)
+          if (f_blk_is_pose_img[size_t(bi)] != 0)
+            block_cluster_ids[size_t(bi)] = cid;
+      }
+      g_off = 0;
+      for (int bg : core_.GlobalBlocks()) {
+        block_global_off[size_t(bg)] = g_off;
+        g_off += f_blk_size[size_t(bg)];
+      }
+      return {num_coarse_clusters, g_off};
+    };
+    const GpuBaCoarsePlan coarse_plan =
+        SelectAdaptiveBcjCoarsePlan(free_vram_bytes, build_and_measure);
+    if (!coarse_plan.use_coarse && last_built_cdim != coarse_plan.cluster_dim)
+      (void)build_and_measure(coarse_plan.cluster_dim);
+    cluster_dim_ = coarse_plan.cluster_dim;
 
     // Collect the exact minimal set of upper-triangle blocks queried by UpdateValuesFromCallback.
     std::vector<std::pair<int, int>> needed;
@@ -1307,34 +1384,17 @@ class GpuBaBcjBridge {
                     core_.CsrCols().empty() ? nullptr : core_.CsrCols().data(), core_.CsrNnz(),
                     core_.GlobalDim());
 
-    // Build 2-level rigid-cluster SPD coarse space mapping (pose clusters + global blocks).
-    std::vector<int> block_cluster_ids(size_t(n_blocks), -1);
-    std::vector<int> block_global_off(size_t(n_blocks), -1);
-    int num_coarse_clusters = 0;
-    for (const auto& c : clusters) {
-      int pose_count = 0;
-      for (int bi : c.blocks)
-        if (f_blk_is_pose_img[size_t(bi)] != 0)
-          ++pose_count;
-      if (pose_count == 0)
-        continue;
-      const int cid = num_coarse_clusters++;
-      for (int bi : c.blocks)
-        if (f_blk_is_pose_img[size_t(bi)] != 0)
-          block_cluster_ids[size_t(bi)] = cid;
-    }
-    int g_off = 0;
-    for (int bg : globals) {
-      block_global_off[size_t(bg)] = g_off;
-      g_off += f_blk_size[size_t(bg)];
-    }
-    if (num_coarse_clusters > 0 && num_coarse_clusters * 6 + g_off <= 2048) {
-      GpuBaInitCoarseSpace(st, block_cluster_ids.data(), num_coarse_clusters,
-                           block_global_off.data(), g_off);
+    if (coarse_plan.use_coarse) {
+      GpuBaInitCoarseSpace(st, block_cluster_ids.data(), coarse_plan.coarse_clusters,
+                           block_global_off.data(), coarse_plan.global_dim,
+                           coarse_plan.max_coarse_dim);
       has_coarse_ = true;
+      coarse_dim_ = coarse_plan.coarse_dim;
     } else {
       has_coarse_ = false;
+      coarse_dim_ = 0;
     }
+    coarse_ready_ = false;
     initialized_ = true;
   }
 
@@ -1375,17 +1435,25 @@ class GpuBaBcjBridge {
     GpuBaUploadBcjValues(st, core_.CsrValues().empty() ? nullptr : core_.CsrValues().data(),
                          core_.BorderFactorV().empty() ? nullptr : core_.BorderFactorV().data());
     if (has_coarse_)
-      GpuBaUpdateCoarseFactor(st);
+      coarse_ready_ = GpuBaUpdateCoarseFactor(st);
+    else
+      coarse_ready_ = false;
   }
 
   bool Initialized() const { return initialized_; }
   double LastRho() const { return core_.LastRho(); }
   double LastAlpha() const { return core_.LastAlpha(); }
   int GlobalDim() const { return core_.GlobalDim(); }
+  int ClusterDim() const { return cluster_dim_; }
+  int CoarseDim() const { return coarse_dim_; }
+  bool CoarseReady() const { return coarse_ready_; }
 
  private:
   bool initialized_ = false;
   bool has_coarse_ = false;
+  bool coarse_ready_ = false;
+  int cluster_dim_ = 96;
+  int coarse_dim_ = 0;
   geosun_ceres::BorderedClusterJacobiCore core_;
   std::unordered_map<uint64_t, int> gather_map_;
   std::vector<double> h_gather_buf_;
@@ -2271,6 +2339,8 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
     double bcj_rho = 0.0;
     double bcj_alpha = 1.0;
     int bcj_global_dim = 0;
+    int coarse_dim = 0;
+    bool coarse_ready = false;
     Json iteration_profile = Json::array();
   };
 
@@ -2419,6 +2489,8 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         pr.bcj_rho = bcj.LastRho();
         pr.bcj_alpha = bcj.LastAlpha();
         pr.bcj_global_dim = bcj.GlobalDim();
+        pr.coarse_dim = bcj.CoarseDim();
+        pr.coarse_ready = bcj.CoarseReady();
         pr.bcj_update_seconds += Seconds(t_b);
 
         const auto t_cg = Clock::now();
@@ -2706,7 +2778,9 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         (use_dense ? std::string()
                    : (", bcj_rho " + std::to_string(res.bcj_rho) + ", bcj_alpha " +
                       std::to_string(res.bcj_alpha) + ", bcj_g " +
-                      std::to_string(res.bcj_global_dim))));
+                      std::to_string(res.bcj_global_dim) + ", coarse_dim " +
+                      std::to_string(res.coarse_dim) + ", coarse_ready " +
+                      std::to_string(int(res.coarse_ready)))));
 
   return Json{
       {"stage", stage},
@@ -2743,7 +2817,9 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         {"s_upper_mb", s_upper_mb},
         {"bcj_rho", res.bcj_rho},
         {"bcj_alpha", res.bcj_alpha},
-        {"bcj_global_dim", res.bcj_global_dim}}},
+        {"bcj_global_dim", res.bcj_global_dim},
+        {"coarse_dim", res.coarse_dim},
+        {"coarse_ready", res.coarse_ready}}},
       {"threads", ba_threads},
       {"preconditioner", use_dense ? "NONE" : "BORDERED_CLUSTER_JACOBI"},
       {"termination", res.termination},

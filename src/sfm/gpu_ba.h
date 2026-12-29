@@ -3,6 +3,7 @@
 #include "sfm/optimization.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -208,6 +209,25 @@ struct GpuBaPcgBreakdownReport {
 GpuBaPcgBreakdownReport InspectGpuBaPcgBreakdownForTest(
     const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
     const OptimizationOptions& opt, double radius);
+
+struct GpuBaCoarsePlan {
+  int cluster_dim = 96;
+  int coarse_clusters = 0;
+  int global_dim = 0;
+  int coarse_dim = 0;
+  int max_coarse_dim = 2048;
+  bool use_coarse = false;
+};
+
+int ResolveGpuBaMaxCoarseDim(size_t free_vram_bytes);
+
+// Selects the smallest max_cluster_dim in {96, 192, 288, 384} whose coarse dimension
+// (coarse_clusters * 6 + global_dim) fits within ResolveGpuBaMaxCoarseDim(free_vram_bytes).
+// If even 384 exceeds the cap, falls back to cluster_dim = 192 with use_coarse = false so
+// 1-level BCJ never regresses below baseline 192.
+GpuBaCoarsePlan SelectAdaptiveBcjCoarsePlan(
+    size_t free_vram_bytes,
+    const std::function<std::pair<int, int>(int cluster_dim)>& build_and_measure);
 
 Json OptimizeCeresReferenceForTest(Reconstruction& m, const std::array<Camera, 2>& initial,
                                    const std::string& stage, const OptimizationOptions& opt);

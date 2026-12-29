@@ -194,13 +194,14 @@ void GpuBaGatherBcjBlocks(GpuBaCudaState* st, double* out_gather_buf);
 void GpuBaUploadBcjValues(GpuBaCudaState* st, const double* csr_values, const double* border_V);
 
 // Initializes optional 2-level SPD Additive Schwarz coarse space (6-DOF rigid cluster modes +
-// exact global blocks). Must be called after GpuBaInitBcjGpu.
+// exact global blocks). Must be called after GpuBaInitBcjGpu. max_coarse_dim is clamped to 3072.
 void GpuBaInitCoarseSpace(GpuBaCudaState* st, const int* block_cluster_ids,
                           int num_coarse_clusters, const int* global_coarse_offsets,
-                          int global_dim);
+                          int global_dim, int max_coarse_dim);
 
 // Assembles S_coarse = Z^T S Z on GPU and factors it with FP64 cusolverDnDpotrf.
-void GpuBaUpdateCoarseFactor(GpuBaCudaState* st);
+// Returns true iff the Cholesky factorization succeeded and the coarse preconditioner is active.
+bool GpuBaUpdateCoarseFactor(GpuBaCudaState* st);
 
 // Path 2: Pure-FP64 GPU Preconditioned CG on S_upper using SymmetricBlockCsrSpMv + BCJ.
 // Populates d_dz and exact d_S_dz = S * d_dz even on NoConvergence.
