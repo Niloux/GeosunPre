@@ -129,6 +129,8 @@ int main(int argc, char** argv) {
       {"CoreIo_InitShardsExportVerifyAndCorruptionChecks", geosun::TestInitShardsExportVerifyAndCorruptionChecks},
       {"CoreIo_DiffuseRecolorGpuCpuRollingShutterAndPagedParity", geosun::TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity},
       {"StaticMasks_CompactBuffersAndLifecycle", geosun::TestStaticMasksCompactBuffersAndLifecycle},
+      {"CoreIo_HardwareProfileAdaptiveBudgetsAndResolution",
+       geosun::TestHardwareProfileAdaptiveBudgetsAndResolution},
   };
 
   std::string filter;

@@ -1,4 +1,5 @@
 #include "app/pipeline.h"
+#include "core/hardware_profile.h"
 #include "io/scene.h"
 #include "io/las.h"
 #include "export/bundle_export.h"
@@ -123,8 +124,8 @@ Json Settings(const fs::path& file) {
     const char* first = nullptr;
     const char* second = nullptr;
   } schema[] = {
-      {"workers", Kind::Integer, 1, 32},
-      {"ba_workers", Kind::Integer, 1, 32},
+      {"workers", Kind::Integer, 0, 128},
+      {"ba_workers", Kind::Integer, 0, 128},
       {"sfm_repair_rounds", Kind::Integer, 0, 2},
       {"rolling_shutter", Kind::Boolean},
       {"quality_median_px", Kind::Positive},
@@ -270,8 +271,20 @@ void RecordModels(WorkState& state, const fs::path& root) {
   state.value["models"] = root.u8string();
   state.Save();
 }
+Json RuntimeJson(const HardwareProfile& hw, int resolved_workers, int resolved_ba_workers) {
+  Json rt = {
+      {"hardware_profile", hw.ToJson()},
+      {"resolved_workers", resolved_workers},
+      {"resolved_ba_workers", resolved_ba_workers},
+  };
+#ifndef GEOSUN_DELIVERY_MODE
+  rt["engine"] = "C++/CUDA/TensorRT";
+#endif
+  return rt;
+}
 Json ExportSelected(const Scene& scene, const fs::path& work, const fs::path& output,
-                    const Delivery& delivery) {
+                    const Delivery& delivery, int workers) {
+  (void)workers;
   const auto result = ReadJson(work / "result.json");
   return ExportBundle(scene, ReadModel(SelectedModelPath(work, result)), work, output, delivery.ply,
                       delivery.voxel, result, delivery.supervision, delivery.crop,
@@ -279,7 +292,8 @@ Json ExportSelected(const Scene& scene, const fs::path& work, const fs::path& ou
 }
 std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work,
                                         const fs::path& root, const Json& settings,
-                                        WorkState& state) {
+                                        WorkState& state, int resolved_workers,
+                                        int resolved_ba_workers) {
   Json report;
   Json quality;
   Reconstruction model;
@@ -290,9 +304,9 @@ std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work
   for (int repair = completed_repairs;; ++repair) {
     std::set<uint32_t> deficient;
     try {
-      model = Reconstruct(scene, work, settings.at("workers"), report,
+      model = Reconstruct(scene, work, resolved_workers, report,
                           settings.at("calibration_tracks") == "stable", repair >= max_repairs,
-                          settings.at("ba_workers"));
+                          resolved_ba_workers);
       quality =
           ModelQuality(model, scene, settings.at("quality_median_px"), settings.at("quality_p90_px"));
       if (quality.at("passed").get<bool>())
@@ -332,15 +346,17 @@ std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work
         std::to_string(model.images.size()) + "; see quality.registration for missing images");
   return {work / "cache/visual.bin", work / "cache/sfm.json"};
 }
-std::vector<fs::path> AlignVisual(const Scene& scene, const fs::path& work, const Json& settings) {
+std::vector<fs::path> AlignVisual(const Scene& scene, const fs::path& work, const Json& settings,
+                                  const HardwareProfile& hw, int resolved_workers,
+                                  int resolved_ba_workers) {
   auto model = ReadModel(work / "cache/visual.bin");
-  auto result = Align(scene, model, settings.at("workers"), Limits(settings),
-                      settings.at("ba_workers"), work / "cache/las_sample.bin");
+  auto result = Align(scene, model, resolved_workers, Limits(settings), resolved_ba_workers,
+                      work / "cache/las_sample.bin");
   result["sfm"] = ReadJson(work / "cache/sfm.json");
   for (const auto& name : {"masks", "features", "matches"})
     result["frontend"][name] = ReadJson(work / "cache" / (std::string(name) + "_profile.json"));
+  result["runtime"] = RuntimeJson(hw, resolved_workers, resolved_ba_workers);
 #ifndef GEOSUN_DELIVERY_MODE
-  result["runtime"] = "C++/CUDA/TensorRT";
   result["build"] = BuildInfo();
 #endif
   result["inputs"] = scene.SceneInputs::ToJson();
@@ -349,11 +365,12 @@ std::vector<fs::path> AlignVisual(const Scene& scene, const fs::path& work, cons
   return {work / "cache/aligned.bin", work / "cache/alignment.json"};
 }
 std::vector<fs::path> CorrectShutter(const Scene& scene, const fs::path& work,
-                                     const Json& settings) {
+                                     const Json& settings, int resolved_workers,
+                                     int resolved_ba_workers) {
   const auto original = ReadJson(work / "cache/alignment.json");
   const auto model = ReadModel(SelectedModelPath(work, original));
-  auto correction = CorrectRollingShutter(scene, model, work, settings.at("workers"),
-                                          Limits(settings), settings.at("ba_workers"));
+  auto correction = CorrectRollingShutter(scene, model, work, resolved_workers, Limits(settings),
+                                          resolved_ba_workers);
   auto& report = correction.report;
   report["enabled"] = true;
   report["source_model"] = original.value("selected_model", std::string("aligned"));
@@ -373,7 +390,7 @@ std::vector<fs::path> CorrectShutter(const Scene& scene, const fs::path& work,
   return products;
 }
 std::vector<fs::path> CleanSelected(const Scene& scene, const fs::path& work, const Json& settings,
-                                    WorkState& state) {
+                                    WorkState& state, int resolved_workers) {
   auto original = settings.at("rolling_shutter").get<bool>()
                       ? ReadJson(work / "cache/shutter_result.json")
                       : ReadJson(work / "cache/alignment.json");
@@ -386,7 +403,7 @@ std::vector<fs::path> CleanSelected(const Scene& scene, const fs::path& work, co
   if (rolling)
     motion = MotionFromJson(ReadJson(work / "cache/shutter.json").at("motion"), model.images.size());
   const ShutterMotion* active_motion = rolling ? &motion : nullptr;
-  auto cleanup = CleanSparseStructure(scene, model, settings.at("workers"), Limits(settings),
+  auto cleanup = CleanSparseStructure(scene, model, resolved_workers, Limits(settings),
                                       work / "cache/las_sample.bin", active_motion,
                                       MatchesPath(work));
   cleanup.report["source_model"] = original.value("selected_model", std::string("aligned"));
@@ -416,14 +433,16 @@ std::vector<fs::path> CleanSelected(const Scene& scene, const fs::path& work, co
 // Runs one stage and returns the files that make up its result.
 std::vector<fs::path> RunStage(const std::string& stage, const Scene& scene, const fs::path& work,
                                const fs::path& root, const Json& settings, const fs::path& output,
-                               const Delivery& delivery, WorkState& state) {
+                               const Delivery& delivery, WorkState& state,
+                               const HardwareProfile& hw, int resolved_workers,
+                               int resolved_ba_workers) {
   if (stage == "prepare") {
     NavigationPositions(scene);
     return {work / "scene.json"};
   }
   if (stage == "masks") {
     WriteJson(work / "cache/masks_profile.json",
-              MakeMasks(scene, work, root, settings.at("workers")));
+              MakeMasks(scene, work, root, resolved_workers));
     return {work / "cache/masks", work / "cache/masks_profile.json"};
   }
   if (stage == "features") {
@@ -435,14 +454,15 @@ std::vector<fs::path> RunStage(const std::string& stage, const Scene& scene, con
     return {MatchesPath(work), work / "cache/pairs.json", work / "cache/matches_profile.json"};
   }
   if (stage == "sfm")
-    return ReconstructVisual(scene, work, root, settings, state);
+    return ReconstructVisual(scene, work, root, settings, state, resolved_workers,
+                             resolved_ba_workers);
   if (stage == "align")
-    return AlignVisual(scene, work, settings);
+    return AlignVisual(scene, work, settings, hw, resolved_workers, resolved_ba_workers);
   if (stage == "shutter")
-    return CorrectShutter(scene, work, settings);
+    return CorrectShutter(scene, work, settings, resolved_workers, resolved_ba_workers);
   if (stage == "cleanup")
-    return CleanSelected(scene, work, settings, state);
-  ExportSelected(scene, work, output, delivery);
+    return CleanSelected(scene, work, settings, state, resolved_workers);
+  ExportSelected(scene, work, output, delivery, resolved_workers);
   return {output / "scene.dat"};
 }
 std::vector<std::string> Stages(const Json& settings, const std::string& requested) {
@@ -514,6 +534,7 @@ void Run(const Arguments& args) {
     }
   }
 #endif
+  const HardwareProfile hw = RefreshHardwareProfile();
   const auto state_path = work / "state.json";
   const bool fresh = !fs::exists(state_path);
 #ifdef GEOSUN_DELIVERY_MODE
@@ -614,6 +635,18 @@ void Run(const Arguments& args) {
       state.value = {{"settings", settings}, {"scene", prepared}, {"stages", Json::object()}};
     } else if (state.value.at("scene") != prepared || state.value.at("settings") != settings)
       throw std::runtime_error("Inputs/settings changed; choose a new work directory");
+    const int resolved_workers = ResolveWorkers(settings.at("workers").get<int>(), hw);
+    const int resolved_ba_workers = ResolveBaWorkers(settings.at("ba_workers").get<int>(), hw);
+    Log("HardwareProfile: cpu=" + std::to_string(hw.physical_cores) + "C/" +
+        std::to_string(hw.logical_cores) + "T, ram=" +
+        std::to_string(hw.avail_ram_bytes >> 20) + "/" +
+        std::to_string(hw.total_ram_bytes >> 20) + " MiB, gpu[" +
+        std::to_string(hw.gpu_index) + "]=" + std::to_string(hw.gpu_sm_count) + " SMs (sm_" +
+        std::to_string(hw.gpu_sm_arch) + "), vram=" +
+        std::to_string(hw.gpu_free_vram_bytes >> 20) + "/" +
+        std::to_string(hw.gpu_total_vram_bytes >> 20) + " MiB, workers=" +
+        std::to_string(resolved_workers) + ", ba_workers=" +
+        std::to_string(resolved_ba_workers));
     const auto root = args.Get("--models").empty()
                           ? (state.value.contains("models")
                                  ? fs::u8path(state.value.at("models").get<std::string>())
@@ -638,6 +671,7 @@ void Run(const Arguments& args) {
     state.value["debug"] = debug;
     state.value["output"] = output.u8string();
     state.value["status"] = "running";
+    state.value["runtime"] = RuntimeJson(hw, resolved_workers, resolved_ba_workers);
 #ifndef GEOSUN_DELIVERY_MODE
     state.value["build"] = BuildInfo();
 #endif
@@ -713,7 +747,7 @@ void Run(const Arguments& args) {
         if (completed.contains(stage) && !(stage == "export" && output_changed)) {
           Verify(work, completed.at(stage).at("files"));
           if (stage == "export")
-            ExportSelected(scene, work, output, delivery);
+            ExportSelected(scene, work, output, delivery, resolved_workers);
           Log("Reused " + stage);
           WriteProgressLine(progress_file, {{"type", "stage_done"},
                                             {"stage", reported_stage},
@@ -723,7 +757,8 @@ void Run(const Arguments& args) {
                                             {"seconds", Seconds(begin)}});
           continue;
         }
-        const auto products = RunStage(stage, scene, work, root, settings, output, delivery, state);
+        const auto products = RunStage(stage, scene, work, root, settings, output, delivery, state,
+                                       hw, resolved_workers, resolved_ba_workers);
         const double elapsed = Seconds(begin);
         state.value["stages"][stage] = {{"seconds", elapsed},
                                         {"files", Inventory(work, products)}};
@@ -778,12 +813,18 @@ void Run(const Arguments& args) {
 void Export(const Arguments& args) {
   args.Validate(WithDeliveryOptions({"--work", "--output", "--gpu"}));
   SelectCudaDeviceFromArgs(args, 80);
+  const HardwareProfile hw = RefreshHardwareProfile();
   auto delivery = ParseDelivery(args);
   const auto work = args.Path("--work");
   if (!fs::is_regular_file(work / "scene.json"))
     throw std::runtime_error("Not a work directory (no scene.json): " + work.u8string());
   WorkLock lock(work);
   const auto state = ReadJson(work / "state.json");
+  const int configured_workers =
+      state.contains("settings") && state.at("settings").contains("workers")
+          ? state.at("settings").at("workers").get<int>()
+          : 0;
+  const int resolved_workers = ResolveWorkers(configured_workers, hw);
   ResolveSupervisionModels(delivery.supervision, RecordedModels(state));
   if (!state.at("stages").contains("cleanup"))
     throw std::runtime_error("Run prerequisite stage: cleanup");
@@ -794,6 +835,6 @@ void Export(const Arguments& args) {
   // The ECEF frame conversion is refitted from the navigation file: it must be the one reconstructed.
   if (ReadScene(scene).ToJson() != scene.ToJson())
     throw std::runtime_error("Source inputs changed; reconstruct in a new work directory");
-  std::cout << ExportSelected(scene, work, output, delivery).dump() << '\n';
+  std::cout << ExportSelected(scene, work, output, delivery, resolved_workers).dump() << '\n';
 }
 }  // namespace geosun

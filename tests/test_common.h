@@ -3,6 +3,7 @@
 #include "app/pipeline.h"
 #include "export/bundle_export.h"
 #include "frontend/frontend.h"
+#include "core/hardware_profile.h"
 #include "core/image.h"
 #include "core/image_ops.h"
 #include "core/runtime.h"
@@ -407,5 +408,6 @@ void TestSupervisionMapGsdGsnCodecAndChecks();
 void TestInitShardsExportVerifyAndCorruptionChecks();
 void TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity();
 void TestStaticMasksCompactBuffersAndLifecycle();
+void TestHardwareProfileAdaptiveBudgetsAndResolution();
 
 }  // namespace geosun

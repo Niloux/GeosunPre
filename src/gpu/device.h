@@ -94,12 +94,14 @@ struct CudaDeviceSelection {
   std::string name;
   int sm_major = 0;
   int sm_minor = 0;
+  int sm_count = 0;
   size_t total_bytes = 0;
   size_t free_bytes = 0;
 };
 
 DeviceMemoryInfo QueryDeviceMemory();
 bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept;
+bool TryQueryDeviceComputeInfo(int& sm_count, int& sm_arch) noexcept;
 Json GpuInfo();
 
 std::optional<int> ParseGpuDeviceArg(const Arguments& args);

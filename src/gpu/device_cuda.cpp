@@ -51,7 +51,7 @@ CudaDeviceSelection DescribeDevice(int index, int count, const cudaDeviceProp& p
   size_t free_bytes = 0, total_bytes = 0;
   CudaCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
   return CudaDeviceSelection{index,       count,       prop.name,  prop.major,
-                             prop.minor,  total_bytes, free_bytes};
+                             prop.minor,  prop.multiProcessorCount, total_bytes, free_bytes};
 }
 }  // namespace
 
@@ -291,7 +291,8 @@ DeviceMemoryInfo QueryDeviceMemory() {
   return info;
 }
 
-bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept {
+namespace {
+bool TryEnsureActiveDevice(int& out_dev) noexcept {
   int dev = g_active_cuda_device.load(std::memory_order_acquire);
   if (dev < 0) {
     try {
@@ -307,10 +308,33 @@ bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept {
     }
     g_tls_cuda_device = dev;
   }
+  out_dev = dev;
+  return true;
+}
+}  // namespace
+
+bool TryQueryDeviceMemory(DeviceMemoryInfo& out) noexcept {
+  int dev = -1;
+  if (!TryEnsureActiveDevice(dev))
+    return false;
   if (cudaMemGetInfo(&out.free_bytes, &out.total_bytes) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  return true;
+}
+
+bool TryQueryDeviceComputeInfo(int& sm_count, int& sm_arch) noexcept {
+  int dev = -1;
+  if (!TryEnsureActiveDevice(dev))
+    return false;
+  cudaDeviceProp p{};
+  if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  sm_count = p.multiProcessorCount;
+  sm_arch = p.major * 10 + p.minor;
   return true;
 }
 

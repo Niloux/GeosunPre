@@ -1,6 +1,6 @@
 {
-  "workers": 4,
-  "ba_workers": 16,
+  "workers": 0,
+  "ba_workers": 0,
   "sfm_repair_rounds": 0,
   "calibration_tracks": "all",
   "rolling_shutter": true,

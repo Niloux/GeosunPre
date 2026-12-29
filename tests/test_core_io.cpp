@@ -4000,4 +4000,143 @@ void TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity() {
               std::to_string(max_col_diff));
 }
 
+void TestHardwareProfileAdaptiveBudgetsAndResolution() {
+  // 1) Synthetic low-spec host: 8 logical / 4 physical, 16 GiB / 10 GiB RAM, 8 GiB / 6 GiB VRAM, 30 SMs.
+  {
+    HardwareProfile low;
+    low.logical_cores = 8;
+    low.physical_cores = 4;
+    low.total_ram_bytes = 16ULL << 30;
+    low.avail_ram_bytes = 10ULL << 30;
+    low.gpu_index = 0;
+    low.gpu_sm_count = 30;
+    low.gpu_sm_arch = 86;
+    low.gpu_total_vram_bytes = 8ULL << 30;
+    low.gpu_free_vram_bytes = 6ULL << 30;
+
+    Require(low.AutoWorkers() == 8, "Low-spec AutoWorkers expected 8");
+    Require(low.AutoBaWorkers() == 4, "Low-spec AutoBaWorkers expected 4");
+    Require(low.AutoIoWorkers() == 8, "Low-spec AutoIoWorkers expected 8");
+    Require(low.NvJpegStreams() >= 2 && low.NvJpegStreams() <= 4,
+            "Low-spec NvJpegStreams expected in [2, 4]");
+    Require(low.SkyRefineStreams() >= 2 && low.SkyRefineStreams() <= 4,
+            "Low-spec SkyRefineStreams expected in [2, 4]");
+    Require(low.PinnedBudgetBytes() == (512ULL << 20),
+            "Low-spec (<=32 GiB) PinnedBudgetBytes must cap at 512 MiB");
+    Require(low.HostCacheBudgetBytes() >= (2ULL << 30),
+            "Low-spec HostCacheBudgetBytes expected >= 2 GiB");
+    Require(low.GpuCacheBudgetBytes(1ULL << 30) == uint64_t((5ULL << 30) * 3 / 4),
+            "Low-spec GpuCacheBudgetBytes(1 GiB) mismatch");
+  }
+
+  // 2) 32 GiB boundary vs 48 GiB intermediate RAM scaling for WDDM pinned budget.
+  {
+    HardwareProfile ram32;
+    ram32.total_ram_bytes = 32ULL << 30;
+    Require(ram32.PinnedBudgetBytes() == (512ULL << 20),
+            "32 GiB host PinnedBudgetBytes must be 512 MiB");
+
+    HardwareProfile ram48;
+    ram48.total_ram_bytes = 48ULL << 30;
+    const uint64_t pinned48 = ram48.PinnedBudgetBytes();
+    Require(pinned48 > (512ULL << 20) && pinned48 < (2ULL << 30),
+            "48 GiB host PinnedBudgetBytes should scale between 512 MiB and 2 GiB");
+  }
+
+  // 3) Synthetic high-spec host: 64 logical / 32 physical, 128 GiB / 96 GiB RAM, 32 GiB / 28 GiB VRAM, 170 SMs.
+  {
+    HardwareProfile high;
+    high.logical_cores = 64;
+    high.physical_cores = 32;
+    high.total_ram_bytes = 128ULL << 30;
+    high.avail_ram_bytes = 96ULL << 30;
+    high.gpu_index = 0;
+    high.gpu_sm_count = 170;
+    high.gpu_sm_arch = 120;
+    high.gpu_total_vram_bytes = 32ULL << 30;
+    high.gpu_free_vram_bytes = 28ULL << 30;
+
+    Require(high.AutoWorkers() == 64, "High-spec AutoWorkers expected 64");
+    Require(high.AutoBaWorkers() == 32, "High-spec AutoBaWorkers expected 32");
+    Require(high.AutoIoWorkers() == 48, "High-spec AutoIoWorkers expected 48");
+    Require(high.NvJpegStreams() >= 8 && high.NvJpegStreams() <= 12,
+            "High-spec NvJpegStreams expected in [8, 12]");
+    Require(high.SkyRefineStreams() >= 6 && high.SkyRefineStreams() <= 10,
+            "High-spec SkyRefineStreams expected in [6, 10]");
+    Require(high.PinnedBudgetBytes() == (2ULL << 30),
+            "High-spec PinnedBudgetBytes must strictly cap at 2 GiB");
+    Require(high.HostCacheBudgetBytes() >= (48ULL << 30),
+            "High-spec HostCacheBudgetBytes expected >= 48 GiB");
+    Require(high.GpuCacheBudgetBytes(1ULL << 30) == uint64_t((27ULL << 30) * 3 / 4),
+            "High-spec GpuCacheBudgetBytes(1 GiB) mismatch");
+
+    Require(ResolveWorkers(0, high) == high.AutoWorkers(),
+            "ResolveWorkers(0) must return AutoWorkers()");
+    Require(ResolveWorkers(6, high) == 6,
+            "ResolveWorkers(6) must preserve explicit positive count");
+    Require(ResolveWorkers(200, high) == 128,
+            "ResolveWorkers(200) must clamp to 128");
+    Require(ResolveBaWorkers(0, high) == high.AutoBaWorkers(),
+            "ResolveBaWorkers(0) must return AutoBaWorkers()");
+    Require(ResolveBaWorkers(12, high) == 12,
+            "ResolveBaWorkers(12) must preserve explicit positive count");
+    Require(ResolveBaWorkers(200, high) == 128,
+            "ResolveBaWorkers(200) must clamp to 128");
+  }
+
+  // 4) Extreme edge inputs: zero cores, zero RAM, reserve_bytes > gpu_free_vram_bytes.
+  {
+    HardwareProfile zero;
+    zero.logical_cores = 0;
+    zero.physical_cores = 0;
+    zero.total_ram_bytes = 0;
+    zero.avail_ram_bytes = 0;
+    zero.gpu_sm_count = 0;
+    zero.gpu_total_vram_bytes = 0;
+    zero.gpu_free_vram_bytes = 0;
+
+    Require(zero.AutoWorkers() >= 1, "Zero-core AutoWorkers must stay >= 1");
+    Require(zero.AutoBaWorkers() >= 1, "Zero-core AutoBaWorkers must stay >= 1");
+    Require(zero.AutoIoWorkers() >= 1, "Zero-core AutoIoWorkers must stay >= 1");
+    Require(zero.NvJpegStreams() >= 2, "Zero-GPU NvJpegStreams must stay >= 2");
+    Require(zero.SkyRefineStreams() >= 2, "Zero-GPU SkyRefineStreams must stay >= 2");
+    Require(zero.PinnedBudgetBytes() == (512ULL << 20),
+            "Zero-RAM PinnedBudgetBytes must stay 512 MiB");
+    Require(zero.HostCacheBudgetBytes() == (2ULL << 30),
+            "Zero-RAM HostCacheBudgetBytes must enforce 2 GiB floor");
+    Require(zero.GpuCacheBudgetBytes(1ULL << 30) == 0,
+            "GpuCacheBudgetBytes must return 0 without underflow when reserve > free");
+    Require(ResolveWorkers(0, zero) >= 1 && ResolveBaWorkers(0, zero) >= 1,
+            "ResolveWorkers/ResolveBaWorkers must never return < 1");
+  }
+
+  // 5) Real host probe and JSON serialization.
+  {
+    const HardwareProfile real = RefreshHardwareProfile();
+    Require(real.logical_cores >= 1, "Real host logical_cores must be >= 1");
+    Require(real.physical_cores >= 1 && real.physical_cores <= real.logical_cores,
+            "Real host physical_cores must be in [1, logical_cores]");
+    Require(real.total_ram_bytes > 0, "Real host total_ram_bytes must be > 0");
+    Require(real.avail_ram_bytes > 0 && real.avail_ram_bytes <= real.total_ram_bytes,
+            "Real host avail_ram_bytes must be in (0, total_ram_bytes]");
+    Require(real.gpu_sm_count >= 1 && real.gpu_total_vram_bytes > 0,
+            "Real host GPU compute/memory probe failed");
+
+    const HardwareProfile& active = ActiveHardwareProfile();
+    Require(active.total_ram_bytes == real.total_ram_bytes &&
+                active.logical_cores == real.logical_cores &&
+                active.physical_cores == real.physical_cores,
+            "ActiveHardwareProfile must reflect RefreshHardwareProfile");
+
+    const Json j = real.ToJson();
+    for (const char* key : {"logical_cores", "physical_cores", "total_ram_bytes", "avail_ram_bytes",
+                            "gpu_index", "gpu_sm_count", "gpu_sm_arch", "gpu_total_vram_bytes",
+                            "gpu_free_vram_bytes", "auto_workers", "auto_ba_workers",
+                            "auto_io_workers", "nvjpeg_streams", "sky_refine_streams",
+                            "host_cache_budget_bytes", "pinned_budget_bytes"}) {
+      Require(j.contains(key), std::string("HardwareProfile::ToJson missing key: ") + key);
+    }
+  }
+}
+
 }  // namespace geosun
