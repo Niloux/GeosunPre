@@ -473,8 +473,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           size_t(windows[0].width) * size_t(windows[0].height) * 3u * sizeof(float);
       const size_t map1_bytes =
           size_t(windows[1].width) * size_t(windows[1].height) * 3u * sizeof(float);
+      // Account for lazy per-slot nvJPEG + ExportNormScratch buffers (~96 MiB/slot) and reserve
+      // conservative headroom while las_proj_job allocates VRAM concurrently.
+      const uint64_t nvjpeg_slot_reserve = uint64_t(nvjpeg_pool->SlotCount()) * (96ULL << 20);
+      const uint64_t las_proj_reserve = las_proj_job.valid() ? (2ULL << 30) : (1ULL << 30);
+      const uint64_t required_bytes =
+          uint64_t(map0_bytes) + uint64_t(map1_bytes) + nvjpeg_slot_reserve + las_proj_reserve;
       const DeviceMemoryInfo mem = QueryDeviceMemory();
-      const bool use_gpu_vig_map = mem.free_bytes > map0_bytes + map1_bytes + (2ULL << 30);
+      const bool use_gpu_vig_map = mem.free_bytes > required_bytes;
       for (int c = 0; c < 2; ++c) {
         if (use_gpu_vig_map) {
           VignettingMap host_map = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)],
@@ -615,7 +621,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   uint64_t export_nvjpeg_decoded = 0, export_cpu_decoded = 0;
   uint64_t export_nvjpeg_encoded = 0, export_cpu_encoded = 0;
   {
-    AsyncPhotoWriter photo_writer(io_writer_workers);
+    std::optional<AsyncPhotoWriter> photo_writer;
+    if (normalize_delivered_jpegs && use_gpu_export)
+      photo_writer.emplace(io_writer_workers);
     ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
       const auto& e = *registered[i];
       const auto destination = pending / "images" / fs::u8path(e.name);
@@ -702,7 +710,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
           jpeg_to_write = std::move(s.out_jpeg);
         }
         out_image_size = uint64_t(jpeg_to_write.size());
-        photo_writer.Submit([destination, bytes = std::move(jpeg_to_write)]() {
+        photo_writer->Submit([destination, bytes = std::move(jpeg_to_write)]() {
           std::ofstream out(destination, std::ios::binary | std::ios::trunc);
           if (!out)
             throw std::runtime_error("Cannot write normalized image: " + destination.u8string());
@@ -765,7 +773,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         rows[i]["wb_gains"] = {cp.wb_gains[0], cp.wb_gains[1], cp.wb_gains[2]};
       }
     });
-    photo_writer.Finish();
+    if (photo_writer)
+      photo_writer->Finish();
   }
   if (nvjpeg_pool) {
     export_nvjpeg_decoded = nvjpeg_pool->GpuDecoded();

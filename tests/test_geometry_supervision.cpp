@@ -6371,6 +6371,132 @@ void TestGpuPhotometricNormalizeAndSupervisionDownsampleParity() {
               "Bounded RawJpegMemoryCache must not exceed budget");
     }
   }
+
+  // 4) StaticMasks Pass 1 fused multi-scale downsample + GPU sharpness_p80 parity.
+  {
+    const int sw = 1280, sh = 960;
+    const int dw = 480, dh = 360;
+    const int pw = 320, ph = 240;
+    const int qw = sw / 4, qh = sh / 4;
+    // Build a high-contrast sharp edge + texture image so plenty of edges exceed cgrad > 0.12.
+    Image rgb = Image::Create(sw, sh, 3, PixelType::U8, false);
+    for (int y = 0; y < sh; ++y) {
+      uint8_t* row = rgb.Row<uint8_t>(y);
+      for (int x = 0; x < sw; ++x) {
+        const bool stripe = (((x / 12) + (y / 16)) & 1) != 0;
+        const bool fine = (((x / 4) ^ (y / 4)) & 1) != 0;
+        const uint8_t base = stripe ? (fine ? 210u : 175u) : (fine ? 60u : 25u);
+        row[3 * x + 0] = uint8_t(std::min(255, int(base) + (x % 15)));
+        row[3 * x + 1] = base;
+        row[3 * x + 2] = uint8_t(std::max(0, int(base) - (y % 13)));
+      }
+    }
+    const int valid_w = (qw - 5) / 2;
+    const int valid_h = (qh - 5) / 2;
+    const size_t bit_bytes = (size_t(valid_w) * size_t(valid_h) + 7u) / 8u;
+    std::vector<uint8_t> valid_bits(bit_bytes, 0u);
+    for (int ly = 0; ly < valid_h; ++ly) {
+      for (int lx = 0; lx < valid_w; ++lx) {
+        // Mask out a border strip and an interior diagonal hole to test masking parity.
+        const bool inside = (lx >= 4 && lx < valid_w - 4 && ly >= 3 && ly < valid_h - 3) &&
+                            ((lx + ly) % 17 != 0);
+        if (inside) {
+          const size_t bi = size_t(ly) * size_t(valid_w) + size_t(lx);
+          valid_bits[bi >> 3] |= uint8_t(1u << (bi & 7));
+        }
+      }
+    }
+
+    DeviceBuffer d_src(rgb.ByteSize());
+    DeviceBuffer d_diff(size_t(dw) * size_t(dh) * 3u);
+    DeviceBuffer d_photo(size_t(pw) * size_t(ph) * 3u);
+    DeviceBuffer d_qgray(size_t(qw) * size_t(qh));
+    DeviceBuffer d_bits(bit_bytes);
+    DeviceBuffer d_hist(kSharpnessHistScratchBytes);
+    DeviceBuffer d_out(sizeof(GpuSharpnessResult));
+    CopyH2D(d_src.data, rgb.bytes.data(), rgb.ByteSize());
+    CopyH2D(d_bits.data, valid_bits.data(), bit_bytes);
+
+    ComputeStream stream;
+    LaunchStaticMasksPass1DownsampleAndSharpnessCuda(
+        static_cast<const uint8_t*>(d_src.data), sw, sh, dw, dh, pw, ph, qw, qh,
+        static_cast<uint8_t*>(d_diff.data), static_cast<uint8_t*>(d_photo.data),
+        static_cast<uint8_t*>(d_qgray.data), static_cast<const uint8_t*>(d_bits.data), valid_w,
+        valid_h, 256, static_cast<uint32_t*>(d_hist.data),
+        static_cast<GpuSharpnessResult*>(d_out.data), stream.Handle());
+    std::vector<uint8_t> got_diff(d_diff.bytes);
+    std::vector<uint8_t> got_photo(d_photo.bytes);
+    std::vector<uint8_t> got_qgray(d_qgray.bytes);
+    GpuSharpnessResult got_sharp{};
+    CopyD2HAsync(got_diff.data(), d_diff.data, d_diff.bytes, stream.Handle());
+    CopyD2HAsync(got_photo.data(), d_photo.data, d_photo.bytes, stream.Handle());
+    CopyD2HAsync(got_qgray.data(), d_qgray.data, d_qgray.bytes, stream.Handle());
+    CopyD2HAsync(&got_sharp, d_out.data, sizeof(got_sharp), stream.Handle());
+    stream.Synchronize();
+
+    const Image bgr = SwapRedBlue(rgb);
+    const Image ref_diff = Resize(bgr, dw, dh, ResizeMode::Area);
+    const Image ref_photo = Resize(bgr, pw, ph, ResizeMode::Area);
+    int max_diff_d = 0, max_diff_p = 0;
+    for (size_t i = 0; i < got_diff.size(); ++i)
+      max_diff_d = std::max(max_diff_d, std::abs(int(got_diff[i]) - int(ref_diff.bytes[i])));
+    for (size_t i = 0; i < got_photo.size(); ++i)
+      max_diff_p = std::max(max_diff_p, std::abs(int(got_photo[i]) - int(ref_photo.bytes[i])));
+    Require(max_diff_d <= 1 && max_diff_p <= 1,
+            "StaticMasks Pass 1 fused downsample exceeded 1 LSB (diff=" +
+                std::to_string(max_diff_d) + ", photo=" + std::to_string(max_diff_p) + ")");
+
+    // Exact CPU reference sharpness loop on the same 1/4 grayscale bytes & validity lattice.
+    std::vector<float> ratios;
+    for (int ly = 0; ly < valid_h; ++ly) {
+      const int y = 3 + 2 * ly;
+      for (int lx = 0; lx < valid_w; ++lx) {
+        const size_t bi = size_t(ly) * size_t(valid_w) + size_t(lx);
+        if ((valid_bits[bi >> 3] & uint8_t(1u << (bi & 7))) == 0u)
+          continue;
+        const int x = 3 + 2 * lx;
+        const float center = float(got_qgray[size_t(y) * size_t(qw) + size_t(x)]) * (1.0f / 255.0f);
+        if (center >= 0.92f)
+          continue;
+        const float cgrad = std::max(
+            std::abs(float(got_qgray[size_t(y) * size_t(qw) + size_t(x + 3)]) * (1.0f / 255.0f) -
+                     float(got_qgray[size_t(y) * size_t(qw) + size_t(x - 3)]) * (1.0f / 255.0f)),
+            std::abs(float(got_qgray[size_t(y + 3) * size_t(qw) + size_t(x)]) * (1.0f / 255.0f) -
+                     float(got_qgray[size_t(y - 3) * size_t(qw) + size_t(x)]) * (1.0f / 255.0f)));
+        if (cgrad <= 0.12f)
+          continue;
+        const float fgrad = std::max(
+            std::abs(float(got_qgray[size_t(y) * size_t(qw) + size_t(x + 1)]) * (1.0f / 255.0f) -
+                     float(got_qgray[size_t(y) * size_t(qw) + size_t(x - 1)]) * (1.0f / 255.0f)),
+            std::abs(float(got_qgray[size_t(y + 1) * size_t(qw) + size_t(x)]) * (1.0f / 255.0f) -
+                     float(got_qgray[size_t(y - 1) * size_t(qw) + size_t(x)]) * (1.0f / 255.0f)));
+        ratios.push_back(fgrad / (cgrad + 1e-4f));
+      }
+    }
+    Require(ratios.size() >= 256 && got_sharp.edge_count == uint32_t(ratios.size()),
+            "GPU sharpness edge count mismatch (gpu=" + std::to_string(got_sharp.edge_count) +
+                ", cpu=" + std::to_string(ratios.size()) + ")");
+    const size_t q80 =
+        std::min(ratios.size() - 1, size_t(std::floor(0.80 * double(ratios.size() - 1))));
+    std::nth_element(ratios.begin(), ratios.begin() + std::ptrdiff_t(q80), ratios.end());
+    const float ref_p80 = ratios[q80];
+    Require(std::abs(got_sharp.sharpness_p80 - ref_p80) <= 0.002f,
+            "GPU sharpness_p80 parity failed (gpu=" + std::to_string(got_sharp.sharpness_p80) +
+                ", cpu=" + std::to_string(ref_p80) + ")");
+
+    // Verify below-min_edges returns -1.0f with exact edge_count.
+    LaunchStaticMasksPass1DownsampleAndSharpnessCuda(
+        static_cast<const uint8_t*>(d_src.data), sw, sh, dw, dh, pw, ph, qw, qh,
+        static_cast<uint8_t*>(d_diff.data), static_cast<uint8_t*>(d_photo.data),
+        static_cast<uint8_t*>(d_qgray.data), static_cast<const uint8_t*>(d_bits.data), valid_w,
+        valid_h, int(ratios.size()) + 1, static_cast<uint32_t*>(d_hist.data),
+        static_cast<GpuSharpnessResult*>(d_out.data), stream.Handle());
+    GpuSharpnessResult below_sharp{};
+    CopyD2HAsync(&below_sharp, d_out.data, sizeof(below_sharp), stream.Handle());
+    stream.Synchronize();
+    Require(below_sharp.sharpness_p80 == -1.0f && below_sharp.edge_count == uint32_t(ratios.size()),
+            "GPU sharpness below min_edges must return -1.0f with exact edge count");
+  }
 }
 
 }  // namespace geosun

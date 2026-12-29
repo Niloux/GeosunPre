@@ -69,12 +69,25 @@ void LaunchCropRgbU8Cuda(const uint8_t* d_src_rgb, int src_w, int src_h, int cro
 void LaunchSampleRgbPointsCuda(const uint8_t* d_rgb, int width, int height, const int* d_xy_pairs,
                                int count, uint8_t* d_out_rgb, StreamHandle stream);
 
-// Multi-scale downsample for StaticMasks Pass 1: produces diffuse BGR, photo BGR, and 1/4 gray.
-void LaunchStaticMasksPass1DownsampleCuda(const uint8_t* d_src_rgb, int src_w, int src_h,
-                                          int diffuse_w, int diffuse_h, int photo_w, int photo_h,
-                                          int quarter_w, int quarter_h, uint8_t* d_diffuse_bgr,
-                                          uint8_t* d_photo_bgr, uint8_t* d_quarter_gray,
-                                          StreamHandle stream);
+struct GpuSharpnessResult {
+  float sharpness_p80 = -1.0f;
+  uint32_t edge_count = 0;
+};
+
+inline constexpr int kSharpnessHistBins = 16384;
+inline constexpr size_t kSharpnessHistScratchBytes = (size_t(kSharpnessHistBins) + 1u) * sizeof(uint32_t);
+
+// Fused multi-scale downsample for StaticMasks Pass 1: writes diffuse BGR and photo BGR,
+// computes 1/4 grayscale purely on device (`d_quarter_gray`), and optionally reduces scalar
+// sharpness_p80 on device using a 1-bit packed validity mask over lattice
+// (x = 3,5..quarter_w-4, y = 3,5..quarter_h-4). When `d_valid_lattice_bits == nullptr` or
+// `quarter_w < 8 || quarter_h < 8`, `d_sharpness_out` (if non-null) receives {-1.0f, 0}.
+void LaunchStaticMasksPass1DownsampleAndSharpnessCuda(
+    const uint8_t* d_src_rgb, int src_w, int src_h, int diffuse_w, int diffuse_h, int photo_w,
+    int photo_h, int quarter_w, int quarter_h, uint8_t* d_diffuse_bgr, uint8_t* d_photo_bgr,
+    uint8_t* d_quarter_gray, const uint8_t* d_valid_lattice_bits, int valid_w, int valid_h,
+    int min_edges, uint32_t* d_sharpness_hist, GpuSharpnessResult* d_sharpness_out,
+    StreamHandle stream);
 
 // Builds bit-packed photometric-blind mask (LSB-first matching PackBinaryMaskBits) on device.
 void LaunchBuildPhotometricBlindMaskPackedCuda(const uint8_t* d_rgb, int width, int height,

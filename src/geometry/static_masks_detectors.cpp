@@ -442,19 +442,59 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
     ensure_buf(scratch_guard.item->a, diff_bytes);
     ensure_buf(scratch_guard.item->b, photo_bytes);
     ensure_buf(scratch_guard.item->c, qgray_bytes);
-    LaunchStaticMasksPass1DownsampleCuda(
+    ensure_buf(scratch_guard.item->e, kSharpnessHistScratchBytes);
+    ensure_buf(scratch_guard.item->f, sizeof(GpuSharpnessResult));
+
+    const uint8_t* d_valid_bits = nullptr;
+    int valid_w = 0;
+    int valid_h = 0;
+    if (q_w >= 8 && q_h >= 8) {
+      valid_w = (q_w - 5) / 2;
+      valid_h = (q_h - 5) / 2;
+      const size_t bit_bytes = (size_t(valid_w) * size_t(valid_h) + 7u) / 8u;
+      scratch_guard.item->h_bits.assign(bit_bytes, 0u);
+      scratch_guard.item->sx_map.resize(size_t(valid_w));
+      const double sx_scale = double(full_mask.width) / double(q_w);
+      const double sy_scale = double(full_mask.height) / double(q_h);
+      for (int lx = 0; lx < valid_w; ++lx)
+        scratch_guard.item->sx_map[size_t(lx)] =
+            std::min(int(std::floor(double(3 + 2 * lx) * sx_scale)), full_mask.width - 1);
+      for (int ly = 0; ly < valid_h; ++ly) {
+        const int sy =
+            std::min(int(std::floor(double(3 + 2 * ly) * sy_scale)), full_mask.height - 1);
+        const uint8_t* mrow = full_mask.Row<uint8_t>(sy);
+        const uint8_t* drow = full_domain.Row<uint8_t>(sy);
+        const size_t row_base = size_t(ly) * size_t(valid_w);
+        for (int lx = 0; lx < valid_w; ++lx) {
+          const int sx = scratch_guard.item->sx_map[size_t(lx)];
+          if (mrow[sx] == 255 && drow[sx] != 0) {
+            const size_t bit_idx = row_base + size_t(lx);
+            scratch_guard.item->h_bits[bit_idx >> 3] |= uint8_t(1u << (bit_idx & 7));
+          }
+        }
+      }
+      ensure_buf(scratch_guard.item->d, bit_bytes);
+      CopyH2DAsync(scratch_guard.item->d->data, scratch_guard.item->h_bits.data(), bit_bytes,
+                   slot.Stream());
+      d_valid_bits = static_cast<const uint8_t*>(scratch_guard.item->d->data);
+    }
+
+    LaunchStaticMasksPass1DownsampleAndSharpnessCuda(
         d_rgb, full_w, full_h, dgrid.width, dgrid.height, grid.width, grid.height, q_w, q_h,
         static_cast<uint8_t*>(scratch_guard.item->a->data),
         static_cast<uint8_t*>(scratch_guard.item->b->data),
-        static_cast<uint8_t*>(scratch_guard.item->c->data), slot.Stream());
+        static_cast<uint8_t*>(scratch_guard.item->c->data), d_valid_bits, valid_w, valid_h,
+        BlurMinEdges, static_cast<uint32_t*>(scratch_guard.item->e->data),
+        static_cast<GpuSharpnessResult*>(scratch_guard.item->f->data), slot.Stream());
     view.diffuse_bgr = Image::Create(dgrid.width, dgrid.height, 3, PixelType::U8, false);
     small_bgr = Image::Create(grid.width, grid.height, 3, PixelType::U8, false);
-    gray_bgr = Image::Create(q_w, q_h, 1, PixelType::U8, false);
+    GpuSharpnessResult sharp_out{};
     CopyD2HAsync(view.diffuse_bgr.bytes.data(), scratch_guard.item->a->data, diff_bytes,
                  slot.Stream());
     CopyD2HAsync(small_bgr.bytes.data(), scratch_guard.item->b->data, photo_bytes, slot.Stream());
-    CopyD2HAsync(gray_bgr.bytes.data(), scratch_guard.item->c->data, qgray_bytes, slot.Stream());
+    CopyD2HAsync(&sharp_out, scratch_guard.item->f->data, sizeof(sharp_out), slot.Stream());
     SynchronizeStream(slot.Stream());
+    view.sharpness_p80 = sharp_out.sharpness_p80;
     used_gpu = true;
   }
   if (!used_gpu) {

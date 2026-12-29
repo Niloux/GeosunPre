@@ -36,6 +36,11 @@ struct GpuScratchItem {
   std::unique_ptr<DeviceBuffer> a;
   std::unique_ptr<DeviceBuffer> b;
   std::unique_ptr<DeviceBuffer> c;
+  std::unique_ptr<DeviceBuffer> d;
+  std::unique_ptr<DeviceBuffer> e;
+  std::unique_ptr<DeviceBuffer> f;
+  std::vector<uint8_t> h_bits;
+  std::vector<int> sx_map;
 };
 
 struct GpuScratchPool {

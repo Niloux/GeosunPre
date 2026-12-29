@@ -307,19 +307,108 @@ __global__ void SampleRgbPointsKernel(const uint8_t* __restrict__ rgb, int w, in
   out_rgb[3 * i + 2] = rgb[src_off + 2];
 }
 
-__global__ void ResizeAreaToGrayKernel(const uint8_t* __restrict__ src_rgb, int src_w, int src_h,
-                                       int dst_w, int dst_h, uint8_t* __restrict__ dst_gray) {
+constexpr float kSharpnessMaxRatio = 8.5f;  // Upper bound on 1.0f / (0.12f + 1e-4f) = 8.3264f
+constexpr float kSharpnessBinWidth = kSharpnessMaxRatio / float(kSharpnessHistBins);
+constexpr float kSharpnessInvBinWidth = float(kSharpnessHistBins) / kSharpnessMaxRatio;
+
+__global__ void StaticMasksPass1MultiScaleKernel(
+    const uint8_t* __restrict__ src_rgb, int src_w, int src_h, int diffuse_w, int diffuse_h,
+    int photo_w, int photo_h, int quarter_w, int quarter_h, uint8_t* __restrict__ dst_diffuse_bgr,
+    uint8_t* __restrict__ dst_photo_bgr, uint8_t* __restrict__ dst_quarter_gray) {
   const int dx = int(blockIdx.x * blockDim.x + threadIdx.x);
   const int dy = int(blockIdx.y * blockDim.y + threadIdx.y);
-  if (dx >= dst_w || dy >= dst_h)
+  if (dx < diffuse_w && dy < diffuse_h) {
+    float rr = 0.0f, rg = 0.0f, rb = 0.0f;
+    EvalAreaOrLinearPixel(src_rgb, src_w, 0, 0, src_w, src_h, dx, dy, diffuse_w, diffuse_h, rr, rg,
+                          rb);
+    const size_t off = (size_t(dy) * size_t(diffuse_w) + size_t(dx)) * 3u;
+    dst_diffuse_bgr[off + 0] = ClampU8Round(rb);
+    dst_diffuse_bgr[off + 1] = ClampU8Round(rg);
+    dst_diffuse_bgr[off + 2] = ClampU8Round(rr);
+  }
+  if (dx < photo_w && dy < photo_h) {
+    float rr = 0.0f, rg = 0.0f, rb = 0.0f;
+    EvalAreaOrLinearPixel(src_rgb, src_w, 0, 0, src_w, src_h, dx, dy, photo_w, photo_h, rr, rg, rb);
+    const size_t off = (size_t(dy) * size_t(photo_w) + size_t(dx)) * 3u;
+    dst_photo_bgr[off + 0] = ClampU8Round(rb);
+    dst_photo_bgr[off + 1] = ClampU8Round(rg);
+    dst_photo_bgr[off + 2] = ClampU8Round(rr);
+  }
+  if (dx < quarter_w && dy < quarter_h) {
+    float rr = 0.0f, rg = 0.0f, rb = 0.0f;
+    EvalAreaOrLinearPixel(src_rgb, src_w, 0, 0, src_w, src_h, dx, dy, quarter_w, quarter_h, rr, rg,
+                          rb);
+    const uint8_t ur = ClampU8Round(rr);
+    const uint8_t ug = ClampU8Round(rg);
+    const uint8_t ub = ClampU8Round(rb);
+    const float gray = 0.114f * float(ub) + 0.587f * float(ug) + 0.299f * float(ur);
+    dst_quarter_gray[size_t(dy) * size_t(quarter_w) + size_t(dx)] = ClampU8Round(gray);
+  }
+}
+
+__global__ void SharpnessHistKernel(const uint8_t* __restrict__ gray, int q_w, int q_h,
+                                    const uint8_t* __restrict__ valid_bits, int valid_w,
+                                    int valid_h, uint32_t* __restrict__ hist_and_count) {
+  const int lx = int(blockIdx.x * blockDim.x + threadIdx.x);
+  const int ly = int(blockIdx.y * blockDim.y + threadIdx.y);
+  if (lx >= valid_w || ly >= valid_h)
     return;
-  float rr = 0.0f, rg = 0.0f, rb = 0.0f;
-  EvalAreaOrLinearPixel(src_rgb, src_w, 0, 0, src_w, src_h, dx, dy, dst_w, dst_h, rr, rg, rb);
-  const uint8_t ur = ClampU8Round(rr);
-  const uint8_t ug = ClampU8Round(rg);
-  const uint8_t ub = ClampU8Round(rb);
-  const float gray = 0.114f * float(ub) + 0.587f * float(ug) + 0.299f * float(ur);
-  dst_gray[size_t(dy) * size_t(dst_w) + size_t(dx)] = ClampU8Round(gray);
+  const size_t bit_idx = size_t(ly) * size_t(valid_w) + size_t(lx);
+  if ((valid_bits[bit_idx >> 3] & uint8_t(1u << (bit_idx & 7))) == 0u)
+    return;
+  const int x = 3 + 2 * lx;
+  const int y = 3 + 2 * ly;
+  if (x >= q_w - 3 || y >= q_h - 3)
+    return;
+  constexpr float kInv255 = 1.0f / 255.0f;
+  const uint8_t* row = gray + size_t(y) * size_t(q_w);
+  const float center = float(row[x]) * kInv255;
+  if (center >= 0.92f)
+    return;
+  const float cgrad = fmaxf(
+      fabsf(float(row[x + 3]) * kInv255 - float(row[x - 3]) * kInv255),
+      fabsf(float(gray[size_t(y + 3) * size_t(q_w) + size_t(x)]) * kInv255 -
+            float(gray[size_t(y - 3) * size_t(q_w) + size_t(x)]) * kInv255));
+  if (cgrad <= 0.12f)
+    return;
+  const float fgrad = fmaxf(
+      fabsf(float(row[x + 1]) * kInv255 - float(row[x - 1]) * kInv255),
+      fabsf(float(gray[size_t(y + 1) * size_t(q_w) + size_t(x)]) * kInv255 -
+            float(gray[size_t(y - 1) * size_t(q_w) + size_t(x)]) * kInv255));
+  const float ratio = fgrad / (cgrad + 1e-4f);
+  int bin = int(ratio * kSharpnessInvBinWidth);
+  if (bin < 0)
+    bin = 0;
+  else if (bin >= kSharpnessHistBins)
+    bin = kSharpnessHistBins - 1;
+  atomicAdd(&hist_and_count[bin], 1u);
+  atomicAdd(&hist_and_count[kSharpnessHistBins], 1u);
+}
+
+__global__ void SharpnessP80ReduceKernel(const uint32_t* __restrict__ hist_and_count,
+                                         uint32_t min_edges, GpuSharpnessResult* __restrict__ out) {
+  const uint32_t count = hist_and_count[kSharpnessHistBins];
+  out->edge_count = count;
+  if (count < min_edges) {
+    out->sharpness_p80 = -1.0f;
+    return;
+  }
+  const uint32_t target =
+      min(count - 1u, uint32_t(floor(0.80 * double(count - 1u))));
+  uint32_t acc = 0u;
+  for (int b = 0; b < kSharpnessHistBins; ++b) {
+    acc += hist_and_count[b];
+    if (acc > target) {
+      out->sharpness_p80 = (float(b) + 0.5f) * kSharpnessBinWidth;
+      return;
+    }
+  }
+  out->sharpness_p80 = kSharpnessMaxRatio;
+}
+
+__global__ void WriteEmptySharpnessKernel(GpuSharpnessResult* __restrict__ out) {
+  out->sharpness_p80 = -1.0f;
+  out->edge_count = 0u;
 }
 
 __global__ void BuildPhotometricBlindMaskPackedKernel(const uint8_t* __restrict__ rgb, int w,
@@ -545,24 +634,43 @@ void LaunchSampleRgbPointsCuda(const uint8_t* d_rgb, int width, int height, cons
   CudaCheck(cudaGetLastError());
 }
 
-void LaunchStaticMasksPass1DownsampleCuda(const uint8_t* d_src_rgb, int src_w, int src_h,
-                                          int diffuse_w, int diffuse_h, int photo_w, int photo_h,
-                                          int quarter_w, int quarter_h, uint8_t* d_diffuse_bgr,
-                                          uint8_t* d_photo_bgr, uint8_t* d_quarter_gray,
-                                          StreamHandle stream) {
+void LaunchStaticMasksPass1DownsampleAndSharpnessCuda(
+    const uint8_t* d_src_rgb, int src_w, int src_h, int diffuse_w, int diffuse_h, int photo_w,
+    int photo_h, int quarter_w, int quarter_h, uint8_t* d_diffuse_bgr, uint8_t* d_photo_bgr,
+    uint8_t* d_quarter_gray, const uint8_t* d_valid_lattice_bits, int valid_w, int valid_h,
+    int min_edges, uint32_t* d_sharpness_hist, GpuSharpnessResult* d_sharpness_out,
+    StreamHandle stream) {
   EnsureCudaDeviceOnCurrentThread();
   if (!d_src_rgb || !d_diffuse_bgr || !d_photo_bgr || !d_quarter_gray || src_w <= 0 || src_h <= 0 ||
       diffuse_w <= 0 || diffuse_h <= 0 || photo_w <= 0 || photo_h <= 0 || quarter_w <= 0 ||
       quarter_h <= 0)
-    throw std::invalid_argument("Invalid arguments passed to LaunchStaticMasksPass1DownsampleCuda");
-  LaunchCropResizeAreaRgbCuda(d_src_rgb, src_w, src_h, 0, 0, src_w, src_h, diffuse_w, diffuse_h, 0,
-                              0, diffuse_w, diffuse_h, false, true, d_diffuse_bgr, stream);
-  LaunchCropResizeAreaRgbCuda(d_src_rgb, src_w, src_h, 0, 0, src_w, src_h, photo_w, photo_h, 0, 0,
-                              photo_w, photo_h, false, true, d_photo_bgr, stream);
+    throw std::invalid_argument(
+        "Invalid arguments passed to LaunchStaticMasksPass1DownsampleAndSharpnessCuda");
+  const cudaStream_t cs = ToCudaStream(stream);
+  const int max_w = std::max({diffuse_w, photo_w, quarter_w});
+  const int max_h = std::max({diffuse_h, photo_h, quarter_h});
   const dim3 block(16, 16);
-  const dim3 grid(unsigned((quarter_w + 15) / 16), unsigned((quarter_h + 15) / 16));
-  ResizeAreaToGrayKernel<<<grid, block, 0, ToCudaStream(stream)>>>(
-      d_src_rgb, src_w, src_h, quarter_w, quarter_h, d_quarter_gray);
+  const dim3 grid(unsigned((max_w + 15) / 16), unsigned((max_h + 15) / 16));
+  StaticMasksPass1MultiScaleKernel<<<grid, block, 0, cs>>>(
+      d_src_rgb, src_w, src_h, diffuse_w, diffuse_h, photo_w, photo_h, quarter_w, quarter_h,
+      d_diffuse_bgr, d_photo_bgr, d_quarter_gray);
+  CudaCheck(cudaGetLastError());
+
+  if (!d_sharpness_out)
+    return;
+  if (!d_valid_lattice_bits || !d_sharpness_hist || quarter_w < 8 || quarter_h < 8 ||
+      valid_w <= 0 || valid_h <= 0 || min_edges < 0) {
+    WriteEmptySharpnessKernel<<<1, 1, 0, cs>>>(d_sharpness_out);
+    CudaCheck(cudaGetLastError());
+    return;
+  }
+  MemsetDeviceAsync(d_sharpness_hist, 0, kSharpnessHistScratchBytes, stream);
+  const dim3 sgrid(unsigned((valid_w + 15) / 16), unsigned((valid_h + 15) / 16));
+  SharpnessHistKernel<<<sgrid, block, 0, cs>>>(d_quarter_gray, quarter_w, quarter_h,
+                                               d_valid_lattice_bits, valid_w, valid_h,
+                                               d_sharpness_hist);
+  CudaCheck(cudaGetLastError());
+  SharpnessP80ReduceKernel<<<1, 1, 0, cs>>>(d_sharpness_hist, uint32_t(min_edges), d_sharpness_out);
   CudaCheck(cudaGetLastError());
 }
 
