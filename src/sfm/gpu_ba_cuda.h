@@ -114,6 +114,13 @@ struct GpuBaLinearResult {
   int iterations = 0;
 };
 
+enum class GpuBaPcgFaultKind : int {
+  None = 0,
+  PqZero = 1,
+  RhoNegative = 2,
+  RhoNaN = 3,
+};
+
 bool GpuBaCudaRuntimeReady();
 
 GpuBaCudaState* GpuBaCreateState();
@@ -186,10 +193,27 @@ void GpuBaGatherBcjBlocks(GpuBaCudaState* st, double* out_gather_buf);
 // Uploads updated CPU BCJ CSR values and column-major N x g border factor V to GPU.
 void GpuBaUploadBcjValues(GpuBaCudaState* st, const double* csr_values, const double* border_V);
 
+// Initializes optional 2-level SPD Additive Schwarz coarse space (6-DOF rigid cluster modes +
+// exact global blocks). Must be called after GpuBaInitBcjGpu.
+void GpuBaInitCoarseSpace(GpuBaCudaState* st, const int* block_cluster_ids,
+                          int num_coarse_clusters, const int* global_coarse_offsets,
+                          int global_dim);
+
+// Assembles S_coarse = Z^T S Z on GPU and factors it with FP64 cusolverDnDpotrf.
+void GpuBaUpdateCoarseFactor(GpuBaCudaState* st);
+
 // Path 2: Pure-FP64 GPU Preconditioned CG on S_upper using SymmetricBlockCsrSpMv + BCJ.
 // Populates d_dz and exact d_S_dz = S * d_dz even on NoConvergence.
 GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double q_tolerance,
                                        double r_tolerance);
+
+// Test-only hook: injects a synthetic rho or pq breakdown inside PCG at inject_iter
+// (spanning the check stride & residual reset) and reports whether cuBLAS pointer mode
+// was restored to HOST before return.
+GpuBaLinearResult GpuBaSolveBcjPcgWithBreakdownForTest(GpuBaCudaState* st, int max_iters,
+                                                       double q_tolerance, double r_tolerance,
+                                                       int inject_iter, GpuBaPcgFaultKind fault,
+                                                       bool* out_host_mode_restored = nullptr);
 
 // Zero-Jacobian-storage GPU BackSubstitute: recomputes E^T F dz across observations, solves
 // dy = -inv_ED * (g_y + E^T F dz), and computes exact algebraic model_cost_change (and optionally

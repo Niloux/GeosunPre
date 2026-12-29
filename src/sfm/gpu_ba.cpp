@@ -1,5 +1,6 @@
 #include "sfm/gpu_ba.h"
 #include "../dependencies/ceres_explicit_schur_precond.hpp"
+#include "core/hardware_profile.h"
 #include "gpu/device.h"
 #include "sfm/optimization_internal.h"
 #include <ceres/crs_matrix.h>
@@ -467,8 +468,8 @@ struct GpuBaPriorSubproblem::Impl {
        const std::array<Camera, 2>& initial, const std::string& stage,
        const OptimizationOptions& opt)
       : shutter(packed.shutter),
-        num_threads(
-            std::clamp(opt.workers, 1, std::max(1, int(std::thread::hardware_concurrency())))),
+        num_threads(std::clamp(ResolveBaWorkers(opt.workers, ActiveHardwareProfile()), 1,
+                               std::max(1, ActiveHardwareProfile().logical_cores))),
         total_f_tangent_dim(packed.total_f_tangent_dim),
         rig(packed.initial_rig) {
     dense_to_orig_img.resize(packed.images.size());
@@ -1209,12 +1210,25 @@ GpuBaDebugSnapshot InspectCeresNormalEquationsForTest(
 
 namespace {
 
+std::vector<int> BuildPoseImageBlockFlags(const GpuBaPackedProblem& packed) {
+  std::vector<int> flags(packed.f_blocks.size(), 0);
+  for (size_t i = 0; i < packed.f_blocks.size(); ++i) {
+    const auto& fb = packed.f_blocks[i];
+    if (fb.kind == GpuBaFBlockInfo::Image && fb.local_idx >= 0 &&
+        size_t(fb.local_idx) < packed.images.size() &&
+        packed.images[size_t(fb.local_idx)].pose_var != 0)
+      flags[i] = 1;
+  }
+  return flags;
+}
+
 // Reusable bridge between GPU S_upper and CPU geosun_ceres::BorderedClusterJacobiCore.
 class GpuBaBcjBridge {
  public:
   void InitStructure(GpuBaCudaState* st, const std::vector<int>& f_blk_size,
-                     const std::vector<int>& f_blk_pos, const std::vector<int>& row_ptr,
-                     const std::vector<int>& col_blk, const std::vector<int64_t>& val_offset) {
+                     const std::vector<int>& f_blk_pos, const std::vector<int>& f_blk_is_pose_img,
+                     const std::vector<int>& row_ptr, const std::vector<int>& col_blk,
+                     const std::vector<int64_t>& val_offset) {
     const int n_blocks = int(f_blk_size.size());
     const int num_upper = int(col_blk.size());
     std::vector<double> norms(size_t(num_upper), 0.0);
@@ -1241,7 +1255,7 @@ class GpuBaBcjBridge {
         }
       }
     }
-    core_.BuildStructureFromEdges(f_blk_size, f_blk_pos, edges, 192, 48);
+    core_.BuildStructureFromEdges(f_blk_size, f_blk_pos, edges, 96, 48);
 
     // Collect the exact minimal set of upper-triangle blocks queried by UpdateValuesFromCallback.
     std::vector<std::pair<int, int>> needed;
@@ -1292,6 +1306,35 @@ class GpuBaBcjBridge {
                     core_.CsrRows().data(),
                     core_.CsrCols().empty() ? nullptr : core_.CsrCols().data(), core_.CsrNnz(),
                     core_.GlobalDim());
+
+    // Build 2-level rigid-cluster SPD coarse space mapping (pose clusters + global blocks).
+    std::vector<int> block_cluster_ids(size_t(n_blocks), -1);
+    std::vector<int> block_global_off(size_t(n_blocks), -1);
+    int num_coarse_clusters = 0;
+    for (const auto& c : clusters) {
+      int pose_count = 0;
+      for (int bi : c.blocks)
+        if (f_blk_is_pose_img[size_t(bi)] != 0)
+          ++pose_count;
+      if (pose_count == 0)
+        continue;
+      const int cid = num_coarse_clusters++;
+      for (int bi : c.blocks)
+        if (f_blk_is_pose_img[size_t(bi)] != 0)
+          block_cluster_ids[size_t(bi)] = cid;
+    }
+    int g_off = 0;
+    for (int bg : globals) {
+      block_global_off[size_t(bg)] = g_off;
+      g_off += f_blk_size[size_t(bg)];
+    }
+    if (num_coarse_clusters > 0 && num_coarse_clusters * 6 + g_off <= 2048) {
+      GpuBaInitCoarseSpace(st, block_cluster_ids.data(), num_coarse_clusters,
+                           block_global_off.data(), g_off);
+      has_coarse_ = true;
+    } else {
+      has_coarse_ = false;
+    }
     initialized_ = true;
   }
 
@@ -1331,12 +1374,18 @@ class GpuBaBcjBridge {
     core_.UpdateValuesFromCallback(fetch_upper, parallel_for);
     GpuBaUploadBcjValues(st, core_.CsrValues().empty() ? nullptr : core_.CsrValues().data(),
                          core_.BorderFactorV().empty() ? nullptr : core_.BorderFactorV().data());
+    if (has_coarse_)
+      GpuBaUpdateCoarseFactor(st);
   }
 
   bool Initialized() const { return initialized_; }
+  double LastRho() const { return core_.LastRho(); }
+  double LastAlpha() const { return core_.LastAlpha(); }
+  int GlobalDim() const { return core_.GlobalDim(); }
 
  private:
   bool initialized_ = false;
+  bool has_coarse_ = false;
   geosun_ceres::BorderedClusterJacobiCore core_;
   std::unordered_map<uint64_t, int> gather_map_;
   std::vector<double> h_gather_buf_;
@@ -1484,9 +1533,12 @@ GpuBaSolverTestReport InspectGpuBaSolversForTest(
   }
 
   // 3. Test Path 2: CPU BCJ + GPU Symmetric Block-CSR PCG (converged + forced 3-iter inexact).
+  const int ba_threads = std::clamp(ResolveBaWorkers(opt.workers, ActiveHardwareProfile()), 1,
+                                    std::max(1, ActiveHardwareProfile().logical_cores));
+  const std::vector<int> f_blk_is_pose_img = BuildPoseImageBlockFlags(packed);
   GpuBaBcjBridge bcj;
-  bcj.InitStructure(st.get(), f_size, f_pos, row_ptr, col_blk, val_offset);
-  bcj.UpdateNumeric(st.get(), opt.workers);
+  bcj.InitStructure(st.get(), f_size, f_pos, f_blk_is_pose_img, row_ptr, col_blk, val_offset);
+  bcj.UpdateNumeric(st.get(), ba_threads);
 
   const GpuBaLinearResult pcg_res =
       GpuBaSolveBcjPcgFp64(st.get(), pcg_max_iters, /*q_tolerance=*/0.0, pcg_r_tol);
@@ -1756,6 +1808,147 @@ CeresBackSubReference ComputeCeresBackSubReferenceForTest(
   return out;
 }
 
+GpuBaPcgBreakdownReport InspectGpuBaPcgBreakdownForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius) {
+  GpuBaPcgBreakdownReport rep;
+  const GpuBaPackedProblem packed = PackGpuBaProblem(m, initial, stage, opt);
+  GpuBaPriorSubproblem prior(packed, m, initial, stage, opt);
+
+  std::vector<int> f_pos(packed.f_blocks.size()), f_size(packed.f_blocks.size());
+  for (size_t i = 0; i < packed.f_blocks.size(); ++i) {
+    f_pos[i] = packed.f_blocks[i].pos;
+    f_size[i] = packed.f_blocks[i].size;
+  }
+  std::vector<int> pr_rb, pr_cb;
+  for (const auto& [rb, cb] : prior.BlockPairs()) {
+    pr_rb.push_back(rb);
+    pr_cb.push_back(cb);
+  }
+
+  GpuBaCudaInitDesc desc{};
+  desc.shutter = packed.shutter;
+  desc.num_tracks = int(packed.tracks.size());
+  for (int i = 0; i < 3; ++i) {
+    desc.bucket_offsets[i] = packed.bucket_offsets[i];
+    desc.bucket_counts[i] = packed.bucket_counts[i];
+  }
+  desc.bucket2_obs_total = packed.bucket2_obs_total;
+  desc.bucket2_scratch_offsets =
+      packed.bucket2_scratch_offsets.empty() ? nullptr : packed.bucket2_scratch_offsets.data();
+  desc.tracks = packed.tracks.data();
+  desc.obs = packed.obs.data();
+  desc.num_obs = int(packed.obs.size());
+  desc.planes = packed.planes.empty() ? nullptr : packed.planes.data();
+  desc.num_planes = int(packed.planes.size());
+  desc.images = packed.images.data();
+  desc.num_images = int(packed.images.size());
+  desc.cameras[0] = packed.cameras[0];
+  desc.cameras[1] = packed.cameras[1];
+  desc.f_blk_pos = f_pos.data();
+  desc.f_blk_size = f_size.data();
+  desc.num_f_blocks = int(packed.f_blocks.size());
+  desc.total_f_tangent_dim = packed.total_f_tangent_dim;
+  desc.init_points = packed.init_points.data();
+  desc.init_img_params = packed.init_img_params.data();
+  desc.init_cam_params = packed.init_cam_params.data();
+  desc.prior_pairs_rb = pr_rb.empty() ? nullptr : pr_rb.data();
+  desc.prior_pairs_cb = pr_cb.empty() ? nullptr : pr_cb.data();
+  desc.num_prior_pairs = int(pr_rb.size());
+  desc.plane_gate_over_sigma = PlaneGate / PlaneBaseSigma;
+
+  UniqueGpuBaCudaState st(GpuBaCreateState());
+  int num_upper = 0;
+  int64_t s_nnz = 0;
+  if (!GpuBaInitStaticAndBuildUpperCsr(st.get(), desc, &num_upper, &s_nnz))
+    return rep;
+
+  std::vector<int> row_ptr(packed.f_blocks.size() + 1, 0);
+  std::vector<int> col_blk(static_cast<size_t>(num_upper), 0);
+  std::vector<int64_t> val_offset(static_cast<size_t>(num_upper), 0);
+  GpuBaCopyUpperCsrMetaToHost(st.get(), row_ptr.data(), col_blk.data(), val_offset.data());
+
+  const int N = packed.total_f_tangent_dim;
+  std::vector<double> ones(static_cast<size_t>(N), 1.0);
+  double prior_cost0 = 0.0;
+  std::vector<double> prior_grad0, prior_diag0;
+  GpuBaPriorHessianBlocks prior_blocks0;
+  if (!prior.EvaluateLinearized(ones, &prior_cost0, &prior_grad0, &prior_diag0, &prior_blocks0))
+    return rep;
+  double obs_cost0 = 0.0;
+  std::vector<double> s_f(static_cast<size_t>(N), 1.0);
+  if (!GpuBaEvalCostGradDiag(st.get(), prior_diag0.data(), true, &obs_cost0, nullptr, nullptr,
+                             s_f.data()))
+    return rep;
+
+  double prior_cost = 0.0;
+  std::vector<double> prior_grad, prior_diag;
+  GpuBaPriorHessianBlocks prior_blocks;
+  if (!prior.EvaluateLinearized(s_f, &prior_cost, &prior_grad, &prior_diag, &prior_blocks))
+    return rep;
+  const PriorScatterPlan plan = BuildPriorScatterPlan(prior_blocks, row_ptr, col_blk, val_offset);
+  double obs_cost = 0.0;
+  if (!GpuBaLinearizeAndEliminate(
+          st.get(), radius, false, plan.s_offsets.empty() ? nullptr : plan.s_offsets.data(),
+          plan.r_sizes.empty() ? nullptr : plan.r_sizes.data(),
+          plan.c_sizes.empty() ? nullptr : plan.c_sizes.data(),
+          plan.val_offsets.empty() ? nullptr : plan.val_offsets.data(),
+          int(prior_blocks.blocks.size()),
+          prior_blocks.values.empty() ? nullptr : prior_blocks.values.data(),
+          int(prior_blocks.values.size()), prior_grad.data(), prior_diag.data(), &obs_cost))
+    return rep;
+
+  const int ba_threads = std::clamp(ResolveBaWorkers(opt.workers, ActiveHardwareProfile()), 1,
+                                    std::max(1, ActiveHardwareProfile().logical_cores));
+  const std::vector<int> f_blk_is_pose_img = BuildPoseImageBlockFlags(packed);
+  GpuBaBcjBridge bcj;
+  bcj.InitStructure(st.get(), f_size, f_pos, f_blk_is_pose_img, row_ptr, col_blk, val_offset);
+  bcj.UpdateNumeric(st.get(), ba_threads);
+
+  // Reference solution frozen at iter 10 (with tight r_tol so PCG does not exit before iter 11).
+  (void)GpuBaSolveBcjPcgFp64(st.get(), 10, 0.0, 1e-12);
+  rep.dz_ref_iter10 = Eigen::VectorXd::Zero(N);
+  GpuBaDownloadLinearStep(st.get(), rep.dz_ref_iter10.data(), nullptr, nullptr);
+
+  // Fault A: pq == 0 at iter 11 (mid-stride [9..16], crosses iter-16 cublasDaxpy residual reset).
+  const auto r_pq = GpuBaSolveBcjPcgWithBreakdownForTest(
+      st.get(), 40, 0.0, 1e-12, 11, GpuBaPcgFaultKind::PqZero, &rep.pq_zero_host_mode_restored);
+  rep.pq_zero_status = r_pq.status;
+  rep.pq_zero_iters = r_pq.iterations;
+  rep.dz_pq_zero = Eigen::VectorXd::Zero(N);
+  rep.s_dz_pq_zero = Eigen::VectorXd::Zero(N);
+  GpuBaDownloadLinearStep(st.get(), rep.dz_pq_zero.data(), rep.s_dz_pq_zero.data(), nullptr);
+
+  // Fault B: rho < 0 at iter 11.
+  const auto r_rn = GpuBaSolveBcjPcgWithBreakdownForTest(
+      st.get(), 40, 0.0, 1e-12, 11, GpuBaPcgFaultKind::RhoNegative,
+      &rep.rho_neg_host_mode_restored);
+  rep.rho_neg_status = r_rn.status;
+  rep.rho_neg_iters = r_rn.iterations;
+  rep.dz_rho_neg = Eigen::VectorXd::Zero(N);
+  GpuBaDownloadLinearStep(st.get(), rep.dz_rho_neg.data(), nullptr, nullptr);
+
+  // Fault C: rho == NaN at iter 11.
+  const auto r_nn = GpuBaSolveBcjPcgWithBreakdownForTest(
+      st.get(), 40, 0.0, 1e-12, 11, GpuBaPcgFaultKind::RhoNaN, &rep.rho_nan_host_mode_restored);
+  rep.rho_nan_status = r_nn.status;
+  rep.rho_nan_iters = r_nn.iterations;
+  rep.dz_rho_nan = Eigen::VectorXd::Zero(N);
+  GpuBaDownloadLinearStep(st.get(), rep.dz_rho_nan.data(), nullptr, nullptr);
+
+  // Fault D: rho == NaN at iter 1 (exercises p = z branch).
+  const auto r_f1 = GpuBaSolveBcjPcgWithBreakdownForTest(
+      st.get(), 16, 0.0, 1e-12, 1, GpuBaPcgFaultKind::RhoNaN,
+      &rep.first_iter_nan_host_mode_restored);
+  rep.first_iter_nan_status = r_f1.status;
+  rep.first_iter_nan_iters = r_f1.iterations;
+  rep.dz_first_iter_nan = Eigen::VectorXd::Zero(N);
+  GpuBaDownloadLinearStep(st.get(), rep.dz_first_iter_nan.data(), nullptr, nullptr);
+
+  rep.ok = true;
+  return rep;
+}
+
 namespace {
 
 inline void EigenQuatPlusHost(const double q_in[4], const double dq[3], double q_out[4]) {
@@ -2009,6 +2202,8 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
        double(num_upper) * double(2 * sizeof(int) + sizeof(int64_t))) /
       (1024.0 * 1024.0);
 
+  const int ba_threads = std::clamp(ResolveBaWorkers(opt.workers, ActiveHardwareProfile()), 1,
+                                    std::max(1, ActiveHardwareProfile().logical_cores));
   const int N = packed.total_f_tangent_dim;
   constexpr int kGpuDenseSchurMaxCols = 6000;
   const int dense_max_cols =
@@ -2033,11 +2228,13 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
           : std::clamp(int(packed.used_images.size() / 2), 1000, 1500);
   constexpr double kInitialRadius = 1e4;
   constexpr double kMaxRadius = 1e16;
+  constexpr double kQNormTolerance = 0.1;
   constexpr double kMinRadius = 1e-32;
   constexpr double kMinRelativeDecrease = 1e-3;
   constexpr double kGradientTolerance = 1e-10;
-  constexpr double kQNormTolerance = 0.1;
   constexpr int kMaxConsecutiveInvalid = 5;
+  const bool dynamic_forcing = !(hooks && hooks->disable_dynamic_forcing);
+  const std::vector<int> f_blk_is_pose_img = BuildPoseImageBlockFlags(packed);
 
   Log("BA " + stage + ": " + std::to_string(packed.used_images.size()) + " images, " +
       std::to_string(packed.observations) + " observations (" +
@@ -2071,6 +2268,9 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
     double backsub_seconds = 0.0;
     double residual_seconds = 0.0;
     double dense_solve_seconds = 0.0;
+    double bcj_rho = 0.0;
+    double bcj_alpha = 1.0;
+    int bcj_global_dim = 0;
     Json iteration_profile = Json::array();
   };
 
@@ -2135,6 +2335,7 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
 
     double radius = kInitialRadius;
     double decrease_factor = 2.0;
+    double forcing_eta = 0.1;
     bool reuse_diagonal = false;
     int consecutive_invalid = 0;
     auto last_log = Clock::now();
@@ -2212,12 +2413,18 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
       } else {
         const auto t_b = Clock::now();
         if (!bcj.Initialized())
-          bcj.InitStructure(st.get(), f_size, f_pos, row_ptr, col_blk, val_offset);
-        bcj.UpdateNumeric(st.get(), opt.workers);
+          bcj.InitStructure(st.get(), f_size, f_pos, f_blk_is_pose_img, row_ptr, col_blk,
+                            val_offset);
+        bcj.UpdateNumeric(st.get(), ba_threads);
+        pr.bcj_rho = bcj.LastRho();
+        pr.bcj_alpha = bcj.LastAlpha();
+        pr.bcj_global_dim = bcj.GlobalDim();
         pr.bcj_update_seconds += Seconds(t_b);
 
         const auto t_cg = Clock::now();
-        lin_res = GpuBaSolveBcjPcgFp64(st.get(), max_cg_iters, kQNormTolerance, 0.0);
+        const double q_tol = dynamic_forcing ? kQNormTolerance : 0.0;
+        const double r_tol = dynamic_forcing ? forcing_eta : 0.0;
+        lin_res = GpuBaSolveBcjPcgFp64(st.get(), max_cg_iters, q_tol, r_tol);
         pr.gpu_cg_seconds += Seconds(t_cg);
       }
 
@@ -2244,6 +2451,7 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         ++consecutive_invalid;
         radius /= decrease_factor;
         decrease_factor *= 2.0;
+        forcing_eta = std::max(1e-4, 0.5 * forcing_eta);
         reuse_diagonal = true;
         pr.iteration_profile.push_back({{"iteration", iter},
                                         {"seconds", Seconds(t_iter)},
@@ -2373,11 +2581,16 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         const double t = 2.0 * relative_decrease - 1.0;
         radius = std::min(kMaxRadius, radius / std::max(1.0 / 3.0, 1.0 - t * t * t));
         decrease_factor = 2.0;
+        const double rel_drop = std::max(0.0, cost_change) / std::max(1.0, x_cost);
+        const double target_eta = 0.5 * std::sqrt(rel_drop);
+        forcing_eta = std::clamp(std::min(forcing_eta, std::max(0.5 * forcing_eta, target_eta)),
+                                 1e-4, 0.1);
         reuse_diagonal = false;
       } else {
         ++pr.unsuccessful_steps;
         radius /= decrease_factor;
         decrease_factor *= 2.0;
+        forcing_eta = std::max(1e-4, 0.5 * forcing_eta);
         reuse_diagonal = true;
       }
 
@@ -2489,7 +2702,11 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         std::to_string(res.bcj_update_seconds) + " s, cg " + std::to_string(res.gpu_cg_seconds) +
         " s, backsub " + std::to_string(res.backsub_seconds) + " s), prior " +
         std::to_string(res.prior_seconds) + " s, residual " + std::to_string(res.residual_seconds) +
-        " s, linear iterations " + std::to_string(res.linear_iterations));
+        " s, linear iterations " + std::to_string(res.linear_iterations) +
+        (use_dense ? std::string()
+                   : (", bcj_rho " + std::to_string(res.bcj_rho) + ", bcj_alpha " +
+                      std::to_string(res.bcj_alpha) + ", bcj_g " +
+                      std::to_string(res.bcj_global_dim))));
 
   return Json{
       {"stage", stage},
@@ -2523,8 +2740,11 @@ std::optional<Json> TryOptimizeGpuSchur(Reconstruction& m, const std::array<Came
         {"prior_seconds", res.prior_seconds},
         {"backsub_seconds", res.backsub_seconds},
         {"residual_seconds", res.residual_seconds},
-        {"s_upper_mb", s_upper_mb}}},
-      {"threads", std::clamp(opt.workers, 1, std::max(1, int(std::thread::hardware_concurrency())))},
+        {"s_upper_mb", s_upper_mb},
+        {"bcj_rho", res.bcj_rho},
+        {"bcj_alpha", res.bcj_alpha},
+        {"bcj_global_dim", res.bcj_global_dim}}},
+      {"threads", ba_threads},
       {"preconditioner", use_dense ? "NONE" : "BORDERED_CLUSTER_JACOBI"},
       {"termination", res.termination},
       {"termination_message", res.message},

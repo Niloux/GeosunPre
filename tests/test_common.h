@@ -391,6 +391,7 @@ void TestGpuBaPackingAndPriorSubproblemParity();
 void TestGpuBaNormalEquationsMatchCeres6DAnd12D();
 void TestGpuBaSpMvSolversAndBackSubstituteParity();
 void TestGpuBaEndToEndConvergenceBoundsAndFallback();
+void TestGpuBaDeviceSidePcgParityAndBreakdownGuard();
 void TestBatch1CropLasPngAndDeliveryRegressions();
 void TestBatch2AlgorithmAndCudaRegressions();
 void TestBatch3DeliveryCheckBundleAndInvariants();

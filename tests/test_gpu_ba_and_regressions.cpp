@@ -2307,4 +2307,238 @@ void TestBatch4P2EdgeCasesAndRegressions() {
   }
 }
 
+void TestGpuBaDeviceSidePcgParityAndBreakdownGuard() {
+  Camera cam0;
+  cam0.width = 3000;
+  cam0.height = 4000;
+  cam0.params = {970.0, 970.0, 1500.0, 2000.0, -0.03, 0.002, -0.001, 0.0002};
+  Camera cam1 = cam0;
+  cam1.params[0] = 965.0;
+  cam1.params[1] = 965.0;
+  cam1.params[2] = 1492.0;
+  cam1.params[3] = 2010.0;
+
+  // Build a synthetic 72-image dual-fisheye metric scene with rig, planes, fixed point,
+  // and nontrivial pose/point/intrinsic perturbations (including principal point & distortion).
+  constexpr uint32_t kNumImgs = 72;
+  Reconstruction gt;
+  gt.cameras = {cam0, cam1};
+  gt.gauge_image = 0;
+  gt.scale_image = 1;
+  gt.gauge_baseline = 0.12;
+  gt.images.resize(kNumImgs);
+  std::vector<Eigen::Vector3d> nav(kNumImgs);
+  for (uint32_t i = 0; i < kNumImgs; ++i) {
+    gt.images[i].camera = i % 2;
+    gt.images[i].registered = true;
+    const double t = double(i / 2);
+    nav[i] = Eigen::Vector3d(0.26 * t, 0.12 * double(i % 2) + 0.15 * std::sin(0.18 * t),
+                             0.05 * std::cos(0.22 * t));
+    const Eigen::Quaterniond q(
+        Eigen::AngleAxisd(0.05 * std::sin(0.17 * t),
+                          Eigen::Vector3d(0.25, 1.0, -0.15).normalized()));
+    gt.images[i].pose.Set(q, -(q * nav[i]));
+  }
+  std::mt19937 rng(20261229);
+  std::uniform_real_distribution<double> u_ang_x(-1.05, 1.05), u_ang_y(-1.05, 1.05),
+      uz(1.8, 7.5), pix_n(-0.2, 0.2);
+  for (int pi = 0; pi < 520; ++pi) {
+    const double z = uz(rng);
+    const uint32_t len = (pi % 9 == 0) ? 14u : 7u;
+    const uint32_t start = uint32_t((pi * 2) % (kNumImgs - len + 1));
+    const Eigen::Vector3d anchor = nav[start + len / 2];
+    ModelPoint pt;
+    pt.xyz = Eigen::Vector3d(anchor.x() + z * std::tan(u_ang_x(rng)),
+                             anchor.y() + z * std::tan(u_ang_y(rng)), anchor.z() + z);
+    for (uint32_t id = start; id < start + len; ++id) {
+      const Eigen::Vector3d v = gt.images[id].pose.Apply(pt.xyz);
+      if (v.z() <= 0.4)
+        continue;
+      const Eigen::Vector2d px =
+          gt.cameras[gt.images[id].camera].Project(v) + Eigen::Vector2d(pix_n(rng), pix_n(rng));
+      if (px.x() < 20 || px.x() > cam0.width - 20 || px.y() < 20 || px.y() > cam0.height - 20)
+        continue;
+      const uint32_t fid = uint32_t(gt.images[id].pixels.size());
+      gt.images[id].pixels.push_back(px);
+      gt.images[id].points.push_back(uint64_t(gt.points.size()));
+      pt.track.push_back({id, fid});
+    }
+    if (pt.track.size() >= 2)
+      gt.points.push_back(std::move(pt));
+  }
+
+  Reconstruction pert = gt;
+  std::normal_distribution<double> p_rot(0.0, 0.004), p_tr(0.0, 0.015), p_pt(0.0, 0.02);
+  for (uint32_t i = 0; i < kNumImgs; ++i) {
+    const Eigen::Vector3d dr(p_rot(rng), p_rot(rng), p_rot(rng));
+    const Eigen::Quaterniond dq(
+        Eigen::AngleAxisd(dr.norm(), dr.norm() > 1e-12 ? dr.normalized() : Eigen::Vector3d::UnitX()));
+    const Eigen::Quaterniond q = (dq * gt.images[i].pose.Rotation()).normalized();
+    const Eigen::Vector3d c =
+        gt.images[i].pose.Center() + Eigen::Vector3d(p_tr(rng), p_tr(rng), p_tr(rng));
+    pert.images[i].pose.Set(q, -(q * c));
+  }
+  for (size_t pi = 1; pi < pert.points.size(); ++pi)
+    pert.points[pi].xyz += Eigen::Vector3d(p_pt(rng), p_pt(rng), p_pt(rng));
+  pert.cameras[0].params[0] += 3.5;
+  pert.cameras[0].params[2] -= 1.8;
+  pert.cameras[0].params[4] += 0.004;
+  pert.cameras[1].params[1] -= 3.0;
+  pert.cameras[1].params[3] += 1.6;
+  pert.cameras[1].params[5] -= 0.002;
+
+  OptimizationOptions opt;
+  opt.workers = 0;
+  opt.iterations = 80;
+  opt.function_tolerance = 1e-9;
+  opt.navigation = nav;
+  opt.fixed_points.insert(0);
+  for (uint32_t i = 0; i + 1 < kNumImgs; i += 2)
+    opt.frames.push_back(
+        {i, i + 1, 0.0, true, Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero()});
+  if (pert.points.size() > 6) {
+    opt.planes.push_back({2, gt.points[2].xyz, Eigen::Vector3d(0, 0, 1), 0.02});
+    opt.planes.push_back({3, gt.points[3].xyz, Eigen::Vector3d(0, 1, 0), 0.02});
+  }
+
+  // 1. 72-image principal + fixed BA parity vs FP64 Ceres reference under GPU_ITERATIVE_SCHUR.
+  for (const std::string& stage : {"fixed", "principal"}) {
+    Reconstruction m_ceres = pert;
+    const Json rep_ceres = OptimizeCeresReferenceForTest(m_ceres, {cam0, cam1}, stage, opt);
+    Require(rep_ceres.at("converged").get<bool>(),
+            "72-image Ceres reference must converge (" + stage + ")");
+
+    Reconstruction m_gpu = pert;
+    GpuBaTestHooks hooks;
+    hooks.force_dense_max_cols = 0;
+    const auto rep_opt = TryOptimizeGpuSchur(m_gpu, {cam0, cam1}, stage, opt, &hooks);
+    Require(rep_opt.has_value(), "72-image GPU_ITERATIVE_SCHUR must run (" + stage + ")");
+    const Json& rep = *rep_opt;
+    Require(rep.at("solver").get<std::string>() == "GPU_ITERATIVE_SCHUR",
+            "Expected GPU_ITERATIVE_SCHUR solver");
+    Require(rep.at("converged").get<bool>(),
+            "72-image GPU_ITERATIVE_SCHUR must converge (" + stage + ")");
+    const auto& timing = rep.at("timing");
+    Require(timing.contains("bcj_rho") && timing.contains("bcj_alpha") &&
+                timing.contains("bcj_global_dim"),
+            "BA timing JSON must log bcj_rho, bcj_alpha, bcj_global_dim");
+    Require(std::isfinite(timing.at("bcj_rho").get<double>()) &&
+                timing.at("bcj_rho").get<double>() >= 0.0,
+            "bcj_rho must be finite non-negative");
+    const double bcj_alpha = timing.at("bcj_alpha").get<double>();
+    Require(std::isfinite(bcj_alpha) && bcj_alpha > 0.0 && bcj_alpha <= 1.0,
+            "bcj_alpha must be in (0, 1]");
+    Require(timing.at("bcj_global_dim").get<int>() >= 0, "bcj_global_dim must be non-negative");
+
+    const double c_ref = rep_ceres.at("final_cost").get<double>();
+    const double c_gpu = rep.at("final_cost").get<double>();
+    const double c_rel = std::abs(c_gpu - c_ref) / std::max(1.0, std::abs(c_ref));
+    Require(c_rel < 1e-6,
+            stage + ": GPU_ITERATIVE_SCHUR final_cost rel diff=" + std::to_string(c_rel));
+    double max_center_diff = 0.0;
+    for (size_t i = 0; i < m_gpu.images.size(); ++i)
+      max_center_diff = std::max(
+          max_center_diff, (m_gpu.images[i].pose.Center() - m_ceres.images[i].pose.Center()).norm());
+    Require(max_center_diff < 1e-5,
+            stage + ": max camera center diff=" + std::to_string(max_center_diff));
+    double max_cam_diff = 0.0;
+    for (int c = 0; c < 2; ++c)
+      for (int k = 0; k < 8; ++k)
+        max_cam_diff = std::max(
+            max_cam_diff, std::abs(m_gpu.cameras[c].params[k] - m_ceres.cameras[c].params[k]) /
+                              std::max(1.0, std::abs(m_ceres.cameras[c].params[k])));
+    Require(max_cam_diff < 1e-5,
+            stage + ": max intrinsics rel diff=" + std::to_string(max_cam_diff));
+  }
+
+  // 2. Forced mid-stride breakdown guard (RF-5): pq <= 0, rho <= 0, rho = NaN (iter 11 & iter 1).
+  {
+    const GpuBaPcgBreakdownReport br =
+        InspectGpuBaPcgBreakdownForTest(pert, {cam0, cam1}, "principal", opt, 1e6);
+    Require(br.ok, "PCG breakdown test setup must succeed");
+    Require(br.dz_ref_iter10.allFinite() && br.dz_ref_iter10.norm() > 0.0,
+            "Reference iter-10 dz must be finite and non-zero");
+
+    Require(br.pq_zero_status == GpuBaLinearStatus::NumericalFailure && br.pq_zero_iters == 11,
+            "pq<=0 at iter 11 must return NumericalFailure with iterations=11");
+    Require(br.dz_pq_zero.allFinite() && br.s_dz_pq_zero.allFinite(),
+            "pq<=0 mid-stride must keep dz and S*dz strictly finite");
+    auto fmt_sci = [](double v) {
+      std::ostringstream os;
+      os.setf(std::ios::scientific);
+      os.precision(6);
+      os << v;
+      return os.str();
+    };
+    const double ref_norm = br.dz_ref_iter10.norm();
+    const double pq_diff = (br.dz_pq_zero - br.dz_ref_iter10).norm();
+    const double rho_neg_diff = (br.dz_rho_neg - br.dz_ref_iter10).norm();
+    const double rho_nan_diff = (br.dz_rho_nan - br.dz_ref_iter10).norm();
+    const double pq_rel = pq_diff / std::max(1.0, ref_norm);
+    const double rho_neg_rel = rho_neg_diff / std::max(1.0, ref_norm);
+    const double rho_nan_rel = rho_nan_diff / std::max(1.0, ref_norm);
+    // Allow ~1e-8 rel margin for FP64 atomicAdd non-associativity across two 10-iter CG runs.
+    Require(pq_rel <= 1e-8,
+            "pq<=0 mid-stride must freeze dz at iter 10 (diff=" + fmt_sci(pq_diff) +
+                ", rel=" + fmt_sci(pq_rel) + ")");
+    Require(br.pq_zero_host_mode_restored,
+            "cuBLAS pointer mode must be restored to HOST after pq<=0 breakdown");
+
+    Require(br.rho_neg_status == GpuBaLinearStatus::NumericalFailure && br.rho_neg_iters == 11,
+            "rho<0 at iter 11 must return NumericalFailure with iterations=11");
+    Require(br.dz_rho_neg.allFinite() && rho_neg_rel <= 1e-8,
+            "rho<0 mid-stride must freeze dz at iter 10 without NaN/Inf (diff=" +
+                fmt_sci(rho_neg_diff) + ", rel=" + fmt_sci(rho_neg_rel) + ")");
+    Require(br.rho_neg_host_mode_restored,
+            "cuBLAS pointer mode must be restored to HOST after rho<0 breakdown");
+
+    Require(br.rho_nan_status == GpuBaLinearStatus::NumericalFailure && br.rho_nan_iters == 11,
+            "rho=NaN at iter 11 must return NumericalFailure with iterations=11");
+    Require(br.dz_rho_nan.allFinite() && rho_nan_rel <= 1e-8,
+            "rho=NaN mid-stride must freeze dz at iter 10 across residual reset (diff=" +
+                fmt_sci(rho_nan_diff) + ", rel=" + fmt_sci(rho_nan_rel) + ")");
+    Require(br.rho_nan_host_mode_restored,
+            "cuBLAS pointer mode must be restored to HOST after rho=NaN breakdown");
+
+    Require(br.first_iter_nan_status == GpuBaLinearStatus::NumericalFailure &&
+                br.first_iter_nan_iters == 1,
+            "rho=NaN at iter 1 must return NumericalFailure with iterations=1");
+    Require(br.dz_first_iter_nan.allFinite() && br.dz_first_iter_nan.norm() == 0.0,
+            "rho=NaN at iter 1 must leave dz strictly zero and finite");
+    Require(br.first_iter_nan_host_mode_restored,
+            "cuBLAS pointer mode must be restored to HOST after iter-1 rho=NaN breakdown");
+  }
+
+  // 3. Dynamic forcing sequence must converge in strictly fewer total CG iterations than
+  //    r_tolerance = 0.0 while reaching the same final cost (<= 1e-6 relative diff).
+  {
+    Reconstruction m_no_force = pert;
+    GpuBaTestHooks h_no_force;
+    h_no_force.force_dense_max_cols = 0;
+    h_no_force.disable_dynamic_forcing = true;
+    const auto rep_nf = TryOptimizeGpuSchur(m_no_force, {cam0, cam1}, "principal", opt, &h_no_force);
+    Require(rep_nf.has_value() && rep_nf->at("converged").get<bool>(),
+            "No-forcing GPU_ITERATIVE_SCHUR run must converge");
+
+    Reconstruction m_force = pert;
+    GpuBaTestHooks h_force;
+    h_force.force_dense_max_cols = 0;
+    h_force.disable_dynamic_forcing = false;
+    const auto rep_f = TryOptimizeGpuSchur(m_force, {cam0, cam1}, "principal", opt, &h_force);
+    Require(rep_f.has_value() && rep_f->at("converged").get<bool>(),
+            "Dynamic-forcing GPU_ITERATIVE_SCHUR run must converge");
+
+    const int cg_nf = rep_nf->at("linear_iterations").get<int>();
+    const int cg_f = rep_f->at("linear_iterations").get<int>();
+    Require(cg_f < cg_nf, "Dynamic forcing must use strictly fewer CG iterations (" +
+                              std::to_string(cg_f) + " vs " + std::to_string(cg_nf) + ")");
+    const double c_nf = rep_nf->at("final_cost").get<double>();
+    const double c_f = rep_f->at("final_cost").get<double>();
+    const double c_rel = std::abs(c_f - c_nf) / std::max(1.0, std::abs(c_nf));
+    Require(c_rel <= 1e-6,
+            "Dynamic forcing final cost diff vs r_tol=0 must be <= 1e-6, got " +
+                std::to_string(c_rel));
+  }
+}
+
 }  // namespace geosun

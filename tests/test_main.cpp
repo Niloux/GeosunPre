@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
       {"GpuBa_NormalEquationsMatchCeres6DAnd12D", geosun::TestGpuBaNormalEquationsMatchCeres6DAnd12D},
       {"GpuBa_SpMvSolversAndBackSubstituteParity", geosun::TestGpuBaSpMvSolversAndBackSubstituteParity},
       {"GpuBa_EndToEndConvergenceBoundsAndFallback", geosun::TestGpuBaEndToEndConvergenceBoundsAndFallback},
+      {"GpuBa_DeviceSidePcgParityAndBreakdownGuard", geosun::TestGpuBaDeviceSidePcgParityAndBreakdownGuard},
       {"Batch1_CropLasPngAndDeliveryRegressions", geosun::TestBatch1CropLasPngAndDeliveryRegressions},
       {"Batch2_AlgorithmAndCudaRegressions", geosun::TestBatch2AlgorithmAndCudaRegressions},
       {"Batch3_DeliveryCheckBundleAndInvariants", geosun::TestBatch3DeliveryCheckBundleAndInvariants},

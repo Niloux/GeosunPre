@@ -1787,29 +1787,381 @@ __global__ void GatherBcjBlocksKernel(int num_gather, const int64_t* s_offsets,
     gather_buf[d_off + i] = S_vals[s_off + i];
 }
 
-__global__ void UpdateCgDirectionKernel(int n, const double* z, double beta, double* p) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n)
-    p[idx] = z[idx] + beta * p[idx];
+struct CgDeviceScalars {
+  double one;
+  double zero;
+  double rho;
+  double last_rho;
+  double beta;
+  double pq;
+  double alpha;
+  double accum_q;
+  double accum_r;
+  double Q_prev;
+  double norm_b;
+  double norm_r_prev;
+  double q_tol;
+  double eff_rtol;
+  int stop_flag;  // 0=run, 1=r_tol, 2=q_tol, 3=breakdown_ok, 4=breakdown_fail, 5=nonfinite
+  int stop_iter;
+};
+
+struct CgPinnedStatus {
+  int stop_flag = 0;
+  int stop_iter = 0;
+};
+
+struct CublasPointerModeGuard {
+  cublasHandle_t handle = nullptr;
+  cublasPointerMode_t prev = CUBLAS_POINTER_MODE_HOST;
+
+  CublasPointerModeGuard(cublasHandle_t h, cublasPointerMode_t next) : handle(h) {
+    CheckCublas(cublasGetPointerMode(handle, &prev), "cublasGetPointerMode");
+    CheckCublas(cublasSetPointerMode(handle, next), "cublasSetPointerMode");
+  }
+  ~CublasPointerModeGuard() {
+    if (handle)
+      (void)cublasSetPointerMode(handle, prev);
+  }
+  CublasPointerModeGuard(const CublasPointerModeGuard&) = delete;
+  CublasPointerModeGuard& operator=(const CublasPointerModeGuard&) = delete;
+};
+
+__global__ void CoarseAccumClusterCentersKernel(int num_f_blocks, const int* block_cluster_id,
+                                                const int* f_blk_img_idx,
+                                                const GpuBaImageDesc* images,
+                                                const double* img_params, int img_stride,
+                                                double* cluster_center, int* cluster_count) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= num_f_blocks)
+    return;
+  const int cid = block_cluster_id[b];
+  const int img_idx = f_blk_img_idx[b];
+  if (cid < 0 || img_idx < 0 || !images[img_idx].pose_var)
+    return;
+  const double* p = img_params + size_t(img_idx) * size_t(img_stride);
+  double R[9];
+  QuatToRotMatDev(p, R);
+  // C = -R^T t
+  const double tx = p[4], ty = p[5], tz = p[6];
+  const double cx = -(R[0] * tx + R[3] * ty + R[6] * tz);
+  const double cy = -(R[1] * tx + R[4] * ty + R[7] * tz);
+  const double cz = -(R[2] * tx + R[5] * ty + R[8] * tz);
+  atomicAdd(&cluster_center[cid * 3 + 0], cx);
+  atomicAdd(&cluster_center[cid * 3 + 1], cy);
+  atomicAdd(&cluster_center[cid * 3 + 2], cz);
+  atomicAdd(&cluster_count[cid], 1);
 }
 
-__global__ void UpdateCgXAndRKernel(int n, double alpha, const double* p, const double* q,
-                                    double* x, double* r) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) {
-    x[idx] += alpha * p[idx];
-    r[idx] -= alpha * q[idx];
+__global__ void CoarseBuildZPoseKernel(int num_f_blocks, const int* block_cluster_id,
+                                       const int* f_blk_img_idx, const GpuBaImageDesc* images,
+                                       const int* f_blk_pos, const double* img_params,
+                                       int img_stride, const double* s_f,
+                                       const double* cluster_center, const int* cluster_count,
+                                       double* Z_pose, double* col_norm2) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= num_f_blocks)
+    return;
+  const int cid = block_cluster_id[b];
+  const int img_idx = f_blk_img_idx[b];
+  double* Z = Z_pose + size_t(b) * 36;
+  if (cid < 0 || img_idx < 0 || !images[img_idx].pose_var) {
+    for (int i = 0; i < 36; ++i)
+      Z[i] = 0.0;
+    return;
+  }
+  const int cnt = max(1, cluster_count[cid]);
+  const double ckx = cluster_center[cid * 3 + 0] / double(cnt);
+  const double cky = cluster_center[cid * 3 + 1] / double(cnt);
+  const double ckz = cluster_center[cid * 3 + 2] / double(cnt);
+  const double* p = img_params + size_t(img_idx) * size_t(img_stride);
+  double R[9];
+  QuatToRotMatDev(p, R);
+  const int pos = f_blk_pos[b];
+  double inv_sf[6];
+  for (int r = 0; r < 6; ++r)
+    inv_sf[r] = 1.0 / fmax(s_f[pos + r], 1e-18);
+
+  // Z_b (6x6 row-major) maps world (delta_theta, delta_c) about C_k to scaled tangent dz:
+  //   dq = 0.5 * R * delta_theta / s_f[0..2]
+  //   dt = R * (delta_c + C_k x delta_theta) / s_f[3..5]
+  // Skew(C_k) = [0, -ckz, cky; ckz, 0, -ckx; -cky, ckx, 0]
+  const double Sk[9] = {0.0, -ckz, cky, ckz, 0.0, -ckx, -cky, ckx, 0.0};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      Z[r * 6 + c] = 0.5 * R[r * 3 + c] * inv_sf[r];
+      Z[r * 6 + (3 + c)] = 0.0;
+      const double rs = R[r * 3 + 0] * Sk[0 * 3 + c] + R[r * 3 + 1] * Sk[1 * 3 + c] +
+                        R[r * 3 + 2] * Sk[2 * 3 + c];
+      Z[(3 + r) * 6 + c] = rs * inv_sf[3 + r];
+      Z[(3 + r) * 6 + (3 + c)] = R[r * 3 + c] * inv_sf[3 + r];
+    }
+  }
+  for (int c = 0; c < 6; ++c) {
+    double n2 = 0.0;
+    for (int r = 0; r < 6; ++r)
+      n2 += Z[r * 6 + c] * Z[r * 6 + c];
+    atomicAdd(&col_norm2[cid * 6 + c], n2);
   }
 }
 
-__global__ void ComputeResidualResetKernel(int n, const double* b, const double* s_x, double* r) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n)
-    r[idx] = b[idx] - s_x[idx];
+__global__ void CoarseNormalizeZPoseKernel(int num_f_blocks, const int* block_cluster_id,
+                                           const int* f_blk_img_idx, const GpuBaImageDesc* images,
+                                           const double* col_norm2, double* Z_pose) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= num_f_blocks)
+    return;
+  const int cid = block_cluster_id[b];
+  const int img_idx = f_blk_img_idx[b];
+  if (cid < 0 || img_idx < 0 || !images[img_idx].pose_var)
+    return;
+  double* Z = Z_pose + size_t(b) * 36;
+  double inv_n[6];
+  for (int c = 0; c < 6; ++c) {
+    const double n2 = col_norm2[cid * 6 + c];
+    inv_n[c] = (n2 > 1e-30) ? (1.0 / sqrt(n2)) : 0.0;
+  }
+  for (int r = 0; r < 6; ++r)
+    for (int c = 0; c < 6; ++c)
+      Z[r * 6 + c] *= inv_n[c];
 }
 
-__global__ void ComputeCgQuadAndNormKernel(int n, const double* x, const double* b, const double* r,
-                                           double* out_two_scalars) {
+__global__ void CoarseAssembleMatrixKernel(int num_upper_blocks, int D, int num_clusters,
+                                           const int* block_rb, const int* col_blk,
+                                           const int64_t* val_offset, const int* f_blk_size,
+                                           const int* block_cluster_id,
+                                           const int* block_global_off, const double* Z_pose,
+                                           const double* S_vals, double* S_coarse) {
+  const int bid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (bid >= num_upper_blocks)
+    return;
+  const int rb = block_rb[bid];
+  const int cb = col_blk[bid];
+  const int cr_id = block_cluster_id[rb];
+  const int cc_id = block_cluster_id[cb];
+  const int gr_off = block_global_off[rb];
+  const int gc_off = block_global_off[cb];
+  const int cr_base = (cr_id >= 0) ? (cr_id * 6) : ((gr_off >= 0) ? (num_clusters * 6 + gr_off) : -1);
+  const int cc_base = (cc_id >= 0) ? (cc_id * 6) : ((gc_off >= 0) ? (num_clusters * 6 + gc_off) : -1);
+  if (cr_base < 0 || cc_base < 0)
+    return;
+
+  const int rsz = f_blk_size[rb];
+  const int csz = f_blk_size[cb];
+  const int cr_dim = (cr_id >= 0) ? 6 : rsz;
+  const int cc_dim = (cc_id >= 0) ? 6 : csz;
+  const double* S_blk = S_vals + val_offset[bid];
+  const double* Zr = (cr_id >= 0) ? (Z_pose + size_t(rb) * 36) : nullptr;
+  const double* Zc = (cc_id >= 0) ? (Z_pose + size_t(cb) * 36) : nullptr;
+
+  // Fast path: 1 warp computes up to 12x12 = 144 entries of T = Zr^T S_blk Zc.
+  const int total = cr_dim * cc_dim;
+  for (int idx = lane; idx < total; idx += 32) {
+    const int i = idx / cc_dim;
+    const int j = idx % cc_dim;
+    double val = 0.0;
+    if (Zr && Zc) {
+      for (int p = 0; p < 6; ++p) {
+        const double zp = Zr[p * 6 + i];
+        double row_sum = 0.0;
+        for (int q = 0; q < 6; ++q)
+          row_sum += S_blk[p * csz + q] * Zc[q * 6 + j];
+        val += zp * row_sum;
+      }
+    } else if (Zr && !Zc) {
+      for (int p = 0; p < 6; ++p)
+        val += Zr[p * 6 + i] * S_blk[p * csz + j];
+    } else if (!Zr && Zc) {
+      for (int q = 0; q < 6; ++q)
+        val += S_blk[i * csz + q] * Zc[q * 6 + j];
+    } else {
+      val = S_blk[i * csz + j];
+    }
+    const int gr = cr_base + i;
+    const int gc = cc_base + j;
+    if (gr <= gc)
+      atomicAdd(&S_coarse[size_t(gc) * size_t(D) + size_t(gr)], val);
+    if (rb != cb && gc <= gr)
+      atomicAdd(&S_coarse[size_t(gr) * size_t(D) + size_t(gc)], val);
+  }
+}
+
+__global__ void CoarseRestrictKernel(int num_f_blocks, int num_clusters, const int* f_blk_pos,
+                                     const int* f_blk_size, const int* block_cluster_id,
+                                     const int* block_global_off, const double* Z_pose,
+                                     const double* r_vec, double* rhs) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= num_f_blocks)
+    return;
+  const int cid = block_cluster_id[b];
+  const int goff = block_global_off[b];
+  const int pos = f_blk_pos[b];
+  if (cid >= 0) {
+    const double* Z = Z_pose + size_t(b) * 36;
+    double* dst = rhs + cid * 6;
+    for (int c = 0; c < 6; ++c) {
+      double acc = 0.0;
+      for (int r = 0; r < 6; ++r)
+        acc += Z[r * 6 + c] * r_vec[pos + r];
+      atomicAdd(&dst[c], acc);
+    }
+  } else if (goff >= 0) {
+    const int sz = f_blk_size[b];
+    double* dst = rhs + num_clusters * 6 + goff;
+    for (int r = 0; r < sz; ++r)
+      dst[r] = r_vec[pos + r];
+  }
+}
+
+__global__ void CoarseProlongKernel(int num_f_blocks, int num_clusters, const int* f_blk_pos,
+                                    const int* f_blk_size, const int* block_cluster_id,
+                                    const int* block_global_off, const double* Z_pose,
+                                    const double* u, double* z_vec) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= num_f_blocks)
+    return;
+  const int cid = block_cluster_id[b];
+  const int goff = block_global_off[b];
+  const int pos = f_blk_pos[b];
+  if (cid >= 0) {
+    const double* Z = Z_pose + size_t(b) * 36;
+    const double* src = u + cid * 6;
+    for (int r = 0; r < 6; ++r) {
+      double acc = 0.0;
+      for (int c = 0; c < 6; ++c)
+        acc += Z[r * 6 + c] * src[c];
+      z_vec[pos + r] += acc;
+    }
+  } else if (goff >= 0) {
+    const int sz = f_blk_size[b];
+    const double* src = u + num_clusters * 6 + goff;
+    for (int r = 0; r < sz; ++r)
+      z_vec[pos + r] += src[r];
+  }
+}
+
+__global__ void CgInitScalarsKernel(CgDeviceScalars* s, double norm_b, double q_tol,
+                                    double eff_rtol) {
+  if (threadIdx.x != 0 || blockIdx.x != 0)
+    return;
+  s->one = 1.0;
+  s->zero = 0.0;
+  s->rho = 0.0;
+  s->last_rho = 0.0;
+  s->beta = 0.0;
+  s->pq = 0.0;
+  s->alpha = 0.0;
+  s->accum_q = 0.0;
+  s->accum_r = 0.0;
+  s->Q_prev = 0.0;
+  s->norm_b = norm_b;
+  s->norm_r_prev = norm_b;
+  s->q_tol = q_tol;
+  s->eff_rtol = eff_rtol;
+  s->stop_flag = 0;
+  s->stop_iter = 0;
+}
+
+__global__ void CgInjectFaultKernel(CgDeviceScalars* s, int kind) {
+  if (threadIdx.x != 0 || blockIdx.x != 0)
+    return;
+  if (kind == 1)
+    s->pq = 0.0;
+  else if (kind == 2)
+    s->rho = -1.0;
+  else if (kind == 3)
+    s->rho = __longlong_as_double(0x7ff8000000000000LL);
+}
+
+__global__ void CgComputeBetaKernel(CgDeviceScalars* s, int iter) {
+  if (threadIdx.x != 0 || blockIdx.x != 0)
+    return;
+  if (s->stop_flag != 0) {
+    s->beta = 0.0;
+    return;
+  }
+  const double rho = s->rho;
+  if (!isfinite(rho) || rho <= 0.0 || (iter > 1 && !(s->last_rho > 0.0))) {
+    s->stop_flag =
+        (iter > 1 && isfinite(s->norm_r_prev) && s->norm_r_prev <= 1e-12 * s->norm_b) ? 3 : 4;
+    s->stop_iter = iter;
+    s->beta = 0.0;
+    return;
+  }
+  s->beta = (iter == 1) ? 0.0 : (rho / s->last_rho);
+  if (!isfinite(s->beta)) {
+    s->stop_flag = 5;
+    s->stop_iter = iter;
+    s->beta = 0.0;
+    return;
+  }
+  s->last_rho = rho;
+}
+
+__global__ void CgComputeAlphaKernel(CgDeviceScalars* s, int iter) {
+  if (threadIdx.x != 0 || blockIdx.x != 0)
+    return;
+  if (s->stop_flag != 0) {
+    s->alpha = 0.0;
+    return;
+  }
+  const double pq = s->pq;
+  if (!isfinite(pq) || pq <= 0.0) {
+    s->stop_flag =
+        (iter > 1 && isfinite(s->norm_r_prev) && s->norm_r_prev <= 1e-12 * s->norm_b) ? 3 : 4;
+    s->stop_iter = iter;
+    s->alpha = 0.0;
+    return;
+  }
+  const double alpha = s->rho / pq;
+  if (!isfinite(alpha)) {
+    s->stop_flag = 5;
+    s->stop_iter = iter;
+    s->alpha = 0.0;
+    return;
+  }
+  s->alpha = alpha;
+  s->accum_q = 0.0;
+  s->accum_r = 0.0;
+}
+
+__global__ void UpdateCgDirectionKernel(int n, const double* z, const CgDeviceScalars* s,
+                                        int is_first_iter, double* p) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n)
+    return;
+  // Force p to exact zero when stopped so residual-reset cublasDaxpy (0.0 * p) can never inject NaN.
+  if (s->stop_flag != 0) {
+    p[idx] = 0.0;
+    return;
+  }
+  p[idx] = is_first_iter ? z[idx] : (z[idx] + s->beta * p[idx]);
+}
+
+__global__ void UpdateCgXAndRKernel(int n, const CgDeviceScalars* s, const double* p,
+                                    const double* q, double* x, double* r) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n || s->stop_flag != 0)
+    return;
+  const double alpha = s->alpha;
+  x[idx] += alpha * p[idx];
+  r[idx] -= alpha * q[idx];
+}
+
+__global__ void ComputeResidualResetKernel(int n, const CgDeviceScalars* s, const double* b,
+                                           const double* s_x, double* r) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n || s->stop_flag != 0)
+    return;
+  r[idx] = b[idx] - s_x[idx];
+}
+
+__global__ void ComputeCgQuadAndNormKernel(int n, const CgDeviceScalars* s, const double* x,
+                                           const double* b, const double* r,
+                                           double* out_q, double* out_r) {
+  if (s->stop_flag != 0)
+    return;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   double qv = 0.0;
   double rv = 0.0;
@@ -1836,9 +2188,35 @@ __global__ void ComputeCgQuadAndNormKernel(int n, const double* x, const double*
     sq = WarpReduceSum(sq);
     sr = WarpReduceSum(sr);
     if (lane == 0) {
-      atomicAdd(&out_two_scalars[0], sq);
-      atomicAdd(&out_two_scalars[1], sr);
+      atomicAdd(out_q, sq);
+      atomicAdd(out_r, sr);
     }
+  }
+}
+
+__global__ void CgEvaluateConvergenceKernel(CgDeviceScalars* s, int iter) {
+  if (threadIdx.x != 0 || blockIdx.x != 0 || s->stop_flag != 0)
+    return;
+  const double Q_k = -0.5 * s->accum_q;
+  const double norm_r = sqrt(fmax(0.0, s->accum_r));
+  if (!isfinite(Q_k) || !isfinite(norm_r)) {
+    s->stop_flag = 5;
+    s->stop_iter = iter;
+    return;
+  }
+  s->norm_r_prev = norm_r;
+  if (s->q_tol > 0.0 && iter > 1 && Q_k < 0.0 && Q_k < s->Q_prev) {
+    const double zeta = double(iter) * (Q_k - s->Q_prev) / Q_k;
+    if (zeta <= s->q_tol) {
+      s->stop_flag = 2;
+      s->stop_iter = iter;
+      return;
+    }
+  }
+  s->Q_prev = Q_k;
+  if (norm_r <= s->eff_rtol * s->norm_b) {
+    s->stop_flag = 1;
+    s->stop_iter = iter;
   }
 }
 
@@ -2270,7 +2648,26 @@ struct GpuBaCudaState {
   CudaArray<double> d_cg_z;
   CudaArray<double> d_cg_p;
   CudaArray<double> d_cg_q;
-  CudaArray<double> d_cg_scalars;
+  CudaArray<CgDeviceScalars> d_cg_scalars;
+  CgPinnedStatus* h_cg_status_pinned = nullptr;
+
+  // Optional 2-level SPD Additive Schwarz coarse space (rigid 6-DOF per cluster + global blocks)
+  int coarse_num_clusters = 0;
+  int coarse_global_dim = 0;
+  int coarse_dim = 0;
+  int coarse_lwork = 0;
+  bool coarse_ready = false;
+  CudaArray<int> d_block_cluster_id;
+  CudaArray<int> d_block_global_coarse_off;
+  CudaArray<int> d_f_blk_img_idx;
+  CudaArray<double> d_cluster_center;
+  CudaArray<int> d_cluster_count;
+  CudaArray<double> d_coarse_col_norm2;
+  CudaArray<double> d_coarse_Z_pose;  // num_f_blocks * 36 (row-major 6x6 per pose block)
+  CudaArray<double> d_coarse_S;       // col-major coarse_dim x coarse_dim upper factor U
+  CudaArray<double> d_coarse_rhs;
+  CudaArray<double> d_coarse_work;
+  CudaArray<int> d_coarse_info;
 
   // Reusable prior scatter buffers
   CudaArray<int64_t> d_prior_s_offsets;
@@ -2315,6 +2712,10 @@ struct GpuBaCudaState {
     if (stream) {
       cudaStreamDestroy(stream);
       stream = nullptr;
+    }
+    if (h_cg_status_pinned) {
+      cudaFreeHost(h_cg_status_pinned);
+      h_cg_status_pinned = nullptr;
     }
   }
 
@@ -2388,6 +2789,13 @@ bool GpuBaInitStaticAndBuildUpperCsr(GpuBaCudaState* st, const GpuBaCudaInitDesc
   st->d_images.Upload(desc.images, size_t(desc.num_images), st->stream, "d_images");
   st->d_f_blk_pos.Upload(desc.f_blk_pos, size_t(desc.num_f_blocks), st->stream, "d_f_blk_pos");
   st->d_f_blk_size.Upload(desc.f_blk_size, size_t(desc.num_f_blocks), st->stream, "d_f_blk_size");
+  std::vector<int> f_img_idx(size_t(desc.num_f_blocks), -1);
+  for (int i = 0; i < desc.num_images; ++i) {
+    const int fb = desc.images[i].f_blk;
+    if (fb >= 0 && fb < desc.num_f_blocks)
+      f_img_idx[size_t(fb)] = i;
+  }
+  st->d_f_blk_img_idx.Upload(f_img_idx.data(), f_img_idx.size(), st->stream, "d_f_blk_img_idx");
   if (desc.bucket_counts[2] > 0) {
     st->d_bucket2_scratch_offsets.Upload(desc.bucket2_scratch_offsets,
                                          size_t(desc.bucket_counts[2]), st->stream,
@@ -2554,7 +2962,13 @@ bool GpuBaInitStaticAndBuildUpperCsr(GpuBaCudaState* st, const GpuBaCudaInitDesc
   st->d_dy.Alloc(size_t(desc.num_tracks) * 3, "d_dy");
   st->d_etf_dz.Alloc(size_t(desc.num_tracks) * 3, "d_etf_dz");
   st->d_dm_accum.Alloc(2, "d_dm_accum");
-  st->d_cg_scalars.Alloc(2, "d_cg_scalars");
+  st->d_cg_scalars.Alloc(1, "d_cg_scalars");
+  if (!st->h_cg_status_pinned) {
+    CheckCuda(cudaHostAlloc(reinterpret_cast<void**>(&st->h_cg_status_pinned),
+                            sizeof(CgPinnedStatus), cudaHostAllocDefault),
+              "h_cg_status_pinned");
+  }
+  *st->h_cg_status_pinned = CgPinnedStatus{};
 
   CheckCuda(cudaStreamSynchronize(st->stream), "init sync");
   if (out_num_upper_blocks)
@@ -3040,143 +3454,274 @@ void GpuBaUploadBcjValues(GpuBaCudaState* st, const double* csr_values, const do
               "H2D bcj_V");
 }
 
-GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double q_tolerance,
-                                       double r_tolerance) {
+void GpuBaInitCoarseSpace(GpuBaCudaState* st, const int* block_cluster_ids,
+                          int num_coarse_clusters, const int* global_coarse_offsets,
+                          int global_dim) {
   EnsureCudaDeviceOnCurrentThread();
-  const int N = st->total_f_tangent_dim;
-  if (N <= 0)
-    return {GpuBaLinearStatus::Success, 0};
+  st->coarse_ready = false;
+  const int D = num_coarse_clusters * 6 + global_dim;
+  if (D <= 0 || st->num_f_blocks <= 0 || D > 2048) {
+    st->coarse_num_clusters = 0;
+    st->coarse_global_dim = 0;
+    st->coarse_dim = 0;
+    return;
+  }
+  st->coarse_num_clusters = num_coarse_clusters;
+  st->coarse_global_dim = global_dim;
+  st->coarse_dim = D;
+  st->d_block_cluster_id.Upload(block_cluster_ids, size_t(st->num_f_blocks), st->stream,
+                                "d_block_cluster_id");
+  st->d_block_global_coarse_off.Upload(global_coarse_offsets, size_t(st->num_f_blocks), st->stream,
+                                       "d_block_global_coarse_off");
+  if (num_coarse_clusters > 0) {
+    st->d_cluster_center.Alloc(size_t(num_coarse_clusters) * 3, "d_cluster_center");
+    st->d_cluster_count.Alloc(size_t(num_coarse_clusters), "d_cluster_count");
+    st->d_coarse_col_norm2.Alloc(size_t(num_coarse_clusters) * 6, "d_coarse_col_norm2");
+    st->d_coarse_Z_pose.Alloc(size_t(st->num_f_blocks) * 36, "d_coarse_Z_pose");
+  }
+  st->d_coarse_S.Alloc(size_t(D) * size_t(D), "d_coarse_S");
+  st->d_coarse_rhs.Alloc(size_t(D), "d_coarse_rhs");
+  st->d_coarse_info.Alloc(1, "d_coarse_info");
+  int lwork = 0;
+  CheckCusolver(cusolverDnDpotrf_bufferSize(st->cusolver, CUBLAS_FILL_MODE_UPPER, D,
+                                            st->d_coarse_S.ptr, D, &lwork),
+                "coarse potrf_bufferSize");
+  st->coarse_lwork = std::max(1, lwork);
+  st->d_coarse_work.Alloc(size_t(st->coarse_lwork), "d_coarse_work");
+  CheckCuda(cudaStreamSynchronize(st->stream), "InitCoarseSpace sync");
+}
 
-  // b = -g_red, r = b, x (d_dz) = 0
+void GpuBaUpdateCoarseFactor(GpuBaCudaState* st) {
+  EnsureCudaDeviceOnCurrentThread();
+  st->coarse_ready = false;
+  const int D = st->coarse_dim;
+  if (D <= 0 || st->num_f_blocks <= 0)
+    return;
+  const int img_stride = st->shutter ? 13 : 7;
+  const int grid_f = (st->num_f_blocks + 255) / 256;
+  if (st->coarse_num_clusters > 0) {
+    st->d_cluster_center.Zero(st->stream, "zero cluster_center");
+    st->d_cluster_count.Zero(st->stream, "zero cluster_count");
+    st->d_coarse_col_norm2.Zero(st->stream, "zero coarse_col_norm2");
+    CoarseAccumClusterCentersKernel<<<grid_f, 256, 0, st->stream>>>(
+        st->num_f_blocks, st->d_block_cluster_id.ptr, st->d_f_blk_img_idx.ptr, st->d_images.ptr,
+        st->d_img_params.ptr, img_stride, st->d_cluster_center.ptr, st->d_cluster_count.ptr);
+    CheckCuda(cudaGetLastError(), "CoarseAccumClusterCentersKernel");
+    CoarseBuildZPoseKernel<<<grid_f, 256, 0, st->stream>>>(
+        st->num_f_blocks, st->d_block_cluster_id.ptr, st->d_f_blk_img_idx.ptr, st->d_images.ptr,
+        st->d_f_blk_pos.ptr, st->d_img_params.ptr, img_stride, st->d_s_f.ptr,
+        st->d_cluster_center.ptr, st->d_cluster_count.ptr, st->d_coarse_Z_pose.ptr,
+        st->d_coarse_col_norm2.ptr);
+    CheckCuda(cudaGetLastError(), "CoarseBuildZPoseKernel");
+    CoarseNormalizeZPoseKernel<<<grid_f, 256, 0, st->stream>>>(
+        st->num_f_blocks, st->d_block_cluster_id.ptr, st->d_f_blk_img_idx.ptr, st->d_images.ptr,
+        st->d_coarse_col_norm2.ptr, st->d_coarse_Z_pose.ptr);
+    CheckCuda(cudaGetLastError(), "CoarseNormalizeZPoseKernel");
+  }
+  st->d_coarse_S.Zero(st->stream, "zero d_coarse_S");
+  if (st->num_upper_blocks > 0) {
+    const int grid_b = (st->num_upper_blocks + 7) / 8;
+    CoarseAssembleMatrixKernel<<<grid_b, 256, 0, st->stream>>>(
+        st->num_upper_blocks, D, st->coarse_num_clusters, st->d_block_rb.ptr, st->d_col_blk.ptr,
+        st->d_val_offset.ptr, st->d_f_blk_size.ptr, st->d_block_cluster_id.ptr,
+        st->d_block_global_coarse_off.ptr,
+        st->coarse_num_clusters > 0 ? st->d_coarse_Z_pose.ptr : nullptr, st->d_S_vals.ptr,
+        st->d_coarse_S.ptr);
+    CheckCuda(cudaGetLastError(), "CoarseAssembleMatrixKernel");
+  }
+  CheckCusolver(cusolverDnDpotrf(st->cusolver, CUBLAS_FILL_MODE_UPPER, D, st->d_coarse_S.ptr, D,
+                                 st->d_coarse_work.ptr, st->coarse_lwork, st->d_coarse_info.ptr),
+                "coarse cusolverDnDpotrf");
+  int h_info = 0;
+  CheckCuda(cudaMemcpyAsync(&h_info, st->d_coarse_info.ptr, sizeof(int), cudaMemcpyDeviceToHost,
+                            st->stream),
+            "D2H coarse info");
+  CheckCuda(cudaStreamSynchronize(st->stream), "UpdateCoarseFactor sync");
+  st->coarse_ready = (h_info == 0);
+}
+
+namespace {
+
+GpuBaLinearResult SolveBcjPcgFp64Impl(GpuBaCudaState* st, int max_iters, double q_tolerance,
+                                      double r_tolerance, int inject_iter,
+                                      GpuBaPcgFaultKind fault, bool* out_host_mode_restored) {
+  EnsureCudaDeviceOnCurrentThread();
+  if (out_host_mode_restored)
+    *out_host_mode_restored = false;
+  const int N = st->total_f_tangent_dim;
+  if (N <= 0) {
+    if (out_host_mode_restored) {
+      cublasPointerMode_t mode = CUBLAS_POINTER_MODE_DEVICE;
+      CheckCublas(cublasGetPointerMode(st->cublas, &mode), "cublasGetPointerMode");
+      *out_host_mode_restored = (mode == CUBLAS_POINTER_MODE_HOST);
+    }
+    return {GpuBaLinearStatus::Success, 0};
+  }
+
+  // b = -g_red, r = b, x (d_dz) = 0, S_dz = 0
   NegateVectorKernel<<<(N + 255) / 256, 256, 0, st->stream>>>(N, st->d_g_red.ptr, st->d_cg_b.ptr,
                                                               st->d_cg_r.ptr);
   CheckCuda(cudaGetLastError(), "CG init NegateVectorKernel");
   st->d_dz.Zero(st->stream, "CG zero dz");
+  st->d_S_dz.Zero(st->stream, "CG zero S_dz");
 
   double norm_b = 0.0;
   CheckCublas(cublasDnrm2(st->cublas, N, st->d_cg_b.ptr, 1, &norm_b), "CG norm_b");
   CheckCuda(cudaStreamSynchronize(st->stream), "CG norm_b sync");
-  if (!std::isfinite(norm_b))
+  if (!std::isfinite(norm_b)) {
+    if (out_host_mode_restored) {
+      cublasPointerMode_t mode = CUBLAS_POINTER_MODE_DEVICE;
+      CheckCublas(cublasGetPointerMode(st->cublas, &mode), "cublasGetPointerMode");
+      *out_host_mode_restored = (mode == CUBLAS_POINTER_MODE_HOST);
+    }
     return {GpuBaLinearStatus::NumericalFailure, 0};
+  }
   if (norm_b == 0.0) {
-    st->d_S_dz.Zero(st->stream, "CG zero S_dz");
-    CheckCuda(cudaStreamSynchronize(st->stream), "CG zero sync");
+    if (out_host_mode_restored) {
+      cublasPointerMode_t mode = CUBLAS_POINTER_MODE_DEVICE;
+      CheckCublas(cublasGetPointerMode(st->cublas, &mode), "cublasGetPointerMode");
+      *out_host_mode_restored = (mode == CUBLAS_POINTER_MODE_HOST);
+    }
     return {GpuBaLinearStatus::Success, 0};
   }
 
-  const double one = 1.0, zero = 0.0;
+  const double one_host = 1.0, zero_host = 0.0;
   const double eff_rtol = (r_tolerance > 0.0) ? r_tolerance : 1e-14;
-  double last_rho = 0.0;
-  double Q_prev = 0.0;
-  double norm_r = norm_b;
+  CgDeviceScalars* d_sc = st->d_cg_scalars.ptr;
+  CgInitScalarsKernel<<<1, 1, 0, st->stream>>>(d_sc, norm_b, q_tolerance, eff_rtol);
+  CheckCuda(cudaGetLastError(), "CgInitScalarsKernel");
+
+  constexpr int kCheckStride = 8;
+  constexpr int kResetStride = 16;
+  const int grid = (N + 255) / 256;
   GpuBaLinearStatus status = GpuBaLinearStatus::NoConvergence;
   int iters_done = 0;
 
-  for (int iter = 1; iter <= max_iters; ++iter) {
-    iters_done = iter;
+  {
+    // Scope CUBLAS_POINTER_MODE_DEVICE so HOST mode is always restored on return or throw.
+    CublasPointerModeGuard ptr_mode_guard(st->cublas, CUBLAS_POINTER_MODE_DEVICE);
 
-    // 1. z = M^{-1} r = M_diag0^{-1} r + V (V^T r)
-    if (st->bcj_csr_nnz > 0) {
-      CheckCusparse(cusparseSpMV(st->cusparse, CUSPARSE_OPERATION_NON_TRANSPOSE, &one,
-                                 st->bcj_csr_mat, st->bcj_vec_r, &zero, st->bcj_vec_z, CUDA_R_64F,
-                                 CUSPARSE_SPMV_ALG_DEFAULT, st->d_bcj_spmv_buf.ptr),
-                    "CG cusparseSpMV");
-    } else {
-      st->d_cg_z.Zero(st->stream, "CG zero z");
-    }
-    if (st->bcj_global_dim > 0) {
-      CheckCublas(cublasDgemv(st->cublas, CUBLAS_OP_T, N, st->bcj_global_dim, &one,
-                              st->d_bcj_V.ptr, N, st->d_cg_r.ptr, 1, &zero, st->d_bcj_tmp_g.ptr, 1),
-                  "CG V^T r");
-      CheckCublas(cublasDgemv(st->cublas, CUBLAS_OP_N, N, st->bcj_global_dim, &one,
-                              st->d_bcj_V.ptr, N, st->d_bcj_tmp_g.ptr, 1, &one, st->d_cg_z.ptr, 1),
-                  "CG V tmp");
-    }
+    for (int iter = 1; iter <= max_iters; ++iter) {
+      iters_done = iter;
 
-    // 2. rho = r^T z
-    double rho = 0.0;
-    CheckCublas(cublasDdot(st->cublas, N, st->d_cg_r.ptr, 1, st->d_cg_z.ptr, 1, &rho), "CG rho");
-    CheckCuda(cudaStreamSynchronize(st->stream), "CG rho sync");
-    if (!std::isfinite(rho) || rho <= 0.0) {
-      if (iter > 1 && norm_r <= 1e-12 * norm_b) {
-        status = GpuBaLinearStatus::Success;
+      // 1. z = M^{-1} r = M_diag0^{-1} r + V (V^T r)
+      if (st->bcj_csr_nnz > 0) {
+        CheckCusparse(cusparseSpMV(st->cusparse, CUSPARSE_OPERATION_NON_TRANSPOSE, &one_host,
+                                   st->bcj_csr_mat, st->bcj_vec_r, &zero_host, st->bcj_vec_z,
+                                   CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT, st->d_bcj_spmv_buf.ptr),
+                      "CG cusparseSpMV");
       } else {
-        status = GpuBaLinearStatus::NumericalFailure;
+        st->d_cg_z.Zero(st->stream, "CG zero z");
       }
-      break;
-    }
+      if (st->bcj_global_dim > 0) {
+        CheckCublas(cublasDgemv(st->cublas, CUBLAS_OP_T, N, st->bcj_global_dim, &d_sc->one,
+                                st->d_bcj_V.ptr, N, st->d_cg_r.ptr, 1, &d_sc->zero,
+                                st->d_bcj_tmp_g.ptr, 1),
+                    "CG V^T r");
+        CheckCublas(cublasDgemv(st->cublas, CUBLAS_OP_N, N, st->bcj_global_dim, &d_sc->one,
+                                st->d_bcj_V.ptr, N, st->d_bcj_tmp_g.ptr, 1, &d_sc->one,
+                                st->d_cg_z.ptr, 1),
+                    "CG V tmp");
+      }
+      if (st->coarse_ready && st->coarse_dim > 0) {
+        const int grid_f = (st->num_f_blocks + 255) / 256;
+        st->d_coarse_rhs.Zero(st->stream, "CG zero coarse rhs");
+        CoarseRestrictKernel<<<grid_f, 256, 0, st->stream>>>(
+            st->num_f_blocks, st->coarse_num_clusters, st->d_f_blk_pos.ptr, st->d_f_blk_size.ptr,
+            st->d_block_cluster_id.ptr, st->d_block_global_coarse_off.ptr,
+            st->coarse_num_clusters > 0 ? st->d_coarse_Z_pose.ptr : nullptr, st->d_cg_r.ptr,
+            st->d_coarse_rhs.ptr);
+        CheckCuda(cudaGetLastError(), "CoarseRestrictKernel");
+        CheckCublas(cublasDtrsv(st->cublas, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
+                                CUBLAS_DIAG_NON_UNIT, st->coarse_dim, st->d_coarse_S.ptr,
+                                st->coarse_dim, st->d_coarse_rhs.ptr, 1),
+                    "CG coarse trsv T");
+        CheckCublas(cublasDtrsv(st->cublas, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                                CUBLAS_DIAG_NON_UNIT, st->coarse_dim, st->d_coarse_S.ptr,
+                                st->coarse_dim, st->d_coarse_rhs.ptr, 1),
+                    "CG coarse trsv N");
+        CoarseProlongKernel<<<grid_f, 256, 0, st->stream>>>(
+            st->num_f_blocks, st->coarse_num_clusters, st->d_f_blk_pos.ptr, st->d_f_blk_size.ptr,
+            st->d_block_cluster_id.ptr, st->d_block_global_coarse_off.ptr,
+            st->coarse_num_clusters > 0 ? st->d_coarse_Z_pose.ptr : nullptr, st->d_coarse_rhs.ptr,
+            st->d_cg_z.ptr);
+        CheckCuda(cudaGetLastError(), "CoarseProlongKernel");
+      }
 
-    // 3. p = (iter == 1) ? z : z + (rho / last_rho) * p
-    if (iter == 1) {
-      CheckCuda(cudaMemcpyAsync(st->d_cg_p.ptr, st->d_cg_z.ptr, size_t(N) * sizeof(double),
-                                cudaMemcpyDeviceToDevice, st->stream),
-                "CG p=z");
-    } else {
-      const double beta = rho / last_rho;
-      UpdateCgDirectionKernel<<<(N + 255) / 256, 256, 0, st->stream>>>(N, st->d_cg_z.ptr, beta,
-                                                                       st->d_cg_p.ptr);
+      // 2. rho = r^T z (device pointer mode, zero host sync)
+      CheckCublas(cublasDdot(st->cublas, N, st->d_cg_r.ptr, 1, st->d_cg_z.ptr, 1, &d_sc->rho),
+                  "CG rho");
+      if (fault != GpuBaPcgFaultKind::None && fault != GpuBaPcgFaultKind::PqZero &&
+          iter == inject_iter) {
+        CgInjectFaultKernel<<<1, 1, 0, st->stream>>>(d_sc, static_cast<int>(fault));
+        CheckCuda(cudaGetLastError(), "CgInjectFaultKernel rho");
+      }
+      CgComputeBetaKernel<<<1, 1, 0, st->stream>>>(d_sc, iter);
+      CheckCuda(cudaGetLastError(), "CgComputeBetaKernel");
+
+      // 3. p = (iter == 1) ? z : z + beta * p (or exact 0 when stopped)
+      UpdateCgDirectionKernel<<<grid, 256, 0, st->stream>>>(
+          N, st->d_cg_z.ptr, d_sc, iter == 1 ? 1 : 0, st->d_cg_p.ptr);
       CheckCuda(cudaGetLastError(), "UpdateCgDirectionKernel");
-    }
-    last_rho = rho;
 
-    // 4. q = S * p, pq = p^T q
-    SymmetricBlockCsrSpMvDev(st, st->d_cg_p.ptr, st->d_cg_q.ptr);
-    double pq = 0.0;
-    CheckCublas(cublasDdot(st->cublas, N, st->d_cg_p.ptr, 1, st->d_cg_q.ptr, 1, &pq), "CG pq");
-    CheckCuda(cudaStreamSynchronize(st->stream), "CG pq sync");
-    if (!std::isfinite(pq) || pq <= 0.0) {
-      if (iter > 1 && norm_r <= 1e-12 * norm_b) {
-        status = GpuBaLinearStatus::Success;
+      // 4. q = S * p, pq = p^T q (device pointer mode, zero host sync)
+      SymmetricBlockCsrSpMvDev(st, st->d_cg_p.ptr, st->d_cg_q.ptr);
+      CheckCublas(cublasDdot(st->cublas, N, st->d_cg_p.ptr, 1, st->d_cg_q.ptr, 1, &d_sc->pq),
+                  "CG pq");
+      if (fault == GpuBaPcgFaultKind::PqZero && iter == inject_iter) {
+        CgInjectFaultKernel<<<1, 1, 0, st->stream>>>(d_sc, static_cast<int>(fault));
+        CheckCuda(cudaGetLastError(), "CgInjectFaultKernel pq");
+      }
+      CgComputeAlphaKernel<<<1, 1, 0, st->stream>>>(d_sc, iter);
+      CheckCuda(cudaGetLastError(), "CgComputeAlphaKernel");
+
+      // 5. x += alpha * p, r update (guarded residual reset aligned every 16 iters)
+      if (iter % kResetStride == 0) {
+        CheckCublas(cublasDaxpy(st->cublas, N, &d_sc->alpha, st->d_cg_p.ptr, 1, st->d_dz.ptr, 1),
+                    "CG axpy x");
+        SymmetricBlockCsrSpMvDev(st, st->d_dz.ptr, st->d_S_dz.ptr);
+        ComputeResidualResetKernel<<<grid, 256, 0, st->stream>>>(
+            N, d_sc, st->d_cg_b.ptr, st->d_S_dz.ptr, st->d_cg_r.ptr);
+        CheckCuda(cudaGetLastError(), "ComputeResidualResetKernel");
       } else {
-        status = GpuBaLinearStatus::NumericalFailure;
+        UpdateCgXAndRKernel<<<grid, 256, 0, st->stream>>>(
+            N, d_sc, st->d_cg_p.ptr, st->d_cg_q.ptr, st->d_dz.ptr, st->d_cg_r.ptr);
+        CheckCuda(cudaGetLastError(), "UpdateCgXAndRKernel");
       }
-      break;
-    }
 
-    // 5. x += alpha * p, r update (with residual reset every 10 iters)
-    const double alpha = rho / pq;
-    if (iter % 10 == 0) {
-      CheckCublas(cublasDaxpy(st->cublas, N, &alpha, st->d_cg_p.ptr, 1, st->d_dz.ptr, 1),
-                  "CG axpy x");
-      SymmetricBlockCsrSpMvDev(st, st->d_dz.ptr, st->d_S_dz.ptr);
-      ComputeResidualResetKernel<<<(N + 255) / 256, 256, 0, st->stream>>>(
-          N, st->d_cg_b.ptr, st->d_S_dz.ptr, st->d_cg_r.ptr);
-      CheckCuda(cudaGetLastError(), "ComputeResidualResetKernel");
-    } else {
-      UpdateCgXAndRKernel<<<(N + 255) / 256, 256, 0, st->stream>>>(
-          N, alpha, st->d_cg_p.ptr, st->d_cg_q.ptr, st->d_dz.ptr, st->d_cg_r.ptr);
-      CheckCuda(cudaGetLastError(), "UpdateCgXAndRKernel");
-    }
+      // 6. Compute Q_k = -0.5 * x^T (b + r) and ||r||_2 and latch stop_flag on device
+      ComputeCgQuadAndNormKernel<<<grid, 256, 0, st->stream>>>(
+          N, d_sc, st->d_dz.ptr, st->d_cg_b.ptr, st->d_cg_r.ptr, &d_sc->accum_q, &d_sc->accum_r);
+      CheckCuda(cudaGetLastError(), "ComputeCgQuadAndNormKernel");
+      CgEvaluateConvergenceKernel<<<1, 1, 0, st->stream>>>(d_sc, iter);
+      CheckCuda(cudaGetLastError(), "CgEvaluateConvergenceKernel");
 
-    // 6. Compute Q_k = -0.5 * x^T (b + r) and ||r||_2 in one fused pass
-    st->d_cg_scalars.Zero(st->stream, "CG zero scalars");
-    ComputeCgQuadAndNormKernel<<<(N + 255) / 256, 256, 0, st->stream>>>(
-        N, st->d_dz.ptr, st->d_cg_b.ptr, st->d_cg_r.ptr, st->d_cg_scalars.ptr);
-    CheckCuda(cudaGetLastError(), "ComputeCgQuadAndNormKernel");
-    double h_sc[2] = {0.0, 0.0};
-    CheckCuda(cudaMemcpyAsync(h_sc, st->d_cg_scalars.ptr, 2 * sizeof(double),
-                              cudaMemcpyDeviceToHost, st->stream),
-              "D2H CG scalars");
-    CheckCuda(cudaStreamSynchronize(st->stream), "CG iter sync");
-
-    const double Q_k = -0.5 * h_sc[0];
-    norm_r = std::sqrt(std::max(0.0, h_sc[1]));
-    if (!std::isfinite(Q_k) || !std::isfinite(norm_r)) {
-      status = GpuBaLinearStatus::NumericalFailure;
-      break;
-    }
-    if (q_tolerance > 0.0 && iter > 1 && Q_k < 0.0 && Q_k < Q_prev) {
-      const double zeta = double(iter) * (Q_k - Q_prev) / Q_k;
-      if (zeta <= q_tolerance) {
-        status = GpuBaLinearStatus::Success;
-        break;
+      // Adaptive pinned host sync: 1, 2, 4, 8, 16, 24, 32, ... (and final max_iters)
+      const bool check_host =
+          (iter == 1 || iter == 2 || iter == 4 || iter == 8 ||
+           (iter >= 16 && (iter % kCheckStride) == 0) || iter == max_iters);
+      if (check_host) {
+        CheckCuda(cudaMemcpyAsync(st->h_cg_status_pinned, &d_sc->stop_flag,
+                                  sizeof(CgPinnedStatus), cudaMemcpyDeviceToHost, st->stream),
+                  "D2H CG status");
+        CheckCuda(cudaStreamSynchronize(st->stream), "CG strided sync");
+        const int stop_flag = st->h_cg_status_pinned->stop_flag;
+        if (stop_flag != 0) {
+          iters_done = st->h_cg_status_pinned->stop_iter;
+          if (stop_flag == 1 || stop_flag == 2 || stop_flag == 3)
+            status = GpuBaLinearStatus::Success;
+          else
+            status = GpuBaLinearStatus::NumericalFailure;
+          break;
+        }
       }
     }
-    Q_prev = Q_k;
-    if (norm_r <= eff_rtol * norm_b) {
-      status = GpuBaLinearStatus::Success;
-      break;
-    }
+  }  // CublasPointerModeGuard restores CUBLAS_POINTER_MODE_HOST here
+
+  if (out_host_mode_restored) {
+    cublasPointerMode_t mode = CUBLAS_POINTER_MODE_DEVICE;
+    CheckCublas(cublasGetPointerMode(st->cublas, &mode), "cublasGetPointerMode");
+    *out_host_mode_restored = (mode == CUBLAS_POINTER_MODE_HOST);
   }
 
   // Always populate exact d_S_dz = S * d_dz before exit so algebraic model_cost_change is exact
@@ -3186,6 +3731,22 @@ GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double
     CheckCuda(cudaStreamSynchronize(st->stream), "CG final S*dz sync");
   }
   return {status, iters_done};
+}
+
+}  // namespace
+
+GpuBaLinearResult GpuBaSolveBcjPcgFp64(GpuBaCudaState* st, int max_iters, double q_tolerance,
+                                       double r_tolerance) {
+  return SolveBcjPcgFp64Impl(st, max_iters, q_tolerance, r_tolerance, -1, GpuBaPcgFaultKind::None,
+                             nullptr);
+}
+
+GpuBaLinearResult GpuBaSolveBcjPcgWithBreakdownForTest(GpuBaCudaState* st, int max_iters,
+                                                       double q_tolerance, double r_tolerance,
+                                                       int inject_iter, GpuBaPcgFaultKind fault,
+                                                       bool* out_host_mode_restored) {
+  return SolveBcjPcgFp64Impl(st, max_iters, q_tolerance, r_tolerance, inject_iter, fault,
+                             out_host_mode_restored);
 }
 
 bool GpuBaBackSubstituteAndModelCostChange(GpuBaCudaState* st, double radius,

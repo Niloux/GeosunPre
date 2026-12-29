@@ -111,6 +111,7 @@ struct GpuBaTestHooks {
   int force_dense_max_cols = -1;
   bool force_dense_cholesky_failure = false;
   int override_max_cg_iters = -1;
+  bool disable_dynamic_forcing = false;
 };
 
 // Pure-FP64 GPU fused Schur Bundle Adjustment entry point.
@@ -181,5 +182,34 @@ GpuBaSolverTestReport InspectGpuBaSolversForTest(
 CeresBackSubReference ComputeCeresBackSubReferenceForTest(
     const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
     const OptimizationOptions& opt, double radius, const Eigen::VectorXd& dz_scaled);
+
+struct GpuBaPcgBreakdownReport {
+  bool ok = false;
+  Eigen::VectorXd dz_ref_iter10;
+  GpuBaLinearStatus pq_zero_status = GpuBaLinearStatus::Success;
+  int pq_zero_iters = 0;
+  Eigen::VectorXd dz_pq_zero;
+  Eigen::VectorXd s_dz_pq_zero;
+  bool pq_zero_host_mode_restored = false;
+  GpuBaLinearStatus rho_neg_status = GpuBaLinearStatus::Success;
+  int rho_neg_iters = 0;
+  Eigen::VectorXd dz_rho_neg;
+  bool rho_neg_host_mode_restored = false;
+  GpuBaLinearStatus rho_nan_status = GpuBaLinearStatus::Success;
+  int rho_nan_iters = 0;
+  Eigen::VectorXd dz_rho_nan;
+  bool rho_nan_host_mode_restored = false;
+  GpuBaLinearStatus first_iter_nan_status = GpuBaLinearStatus::Success;
+  int first_iter_nan_iters = 0;
+  Eigen::VectorXd dz_first_iter_nan;
+  bool first_iter_nan_host_mode_restored = false;
+};
+
+GpuBaPcgBreakdownReport InspectGpuBaPcgBreakdownForTest(
+    const Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+    const OptimizationOptions& opt, double radius);
+
+Json OptimizeCeresReferenceForTest(Reconstruction& m, const std::array<Camera, 2>& initial,
+                                   const std::string& stage, const OptimizationOptions& opt);
 
 }  // namespace geosun

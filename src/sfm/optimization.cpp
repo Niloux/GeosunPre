@@ -140,12 +140,9 @@ std::vector<RelativePositionPrior> BuildRelativePositionPriors(
   }
   return priors;
 }
-Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
-              const OptimizationOptions& opt) {
-  if (opt.variable_images.empty() && m.Registered() >= 64) {
-    if (auto gpu_report = TryOptimizeGpuSchur(m, initial, stage, opt); gpu_report.has_value())
-      return *gpu_report;
-  }
+namespace {
+Json OptimizeCeresImpl(Reconstruction& m, const std::array<Camera, 2>& initial,
+                       const std::string& stage, const OptimizationOptions& opt) {
   const int workers = opt.workers;
   const int iterations = opt.iterations;
   const auto& variable_images = opt.variable_images;
@@ -575,5 +572,20 @@ Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std
           {"function_tolerance", options.function_tolerance},
           {"iteration_profile", iteration_profile},
           {"converged", summary.termination_type == ceres::CONVERGENCE && !cg_truncated_termination}};
+}
+}  // namespace
+
+Json Optimize(Reconstruction& m, const std::array<Camera, 2>& initial, const std::string& stage,
+              const OptimizationOptions& opt) {
+  if (opt.variable_images.empty() && m.Registered() >= 64) {
+    if (auto gpu_report = TryOptimizeGpuSchur(m, initial, stage, opt); gpu_report.has_value())
+      return *gpu_report;
+  }
+  return OptimizeCeresImpl(m, initial, stage, opt);
+}
+
+Json OptimizeCeresReferenceForTest(Reconstruction& m, const std::array<Camera, 2>& initial,
+                                   const std::string& stage, const OptimizationOptions& opt) {
+  return OptimizeCeresImpl(m, initial, stage, opt);
 }
 }  // namespace geosun
