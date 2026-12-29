@@ -417,5 +417,6 @@ void TestFrontendFusedComposeFullMaskBitExactParity();
 void TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject();
 void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene();
 void TestGpuPhotometricNormalizeAndSupervisionDownsampleParity();
+void TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly();
 
 }  // namespace geosun

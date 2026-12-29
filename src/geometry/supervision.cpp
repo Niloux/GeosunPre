@@ -57,7 +57,7 @@ constexpr int GeoSkyIgnoreMarginGridPx = 2;
 constexpr double FarHorizonMinWorldRayZ = -0.35;
 constexpr double FarHorizonExitRatio = 0.50;
 constexpr double FarHorizonMinDepthM = 8.0;
-constexpr int OutOfBoxIgnoreVersion = 1;
+constexpr int OutOfBoxIgnoreVersion = 2;
 constexpr int PhotometricBlindVersion = 1;
 constexpr int LasVerificationVersion = 2;
 constexpr double OutOfBoxLasMarginM = 1.0;
@@ -1786,14 +1786,6 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose,
   }
   return filtered;
 }
-struct MaskFusionCounts {
-  uint64_t sky_promoted = 0;
-  uint64_t oob_ignored = 0;
-  uint64_t solid_keep = 0;
-  uint64_t transition_keep = 0;
-  uint64_t see_through_transition = 0;
-  uint64_t total_pixels = 0;
-};
 Image BuildUpperGeoNoLasGrid(const MonocularLens& lens, const Pose& pose,
                              const std::vector<Eigen::Matrix3d>& r_neg, int axis,
                              const Image& geo_sky, const Image* las_depth,
@@ -1882,14 +1874,12 @@ bool IsDistantNoLasBelowHorizonLocal(const Eigen::Vector3d& c_loc,
          double(metric_depth) > FarHorizonMinDepthM;
 }
 
-MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
-                                const std::vector<Eigen::Matrix3d>& r_neg, int axis,
-                                const Image& geo_sky, const Image& geo_invalid,
-                                const Image& geo_see_through,
-                                const Image* las_depth, const Image* metric_depth,
-                                const RoiCropBox* roi_box, const Image* oob_grid,
-                                const Image& raw_ignore_grid, Image full_mask,
-                                const fs::path& dst_mask_path) {
+OutdoorMaskFusionSummary FuseGeoSkyMaskInPlace(
+    const MonocularLens& lens, const Pose& pose, const std::vector<Eigen::Matrix3d>& r_neg,
+    int axis, const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
+    const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
+    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask,
+    const fs::path& dst_mask_path) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
@@ -1907,30 +1897,16 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
   const Image geo_sky_eroded =
       BuildUpperGeoNoLasGrid(lens, pose, r_neg, axis, geo_sky, las_depth, raw_ignore_grid);
   const bool apply_sky = CountNonZero(geo_sky_eroded) > 0;
-  const bool apply_oob = oob_grid && !oob_grid->Empty() && CountNonZero(*oob_grid) > 0;
   uint64_t promoted = 0;
-  uint64_t oob_ignored = 0;
-  if (apply_sky || apply_oob) {
-    std::vector<uint8_t> sky_row_nz(size_t(h), 0), oob_row_nz(size_t(h), 0);
-    if (apply_sky) {
-      for (int gy = 0; gy < h; ++gy) {
-        const uint8_t* r = geo_sky_eroded.Row<uint8_t>(gy);
-        for (int gx = 0; gx < w; ++gx)
-          if (r[gx]) {
-            sky_row_nz[size_t(gy)] = 1;
-            break;
-          }
-      }
-    }
-    if (apply_oob) {
-      for (int gy = 0; gy < h; ++gy) {
-        const uint8_t* r = oob_grid->Row<uint8_t>(gy);
-        for (int gx = 0; gx < w; ++gx)
-          if (r[gx]) {
-            oob_row_nz[size_t(gy)] = 1;
-            break;
-          }
-      }
+  if (apply_sky) {
+    std::vector<uint8_t> sky_row_nz(size_t(h), 0);
+    for (int gy = 0; gy < h; ++gy) {
+      const uint8_t* r = geo_sky_eroded.Row<uint8_t>(gy);
+      for (int gx = 0; gx < w; ++gx)
+        if (r[gx]) {
+          sky_row_nz[size_t(gy)] = 1;
+          break;
+        }
     }
     const auto x_lin = BuildLinearSpans(w, full_w);
     const auto y_lin = BuildLinearSpans(h, full_h);
@@ -1949,26 +1925,19 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
     for (int y = 0; y < full_h; ++y) {
       const auto& ys = y_lin[size_t(y)];
       const bool row_sky =
-          apply_sky && (sky_row_nz[size_t(ys.i0)] != 0 || sky_row_nz[size_t(ys.i1)] != 0);
-      const bool row_oob =
-          apply_oob && (oob_row_nz[size_t(ys.i0)] != 0 || oob_row_nz[size_t(ys.i1)] != 0);
-      if (!row_sky && !row_oob)
+          sky_row_nz[size_t(ys.i0)] != 0 || sky_row_nz[size_t(ys.i1)] != 0;
+      if (!row_sky)
         continue;
-      const uint8_t* sky_r0 = row_sky ? geo_sky_eroded.Row<uint8_t>(ys.i0) : nullptr;
-      const uint8_t* sky_r1 = row_sky ? geo_sky_eroded.Row<uint8_t>(ys.i1) : nullptr;
-      const uint8_t* oob_r0 = row_oob ? oob_grid->Row<uint8_t>(ys.i0) : nullptr;
-      const uint8_t* oob_r1 = row_oob ? oob_grid->Row<uint8_t>(ys.i1) : nullptr;
+      const uint8_t* sky_r0 = geo_sky_eroded.Row<uint8_t>(ys.i0);
+      const uint8_t* sky_r1 = geo_sky_eroded.Row<uint8_t>(ys.i1);
       uint8_t* row = full_mask.Row<uint8_t>(y);
       for (int x = 0; x < full_w; ++x) {
         if (row[x] != 255)
           continue;
         const auto& xs = x_lin[size_t(x)];
-        if (row_sky && eval_lin_ge128(sky_r0, sky_r1, ys, xs)) {
+        if (eval_lin_ge128(sky_r0, sky_r1, ys, xs)) {
           row[x] = 128;
           ++promoted;
-        } else if (row_oob && eval_lin_ge128(oob_r0, oob_r1, ys, xs)) {
-          row[x] = 0;
-          ++oob_ignored;
         }
       }
     }
@@ -2032,11 +2001,18 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
+  // Outdoor out-of-box regions demote from Solid Keep (255) to Transition Keep (192) instead of
+  // Ignore (0), keeping symmetric multi-view RGB carving across near and far cameras while
+  // letting downstream ROI weighting (0.05x) and final export crop handle exterior background.
   const bool has_oob = oob_grid && !oob_grid->Empty();
+  Image oob_demoted_grid;
   if (has_oob) {
+    oob_demoted_grid = Image::Create(w, h, 1, PixelType::U8, true);
     for (size_t i = 0; i < solid_grid.Pixels(); ++i) {
-      if (oob_grid->bytes[i])
+      if (oob_grid->bytes[i] && solid_grid.bytes[i]) {
         solid_grid.bytes[i] = 0;
+        oob_demoted_grid.bytes[i] = 255;
+      }
     }
   }
   // Demote connected see-through transparent regions (glass curtain walls, windows, backboards)
@@ -2070,9 +2046,11 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
   uint64_t solid_keep = 0;
   uint64_t transition_keep = 0;
   uint64_t see_through_transition = 0;
+  uint64_t oob_demoted = 0;
   for (int y = 0; y < full_h; ++y) {
     const int sy = std::min(int(std::floor(y * sy_scale)), h - 1);
     const uint8_t* solid_row = solid_grid.Row<uint8_t>(sy);
+    const uint8_t* oob_dem_row = has_oob ? oob_demoted_grid.Row<uint8_t>(sy) : nullptr;
     const uint8_t* st_row = has_see_through ? see_through_filtered.Row<uint8_t>(sy) : nullptr;
     const uint8_t* rim_row = has_sky_rim ? sky_rim_full.Row<uint8_t>(y) : nullptr;
     uint8_t* row = full_mask.Row<uint8_t>(y);
@@ -2087,6 +2065,8 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
           ++transition_keep;
           if (!non_solid && !is_rim && is_st)
             ++see_through_transition;
+          else if (oob_dem_row && oob_dem_row[sx] != 0 && !is_rim && !is_st)
+            ++oob_demoted;
         } else {
           ++solid_keep;
         }
@@ -2094,9 +2074,21 @@ MaskFusionCounts FuseGeoSkyMask(const MonocularLens& lens, const Pose& pose,
     }
   }
 
-  WriteImage(dst_mask_path, full_mask, 1);
-  return {promoted, oob_ignored, solid_keep, transition_keep, see_through_transition,
+  return {promoted, oob_demoted, solid_keep, transition_keep, see_through_transition,
           uint64_t(full_n)};
+}
+
+OutdoorMaskFusionSummary FuseGeoSkyMask(
+    const MonocularLens& lens, const Pose& pose, const std::vector<Eigen::Matrix3d>& r_neg,
+    int axis, const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
+    const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
+    const Image* oob_grid, const Image& raw_ignore_grid, Image full_mask,
+    const fs::path& dst_mask_path) {
+  const auto counts = FuseGeoSkyMaskInPlace(
+      lens, pose, r_neg, axis, geo_sky, geo_invalid, geo_see_through, las_depth, metric_depth,
+      roi_box, oob_grid, raw_ignore_grid, full_mask, dst_mask_path);
+  WriteImage(dst_mask_path, full_mask, 1);
+  return counts;
 }
 
 struct WrittenSupervision {
@@ -2104,6 +2096,7 @@ struct WrittenSupervision {
   Json row;
   uint64_t sky_promoted_pixels = 0;
   uint64_t oob_ignored_pixels = 0;
+  uint64_t oob_demoted_pixels = 0;
   uint64_t solid_keep_pixels = 0;
   uint64_t transition_keep_pixels = 0;
   uint64_t see_through_transition_pixels = 0;
@@ -2243,6 +2236,17 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
     }
   }
   return oob_ignored;
+}
+OutdoorMaskFusionSummary FuseOutdoorMaskInPlace(
+    const Camera& source_camera, const Camera& grid_camera, const Pose& pose,
+    const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
+    const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
+    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask) {
+  const MonocularLens lens = PlanMonocularLens(
+      source_camera, grid_camera, std::max(grid_camera.width, grid_camera.height));
+  return FuseGeoSkyMaskInPlace(
+      lens, pose, {}, 0, geo_sky, geo_invalid, geo_see_through, las_depth, metric_depth,
+      roi_box, oob_grid, raw_ignore_grid, full_mask, fs::path("<in-memory>"));
 }
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
                                 float raw_las_depth, bool geo_invalid, float metric_depth,
@@ -3569,6 +3573,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t sky_promoted_pixels = 0, sky_total_pixels = 0, sky_promoted_images = 0;
   uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0, see_through_transition_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
+  uint64_t oob_demoted_pixels = 0, oob_demoted_images = 0;
   size_t done = 0;
   size_t max_grid_pixels = 0;
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
@@ -3595,6 +3600,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     normal_pixels += written.row.at("normal_pixels").get<uint64_t>();
     sky_promoted_pixels += written.sky_promoted_pixels;
     oob_ignored_pixels += written.oob_ignored_pixels;
+    oob_demoted_pixels += written.oob_demoted_pixels;
     solid_keep_pixels += written.solid_keep_pixels;
     transition_keep_pixels += written.transition_keep_pixels;
     see_through_transition_pixels += written.see_through_transition_pixels;
@@ -3603,6 +3609,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       ++sky_promoted_images;
     if (written.oob_ignored_pixels > 0)
       ++oob_ignored_images;
+    if (written.oob_demoted_pixels > 0)
+      ++oob_demoted_images;
     rows[written.id] = std::move(written.row);
     ++done;
     if (done % 16 == 0 || done == model.Registered())
@@ -3961,8 +3969,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                         {"depth_pixels", valid.first},
                         {"normal_pixels", valid.second},
                         {"monocular", std::move(ssi.report)}};
-            uint64_t sky_promoted = 0, oob_ignored = 0, solid_keep = 0, transition_keep = 0,
-                     see_through_transition = 0, sky_total = 0;
+            uint64_t sky_promoted = 0, oob_ignored = 0, oob_demoted = 0, solid_keep = 0,
+                     transition_keep = 0, see_through_transition = 0, sky_total = 0;
             if (fuse_sky) {
               const Image* oob_ptr = oob_grid.Empty() ? nullptr : &oob_grid;
               const auto counts = FuseGeoSkyMask(
@@ -3970,7 +3978,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                   las_ptr, &ssi.metric_depth, roi_ptr, oob_ptr, raw_ignore_grid,
                   std::move(full_mask), dst_mask);
               sky_promoted = counts.sky_promoted;
-              oob_ignored = counts.oob_ignored;
+              oob_demoted = counts.oob_demoted;
               solid_keep = counts.solid_keep;
               transition_keep = counts.transition_keep;
               see_through_transition = counts.see_through_transition;
@@ -3980,8 +3988,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               row["transition_keep_pixels"] = transition_keep;
               if (see_through_transition > 0)
                 row["see_through_transition_pixels"] = see_through_transition;
-              if (row_apply_oob)
+              if (row_apply_oob) {
                 row["out_of_box_ignored_pixels"] = oob_ignored;
+                if (oob_demoted > 0)
+                  row["out_of_box_demoted_pixels"] = oob_demoted;
+              }
             } else if (write_mask) {
               Image combined = Image::Create(w, h, 1, PixelType::U8, true);
               const size_t grid_n = combined.Pixels();
@@ -4000,6 +4011,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                       std::move(row),
                                       sky_promoted,
                                       oob_ignored,
+                                      oob_demoted,
                                       solid_keep,
                                       transition_keep,
                                       see_through_transition,
@@ -4085,11 +4097,14 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     summary["out_of_box_ignore"] = {
         {"enabled", apply_oob || !options.fuse_geo_sky},
         {"version", OutOfBoxIgnoreVersion},
+        {"outdoor_mask_mode", "transition_demote"},
         {"las_margin_m", OutOfBoxLasMarginM},
         {"depth_margin_m", OutOfBoxDepthMarginM},
         {"min_comp_area", OutOfBoxMinCompArea},
         {"images_ignored", oob_ignored_images},
         {"ignored_pixels", oob_ignored_pixels},
+        {"images_demoted", oob_demoted_images},
+        {"demoted_pixels", oob_demoted_pixels},
         {"total_pixels", sky_total_pixels},
         {"ignored_ratio",
          sky_total_pixels ? double(oob_ignored_pixels) / double(sky_total_pixels) : 0.0}};

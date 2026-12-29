@@ -1006,6 +1006,87 @@ void TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore() {
 }
 
 
+void TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly() {
+  // 128x128 outdoor fisheye source mapped onto 64x64 supervision grid; camera looks horizontally
+  // (+Z_cam = +X_world, +Y_cam = -Z_world => top half rays point upward, bottom half downward).
+  Camera src;
+  src.label = "L";
+  src.width = 128;
+  src.height = 128;
+  src.params = {40.0, 40.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+  src.principal_offset = {0.0, 0.0};
+  const Camera grid = MapCamera(src, 64);
+
+  // Proper SO(3) R_cw: +X_cam = -Y_world, +Y_cam = -Z_world, +Z_cam = +X_world,
+  // so det(R_cw) = +1 and up_cam = R_cw.col(2) = (0, -1, 0).
+  Eigen::Matrix3d r_cw;
+  r_cw << 0.0, -1.0, 0.0,
+          0.0,  0.0, -1.0,
+          1.0,  0.0, 0.0;
+  Pose pose;
+  pose.Set(Eigen::Quaterniond(r_cw), Eigen::Vector3d::Zero());
+
+  Image geo_sky = Image::Create(64, 64, 1, PixelType::U8, true);
+  for (int y = 4; y < 24; ++y)
+    for (int x = 20; x < 44; ++x)
+      geo_sky.At<uint8_t>(y, x) = 255;
+  Image geo_invalid = Image::Create(64, 64, 1, PixelType::U8, true);
+  Image geo_see_through = Image::Create(64, 64, 1, PixelType::U8, true);
+  Image raw_ignore_grid = Image::Create(64, 64, 1, PixelType::U8, true);
+  // Pre-existing ignore patch in top-left corner of source mask.
+  for (int y = 0; y < 8; ++y)
+    for (int x = 0; x < 8; ++x)
+      raw_ignore_grid.At<uint8_t>(y, x) = 255;
+
+  // OOB patch covering right side of the solid lower hemisphere (grid x in [36, 56), y in [40, 60)).
+  Image oob_grid = Image::Create(64, 64, 1, PixelType::U8, true);
+  for (int y = 40; y < 60; ++y)
+    for (int x = 36; x < 56; ++x)
+      oob_grid.At<uint8_t>(y, x) = 255;
+
+  // Full-resolution static mask: mostly 255, with an explicit 0 ignore corner [0..16)x[0..16)
+  // and a pre-existing 128 sky strip [0..8)x[96..128).
+  Image full_mask = Image::Create(128, 128, 1, PixelType::U8, false);
+  std::fill(full_mask.bytes.begin(), full_mask.bytes.end(), uint8_t(255));
+  uint64_t initial_zeros = 0;
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 16; ++x) {
+      full_mask.At<uint8_t>(y, x) = 0;
+      ++initial_zeros;
+    }
+  }
+  for (int y = 0; y < 8; ++y)
+    for (int x = 96; x < 128; ++x)
+      full_mask.At<uint8_t>(y, x) = 128;
+
+  const auto summary = FuseOutdoorMaskInPlace(
+      src, grid, pose, geo_sky, geo_invalid, geo_see_through,
+      nullptr, nullptr, nullptr, &oob_grid, raw_ignore_grid, full_mask);
+
+  uint64_t final_zeros = 0;
+  for (uint8_t v : full_mask.bytes) {
+    Require(v == 0 || v == 128 || v == 192 || v == 255,
+            "Outdoor fused mask must stay strictly in {0, 128, 192, 255}");
+    if (v == 0)
+      ++final_zeros;
+  }
+  Require(final_zeros == initial_zeros,
+          "Outdoor OOB must never punch new 0 (Ignore) holes into static 255 pixels");
+  Require(summary.sky_promoted > 0, "Expected upper geo_sky patch to promote 255 -> 128");
+  Require(summary.oob_demoted > 0, "Expected outdoor OOB patch to demote Solid 255 -> Transition 192");
+  Require(summary.solid_keep > 0, "Expected uncovered lower-hemisphere ground to stay Solid 255");
+  // Spot-check interior of OOB patch (full-res x in [76..108], y in [84..116]) -> strictly 192.
+  Require(full_mask.At<uint8_t>(96, 88) == 192,
+          "Outdoor OOB pixel must be demoted to 192 (Transition Keep)");
+  // Spot-check uncovered lower-hemisphere solid ground (full-res x=32, y=96) -> strictly 255.
+  Require(full_mask.At<uint8_t>(96, 32) == 255,
+          "Uncovered solid ground pixel must remain 255 (Solid Keep)");
+  // Spot-check promoted geo_sky center (grid x=32, y=14 -> full-res x=64, y=28) -> strictly 128.
+  Require(full_mask.At<uint8_t>(28, 64) == 128,
+          "Upper geo_sky center must be promoted to 128 (Sky)");
+}
+
+
 void TestSupervisionOutdoorBelowHorizonNoLasValleyGuard() {
   Pose pose;
   pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());

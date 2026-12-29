@@ -15,8 +15,9 @@ class LasDriftWarp;
 struct SupervisionOptions {
   // Fuse monocular sky into delivered outdoor masks when sky.kept is true.
   bool fuse_geo_sky = false;
-  // Ignore static pixels whose aligned monocular depth exits the ROI cropbox (and on indoor scenes
-  // also no-LAS upper-hemisphere monocular sky regions through doorways/windows).
+  // Zero supervision maps where aligned monocular depth exits the ROI cropbox; on outdoor scenes
+  // demote those static pixels from Solid Keep (255) to Transition Keep (192) instead of Ignore (0),
+  // while on closed indoor scenes map out-of-box and upper no-LAS sky doorways/windows to 0.
   bool ignore_out_of_box = false;
   int max_size = 1024, boundary = 4;
   int cache_mb = 4096;
@@ -78,6 +79,21 @@ LasSlabPlan EvaluateLasSlabPlan(size_t free_bytes, uint64_t max_bin, bool has_re
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
 // Upsamples a supervision-grid ignore mask and maps static 255 pixels to 0 (never 128/192).
 uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mask);
+struct OutdoorMaskFusionSummary {
+  uint64_t sky_promoted = 0;
+  uint64_t oob_demoted = 0;
+  uint64_t solid_keep = 0;
+  uint64_t transition_keep = 0;
+  uint64_t see_through_transition = 0;
+  uint64_t total_pixels = 0;
+};
+// Applies outdoor geo-sky promotion (255 -> 128) and Solid (255) vs Transition (192) band
+// subdivision in place (OOB pixels demote 255 -> 192 and never write 0 into outdoor masks).
+OutdoorMaskFusionSummary FuseOutdoorMaskInPlace(
+    const Camera& source_camera, const Camera& grid_camera, const Pose& pose,
+    const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
+    const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
+    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask);
 // Returns true when an outdoor no-LAS shallow below-horizon pixel should stay in 192 (Transition Keep)
 // instead of being promoted into 255 (Solid Keep).
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,

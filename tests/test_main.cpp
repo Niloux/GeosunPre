@@ -140,6 +140,8 @@ int main(int argc, char** argv) {
        geosun::TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene},
       {"Gpu_PhotometricNormalizeAndSupervisionDownsampleParity",
        geosun::TestGpuPhotometricNormalizeAndSupervisionDownsampleParity},
+      {"Supervision_OutdoorOutOfBoxDemotesSolidToTransitionOnly",
+       geosun::TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly},
   };
 
   std::string filter;
