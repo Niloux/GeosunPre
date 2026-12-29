@@ -409,5 +409,6 @@ void TestInitShardsExportVerifyAndCorruptionChecks();
 void TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity();
 void TestStaticMasksCompactBuffersAndLifecycle();
 void TestHardwareProfileAdaptiveBudgetsAndResolution();
+void TestFrontendFusedComposeFullMaskBitExactParity();
 
 }  // namespace geosun

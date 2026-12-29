@@ -1,8 +1,10 @@
 #include "frontend/frontend.h"
+#include "core/hardware_profile.h"
 #include "core/image_ops.h"
 #include "gpu/inference.h"
 #include "gpu/preprocessing.h"
 #include "io/cache.h"
+#include <fstream>
 #include <list>
 #include <numeric>
 #include <set>
@@ -300,7 +302,7 @@ class WriterPool {
   double seconds = 0;
 
   explicit WriterPool(int threads = 4, size_t max_queue = 0) {
-    const int n = std::clamp(threads, 1, 12);
+    const int n = std::clamp(threads, 1, 64);
     max_queue_ = max_queue ? max_queue : std::max<size_t>(8, size_t(n) * 2);
     workers_.reserve(size_t(n));
     for (int i = 0; i < n; ++i)
@@ -686,39 +688,331 @@ void OrMaskInPlace(Image& dst, ImageView src) {
   for (size_t i = 0; i < dst.bytes.size(); ++i)
     dst.bytes[i] |= src.TypedData<uint8_t>()[i];
 }
-Image ComposeFullMask(ImageView transient_full, ImageView sky_full, ImageView movable_full,
-                      ImageView mirror_full, const Image& domain, const Rect& roi) {
-  const Image transient = Resize(transient_full, roi.width, roi.height, ResizeMode::Linear);
-  const Image sky = Resize(sky_full, roi.width, roi.height, ResizeMode::Linear);
-  const Image movable =
-      !movable_full.Empty() ? Resize(movable_full, roi.width, roi.height, ResizeMode::Linear)
-                            : Image{};
-  const Image mirror =
-      !mirror_full.Empty() ? Resize(mirror_full, roi.width, roi.height, ResizeMode::Linear)
-                           : Image{};
-  Image mask = domain;
-  for (int y = 0; y < roi.height; ++y) {
-    uint8_t* dp = mask.Row<uint8_t>(roi.y + y) + roi.x;
-    const uint8_t* tp = transient.Row<uint8_t>(y);
-    const uint8_t* sp = sky.Row<uint8_t>(y);
-    const uint8_t* mp = movable.Empty() ? nullptr : movable.Row<uint8_t>(y);
-    const uint8_t* rp = mirror.Empty() ? nullptr : mirror.Row<uint8_t>(y);
-    for (int x = 0; x < roi.width; ++x) {
-      if (dp[x] == 0)
-        continue;
-      if (mp && mp[x] >= 128)
-        dp[x] = 64;
-      if (rp && rp[x] >= 128)
-        dp[x] = 96;
-      if (sp[x] >= 128)
-        dp[x] = 128;
-      if (tp[x] >= 128)
-        dp[x] = 0;
+constexpr char kMaskGsmkMagic[8] = {'G', 'S', 'M', 'K', '\0', '\0', '\0', '\1'};
+constexpr uint32_t kMaskGsmkMaxDim = 65536u;
+constexpr uint64_t kMaskGsmkMaxPixels = 1ULL << 30;
+constexpr size_t kMaskGsmkMaxRun = 0x00FFFFFFu;
+
+struct LinearStep {
+  int i0 = 0;
+  int i1 = 0;
+  float w0 = 1.0f;
+  float w1 = 0.0f;
+};
+
+std::vector<LinearStep> BuildLinearTable(int src_n, int dst_n) {
+  std::vector<LinearStep> out(static_cast<size_t>(dst_n));
+  const double scale = double(src_n) / double(dst_n);
+  for (int i = 0; i < dst_n; ++i) {
+    const double fx = (i + 0.5) * scale - 0.5;
+    const int s0 = int(std::floor(fx));
+    const double a = fx - s0;
+    const int i0 = std::clamp(s0, 0, src_n - 1);
+    const int i1 = std::clamp(s0 + 1, 0, src_n - 1);
+    if (i1 == i0 + 1) {
+      out[size_t(i)] = {i0, i1, float(1.0 - a), float(a)};
+    } else {
+      out[size_t(i)] = {i0, i0, 1.0f, 0.0f};
     }
   }
-  return mask;
+  return out;
+}
+
+bool SpanHasNonZero(const uint8_t* data, int len) {
+  uint64_t acc = 0;
+  int x = 0;
+  for (; x + 8 <= len; x += 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, data + x, 8);
+    acc |= w;
+  }
+  uint8_t tail = 0;
+  for (; x < len; ++x)
+    tail |= data[x];
+  return (acc | uint64_t(tail)) != 0;
+}
+
+struct StreamingGsmkEncoder {
+  std::vector<uint32_t> runs;
+  bool has_pending = false;
+  uint8_t pending_val = 0;
+  size_t pending_len = 0;
+
+  explicit StreamingGsmkEncoder(size_t reserve_runs = 4096) { runs.reserve(reserve_runs); }
+
+  static size_t ScanRun(const uint8_t* data, size_t start, size_t limit, uint8_t val) {
+    const uint64_t pat = uint64_t(val) * 0x0101010101010101ULL;
+    size_t i = start + 1;
+    while (i + 8 <= limit) {
+      uint64_t word = 0;
+      std::memcpy(&word, data + i, 8);
+      if (word != pat)
+        break;
+      i += 8;
+    }
+    while (i < limit && data[i] == val)
+      ++i;
+    return i - start;
+  }
+
+  void AppendSpan(const uint8_t* data, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+      if (has_pending && data[i] == pending_val && pending_len < kMaskGsmkMaxRun) {
+        const size_t limit = std::min(len, i + (kMaskGsmkMaxRun - pending_len));
+        const size_t add = ScanRun(data, i, limit, pending_val);
+        i += add;
+        pending_len += add;
+        if (pending_len == kMaskGsmkMaxRun) {
+          runs.push_back((uint32_t(pending_len) << 8) | uint32_t(pending_val));
+          has_pending = false;
+          pending_len = 0;
+        }
+        continue;
+      }
+      if (has_pending) {
+        runs.push_back((uint32_t(pending_len) << 8) | uint32_t(pending_val));
+        has_pending = false;
+        pending_len = 0;
+      }
+      const uint8_t val = data[i];
+      const size_t limit = std::min(len, i + kMaskGsmkMaxRun);
+      const size_t run = ScanRun(data, i, limit, val);
+      i += run;
+      if (run == kMaskGsmkMaxRun) {
+        runs.push_back((uint32_t(run) << 8) | uint32_t(val));
+      } else {
+        has_pending = true;
+        pending_val = val;
+        pending_len = run;
+      }
+    }
+  }
+
+  void Finish(uint32_t w, uint32_t h, std::vector<uint8_t>& out_bytes) {
+    if (has_pending) {
+      runs.push_back((uint32_t(pending_len) << 8) | uint32_t(pending_val));
+      has_pending = false;
+      pending_len = 0;
+    }
+    out_bytes.resize(16 + runs.size() * sizeof(uint32_t));
+    std::memcpy(out_bytes.data(), kMaskGsmkMagic, 8);
+    std::memcpy(out_bytes.data() + 8, &w, 4);
+    std::memcpy(out_bytes.data() + 12, &h, 4);
+    if (!runs.empty())
+      std::memcpy(out_bytes.data() + 16, runs.data(), runs.size() * sizeof(uint32_t));
+  }
+};
+
+struct ChannelSampler {
+  ImageView src;
+  const std::vector<LinearStep>* tx = nullptr;
+  const std::vector<LinearStep>* ty = nullptr;
+  std::vector<uint8_t> row_nonzero;
+  bool any_nonzero = false;
+  std::array<int, 2> cached_sy{-1, -1};
+  std::array<std::vector<float>, 2> cached_hrow;
+  int next_slot = 0;
+
+  void Init(ImageView view, const std::vector<LinearStep>* x_table,
+            const std::vector<LinearStep>* y_table) {
+    src = view;
+    tx = x_table;
+    ty = y_table;
+    if (src.Empty())
+      return;
+    row_nonzero.assign(static_cast<size_t>(src.height), 0);
+    for (int y = 0; y < src.height; ++y) {
+      if (SpanHasNonZero(src.Row<uint8_t>(y), src.width)) {
+        row_nonzero[size_t(y)] = 1;
+        any_nonzero = true;
+      }
+    }
+    if (any_nonzero) {
+      const size_t dst_w = tx->size();
+      cached_hrow[0].resize(dst_w);
+      cached_hrow[1].resize(dst_w);
+    }
+  }
+
+  bool HasActiveRow(int ry) const {
+    if (!any_nonzero)
+      return false;
+    const LinearStep& sy = (*ty)[size_t(ry)];
+    return row_nonzero[size_t(sy.i0)] != 0 ||
+           (sy.i1 != sy.i0 && row_nonzero[size_t(sy.i1)] != 0);
+  }
+
+  const float* HorizontalRow(int sy) {
+    if (cached_sy[0] == sy) {
+      next_slot = 1;
+      return cached_hrow[0].data();
+    }
+    if (cached_sy[1] == sy) {
+      next_slot = 0;
+      return cached_hrow[1].data();
+    }
+    const int slot = next_slot;
+    next_slot ^= 1;
+    cached_sy[size_t(slot)] = sy;
+    float* out = cached_hrow[size_t(slot)].data();
+    const uint8_t* srow = src.Row<uint8_t>(sy);
+    const int dst_w = int(tx->size());
+    const LinearStep* xp = tx->data();
+    for (int x = 0; x < dst_w; ++x) {
+      const LinearStep& s = xp[x];
+      out[x] = s.w0 * float(srow[s.i0]) + s.w1 * float(srow[s.i1]);
+    }
+    return out;
+  }
+
+  void ApplyRow(int ry, const uint8_t* dom_row, uint8_t* out_row, uint8_t label) {
+    if (!any_nonzero)
+      return;
+    const LinearStep& sy = (*ty)[size_t(ry)];
+    const bool nz0 = row_nonzero[size_t(sy.i0)] != 0;
+    const bool nz1 = (sy.i1 != sy.i0) && (row_nonzero[size_t(sy.i1)] != 0);
+    if (!nz0 && !nz1)
+      return;
+    const float* h0 = nz0 ? HorizontalRow(sy.i0) : nullptr;
+    const float* h1 = nz1 ? HorizontalRow(sy.i1) : nullptr;
+    const int dst_w = int(tx->size());
+    const float wy0 = sy.w0;
+    const float wy1 = sy.w1;
+    auto apply_rows = [&](auto&& sample_y) {
+      for (int x = 0; x < dst_w; ++x) {
+        if (dom_row[x] != 0 && std::clamp(int(sample_y(x) + 0.5f), 0, 255) >= 128)
+          out_row[x] = label;
+      }
+    };
+    if (h0 && h1)
+      apply_rows([&](int x) { return wy0 * h0[x] + wy1 * h1[x]; });
+    else if (h0)
+      apply_rows([&](int x) { return wy0 * h0[x]; });
+    else
+      apply_rows([&](int x) { return wy1 * h1[x]; });
+  }
+};
+
+void WriteBytes(const fs::path& path, const std::vector<uint8_t>& bytes) {
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  if (!stream && !path.parent_path().empty()) {
+    fs::create_directories(path.parent_path());
+    stream.open(path, std::ios::binary | std::ios::trunc);
+  }
+  if (!stream)
+    throw std::runtime_error("Cannot open mask file for writing: " + path.u8string());
+  if (!bytes.empty())
+    stream.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+  stream.close();
+  if (!stream)
+    throw std::runtime_error("Incomplete mask write: " + path.u8string());
 }
 }  // namespace
+
+void ComposeFullMaskAndEncodeGsmk(ImageView transient_full, ImageView sky_full,
+                                  ImageView movable_full, ImageView mirror_full,
+                                  const Image& domain, const Rect& roi,
+                                  std::vector<uint8_t>& out_gsmk, const fs::path& path) {
+  if (domain.Empty() || domain.channels != 1 || domain.type != PixelType::U8 ||
+      uint32_t(domain.width) > kMaskGsmkMaxDim || uint32_t(domain.height) > kMaskGsmkMaxDim ||
+      uint64_t(domain.width) * uint64_t(domain.height) > kMaskGsmkMaxPixels) {
+    throw std::runtime_error("Invalid domain for GSMK mask composition: " + path.u8string());
+  }
+  if (roi.Empty() || roi.x < 0 || roi.y < 0 || roi.x + roi.width > domain.width ||
+      roi.y + roi.height > domain.height) {
+    throw std::runtime_error("Invalid ROI for GSMK mask composition: " + path.u8string());
+  }
+  auto check_mask = [&](ImageView v, bool required) {
+    if (v.Empty()) {
+      if (required)
+        throw std::runtime_error("Empty required mask input for GSMK composition: " +
+                                 path.u8string());
+      return;
+    }
+    if (v.channels != 1 || v.type != PixelType::U8)
+      throw std::runtime_error("Mask input must be 1-channel U8: " + path.u8string());
+  };
+  check_mask(transient_full, true);
+  check_mask(sky_full, true);
+  check_mask(movable_full, false);
+  check_mask(mirror_full, false);
+
+  struct TablePair {
+    int src_w = 0;
+    int src_h = 0;
+    std::vector<LinearStep> tx;
+    std::vector<LinearStep> ty;
+  };
+  std::vector<TablePair> tables;
+  tables.reserve(4);
+  auto get_tables = [&](ImageView v) -> const TablePair& {
+    for (const auto& t : tables) {
+      if (t.src_w == v.width && t.src_h == v.height)
+        return t;
+    }
+    tables.push_back({v.width, v.height, BuildLinearTable(v.width, roi.width),
+                      BuildLinearTable(v.height, roi.height)});
+    return tables.back();
+  };
+
+  ChannelSampler ch_transient, ch_sky, ch_movable, ch_mirror;
+  {
+    const auto& t = get_tables(transient_full);
+    ch_transient.Init(transient_full, &t.tx, &t.ty);
+  }
+  {
+    const auto& t = get_tables(sky_full);
+    ch_sky.Init(sky_full, &t.tx, &t.ty);
+  }
+  if (!movable_full.Empty()) {
+    const auto& t = get_tables(movable_full);
+    ch_movable.Init(movable_full, &t.tx, &t.ty);
+  }
+  if (!mirror_full.Empty()) {
+    const auto& t = get_tables(mirror_full);
+    ch_mirror.Init(mirror_full, &t.tx, &t.ty);
+  }
+
+  const int w = domain.width;
+  const int h = domain.height;
+  const int roi_right = roi.x + roi.width;
+  const int right_tail = w - roi_right;
+  const int roi_bottom = roi.y + roi.height;
+  std::vector<uint8_t> row_buf(static_cast<size_t>(roi.width));
+  StreamingGsmkEncoder rle;
+
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* dom_y = domain.Row<uint8_t>(y);
+    if (y < roi.y || y >= roi_bottom) {
+      rle.AppendSpan(dom_y, static_cast<size_t>(w));
+      continue;
+    }
+    if (roi.x > 0)
+      rle.AppendSpan(dom_y, static_cast<size_t>(roi.x));
+
+    const int ry = y - roi.y;
+    const uint8_t* dom_roi = dom_y + roi.x;
+    const bool any_ch = ch_movable.HasActiveRow(ry) || ch_mirror.HasActiveRow(ry) ||
+                        ch_sky.HasActiveRow(ry) || ch_transient.HasActiveRow(ry);
+    if (any_ch && SpanHasNonZero(dom_roi, roi.width)) {
+      std::memcpy(row_buf.data(), dom_roi, static_cast<size_t>(roi.width));
+      ch_movable.ApplyRow(ry, dom_roi, row_buf.data(), 64);
+      ch_mirror.ApplyRow(ry, dom_roi, row_buf.data(), 96);
+      ch_sky.ApplyRow(ry, dom_roi, row_buf.data(), 128);
+      ch_transient.ApplyRow(ry, dom_roi, row_buf.data(), 0);
+      rle.AppendSpan(row_buf.data(), static_cast<size_t>(roi.width));
+    } else {
+      rle.AppendSpan(dom_roi, static_cast<size_t>(roi.width));
+    }
+
+    if (right_tail > 0)
+      rle.AppendSpan(dom_y + roi_right, static_cast<size_t>(right_tail));
+  }
+
+  rle.Finish(uint32_t(w), uint32_t(h), out_gsmk);
+}
+
 Json CheckModels(const fs::path& root, const fs::path& image) {
   Image rgb = ReadImage(image, ImageReadMode::Color);
   SwapRedBlueInPlace(rgb);
@@ -1480,9 +1774,9 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
   ImageReader reader(pending, work, grounding_size, rois,
                      {Point2i{scene.cameras[0].width, scene.cameras[0].height},
                       Point2i{scene.cameras[1].width, scene.cameras[1].height}});
-  const int mask_writers =
-      std::clamp(std::max(workers, int(std::thread::hardware_concurrency()) / 2), 1, 12);
-  const int post_threads = std::clamp(mask_writers / 2, 2, 4);
+  const int eff_workers = workers > 0 ? workers : ActiveHardwareProfile().AutoWorkers();
+  const int mask_writers = std::clamp(eff_workers, 2, 32);
+  const int post_threads = std::clamp(eff_workers / 2, 2, 16);
   const size_t max_post_in_flight = std::max<size_t>(6, size_t(post_threads) * 2);
   WriterPool post_pool(post_threads, max_post_in_flight);
   WriterPool writer(mask_writers, std::max<size_t>(16, size_t(mask_writers) * 2));
@@ -1559,10 +1853,12 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
                    mirror_full = std::move(curr.res.mirror_full), domain, roi] {
       const Image transient_full =
           FinalizeTransientFull(person_core_full.View(), people_aux.View(), kTransientMarginRadius);
-      const Image mask = ComposeFullMask(transient_full.View(), sky_full.View(),
-                                         movable_full.View(), mirror_full.View(), *domain, roi);
+      std::vector<uint8_t> out_gsmk;
+      ComposeFullMaskAndEncodeGsmk(transient_full.View(), sky_full.View(),
+                                   movable_full.View(), mirror_full.View(), *domain, roi,
+                                   out_gsmk, path);
       const auto temporary = path.parent_path() / (path.stem().u8string() + ".writing.gsmk");
-      WriteImage(temporary, mask);
+      WriteBytes(temporary, out_gsmk);
       PublishFile(temporary, path);
     });
   };

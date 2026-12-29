@@ -5827,4 +5827,155 @@ void TestStaticMasksCompactBuffersAndLifecycle() {
   }
 }
 
+void TestFrontendFusedComposeFullMaskBitExactParity() {
+  auto build_circular_domain = [](int w, int h, double cx, double cy, double r) {
+    Image dom = Image::Create(w, h, 1, PixelType::U8, true);
+    const double r2 = r * r;
+    for (int y = 0; y < h; ++y) {
+      uint8_t* row = dom.Row<uint8_t>(y);
+      const double dy = double(y) - cy;
+      for (int x = 0; x < w; ++x) {
+        const double dx = double(x) - cx;
+        if (dx * dx + dy * dy <= r2)
+          row[x] = 255;
+      }
+    }
+    return dom;
+  };
+
+  auto verify_case = [](const std::string& label, const Image& domain, const Rect& roi,
+                        const Image& transient_full, const Image& sky_full,
+                        const Image& movable_full, const Image& mirror_full) {
+    const Image ref_t = Resize(transient_full, roi.width, roi.height, ResizeMode::Linear);
+    const Image ref_s = Resize(sky_full, roi.width, roi.height, ResizeMode::Linear);
+    const Image ref_m = !movable_full.Empty()
+                            ? Resize(movable_full, roi.width, roi.height, ResizeMode::Linear)
+                            : Image{};
+    const Image ref_r = !mirror_full.Empty()
+                            ? Resize(mirror_full, roi.width, roi.height, ResizeMode::Linear)
+                            : Image{};
+    Image ref_mask = domain;
+    for (int y = 0; y < roi.height; ++y) {
+      uint8_t* dp = ref_mask.Row<uint8_t>(roi.y + y) + roi.x;
+      const uint8_t* tp = ref_t.Row<uint8_t>(y);
+      const uint8_t* sp = ref_s.Row<uint8_t>(y);
+      const uint8_t* mp = ref_m.Empty() ? nullptr : ref_m.Row<uint8_t>(y);
+      const uint8_t* rp = ref_r.Empty() ? nullptr : ref_r.Row<uint8_t>(y);
+      for (int x = 0; x < roi.width; ++x) {
+        if (dp[x] == 0)
+          continue;
+        if (mp && mp[x] >= 128)
+          dp[x] = 64;
+        if (rp && rp[x] >= 128)
+          dp[x] = 96;
+        if (sp[x] >= 128)
+          dp[x] = 128;
+        if (tp[x] >= 128)
+          dp[x] = 0;
+      }
+    }
+    const fs::path dummy_path = "synthetic_mask.gsmk";
+    std::vector<uint8_t> ref_bytes;
+    EncodeGsmk(ref_mask.View(), ref_bytes, dummy_path);
+
+    std::vector<uint8_t> fused_bytes;
+    ComposeFullMaskAndEncodeGsmk(transient_full.View(), sky_full.View(), movable_full.View(),
+                                 mirror_full.View(), domain, roi, fused_bytes, dummy_path);
+
+    const Image dec_ref = DecodeGsmk(ref_bytes, ImageReadMode::Gray, dummy_path);
+    const Image dec_fused = DecodeGsmk(fused_bytes, ImageReadMode::Gray, dummy_path);
+    Require(dec_ref.width == dec_fused.width && dec_ref.height == dec_fused.height &&
+                dec_fused.channels == 1 && dec_fused.type == PixelType::U8,
+            label + ": decoded GSMK dimensions mismatch");
+    Require(dec_ref.bytes.size() == dec_fused.bytes.size(),
+            label + ": decoded byte size mismatch");
+    size_t diff_pixels = 0;
+    for (size_t i = 0; i < dec_ref.bytes.size(); ++i) {
+      if (dec_ref.bytes[i] != dec_fused.bytes[i])
+        ++diff_pixels;
+    }
+    Require(diff_pixels == 0 &&
+                std::memcmp(dec_ref.bytes.data(), dec_fused.bytes.data(), dec_ref.bytes.size()) == 0,
+            label + ": pixel parity mismatch, differing pixels=" + std::to_string(diff_pixels));
+    Require(fused_bytes == ref_bytes,
+            label + ": encoded GSMK byte stream differs from reference EncodeGsmk");
+  };
+
+  auto fill_synthetic_masks = [](int sw, int sh, uint32_t seed, Image& transient, Image& sky,
+                                 Image& movable, Image& mirror) {
+    transient = Image::Create(sw, sh, 1, PixelType::U8, true);
+    sky = Image::Create(sw, sh, 1, PixelType::U8, true);
+    movable = Image::Create(sw, sh, 1, PixelType::U8, true);
+    mirror = Image::Create(sw, sh, 1, PixelType::U8, true);
+    std::mt19937 rng(seed);
+    // Leave rows [0, 30) and [sh-30, sh) empty on all channels, and leave interior gap rows.
+    for (int y = 30; y < sh - 30; ++y) {
+      if (y >= 200 && y < 260)
+        continue;
+      for (int x = 10; x < sw - 10; ++x) {
+        // Sky occupies upper band with thin 1-px spire lines and ragged edge.
+        if (y < sh / 2 && (x == 120 || y == 85 || (x + y) % 17 == 0 || (x > 250 && x < 700)))
+          sky.At<uint8_t>(y, x) = 255;
+        // Movable and mirror overlap intentionally across boundary band to verify precedence.
+        if (y >= 150 && y < 520 && x >= 180 && x < 620) {
+          if (y == 310 || x == 400 || (x < 480 && y < 410))
+            movable.At<uint8_t>(y, x) = 255;
+          if (x >= 350 && x < 600 && y >= 280 && y < 500 && ((x + y) % 5 != 0))
+            mirror.At<uint8_t>(y, x) = 255;
+        }
+        // Transient overlaps all classes plus 1-px diagonal line.
+        if ((x >= 300 && x < 420 && y >= 100 && y < 460) || x == y ||
+            (y == sh / 2 + 40 && x % 3 == 0))
+          transient.At<uint8_t>(y, x) = 255;
+      }
+    }
+    // Stress rounding thresholds around 127/128 with non-binary grayscale edge pixels.
+    for (int y = 600; y < std::min(sh - 30, 720); ++y) {
+      for (int x = 200; x < std::min(sw - 10, 420); ++x) {
+        transient.At<uint8_t>(y, x) = uint8_t(rng() % 256);
+        sky.At<uint8_t>(y, x) = uint8_t(rng() % 256);
+        movable.At<uint8_t>(y, x) = uint8_t(rng() % 256);
+        mirror.At<uint8_t>(y, x) = uint8_t(rng() % 256);
+      }
+    }
+  };
+
+  // Case 1: 3600x3600 square circular domain + cropped ROI + 1008x1008 synthetic masks.
+  {
+    const Image dom = build_circular_domain(3600, 3600, 1796.0, 1803.0, 1690.0);
+    const Rect roi{180, 150, 3240, 3300};
+    Image tr, sk, mv, mr;
+    fill_synthetic_masks(1008, 1008, 1001u, tr, sk, mv, mr);
+    verify_case("3600x3600_cropped_roi_all_classes", dom, roi, tr, sk, mv, mr);
+  }
+
+  // Case 2: 3000x4000 non-square circular domain + cropped ROI + 1008x756 non-square masks,
+  // testing both empty and populated optional movable/mirror inputs.
+  {
+    const Image dom = build_circular_domain(3000, 4000, 1500.0, 2000.0, 1420.0);
+    const Rect roi{140, 320, 2720, 3360};
+    Image tr, sk, mv, mr;
+    fill_synthetic_masks(1008, 756, 2002u, tr, sk, mv, mr);
+    verify_case("3000x4000_cropped_roi_all_classes", dom, roi, tr, sk, mv, mr);
+    verify_case("3000x4000_cropped_roi_empty_opt", dom, roi, tr, sk, Image{}, Image{});
+  }
+
+  // Case 3: All-zero masks -> fast zero-row skip path matches domain verbatim.
+  {
+    const Image dom = build_circular_domain(1200, 1000, 600.0, 500.0, 460.0);
+    const Rect roi{100, 60, 1000, 880};
+    const Image z = Image::Create(504, 504, 1, PixelType::U8, true);
+    verify_case("all_zero_masks", dom, roi, z, z, z, z);
+  }
+
+  // Case 4: Full-image ROI and 1:1 source size edge case.
+  {
+    const Image dom = build_circular_domain(512, 384, 256.0, 192.0, 190.0);
+    const Rect roi{0, 0, 512, 384};
+    Image tr, sk, mv, mr;
+    fill_synthetic_masks(512, 384, 4004u, tr, sk, mv, mr);
+    verify_case("same_size_full_roi", dom, roi, tr, sk, mv, mr);
+  }
+}
+
 }  // namespace geosun

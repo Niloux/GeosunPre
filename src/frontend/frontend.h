@@ -33,6 +33,10 @@ GroundingMaskResult BuildGroundingMaskFromProbs(
     GroundingMaskStats& stats);
 Image FinalizeTransientFull(ImageView person_core_full, ImageView people_aux,
                             int margin_radius = 4);
+void ComposeFullMaskAndEncodeGsmk(ImageView transient_full, ImageView sky_full,
+                                  ImageView movable_full, ImageView mirror_full,
+                                  const Image& domain, const Rect& roi,
+                                  std::vector<uint8_t>& out_gsmk, const fs::path& path);
 bool ApplyRimTemporalFill(Image& transient, const Image& rim_curr, const Image& sem_weak,
                           const Image* rim_prev, double dt_prev_s,
                           const Image* rim_next, double dt_next_s,

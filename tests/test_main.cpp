@@ -131,6 +131,8 @@ int main(int argc, char** argv) {
       {"StaticMasks_CompactBuffersAndLifecycle", geosun::TestStaticMasksCompactBuffersAndLifecycle},
       {"CoreIo_HardwareProfileAdaptiveBudgetsAndResolution",
        geosun::TestHardwareProfileAdaptiveBudgetsAndResolution},
+      {"Frontend_FusedComposeFullMaskBitExactParity",
+       geosun::TestFrontendFusedComposeFullMaskBitExactParity},
   };
 
   std::string filter;
