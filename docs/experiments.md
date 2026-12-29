@@ -1180,3 +1180,56 @@
 | 全量 `11,228,045` 匹配分片顶点逐点 RGB 差异 | 参考真值 | `exact=70.98%`, `<=1 LSB=83.34%`, `<=3 LSB=91.84%`, `<=5 LSB=95.33%` | 均值绝对差 **`0.917 / 255`**，均值有符号偏置 **`[-0.047, -0.050, -0.056]` LSB（零偏色）** |
 
 - **未验证项**：本轮验证聚焦 `GeosunPre` 预处理与 `check` 回读验收，未在 `GeosunSplat` 上用 `work/日本-recolor-cuda-r2` 执行下游 3DGS 训练对比；低显存（8 GB）物理卡上的真实分页运行未实机测试（已通过 `max_gpu_view_slots_override = 16 / 6` 在单元测试中覆盖 LRU 换入换出与批内聚合 CPU 回退路径）。
+
+---
+
+## 64. 方案 C 单卡全链路硬件自适应性能优化：5 场景实景 A/B 回归、OEM 交付审计与文档同步（`GeosunPre 155b54f`，2026-12-29）
+
+- **实验范围与基线**：
+  - **版本**：`GeosunPre 2.0.0 (v1.2.4-102-g155b54f)`（合入 Tasks 1–9 + 6b：`HardwareProfile` + `workers/ba_workers = 0` 自适应并发、交付掩码单轨 `.gsmk` 并移除 4 个历史导出旁路开关、融合 `ComposeFullMaskAndEncodeGsmk`、`cache/features/` v2 FP16 + 动态 GPU `FeatureCache`、`CUDA::nvjpeg` 全 GPU 解码/校准/编码管线 + `RawJpegMemoryCache`、`>80%` 完整尾截断相机 JPEG 记日志 CPU 回退、零同步设备侧步进 FP64 PCG + 2 级刚体簇 SPD 粗网格预条件器 + Eisenstat–Walker 动态 forcing、`shutter polish` 并行化与单调相对早停门限）。
+  - **环境**：RTX 4090 24 GB（`128 SMs`, `sm_89`, `23,036 MiB` free）/ Intel Core `i7-13700F`（`Win32_Processor`: `16C/24T`，`HardwareProfile` 实测报 `15C/23T`，`resolved_workers = 23`, `resolved_ba_workers = 15`）/ `30.5 GiB` RAM（启动可用 `~14.6–15.5 GiB`）。
+  - **独立产物目录**（全部保留在本地供后续 `GeosunSplat` 验收，`D:\Data\*`、`models\`、`work\日本` 与 `output\日本` 均未改动）：[work/perf-c-20261229](../work/perf-c-20261229)。
+  - **文档同步提交**：`155b54f`（同步 `README.md`、`docs/{output,supervision,cache,deployment,reconstruction}.md`，`Select-String` 校验 4 个已删旁路开关命中为 `0`；`docs/superpowers/` 受 `.gitignore` 忽略未入库）。
+  - **挂起项（按用户指令严格不触碰 `d:\Dev\GeosunSplat`）**：`GeosunSplat` Task 3（原生 `.gsmk` 掩码读取）、`厦门室内` 与 `日本` 下游 `GeosunSplat 10k --eval` 端到端画质对拍，以及 `gs_train.exe` 500-iter 冒烟均标记为 **Pending Task 3 (`GeosunSplat` `.gsmk` integration)**。
+
+- **5 场景实景 A/B 汇总（对照 §62 `d436fc1` 与 `work\日本` `80162e4` 基线）**：
+
+| 场景（图数） | 工况 | §62 基线 | 本轮阶段和 / 墙钟 | 较 §62 | 注册 / 重投影 (`med/p90`) | `shutter` 平面 (`med/p90`) | `warp` / 主动光 | `diff` 覆盖 / PLY 点数 | 零深度 / 严重断缝 / `check` | `nvJPEG` (`gpu_dec/cpu_dec/gpu_enc/cpu_enc`) | `cache/features` | `masks/*.gsmk` / `pre/` |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`小场景`** (`296`) | 室外异步 | `132 s` | **`100.36 s`** / `101.61 s` | **`1.32×`** | `296/296` / `0.744/1.829 px` | `3.26/16.28 mm` | `none` / `F` | `98.2%` / `1,901,378` | `0` / `0` / **PASS** | `296/0/296/0` | `464.25 MB` | `39.26 MB` / `782.13 MB` |
+| **`展厅`** (`588`) | 室内同步 | `219 s` | **`180.58 s`** / `183.24 s` | **`1.21×`** | `588/588` / `0.844/2.011 px` | `4.51/20.22 mm` | `none` / `F` | `89.0%` / `1,975,127` | `0` / `0` / **PASS** | `588/0/588/0` | `922.22 MB` | `12.16 MB` / `1,607.95 MB` |
+| **`涵洞`** (`832`) | 主动光直通 | `314 s` | **`273.20 s`** / `276.83 s` | **`1.15×`** | `832/832` / `0.733/1.809 px` | `6.40/21.76 mm` | `none` / `T` | `88.8%` / `2,049,571` | `0` / `0` / **PASS** | 直通（无重编码） | `1,304.91 MB` | `117.24 MB` / `2,609.64 MB` |
+| **`厦门室内`** (`878`) | 221M LAS | `444 s` | **`392.06 s`** / `395.95 s` | **`1.13×`** | `878/878` / `1.014/2.237 px` | `8.45/44.20 mm` | `translation` / `F` | `89.9%` / `1,497,348` | `0` / `0` / **PASS** | `878/0/878/0` | `1,377.06 MB` | `18.39 MB` / `2,200.91 MB` |
+| **`日本`** (`2,035`) | `se3` + 分片 | `869 s`（`work\日本` `981.70 s`） | **`831.19 s`** / `838.90 s` | `1.05×`（vs `981.70 s`: `1.18×`） | `2035/2035` / `0.812/1.942 px` | `9.49/67.87 mm` | `se3` / `F` | `70.0%` / `2,490,470` | `0` / `0` / **PASS** | `2034/1/2035/0`（已知尾截断 `3182/3600`） | `3,191.69 MB` | `614.88 MB` / `8,570.26 MB` |
+
+  - 5/5 硬质量门禁全通过：`4,629/4,629` 100% 注册、`0` 严重断缝、`0/4,629` 零深度帧、`shutter.used = true` `5/5`、`cleanup.used = true` `5/5`、`photometric.calibrated = true` `5/5`、`geosunpre check` `5/5` `passed: true`、`.pending`/`.las_scratch`/`.writing` 残留 `0/0`。
+  - `shutter polish.rounds` 实测：`小场景` `1` 轮（`ba=1.28 s`）、`展厅` `1` 轮（`ba=1.30 s`）、`涵洞` `1` 轮（`ba=1.91 s`）、`厦门室内` `2` 轮（`ba=2.30/2.22 s`）、`日本` `2` 轮（`r1: ba=4.74 s, merge=1.12 s, refit=0.25 s, merged=16,440, p90 67.5→49.8 mm`；`r2: ba=4.52 s, merge=0.82 s, refit=0.18 s, merged=998, p90 64.8→55.4 mm`；旧基线 `5` 轮 `51.15 s`）。
+
+- **`日本` 分阶段耗时对照 `work\日本`（`80162e4` 基线，`981.70 s`）**：
+
+| 阶段 | 基线 `work\日本` | 本轮 `perf-c` | 差值 | 加速比 | 达标情况与备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `masks` | `56.59 s` | **`32.62 s`** | `-23.97 s` | **`1.73×`** | 略超 `<= 30 s` 目标 `+2.62 s` |
+| `features` | `90.28 s` | **`82.10 s`** | `-8.18 s` | `1.10×` | v2 FP16 落盘 `1.568 MB/img` |
+| `matches` | `141.90 s` | **`136.83 s`** | `-5.07 s` | `1.04×` | 动态 GPU `FeatureCache` |
+| `sfm` | `125.77 s` | **`180.20 s`** | **`+54.43 s`** | `0.70×` | **异常回退**：`gpu_ba` 总和 **`40.58 → 18.31 s`（`2.22×`）**，其中 `opt[2] principal` **`29.24 s / 30,399 CG → 9.66 s / 2,324 CG`（`3.03×`，`13.1×` 降 CG，`bcj_rho=1.243, alpha=0.874, coarse_dim=916, coarse_ready=true`）**；但 `guided_densify` **`11.91 → 70.87 s`（`+58.95 s`）** 与 `geometry_seconds` **`20.30 → 40.77 s`（`+20.47 s`）** 吞噬了全部 BA 收益 |
+| `align` | `50.74 s` | **`32.26 s`** | `-18.48 s` | **`1.57×`** | 正常 |
+| `shutter` | `82.00 s` | **`32.91 s`** | `-49.09 s` | **`2.49×`** | **达到 `<= 35 s` 目标**；`polish` `5 → 2` 轮 |
+| `cleanup` | `19.88 s` | **`10.79 s`** | `-9.09 s` | **`1.84×`** | 正常 |
+| `export` | `414.54 s` | **`323.48 s`** | `-91.06 s` | `1.28×` | 未达 `<= 160 s` 目标：`LasDriftWarp=9.97 s` + 冷 `StaticMasks=121.42 s`（`pass1=40.07 s` vs 旧 `81.0 s` **`2.02×`**、`pass3=26.47 s` vs `33.3 s`、`photo=13.67 s`、`LAS surfels` 约 `39 s`）+ `Export photos & masks=94.36 s`（与 `Supervision LAS project=74.52 s`、`PLY scan/merge=45.1 s` 重叠）+ `PLY & supervision=88.51 s`（`geo=50.28 s`、`write_wait=24.64 s`、CUDA 漫反射重着色 `3.14 s`）+ `readback=7.09 s` |
+| **阶段合计** | **`981.70 s`** | **`831.19 s`** | **`-150.51 s`** | **`1.18×`** | 未达 `<= 520 s` 目标（挂起排查项见下） |
+
+- **`output\日本` 产物与磁盘体积对拍**：
+  - 质量一致：`points` `574,230 → 574,357`（`+0.02%`）、`reproj` `0.8136/1.9435 → 0.8125/1.9421 px`、`shutter.polish.plane_after_reassociated_m` `10.97/62.89 → 9.43/55.44 mm`、`points3D.ply` `2,490,159 → 2,490,470`（`+0.01%`）、漫反射重着色 `70.06% → 70.04%`（`med_views=10 == 10`）、`init_shards` `160.61 → 160.63 MB`、`depths` 总有效像素 `-0.026%`、`normals` 总有效像素 `-0.024%`（文件数 `2,035/2,035` 全齐）。
+  - 体积变化：`cache/features/` **`6,244.19 → 3,191.69 MB`（`-48.9%`）**；`images/` **`6,773.61 → 5,923.59 MB`（`-850.02 MB`, `-12.5%`）**；`depths/` `588.82 → 588.67 MB`；`normals/` `1,015.37 → 1,015.16 MB`；`sparse/` `413.38 → 413.40 MB`；`masks/` **`518.41 MB (PNG) → 614.88 MB (.gsmk)`（`+96.46 MB`, `+18.6%`）**——室外复杂枝叶/4 段过渡带产生高频短游程使 4 B RLE 体积高于 deflate PNG，室内场景仍极紧凑（`展厅` `12.16 MB`、`厦门室内` `18.39 MB`）。
+
+- **OEM 交付黑盒冒烟（`gs_pre.exe` on `小场景`）与打包审计（`packages\GeosunPre-2.0.0-perf-c-delivery-ampere_plus`）**：
+  - `package.ps1 -Delivery`：通过（`gs_pre.exe` `ProductVersion == FileVersion == 2.0.0`、`nvjpeg64_12.dll` `6,171,136 B` 已打包且 `gs_pre.exe` SHA256 与构建目录一致、`0` `.pdb`、`0` `.json` 边车、`0` 禁用词命中 [ASCII & UTF-16LE 均检查 8 组模式]、`check-models` 返回 `{"passed":true}`）。
+  - 黑盒端到端冒烟（强制 `--camera-calib`）：`gs_pre.exe run` 耗时 `124.47 s`（退出码 `0`），产出 `images=296`、`.gs/c0/*.gsmk=296`、`.gs/c1/*.gsd=296`、`.gs/c2/*.gsn=296`、`scene.dat=36,556 B`、`0` `.png`、`0` `.json`、`0` `.work`/`.pending` 残留；外部 `geosunpre.exe check` 回读返回 `passed: true`（`depth_pixels=177,871,754`, `normal_pixels=213,082,856`）。
+
+- **遗留问题与后续建议**：
+  1. **`日本` `sfm` 回退 `+54.43 s`（`guided_densify` `11.91 → 70.87 s`、`geometry_seconds` `20.30 → 40.77 s`）**：`src/sfm/guided.cpp` 未在方案 C 修改，`cache.cpp` 已确认编译带 `/arch:AVX2`。待做独立消融排查是否由 `RawJpegMemoryCache` 在 `30.5 GiB` RAM（可用 `~15.5 GiB`、`host_cache_budget = 7.75 GiB`）下常驻触发 OS 页面缓存挤出/内存压缩所致（以及 `geometry_seconds` 同因）。
+  2. **`日本` 总耗时 `831.19 s` 与 `export` `323.48 s` 未达 `<= 520 s` / `<= 160 s` 预期**：冷 `StaticMasks`（`121.42 s`）+ `Export photos`（`94.36 s`）+ `Supervision`（`88.51 s`）+ `LasDriftWarp`（`9.97 s`）串行叠加已超 `314 s`；后续若要逼近 `520 s` 需单独攻关 `matches`（`136.8 s`）、`features`（`82.1 s`）、`StaticMasks` `LAS surfels`（`~39 s`）/`pass3`（`26.5 s`）与 `Supervision` 几何/写盘流水线。
+  3. **`HardwareProfile` 在 `i7-13700F`（`16C/24T`）上探测为 `15C/23T`**：少报 1 个物理/逻辑核，待排查 `GetLogicalProcessorInformationEx` 计数或进程亲和性。
+  4. **室外高频掩码 `.gsmk` 体积略高于 PNG（`日本` `+18.6%`）**：属纯 RLE 对高频边缘的固有特性（`zstd` 包裹或维持现状需结合下游加载速度权衡，待 `GeosunSplat` Task 3 后评估）。
+  5. **待完成下游门禁**：**Pending Task 3 (`GeosunSplat` `.gsmk` integration)** —— `厦门室内`/`日本` `GeosunSplat 10k --eval` 与 `gs_train.exe` 500-iter 冒烟。
