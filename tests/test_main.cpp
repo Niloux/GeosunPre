@@ -133,6 +133,8 @@ int main(int argc, char** argv) {
        geosun::TestHardwareProfileAdaptiveBudgetsAndResolution},
       {"Frontend_FusedComposeFullMaskBitExactParity",
        geosun::TestFrontendFusedComposeFullMaskBitExactParity},
+      {"CoreIo_FeatureCacheV2Fp16RoundTripAndV1Reject",
+       geosun::TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject},
   };
 
   std::string filter;

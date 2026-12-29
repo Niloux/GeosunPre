@@ -1,6 +1,10 @@
 #include "io/cache.h"
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 namespace geosun {
 fs::path SelectedModelPath(const fs::path& work, const Json& result) {
@@ -79,11 +83,187 @@ fs::path MatchesPath(const fs::path& work) {
   return work / "cache/matches.bin";
 }
 namespace {
-constexpr uint32_t FeatureCacheVersion = 1;
+constexpr uint32_t FeatureCacheVersion = 2;
 constexpr uint32_t ModelCacheVersion = 1;
+constexpr size_t kFeatureCacheHeaderBytes = 43;
+constexpr size_t kFeatureKeypointEntryBytes = sizeof(std::array<float, 2>) * 2 + sizeof(float);
+
+uint16_t Float32ToHalfScalar(float x) {
+  if (!std::isfinite(x) || std::fabs(x) > 65504.0f)
+    throw std::runtime_error("Nonfinite or out-of-range float32 value for FP16 encoding");
+  uint32_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  const uint32_t sign = (bits >> 16) & 0x8000u;
+  const uint32_t exp = (bits >> 23) & 0xFFu;
+  const uint32_t mant = bits & 0x7FFFFFu;
+  if (exp == 0)
+    return static_cast<uint16_t>(sign);
+  const int e = static_cast<int>(exp) - 127;
+  if (e < -25)
+    return static_cast<uint16_t>(sign);
+  if (e <= -15) {
+    const uint32_t full_mant = 0x800000u | mant;
+    const uint32_t shift = static_cast<uint32_t>(-1 - e);
+    uint32_t sub = full_mant >> shift;
+    const uint32_t rem = full_mant & ((1u << shift) - 1u);
+    const uint32_t half = 1u << (shift - 1u);
+    if (rem > half || (rem == half && (sub & 1u) != 0u))
+      ++sub;
+    return static_cast<uint16_t>(sign | sub);
+  }
+  uint32_t f16_exp = static_cast<uint32_t>(e + 15);
+  uint32_t f16_mant = mant >> 13;
+  const uint32_t rem = mant & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (f16_mant & 1u) != 0u)) {
+    ++f16_mant;
+    if (f16_mant == 0x400u) {
+      f16_mant = 0;
+      ++f16_exp;
+    }
+  }
+  return static_cast<uint16_t>(sign | (f16_exp << 10) | f16_mant);
+}
+
+float HalfToFloat32Scalar(uint16_t h) {
+  if ((h & 0x7C00u) == 0x7C00u)
+    throw std::runtime_error("Nonfinite FP16 value during decode");
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      uint32_t e = 127 - 14;
+      while ((mant & 0x400u) == 0u) {
+        mant <<= 1;
+        --e;
+      }
+      mant &= 0x3FFu;
+      bits = sign | (e << 23) | (mant << 13);
+    }
+  } else {
+    bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+void ValidateFiniteFp16(const uint16_t* src, size_t count) {
+  size_t i = 0;
+#ifdef __AVX2__
+  const __m128i exp_mask = _mm_set1_epi16(0x7C00);
+  for (; i + 8 <= count; i += 8) {
+    const __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m128i is_nan_inf = _mm_cmpeq_epi16(_mm_and_si128(hv, exp_mask), exp_mask);
+    if (_mm_movemask_epi8(is_nan_inf) != 0)
+      throw std::runtime_error("Nonfinite FP16 value during decode");
+  }
+#endif
+  for (; i < count; ++i) {
+    if ((src[i] & 0x7C00u) == 0x7C00u)
+      throw std::runtime_error("Nonfinite FP16 value during decode");
+  }
+}
+
+struct FeatureCacheHeaderInfo {
+  uint32_t image = 0;
+  uint32_t dimension = 0;
+  uint64_t n = 0;
+  uint64_t kp_bytes = 0;
+  uint64_t desc_bytes = 0;
+  uint64_t retrieval_bytes = 0;
+  uint64_t color_bytes = 0;
+};
+
+FeatureCacheHeaderInfo OpenFeatureCacheStream(const fs::path& path, std::ifstream& stream) {
+  stream.open(path, std::ios::binary);
+  if (!stream)
+    throw std::runtime_error("Cannot read: " + path.u8string());
+  const uint64_t file_size = fs::file_size(path);
+  char header[kFeatureCacheHeaderBytes]{};
+  if (file_size < sizeof(header) || !stream.read(header, sizeof(header)))
+    throw std::runtime_error("Truncated feature cache header: " + path.u8string());
+  uint64_t magic_len = 0;
+  std::memcpy(&magic_len, header, 8);
+  uint32_t version = 0;
+  std::memcpy(&version, header + 23, 4);
+  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0)
+    throw std::runtime_error("Unsupported feature cache");
+  if (version != FeatureCacheVersion)
+    throw std::runtime_error(
+        "Unsupported feature cache version (expected v2); use a new work directory");
+  FeatureCacheHeaderInfo info;
+  std::memcpy(&info.image, header + 27, 4);
+  std::memcpy(&info.dimension, header + 31, 4);
+  std::memcpy(&info.n, header + 35, 8);
+  if (info.dimension != 256 || info.n < 32 || info.n > 3072)
+    throw std::runtime_error("Invalid feature dimensions");
+  info.kp_bytes = info.n * kFeatureKeypointEntryBytes;
+  info.desc_bytes = info.n * uint64_t(info.dimension) * sizeof(uint16_t);
+  info.retrieval_bytes = sizeof(std::array<float, 256>);
+  info.color_bytes = info.n * sizeof(std::array<uint8_t, 3>);
+  const uint64_t expected_size =
+      sizeof(header) + info.kp_bytes + info.desc_bytes + info.retrieval_bytes + info.color_bytes;
+  if (file_size != expected_size)
+    throw std::runtime_error("Unexpected feature cache size");
+  return info;
+}
 }  // namespace
 
+void Float32ToFloat16(const float* src, uint16_t* dst, size_t count) {
+  if (count == 0)
+    return;
+  if (!src || !dst)
+    throw std::invalid_argument("Null pointer in Float32ToFloat16");
+  size_t i = 0;
+#ifdef __AVX2__
+  const __m256 sign_clear = _mm256_set1_ps(-0.0f);
+  const __m256 max_val = _mm256_set1_ps(65504.0f);
+  for (; i + 8 <= count; i += 8) {
+    const __m256 v = _mm256_loadu_ps(src + i);
+    const __m256 abs_v = _mm256_andnot_ps(sign_clear, v);
+    const __m256 ok = _mm256_cmp_ps(abs_v, max_val, _CMP_LE_OQ);
+    if (_mm256_movemask_ps(ok) != 0xFF)
+      throw std::runtime_error("Nonfinite or out-of-range float32 value for FP16 encoding");
+    const __m128i hv = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), hv);
+  }
+#endif
+  for (; i < count; ++i)
+    dst[i] = Float32ToHalfScalar(src[i]);
+}
+
+void Float16ToFloat32(const uint16_t* src, float* dst, size_t count) {
+  if (count == 0)
+    return;
+  if (!src || !dst)
+    throw std::invalid_argument("Null pointer in Float16ToFloat32");
+  size_t i = 0;
+#ifdef __AVX2__
+  const __m128i exp_mask = _mm_set1_epi16(0x7C00);
+  for (; i + 8 <= count; i += 8) {
+    const __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m128i is_nan_inf = _mm_cmpeq_epi16(_mm_and_si128(hv, exp_mask), exp_mask);
+    if (_mm_movemask_epi8(is_nan_inf) != 0)
+      throw std::runtime_error("Nonfinite FP16 value during decode");
+    const __m256 fv = _mm256_cvtph_ps(hv);
+    _mm256_storeu_ps(dst + i, fv);
+  }
+#endif
+  for (; i < count; ++i)
+    dst[i] = HalfToFloat32Scalar(src[i]);
+}
+
 void WriteFeatures(const fs::path& path, const FeatureSet& f) {
+  if (f.dimension != 256 || f.pixels.size() != f.normalized.size() ||
+      f.pixels.size() != f.scores.size() || f.pixels.size() != f.colors.size() ||
+      f.descriptors.size() != f.pixels.size() * f.dimension)
+    throw std::runtime_error("Invalid feature set dimensions");
+  std::vector<uint16_t> desc_fp16(f.descriptors.size());
+  Float32ToFloat16(f.descriptors.data(), desc_fp16.data(), f.descriptors.size());
   BinaryWriter out(path);
   out.String("GEOSUN_FEATURES");
   out.Value(FeatureCacheVersion);
@@ -95,15 +275,18 @@ void WriteFeatures(const fs::path& path, const FeatureSet& f) {
     out.Value(f.normalized[i]);
     out.Value(f.scores[i]);
   }
-  out.Bytes(f.descriptors.data(), f.descriptors.size() * sizeof(float));
+  out.Bytes(desc_fp16.data(), desc_fp16.size() * sizeof(uint16_t));
   out.Value(f.retrieval);
   out.Bytes(f.colors.data(), f.colors.size() * sizeof(f.colors[0]));
   out.Commit();
 }
 FeatureSet ReadFeatures(const fs::path& path) {
   BinaryReader in(path);
-  if (in.String() != "GEOSUN_FEATURES" || in.Value<uint32_t>() != FeatureCacheVersion)
+  if (in.String() != "GEOSUN_FEATURES")
     throw std::runtime_error("Unsupported feature cache");
+  if (in.Value<uint32_t>() != FeatureCacheVersion)
+    throw std::runtime_error(
+        "Unsupported feature cache version (expected v2); use a new work directory");
   FeatureSet f;
   f.image = in.Value<uint32_t>();
   f.dimension = in.Value<uint32_t>();
@@ -113,70 +296,72 @@ FeatureSet ReadFeatures(const fs::path& path) {
   f.pixels.resize(n);
   f.normalized.resize(n);
   f.scores.resize(n);
+  std::vector<uint16_t> desc_fp16(n * f.dimension);
   f.descriptors.resize(n * f.dimension);
   for (size_t i = 0; i < n; ++i) {
     f.pixels[i] = in.Value<std::array<float, 2>>();
     f.normalized[i] = in.Value<std::array<float, 2>>();
     f.scores[i] = in.Value<float>();
   }
-  in.Bytes(f.descriptors.data(), f.descriptors.size() * sizeof(float));
+  in.Bytes(desc_fp16.data(), desc_fp16.size() * sizeof(uint16_t));
   f.retrieval = in.Value<std::array<float, 256>>();
   f.colors.resize(n);
   in.Bytes(f.colors.data(), f.colors.size() * sizeof(f.colors[0]));
   in.End();
-  for (float x : f.descriptors)
-    if (!std::isfinite(x))
-      throw std::runtime_error("Nonfinite cached descriptor");
+  Float16ToFloat32(desc_fp16.data(), f.descriptors.data(), desc_fp16.size());
   for (size_t i = 0; i < n; ++i)
     if (!std::isfinite(f.pixels[i][0]) || !std::isfinite(f.pixels[i][1]) ||
         !std::isfinite(f.normalized[i][0]) || !std::isfinite(f.normalized[i][1]) ||
         !std::isfinite(f.scores[i]))
       throw std::runtime_error("Nonfinite cached feature");
+  for (float x : f.retrieval)
+    if (!std::isfinite(x))
+      throw std::runtime_error("Nonfinite cached feature retrieval");
   return f;
 }
-FeaturePixelsAndColors ReadFeaturePixelsAndColors(const fs::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream)
-    throw std::runtime_error("Cannot read: " + path.u8string());
-  const uint64_t file_size = fs::file_size(path);
-  char header[43]{};
-  if (file_size < sizeof(header) || !stream.read(header, sizeof(header)))
-    throw std::runtime_error("Truncated feature cache header: " + path.u8string());
-  uint64_t magic_len = 0;
-  std::memcpy(&magic_len, header, 8);
-  uint32_t version = 0;
-  std::memcpy(&version, header + 23, 4);
-  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0 ||
-      version != FeatureCacheVersion)
-    throw std::runtime_error("Unsupported feature cache");
-  uint32_t image = 0, dimension = 0;
-  uint64_t n = 0;
-  std::memcpy(&image, header + 27, 4);
-  std::memcpy(&dimension, header + 31, 4);
-  std::memcpy(&n, header + 35, 8);
-  if (dimension != 256 || n < 32 || n > 3072)
-    throw std::runtime_error("Invalid feature dimensions");
-  constexpr size_t kEntryBytes = sizeof(std::array<float, 2>) * 2 + sizeof(float);
-  const uint64_t kp_bytes = n * kEntryBytes;
-  const uint64_t skip_bytes =
-      n * uint64_t(dimension) * sizeof(float) + sizeof(std::array<float, 256>);
-  const uint64_t color_bytes = n * sizeof(std::array<uint8_t, 3>);
-  const uint64_t expected_size = sizeof(header) + kp_bytes + skip_bytes + color_bytes;
-  if (file_size != expected_size)
-    throw std::runtime_error("Unexpected feature cache size");
-  std::vector<uint8_t> kp_buf(static_cast<size_t>(kp_bytes));
-  if (!stream.read(reinterpret_cast<char*>(kp_buf.data()), std::streamsize(kp_bytes)))
+FeatureCompactFp16 ReadFeaturesCompactFp16(const fs::path& path) {
+  std::ifstream stream;
+  const FeatureCacheHeaderInfo info = OpenFeatureCacheStream(path, stream);
+  std::vector<uint8_t> kp_buf(static_cast<size_t>(info.kp_bytes));
+  if (!stream.read(reinterpret_cast<char*>(kp_buf.data()), std::streamsize(info.kp_bytes)))
     throw std::runtime_error("Cannot read cached feature keypoints");
-  stream.seekg(std::streamoff(sizeof(header) + kp_bytes + skip_bytes), std::ios::beg);
-  FeaturePixelsAndColors out;
-  out.image = image;
-  out.pixels.resize(size_t(n));
-  out.colors.resize(size_t(n));
-  if (!stream.read(reinterpret_cast<char*>(out.colors.data()), std::streamsize(color_bytes)))
-    throw std::runtime_error("Cannot read cached feature colors");
-  for (size_t i = 0; i < size_t(n); ++i) {
+  FeatureCompactFp16 out;
+  out.image = info.image;
+  out.dimension = info.dimension;
+  out.normalized.resize(size_t(info.n));
+  for (size_t i = 0; i < size_t(info.n); ++i) {
     float vals[5]{};
-    std::memcpy(vals, kp_buf.data() + i * kEntryBytes, kEntryBytes);
+    std::memcpy(vals, kp_buf.data() + i * kFeatureKeypointEntryBytes, kFeatureKeypointEntryBytes);
+    if (!std::isfinite(vals[0]) || !std::isfinite(vals[1]) || !std::isfinite(vals[2]) ||
+        !std::isfinite(vals[3]) || !std::isfinite(vals[4]))
+      throw std::runtime_error("Nonfinite cached feature");
+    out.normalized[i] = {vals[2], vals[3]};
+  }
+  out.descriptors_fp16.resize(size_t(info.n) * size_t(info.dimension));
+  if (!stream.read(reinterpret_cast<char*>(out.descriptors_fp16.data()),
+                   std::streamsize(info.desc_bytes)))
+    throw std::runtime_error("Cannot read cached feature descriptors");
+  ValidateFiniteFp16(out.descriptors_fp16.data(), out.descriptors_fp16.size());
+  return out;
+}
+FeaturePixelsAndColors ReadFeaturePixelsAndColors(const fs::path& path) {
+  std::ifstream stream;
+  const FeatureCacheHeaderInfo info = OpenFeatureCacheStream(path, stream);
+  std::vector<uint8_t> kp_buf(static_cast<size_t>(info.kp_bytes));
+  if (!stream.read(reinterpret_cast<char*>(kp_buf.data()), std::streamsize(info.kp_bytes)))
+    throw std::runtime_error("Cannot read cached feature keypoints");
+  stream.seekg(std::streamoff(kFeatureCacheHeaderBytes + info.kp_bytes + info.desc_bytes +
+                              info.retrieval_bytes),
+               std::ios::beg);
+  FeaturePixelsAndColors out;
+  out.image = info.image;
+  out.pixels.resize(size_t(info.n));
+  out.colors.resize(size_t(info.n));
+  if (!stream.read(reinterpret_cast<char*>(out.colors.data()), std::streamsize(info.color_bytes)))
+    throw std::runtime_error("Cannot read cached feature colors");
+  for (size_t i = 0; i < size_t(info.n); ++i) {
+    float vals[5]{};
+    std::memcpy(vals, kp_buf.data() + i * kFeatureKeypointEntryBytes, kFeatureKeypointEntryBytes);
     if (!std::isfinite(vals[0]) || !std::isfinite(vals[1]) || !std::isfinite(vals[2]) ||
         !std::isfinite(vals[3]) || !std::isfinite(vals[4]))
       throw std::runtime_error("Nonfinite cached feature");
@@ -185,33 +370,9 @@ FeaturePixelsAndColors ReadFeaturePixelsAndColors(const fs::path& path) {
   return out;
 }
 std::array<float, 256> ReadFeatureRetrieval(const fs::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream)
-    throw std::runtime_error("Cannot read: " + path.u8string());
-  const uint64_t file_size = fs::file_size(path);
-  char header[43]{};
-  if (file_size < sizeof(header) || !stream.read(header, sizeof(header)))
-    throw std::runtime_error("Truncated feature cache header: " + path.u8string());
-  uint64_t magic_len = 0;
-  std::memcpy(&magic_len, header, 8);
-  uint32_t version = 0;
-  std::memcpy(&version, header + 23, 4);
-  if (magic_len != 15 || std::memcmp(header + 8, "GEOSUN_FEATURES", 15) != 0 ||
-      version != FeatureCacheVersion)
-    throw std::runtime_error("Unsupported feature cache");
-  uint32_t dimension = 0;
-  uint64_t n = 0;
-  std::memcpy(&dimension, header + 31, 4);
-  std::memcpy(&n, header + 35, 8);
-  if (dimension != 256 || n < 32 || n > 3072)
-    throw std::runtime_error("Invalid feature dimensions");
-  const uint64_t retrieval_offset =
-      sizeof(header) + n * (sizeof(std::array<float, 2>) * 2 + sizeof(float)) +
-      n * uint64_t(dimension) * sizeof(float);
-  const uint64_t expected_size =
-      retrieval_offset + sizeof(std::array<float, 256>) + n * sizeof(std::array<uint8_t, 3>);
-  if (file_size != expected_size)
-    throw std::runtime_error("Unexpected feature cache size");
+  std::ifstream stream;
+  const FeatureCacheHeaderInfo info = OpenFeatureCacheStream(path, stream);
+  const uint64_t retrieval_offset = kFeatureCacheHeaderBytes + info.kp_bytes + info.desc_bytes;
   stream.seekg(std::streamoff(retrieval_offset), std::ios::beg);
   std::array<float, 256> retrieval{};
   if (!stream.read(reinterpret_cast<char*>(retrieval.data()), sizeof(retrieval)))

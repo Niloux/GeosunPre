@@ -4173,4 +4173,217 @@ void TestHardwareProfileAdaptiveBudgetsAndResolution() {
   }
 }
 
+void TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject() {
+  TempDirGuard tmp("feature_cache_v2_fp16");
+
+  // 0) Direct Float32ToFloat16 / Float16ToFloat32 edge cases including non-multiple-of-8 tail.
+  {
+    const std::vector<float> vals = {
+        0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.125f, 1e-4f, -1e-4f, 65504.0f, -65504.0f, 0.123456f};
+    std::vector<uint16_t> fp16(vals.size(), 0);
+    std::vector<float> rt(vals.size(), 0.0f);
+    Float32ToFloat16(vals.data(), fp16.data(), vals.size());
+    Float16ToFloat32(fp16.data(), rt.data(), fp16.size());
+    for (size_t i = 0; i < vals.size(); ++i) {
+      Require(std::isfinite(rt[i]), "Float16ToFloat32 output must be finite");
+      if (std::abs(vals[i]) >= 1.0f) {
+        Require(std::abs(rt[i] - vals[i]) <= std::abs(vals[i]) * 1e-3f + 1e-6f,
+                "Float32<->Float16 relative error exceeded 1e-3");
+      } else {
+        Require(std::abs(rt[i] - vals[i]) < 1e-3f,
+                "Float32<->Float16 small-value abs error exceeded 1e-3");
+      }
+    }
+    Require((fp16[1] & 0x8000u) != 0u, "-0.0f must preserve sign bit in FP16");
+    Require(fp16[8] == 0x7BFFu && fp16[9] == 0xFBFFu, "65504/-65504 FP16 bit patterns mismatch");
+  }
+
+  // 1) Round-trip WriteFeatures -> ReadFeatures & ReadFeaturesCompactFp16 on normalized 256-D descriptors (n = 512).
+  constexpr size_t kN = 512;
+  FeatureSet expected;
+  expected.image = 19;
+  expected.dimension = 256;
+  expected.pixels.resize(kN);
+  expected.normalized.resize(kN);
+  expected.scores.resize(kN);
+  expected.descriptors.resize(kN * 256);
+  expected.colors.resize(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    expected.pixels[i] = {float(i) * 3.25f + 100.5f, float(i) * 2.5f + 50.25f};
+    expected.normalized[i] = {float(i) / float(kN) * 2.0f - 1.0f,
+                              1.0f - float(i) / float(kN) * 2.0f};
+    expected.scores[i] = 0.002f * float(i + 1);
+    expected.colors[i] = {uint8_t((i * 11) & 255), uint8_t((i * 29) & 255),
+                          uint8_t((i * 47) & 255)};
+    double norm_sq = 0.0;
+    for (size_t d = 0; d < 256; ++d) {
+      const double v = std::sin(double(i * 17 + d * 13 + 3)) + 0.5 * std::cos(double(d * 7 - i));
+      expected.descriptors[i * 256 + d] = static_cast<float>(v);
+      norm_sq += v * v;
+    }
+    const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm_sq));
+    for (size_t d = 0; d < 256; ++d)
+      expected.descriptors[i * 256 + d] *= inv_norm;
+  }
+  for (size_t d = 0; d < 256; ++d)
+    expected.retrieval[d] = std::cos(float(d * 5 + 1)) * 0.0625f;
+
+  const fs::path v2_path = tmp.path / "feat_v2.bin";
+  WriteFeatures(v2_path, expected);
+
+  constexpr uint64_t kHeaderBytes = 43;
+  const uint64_t expected_v2_bytes =
+      kHeaderBytes + kN * 20ULL + kN * 256ULL * 2ULL + 256ULL * 4ULL + kN * 3ULL;
+  const uint64_t v1_bytes =
+      kHeaderBytes + kN * 20ULL + kN * 256ULL * 4ULL + 256ULL * 4ULL + kN * 3ULL;
+  const uint64_t actual_bytes = fs::file_size(v2_path);
+  Require(actual_bytes == expected_v2_bytes, "v2 feature cache file size mismatch");
+  Require(actual_bytes * 100ULL < v1_bytes * 52ULL,
+          "v2 feature cache must be ~50% of v1 size");
+
+  const FeatureSet actual = ReadFeatures(v2_path);
+  Require(actual.image == expected.image && actual.dimension == expected.dimension,
+          "v2 ReadFeatures header mismatch");
+  Require(actual.pixels == expected.pixels && actual.normalized == expected.normalized &&
+              actual.scores == expected.scores && actual.colors == expected.colors &&
+              actual.retrieval == expected.retrieval,
+          "v2 ReadFeatures non-descriptor payload mismatch");
+  for (size_t i = 0; i < kN; ++i) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t d = 0; d < 256; ++d) {
+      const float a = expected.descriptors[i * 256 + d];
+      const float b = actual.descriptors[i * 256 + d];
+      Require(std::abs(a - b) < 1e-3f, "v2 FP16 descriptor max abs error >= 1e-3");
+      dot += double(a) * double(b);
+      na += double(a) * double(a);
+      nb += double(b) * double(b);
+    }
+    const double cos_sim = dot / std::sqrt(na * nb);
+    Require(cos_sim > 0.99999, "v2 FP16 descriptor cosine similarity <= 0.99999");
+  }
+
+  const FeatureCompactFp16 compact = ReadFeaturesCompactFp16(v2_path);
+  Require(compact.image == expected.image && compact.dimension == expected.dimension &&
+              compact.normalized == expected.normalized &&
+              compact.descriptors_fp16.size() == kN * 256,
+          "ReadFeaturesCompactFp16 payload mismatch");
+  std::vector<float> unpacked(kN * 256);
+  Float16ToFloat32(compact.descriptors_fp16.data(), unpacked.data(), unpacked.size());
+  Require(unpacked == actual.descriptors,
+          "ReadFeaturesCompactFp16 + Float16ToFloat32 must match ReadFeatures descriptors");
+
+  // 2) ReadFeaturePixelsAndColors reads exact pixels & colors on v2 and rejects truncated v2 file.
+  {
+    const FeaturePixelsAndColors pac = ReadFeaturePixelsAndColors(v2_path);
+    Require(pac.image == expected.image && pac.pixels.size() == kN && pac.colors == expected.colors,
+            "ReadFeaturePixelsAndColors v2 header/colors mismatch");
+    for (size_t i = 0; i < kN; ++i) {
+      Require(pac.pixels[i].x() == double(expected.pixels[i][0]) &&
+                  pac.pixels[i].y() == double(expected.pixels[i][1]),
+              "ReadFeaturePixelsAndColors v2 pixel mismatch");
+    }
+
+    const fs::path trunc_path = tmp.path / "feat_v2_trunc.bin";
+    fs::copy_file(v2_path, trunc_path);
+    fs::resize_file(trunc_path, fs::file_size(trunc_path) - 5);
+    bool threw = false;
+    try {
+      (void)ReadFeaturePixelsAndColors(trunc_path);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, "ReadFeaturePixelsAndColors must reject truncated v2 file");
+  }
+
+  // 3) Synthetic v1 file (version = 1 with FP32 descriptors) must throw explicit version error on all readers.
+  {
+    const fs::path v1_path = tmp.path / "feat_v1.bin";
+    {
+      BinaryWriter out(v1_path);
+      out.String("GEOSUN_FEATURES");
+      out.Value(uint32_t(1));
+      out.Value(expected.image);
+      out.Value(expected.dimension);
+      out.Value(uint64_t(kN));
+      for (size_t i = 0; i < kN; ++i) {
+        out.Value(expected.pixels[i]);
+        out.Value(expected.normalized[i]);
+        out.Value(expected.scores[i]);
+      }
+      out.Bytes(expected.descriptors.data(), expected.descriptors.size() * sizeof(float));
+      out.Value(expected.retrieval);
+      out.Bytes(expected.colors.data(), expected.colors.size() * sizeof(expected.colors[0]));
+      out.Commit();
+    }
+    auto check_v1_reject = [&](auto&& fn, const char* label) {
+      bool threw = false;
+      std::string msg;
+      try {
+        fn();
+      } catch (const std::exception& e) {
+        threw = true;
+        msg = e.what();
+      }
+      Require(threw, std::string(label) + " must reject v1 feature cache");
+      Require(msg.find("Unsupported feature cache") != std::string::npos &&
+                  msg.find("version") != std::string::npos,
+              std::string(label) + " must throw explicit version error, got: " + msg);
+    };
+    check_v1_reject([&] { (void)ReadFeatures(v1_path); }, "ReadFeatures");
+    check_v1_reject([&] { (void)ReadFeaturesCompactFp16(v1_path); }, "ReadFeaturesCompactFp16");
+    check_v1_reject([&] { (void)ReadFeaturePixelsAndColors(v1_path); },
+                    "ReadFeaturePixelsAndColors");
+    check_v1_reject([&] { (void)ReadFeatureRetrieval(v1_path); }, "ReadFeatureRetrieval");
+  }
+
+  // 4) Non-finite / FP16-overflow descriptors throw on WriteFeatures; corrupt FP16 NaN/Inf patterns throw on ReadFeatures.
+  {
+    const std::vector<float> bad_inputs = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        65505.0f,
+        -65505.0f,
+    };
+    for (size_t idx = 0; idx < bad_inputs.size(); ++idx) {
+      FeatureSet bad = expected;
+      bad.descriptors[17] = bad_inputs[idx];
+      bool threw = false;
+      try {
+        WriteFeatures(tmp.path / ("bad_write_" + std::to_string(idx) + ".bin"), bad);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      Require(threw, "WriteFeatures must reject NaN/Inf/overflow descriptor");
+    }
+
+    const uint64_t desc_offset = kHeaderBytes + kN * 20ULL;
+    for (const uint16_t bad_fp16 : {uint16_t(0x7C00u), uint16_t(0x7E00u), uint16_t(0xFC00u),
+                                    uint16_t(0xFE00u)}) {
+      const fs::path corrupt_path = tmp.path / ("corrupt_" + std::to_string(bad_fp16) + ".bin");
+      fs::copy_file(v2_path, corrupt_path, fs::copy_options::overwrite_existing);
+      {
+        std::fstream io(corrupt_path, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(std::streamoff(desc_offset + 19 * sizeof(uint16_t)));
+        io.write(reinterpret_cast<const char*>(&bad_fp16), sizeof(bad_fp16));
+      }
+      bool threw_read = false;
+      try {
+        (void)ReadFeatures(corrupt_path);
+      } catch (const std::exception&) {
+        threw_read = true;
+      }
+      Require(threw_read, "ReadFeatures must reject FP16 NaN/Inf bit pattern");
+
+      bool threw_compact = false;
+      try {
+        (void)ReadFeaturesCompactFp16(corrupt_path);
+      } catch (const std::exception&) {
+        threw_compact = true;
+      }
+      Require(threw_compact, "ReadFeaturesCompactFp16 must reject FP16 NaN/Inf bit pattern");
+    }
+  }
+}
+
 }  // namespace geosun

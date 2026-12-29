@@ -48,6 +48,11 @@ struct FeatureSet {
   std::vector<std::array<uint8_t, 3>> colors;
   std::array<float, 256> retrieval{};
 };
+struct FeatureCompactFp16 {
+  uint32_t image = 0, dimension = 256;
+  std::vector<std::array<float, 2>> normalized;
+  std::vector<uint16_t> descriptors_fp16;
+};
 struct Match {
   uint32_t a, b;
   float score;
@@ -76,8 +81,11 @@ struct FeaturePixelsAndColors {
   std::vector<Eigen::Vector2d> pixels;
   std::vector<std::array<uint8_t, 3>> colors;
 };
+void Float32ToFloat16(const float* src, uint16_t* dst, size_t count);
+void Float16ToFloat32(const uint16_t* src, float* dst, size_t count);
 void WriteFeatures(const fs::path& path, const FeatureSet& features);
 FeatureSet ReadFeatures(const fs::path& path);
+FeatureCompactFp16 ReadFeaturesCompactFp16(const fs::path& path);
 FeaturePixelsAndColors ReadFeaturePixelsAndColors(const fs::path& path);
 std::array<float, 256> ReadFeatureRetrieval(const fs::path& path);
 MatchArchiveIndex IndexMatchArchive(const fs::path& path, bool truncate_incomplete);

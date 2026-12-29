@@ -391,20 +391,20 @@ class FeatureCache {
   HostBuffer pinned;
   ComputeStream upload_stream;
   struct Loaded {
-    FeatureSet value;
+    FeatureCompactFp16 value;
     double seconds;
   };
   std::map<uint32_t, std::future<Loaded>> pending;
-  size_t max_entries = 96;
+  size_t max_entries = 64;
 
  public:
-  explicit FeatureCache(fs::path path)
+  explicit FeatureCache(fs::path path, size_t scene_images = 0)
       : work(std::move(path)), pinned(kKeypointsBytes + kDescriptorsBytes + kMaskBytes) {
-    DeviceMemoryInfo mem;
-    if (TryQueryDeviceMemory(mem) && mem.free_bytes >= (size_t(6) << 30)) {
-      const size_t avail = mem.free_bytes - (size_t(3) << 30);
-      max_entries = std::clamp(avail / (4ULL << 20), size_t(256), size_t(1024));
-    }
+    constexpr size_t kPerImageGpuBytes = kKeypointsBytes + kDescriptorsBytes + kMaskBytes;
+    const uint64_t gpu_budget = ActiveHardwareProfile().GpuCacheBudgetBytes(2ULL << 30);
+    max_entries = std::max<size_t>(64, size_t(gpu_budget / kPerImageGpuBytes));
+    if (scene_images > 0)
+      max_entries = std::min(max_entries, scene_images);
   }
   ~FeatureCache() {
     for (auto& job : pending)
@@ -420,7 +420,7 @@ class FeatureCache {
     const auto path = FeaturePath(work, id);
     pending.emplace(id, std::async(std::launch::async, [path] {
                       const auto started = Clock::now();
-                      auto value = ReadFeatures(path);
+                      auto value = ReadFeaturesCompactFp16(path);
                       return Loaded{std::move(value), Seconds(started)};
                     }));
   }
@@ -448,7 +448,7 @@ class FeatureCache {
       order.pop_back();
     }
     Entry entry;
-    FeatureSet loaded_fs;
+    FeatureCompactFp16 loaded_fs;
     const auto waiting = Clock::now();
     auto prefetched = pending.find(id);
     if (prefetched != pending.end()) {
@@ -457,12 +457,12 @@ class FeatureCache {
       loaded_fs = std::move(loaded.value);
       pending.erase(prefetched);
     } else {
-      loaded_fs = ReadFeatures(FeaturePath(work, id));
+      loaded_fs = ReadFeaturesCompactFp16(FeaturePath(work, id));
       read_seconds += Seconds(waiting);
     }
     wait_seconds += Seconds(waiting);
     const auto uploading = Clock::now();
-    const auto n = loaded_fs.pixels.size();
+    const auto n = loaded_fs.normalized.size();
     entry.count = n;
     auto acquire = [](std::vector<std::shared_ptr<DeviceBuffer>>& pool, size_t bytes) {
       if (!pool.empty()) {
@@ -483,7 +483,7 @@ class FeatureCache {
     std::memcpy(kp_host, loaded_fs.normalized[0].data(), n * 2 * sizeof(float));
     if (n < kCapacity)
       std::memset(kp_host + n * 2, 0, (kCapacity - n) * 2 * sizeof(float));
-    std::memcpy(desc_host, loaded_fs.descriptors.data(), n * 256 * sizeof(float));
+    Float16ToFloat32(loaded_fs.descriptors_fp16.data(), desc_host, n * 256);
     if (n < kCapacity)
       std::memset(desc_host + n * 256, 0, (kCapacity - n) * 256 * sizeof(float));
     std::fill_n(mask_host, n, 1.f);
@@ -2398,7 +2398,7 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
       return lhs < rhs;
     });
     Models models(root);
-    FeatureCache cache(work);
+    FeatureCache cache(work, scene.images.size());
     ArchiveWriterQueue writer(archive_path);
     int max_batch = models.MaxBatch("matcher");
     if (max_batch > 4) {

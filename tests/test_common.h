@@ -410,5 +410,6 @@ void TestDiffuseRecolorGpuCpuRollingShutterAndPagedParity();
 void TestStaticMasksCompactBuffersAndLifecycle();
 void TestHardwareProfileAdaptiveBudgetsAndResolution();
 void TestFrontendFusedComposeFullMaskBitExactParity();
+void TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject();
 
 }  // namespace geosun
