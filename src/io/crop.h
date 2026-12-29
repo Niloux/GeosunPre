@@ -64,6 +64,4 @@ void ExportNormalizedJpeg(const fs::path& source, const fs::path& destination,
                           const VignettingLut* precomputed_lut = nullptr,
                           const VignettingMap* precomputed_map = nullptr,
                           const std::function<void(ImageView)>& on_normalized_rgb = nullptr);
-// Exact crop of a single-channel PNG mask.
-void CropMask(const fs::path& source, const fs::path& destination, const CropWindow& window);
 }  // namespace geosun

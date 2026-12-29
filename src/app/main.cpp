@@ -43,7 +43,7 @@ const Command Commands[] = {
      "(--project FILE.pro | --camera-calib JSON) --images DIR [--images DIR ...] "
      "--camera-pos FILE --pos FILE --pos-enh FILE --las FILE --output OUT\n"
      "      [--work WORK] [--debug] [--models MODELS] [--config JSON] [--gpu INDEX] "
-     "[--progress-file JSONL] [--no-las-supervision]\n"
+     "[--progress-file JSONL]\n"
      "  geosunpre run --work WORK [--stage "
      "prepare|masks|features|matches|sfm|align|shutter|cleanup|export]",
      RunCommand},
@@ -52,8 +52,7 @@ const Command Commands[] = {
      "--camera-pos FILE --pos FILE --pos-enh FILE --las FILE --output OUT [--work WORK] [--debug]",
      RunCommand},
     {"export",
-     "--work WORK --output OUT [--gpu INDEX] [--no-ply] [--ply-voxel METRES] "
-     "[--no-las-supervision]",
+     "--work WORK --output OUT [--gpu INDEX] [--ply-voxel METRES] [--ply-max-points N]",
      Export},
     {"check", "--output DIR [--project FILE.pro]",
      [](const Arguments& args) {
@@ -107,8 +106,7 @@ void Help(const Arguments&) {
                "  Photo directories with pose-bound JPEGs at the top are read flat, else recursively.\n"
                "  Delivery options: [--supervision-models MODELS] [--supervision-max-size PIXELS]\n"
                "    [--supervision-boundary PIXELS] [--supervision-mask-dir DIR]\n"
-               "    [--supervision-cache-mb MIB] [--no-las-supervision] [--no-static-masks]\n"
-               "    [--no-crop-valid-domain] [--no-ply] [--ply-voxel METRES] [--ply-max-points N]\n"
+               "    [--supervision-cache-mb MIB] [--ply-voxel METRES] [--ply-max-points N]\n"
                "  See README.md and docs/output.md for defaults and delivery details.\n";
 #endif
 }

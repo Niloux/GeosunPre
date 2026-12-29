@@ -174,19 +174,15 @@ AlignmentLimits Limits(const Json& settings) {
 }
 // Delivery options shared by run and export.
 struct Delivery {
-  bool ply;
   double voxel;
   SupervisionOptions supervision;
-  bool crop;
   uint64_t ply_max_points;
 };
 // The options ParseDelivery reads, accepted by every command that writes a delivery.
 std::vector<std::string> WithDeliveryOptions(std::vector<std::string> options) {
   for (const auto* option :
-       {"--no-ply", "--ply-voxel", "--ply-max-points", "--no-las-supervision",
-        "--supervision-max-size", "--supervision-boundary", "--supervision-mask-dir",
-        "--supervision-cache-mb", "--supervision-models", "--no-crop-valid-domain",
-        "--no-static-masks"})
+       {"--ply-voxel", "--ply-max-points", "--supervision-max-size", "--supervision-boundary",
+        "--supervision-mask-dir", "--supervision-cache-mb", "--supervision-models"})
     options.push_back(option);
   return options;
 }
@@ -198,11 +194,7 @@ Delivery ParseDelivery(const Arguments& args) {
       throw std::invalid_argument("--ply-max-points must be >= 1");
     ply_max_points = static_cast<uint64_t>(raw);
   }
-  return {args.Get("--no-ply") != "true",
-          args.Number("--ply-voxel", .05),
-          ParseSupervisionOptions(args),
-          args.Get("--no-crop-valid-domain") != "true",
-          ply_max_points};
+  return {args.Number("--ply-voxel", .05), ParseSupervisionOptions(args), ply_max_points};
 }
 // Key of a product: relative to the work directory, or absolute when no relative path exists
 // (another drive). Verify resolves both, since work / absolute is the absolute path.
@@ -284,11 +276,10 @@ Json RuntimeJson(const HardwareProfile& hw, int resolved_workers, int resolved_b
 }
 Json ExportSelected(const Scene& scene, const fs::path& work, const fs::path& output,
                     const Delivery& delivery, int workers) {
-  (void)workers;
   const auto result = ReadJson(work / "result.json");
-  return ExportBundle(scene, ReadModel(SelectedModelPath(work, result)), work, output, delivery.ply,
-                      delivery.voxel, result, delivery.supervision, delivery.crop,
-                      delivery.ply_max_points);
+  return ExportBundle(scene, ReadModel(SelectedModelPath(work, result)), work, output,
+                      delivery.voxel, result, delivery.supervision, delivery.ply_max_points,
+                      workers);
 }
 std::vector<fs::path> ReconstructVisual(const Scene& scene, const fs::path& work,
                                         const fs::path& root, const Json& settings,
@@ -497,7 +488,7 @@ void Run(const Arguments& args) {
   SelectCudaDeviceFromArgs(args, 80);
   const fs::path progress_file =
       args.Get("--progress-file").empty() ? fs::path() : args.Path("--progress-file");
-  Delivery delivery{true, .05, SupervisionOptions{}, true, 2500000ULL};
+  Delivery delivery{.05, SupervisionOptions{}, 2500000ULL};
   auto inputs = ParseInputs(args);
   if (!inputs || !inputs->project.empty())
     throw std::invalid_argument("Invalid input options");

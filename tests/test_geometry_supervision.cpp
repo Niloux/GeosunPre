@@ -3466,7 +3466,6 @@ void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
           {{"geometry",
             {{"outputs", {"normal", "logd", "sky", "see_through", "valid", "log_scale"}}}}}}});
     SupervisionOptions opts_legacy;
-    opts_legacy.enabled = true;
     bool rejected = false;
     try {
       ResolveSupervisionModels(opts_legacy, legacy_dir);
@@ -3475,7 +3474,6 @@ void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
     }
     Require(rejected, "ResolveSupervisionModels must fail fast on legacy 4-output geometry manifest");
     SupervisionOptions opts_valid;
-    opts_valid.enabled = true;
     ResolveSupervisionModels(opts_valid, valid_dir);
     Require(opts_valid.geometry_models == valid_dir,
             "ResolveSupervisionModels must accept valid 6-output geometry manifest");
@@ -3501,7 +3499,6 @@ void TestMonocularSinglePassDecodeSkyInvalidSeparationAndLetterbox() {
     bool tampered_rejected = false;
     try {
       SupervisionOptions opts_bad;
-      opts_bad.enabled = true;
       ResolveSupervisionModels(opts_bad, bad_dir);
     } catch (const std::runtime_error&) {
       tampered_rejected = true;

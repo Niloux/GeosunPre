@@ -1758,18 +1758,30 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
   }
   for (const auto& e : scene.images) {
     WriteImage(bundle_dir / "images" / fs::u8path(e.name), photo);
-    WriteImage(bundle_dir / ".gs/c0" / fs::u8path(e.name + ".png"), mask, 1);
+    WriteImage(bundle_dir / ".gs/c0" / fs::u8path(e.name + kBundleMaskExt), mask, 1);
     WriteSupervisionDepthGsd(bundle_dir / ".gs/c1" / fs::u8path(e.name + kSupervisionDepthExt), depth);
     WriteSupervisionNormalGsn(bundle_dir / ".gs/c2" / fs::u8path(e.name + kSupervisionNormalExt), normal);
   }
 
-  auto make_valid_bundle = [&]() {
+  auto expect_throws = [](const auto& fn, const std::string& msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    Require(threw, msg);
+  };
+
+  auto make_valid_bundle = [&](bool outdoor = false) {
     SceneBundle b;
     b.flags = SceneBundle::kFlagHasMasks | SceneBundle::kFlagHasSupervision |
               SceneBundle::kFlagHasDepths | SceneBundle::kFlagHasNormals |
               SceneBundle::kFlagHasSsiDepth | SceneBundle::kFlagHasRayDistance |
               SceneBundle::kFlagHasNormalsCameraOpenCV | SceneBundle::kFlagHasMetricDepthRanges |
               SceneBundle::kFlagHasCropbox | SceneBundle::kFlagHasRollingShutter;
+    if (outdoor)
+      b.flags |= SceneBundle::kFlagHasSolidMaskBand;
     b.cropbox = {-5.f, -5.f, -2.f, 5.f, 5.f, 6.f};
     b.cropbox_rotation = {0.f, 0.f, 15.f};
     b.registered_images = 2;
@@ -1790,15 +1802,229 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
     return b;
   };
 
-  // 1) Valid sidecar-less delivery bundle must PASS and return decoded supervision totals.
+  auto make_mask_with = [](uint8_t val) {
+    Image m = Image::Create(64, 64, 1, PixelType::U8, false);
+    std::memset(m.bytes.data(), 255, m.bytes.size());
+    m.At<uint8_t>(0, 0) = 0;
+    m.At<uint8_t>(1, 1) = val;
+    return m;
+  };
+
+  const fs::path mask0 = bundle_dir / ".gs/c0/L/0001.jpg.gsmk";
+
+  // 1) Valid indoor sidecar-less delivery bundle (kFlagHasSolidMaskBand == 0, {0, 255}) must PASS.
   {
-    const SceneBundle valid = make_valid_bundle();
+    Image indoor_mask = make_mask_with(255);
+    WriteImage(mask0, indoor_mask);
+    const SceneBundle valid = make_valid_bundle(false);
     WriteSceneBundle(bundle_dir / "scene.dat", valid);
     const Json checked = CheckBundle(bundle_dir);
     Require(checked.at("passed").get<bool>() && checked.contains("supervision") &&
                 checked.at("supervision").at("depth_pixels").get<uint64_t>() == 2048 &&
                 checked.at("supervision").at("normal_pixels").get<uint64_t>() == 8192,
-            "Delivery CheckBundle must decode and report .gs/c1 and .gs/c2 pixel counts");
+            "Delivery CheckBundle must decode .gs/c0/*.gsmk, .gs/c1, and .gs/c2 pixel counts");
+  }
+
+  // 1b) Indoor delivery bundle containing 128, 192, 64, or 96 in .gs/c0/*.gsmk must THROW.
+  for (uint8_t bad_val : {uint8_t(128), uint8_t(192), uint8_t(64), uint8_t(96)}) {
+    WriteImage(mask0, make_mask_with(bad_val));
+    expect_throws([&]() { (void)CheckBundle(bundle_dir); },
+                  "Indoor delivery CheckBundle must reject mask value " + std::to_string(bad_val));
+  }
+  WriteImage(mask0, mask);
+
+  // 1c) Outdoor delivery bundle (kFlagHasSolidMaskBand != 0) allows {0, 128, 192, 255},
+  //     rejects {64, 96, 200}.
+  {
+    WriteSceneBundle(bundle_dir / "scene.dat", make_valid_bundle(true));
+    Image outdoor_mask = Image::Create(64, 64, 1, PixelType::U8, false);
+    std::memset(outdoor_mask.bytes.data(), 255, outdoor_mask.bytes.size());
+    outdoor_mask.At<uint8_t>(0, 0) = 0;
+    outdoor_mask.At<uint8_t>(0, 1) = 128;
+    outdoor_mask.At<uint8_t>(0, 2) = 192;
+    WriteImage(mask0, outdoor_mask);
+    Require(CheckBundle(bundle_dir).at("passed").get<bool>(),
+            "Outdoor delivery CheckBundle must accept {0, 128, 192, 255}");
+    for (uint8_t bad_val : {uint8_t(64), uint8_t(96), uint8_t(200)}) {
+      WriteImage(mask0, make_mask_with(bad_val));
+      expect_throws([&]() { (void)CheckBundle(bundle_dir); },
+                    "Outdoor delivery CheckBundle must reject mask value " +
+                        std::to_string(bad_val));
+    }
+    WriteImage(mask0, mask);
+    WriteSceneBundle(bundle_dir / "scene.dat", make_valid_bundle(false));
+  }
+
+  // 1d) Truncated .gsmk, zero-run .gsmk, or stray .png inside .gs/c0 must THROW.
+  {
+    std::vector<uint8_t> good_gsmk;
+    EncodeGsmk(mask, good_gsmk, mask0);
+    {
+      std::ofstream out(mask0, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(good_gsmk.data()),
+                std::streamsize(good_gsmk.size() - 2));
+    }
+    expect_throws([&]() { (void)CheckBundle(bundle_dir); },
+                  "Delivery CheckBundle must reject truncated .gsmk");
+
+    {
+      std::vector<uint8_t> zero_run(20, 0);
+      std::memcpy(zero_run.data(), "GSMK\0\0\0\1", 8);
+      const uint32_t dim = 64;
+      std::memcpy(zero_run.data() + 8, &dim, 4);
+      std::memcpy(zero_run.data() + 12, &dim, 4);
+      const uint32_t rec = 255u;  // run_len == 0, value == 255
+      std::memcpy(zero_run.data() + 16, &rec, 4);
+      std::ofstream out(mask0, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(zero_run.data()), std::streamsize(zero_run.size()));
+    }
+    expect_throws([&]() { (void)CheckBundle(bundle_dir); },
+                  "Delivery CheckBundle must reject zero-run .gsmk");
+    WriteImage(mask0, mask);
+
+    const fs::path stray_png = bundle_dir / ".gs/c0/L/stray.png";
+    WriteImage(stray_png, mask, 1);
+    expect_throws([&]() { (void)CheckBundle(bundle_dir); },
+                  "Delivery CheckBundle must reject stray .png inside .gs/c0");
+    fs::remove(stray_png);
+  }
+
+  // 1e) Dev bundle checks mask_format == "gsmk_rle_v1", exact mask_size, and semantic domain.
+  {
+    const fs::path dev_dir = tmp.path / "dev_bundle";
+    fs::create_directories(dev_dir / "sparse/0");
+    fs::create_directories(dev_dir / "images/L");
+    fs::create_directories(dev_dir / "images/R");
+    fs::create_directories(dev_dir / "masks/L");
+    fs::create_directories(dev_dir / "masks/R");
+    fs::create_directories(dev_dir / "depths/L");
+    fs::create_directories(dev_dir / "depths/R");
+    fs::create_directories(dev_dir / "normals/L");
+    fs::create_directories(dev_dir / "normals/R");
+    WriteColmap(dev_dir / "sparse/0", scene, model);
+    WriteSceneBundle(dev_dir / "scene.dat", make_valid_bundle(false));
+    Json manifest_images = Json::array();
+    Json sup_images = Json::array();
+    for (size_t i = 0; i < scene.images.size(); ++i) {
+      const auto& e = scene.images[i];
+      const fs::path ip = dev_dir / "images" / fs::u8path(e.name);
+      const fs::path mp = dev_dir / "masks" / fs::u8path(e.name + kBundleMaskExt);
+      const fs::path dp = dev_dir / "depths" / fs::u8path(e.name + kSupervisionDepthExt);
+      const fs::path np = dev_dir / "normals" / fs::u8path(e.name + kSupervisionNormalExt);
+      WriteImage(ip, photo);
+      WriteImage(mp, make_mask_with(255));
+      WriteSupervisionDepthGsd(dp, depth);
+      WriteSupervisionNormalGsn(np, normal);
+      manifest_images.push_back({{"image_index", e.id},
+                                 {"name", e.name},
+                                 {"camera", e.camera},
+                                 {"image_size", fs::file_size(ip)},
+                                 {"mask_size", fs::file_size(mp)}});
+      sup_images.push_back({{"image_index", e.id},
+                            {"name", e.name},
+                            {"width", 64},
+                            {"height", 64},
+                            {"depth_size", fs::file_size(dp)},
+                            {"normal_size", fs::file_size(np)},
+                            {"depth_pixels", 1024},
+                            {"normal_pixels", 4096}});
+    }
+    Json model_sizes = Json::object();
+    for (const auto* f : {"cameras.bin", "images.bin", "points3D.bin", "rigs.bin", "frames.bin"})
+      model_sizes[f] = fs::file_size(dev_dir / "sparse/0" / f);
+#ifdef GEOSUN_DELIVERY_MODE
+    const char* sup_src = "p_ssi";
+    const char* dep_src = "p_depth_v2";
+    const char* nrm_src = "p_norm";
+#else
+    const char* sup_src = "ssnet_ssi";
+    const char* dep_src = "las_verified_sparse";
+    const char* nrm_src = "ssnet_normals";
+#endif
+    Json sup_req = {{"max_size", 1024}};
+    Json sup_json = {{"request", sup_req},
+                     {"source", sup_src},
+                     {"depth_source", dep_src},
+                     {"normal_source", nrm_src},
+                     {"depth_type", "ray_distance"},
+                     {"depth_format", "gsd_u16_zstd_v1"},
+                     {"normal_format", "gsn_oct16_zstd_v1"},
+                     {"normal_frame", "opencv_camera"},
+                     {"depth_pixels", 2048},
+                     {"normal_pixels", 8192},
+                     {"images", sup_images}};
+    Json manifest = {{"mask_format", "gsmk_rle_v1"},
+                     {"request", {{"supervision", sup_req}, {"mask_format", "gsmk_rle_v1"}}},
+                     {"images", manifest_images},
+                     {"model_files", model_sizes},
+                     {"supervision", sup_json}};
+    WriteJson(dev_dir / "supervision.json", sup_json);
+    WriteJson(dev_dir / "manifest.json", manifest);
+    // Write a minimal rolling_shutter.json sidecar since make_valid_bundle sets rolling shutter.
+    WriteJson(dev_dir / "rolling_shutter.json", Json::object());
+    manifest["rolling_shutter"] = {{"file", "rolling_shutter.json"},
+                                   {"size_bytes", fs::file_size(dev_dir / "rolling_shutter.json")}};
+    WriteJson(dev_dir / "manifest.json", manifest);
+    Require(CheckBundle(dev_dir).at("passed").get<bool>(),
+            "Valid Dev bundle with mask_format gsmk_rle_v1 must pass CheckBundle");
+
+    // Wrong mask_format must throw.
+    Json bad_fmt = manifest;
+    bad_fmt["mask_format"] = "png";
+    WriteJson(dev_dir / "manifest.json", bad_fmt);
+    expect_throws([&]() { (void)CheckBundle(dev_dir); },
+                  "Dev CheckBundle must reject non-gsmk_rle_v1 mask_format");
+
+    // Missing mask_format must throw.
+    Json no_fmt = manifest;
+    no_fmt.erase("mask_format");
+    WriteJson(dev_dir / "manifest.json", no_fmt);
+    expect_throws([&]() { (void)CheckBundle(dev_dir); },
+                  "Dev CheckBundle must reject missing mask_format");
+
+    // Wrong mask_size must throw.
+    Json bad_size = manifest;
+    bad_size["images"][0]["mask_size"] = bad_size["images"][0]["mask_size"].get<uint64_t>() + 4;
+    WriteJson(dev_dir / "manifest.json", bad_size);
+    expect_throws([&]() { (void)CheckBundle(dev_dir); },
+                  "Dev CheckBundle must reject mismatched mask_size");
+
+    // Restore valid manifest, then inject invalid indoor value 128 -> must throw.
+    WriteJson(dev_dir / "manifest.json", manifest);
+    const fs::path dev_mask0 = dev_dir / "masks/L/0001.jpg.gsmk";
+    Image bad_dev_mask = make_mask_with(128);
+    WriteImage(dev_mask0, bad_dev_mask);
+    manifest["images"][0]["mask_size"] = fs::file_size(dev_mask0);
+    WriteJson(dev_dir / "manifest.json", manifest);
+    expect_throws([&]() { (void)CheckBundle(dev_dir); },
+                  "Indoor Dev CheckBundle must reject mask value 128");
+  }
+
+  // 1f) Removed bypass flags must fail CLI validation as unknown options.
+  for (const char* removed_flag : {"--no-las-supervision", "--no-static-masks", "--no-ply",
+                                   "--no-crop-valid-domain"}) {
+    expect_throws([&]() { (void)Arguments({"geosunpre", "run", removed_flag}); },
+                  std::string("Bare removed bypass flag must be rejected: ") + removed_flag);
+    bool threw_unknown = false;
+    try {
+      Run(Arguments({"geosunpre", "run", removed_flag, "true"}));
+    } catch (const std::invalid_argument& e) {
+      threw_unknown = std::string(e.what()).find("Unknown option") != std::string::npos;
+    }
+    Require(threw_unknown,
+            std::string("Run CLI validation must reject removed bypass flag as Unknown option: ") +
+                removed_flag);
+#ifndef GEOSUN_DELIVERY_MODE
+    bool threw_export_unknown = false;
+    try {
+      Export(Arguments({"geosunpre", "export", removed_flag, "true"}));
+    } catch (const std::invalid_argument& e) {
+      threw_export_unknown = std::string(e.what()).find("Unknown option") != std::string::npos;
+    }
+    Require(threw_export_unknown,
+            std::string("Export CLI validation must reject removed bypass flag as Unknown option: ") +
+                removed_flag);
+#endif
   }
 
   // 2) Invalid SSI depth code (< 1311) in .gs/c1 must THROW in delivery CheckBundle.

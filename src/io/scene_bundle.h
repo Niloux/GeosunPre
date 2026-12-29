@@ -31,6 +31,8 @@ inline constexpr const char* kBundleMaskDir = "masks";
 inline constexpr const char* kBundleDepthDir = "depths";
 inline constexpr const char* kBundleNormalDir = "normals";
 #endif
+inline constexpr const char* kBundleMaskExt = ".gsmk";
+inline constexpr const char* kBundleMaskFormat = "gsmk_rle_v1";
 
 struct SceneBundle {
   static constexpr uint32_t kMagic = 0x31425347u;  // "GSB1"

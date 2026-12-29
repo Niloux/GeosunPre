@@ -13,9 +13,6 @@ struct SceneBundle;
 class DynamicLasFilter;
 class LasDriftWarp;
 struct SupervisionOptions {
-  bool enabled = true;
-  // Persistent people (pictures, posters, seated) are made static in the masks; needs the LAS.
-  bool static_masks = true;
   // Fuse monocular sky into delivered outdoor masks when sky.kept is true.
   bool fuse_geo_sky = false;
   // Ignore static pixels whose aligned monocular depth exits the ROI cropbox (and on indoor scenes

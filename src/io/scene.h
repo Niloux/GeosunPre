@@ -32,7 +32,14 @@ inline double ExposureTime(const Exposure& e) { return e.week * 604800. + e.seco
 Image ReadImage(const fs::path& path, ImageReadMode mode);
 void WriteImage(const fs::path& path, ImageView image, int png_compression = -1);
 Json ImageHeader(const fs::path& path);
-// Fast lossless RLE internal mask cache file paths (.gsmk, work/cache only; delivered masks stay PNG).
+struct GsmkHeader {
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+GsmkHeader ProbeGsmkHeader(const fs::path& path);
+void EncodeGsmk(ImageView image, std::vector<uint8_t>& out_bytes, const fs::path& path);
+Image DecodeGsmk(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs::path& path);
+// Fast lossless RLE mask file paths (.gsmk).
 inline fs::path MaskCacheFile(const fs::path& dir, uint32_t id) {
   return dir / (std::to_string(id) + ".gsmk");
 }

@@ -2900,6 +2900,9 @@ void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos() {
     }
     const fs::path p = MaskCacheFile(tmp.path, 7);
     WriteImage(p, src);
+    const GsmkHeader gh = ProbeGsmkHeader(p);
+    Require(gh.width == uint32_t(W) && gh.height == uint32_t(H),
+            "ProbeGsmkHeader dimensions mismatch");
     const Json hdr = ImageHeader(p);
     Require(hdr.at("width") == W && hdr.at("height") == H && hdr.at("orientation") == 1 &&
                 hdr.at("mode") == "L",
@@ -2907,6 +2910,37 @@ void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos() {
     const Image dec = ReadImage(p, ImageReadMode::Gray);
     Require(dec.width == W && dec.height == H && dec.channels == 1 && dec.bytes == src.bytes,
             "GSMK decode must match input bit-for-bit");
+
+    // Public EncodeGsmk / DecodeGsmk memory roundtrip.
+    std::vector<uint8_t> encoded;
+    EncodeGsmk(src, encoded, p);
+    const Image mem_dec = DecodeGsmk(encoded, ImageReadMode::Gray, p);
+    Require(mem_dec.width == W && mem_dec.height == H && mem_dec.bytes == src.bytes,
+            "DecodeGsmk memory roundtrip mismatch");
+
+    // Non-multiple-of-4 payload size must be rejected by ProbeGsmkHeader / ImageHeader.
+    const fs::path unaligned = tmp.path / "unaligned.gsmk";
+    {
+      std::ofstream out(unaligned, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(encoded.data()),
+                std::streamsize(encoded.size() - 1));
+    }
+    bool threw = false;
+    try { (void)ImageHeader(unaligned); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "Unaligned GSMK payload must be rejected by ImageHeader");
+
+    // Oversized width (> 65536) must be rejected by ProbeGsmkHeader / ImageHeader.
+    const fs::path oversized = tmp.path / "oversized.gsmk";
+    {
+      std::vector<uint8_t> raw = encoded;
+      const uint32_t bad_w = 70000u;
+      std::memcpy(raw.data() + 8, &bad_w, 4);
+      std::ofstream out(oversized, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size()));
+    }
+    threw = false;
+    try { (void)ProbeGsmkHeader(oversized); } catch (const std::runtime_error&) { threw = true; }
+    Require(threw, "Oversized GSMK header (> 65536) must be rejected by ProbeGsmkHeader");
 
     // Corrupt truncation must throw cleanly.
     const fs::path bad = tmp.path / "bad.gsmk";
@@ -2917,7 +2951,7 @@ void TestB3GsmkMaskCodecAndPrecomputedSupervisionPhotos() {
       std::ofstream out(bad, std::ios::binary);
       out.write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size()));
     }
-    bool threw = false;
+    threw = false;
     try { (void)ReadImage(bad, ImageReadMode::Gray); } catch (const std::runtime_error&) { threw = true; }
     Require(threw, "Truncated GSMK file must throw");
 

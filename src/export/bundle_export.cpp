@@ -1,4 +1,5 @@
 #include "export/bundle_export.h"
+#include "core/hardware_profile.h"
 #include "core/image_ops.h"
 #include "io/cache.h"
 #include "io/colmap.h"
@@ -13,6 +14,7 @@
 #include "geometry/photometric.h"
 #include "geometry/static_masks.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <future>
 #include <memory>
@@ -98,18 +100,24 @@ StaticMasksBuildResult BuildStaticMasks(const Scene& scene, const Reconstruction
   PublishDirectory(pending, target);
   return {target, std::move(surfel_cache)};
 }
+
+bool HasPngExtension(const fs::path& path) {
+  std::string ext = path.extension().u8string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  return ext == ".png";
+}
 }  // namespace
 
 Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::path& work,
-                  const fs::path& output, bool include_ply, double voxel, const Json& report,
-                  const SupervisionOptions& supervision_options, bool crop,
-                  uint64_t ply_max_points) {
+                  const fs::path& output, double voxel, const Json& report,
+                  const SupervisionOptions& supervision_options, uint64_t ply_max_points,
+                  int workers) {
   if (ply_max_points < 1)
     throw std::invalid_argument("ply_max_points must be >= 1");
   // A rolling-shutter corrected model retains original photo observations at its reference poses,
   // delivered alongside the readout motion.
   const bool rolling = report.contains("shutter") && report.at("shutter").value("used", false);
-  auto masks = work / "cache/masks";
   auto step = Clock::now();
   const auto timed = [&](const char* name) {
     (void)name;
@@ -120,8 +128,8 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   if (rolling)
     motion =
         MotionFromJson(ReadJson(work / "cache/shutter.json").at("motion"), selected.images.size());
-  // A cropped delivery keeps each lens's valid domain: photos are cut losslessly on the JPEG MCU
-  // grid and the readout motion is rescaled to the cropped readout axis.
+  // Each lens's valid domain is preserved: photos are cut losslessly on the JPEG MCU grid and the
+  // readout motion is rescaled to the cropped readout axis.
   auto options = supervision_options;
   std::promise<std::shared_ptr<const LasReachData>> reach_promise;
   std::future<std::shared_ptr<const LasReachData>> reach_future = reach_promise.get_future();
@@ -129,8 +137,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::shared_future<std::optional<RoiCropBox>> roi_future = roi_promise.get_future().share();
   // PrepareSupervisionLasProjections filters dynamic LAS points with finalized static masks
   // and hands off clean reach points to ExportLasPly in a single LAS read.
-  Json static_request = nullptr;
-  Json static_summary;
   struct CalibratedPhoto {
     double ev = 0.0;
     double pixel_ev_shift = 0.0;
@@ -155,11 +161,10 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     else if (to.is_object() && to.contains("offset_s") && to.at("offset_s").is_number())
       imu_time_offset = to.at("offset_s").get<double>();
   }
-  std::optional<LasDriftWarp> las_drift_warp;
-  if (options.enabled) {
-    las_drift_warp.emplace(
-        LasDriftWarp::Build(scene, selected, ReadSceneLas(scene), imu_time_offset));
-    [[maybe_unused]] const auto& ws = las_drift_warp->Stats();
+  const LasDriftWarp las_drift_warp =
+      LasDriftWarp::Build(scene, selected, ReadSceneLas(scene), imu_time_offset);
+  {
+    [[maybe_unused]] const auto& ws = las_drift_warp.Stats();
     Log("LAS drift warp (" + ws.reason + "): active=" + std::string(ws.active ? "true" : "false") +
         " mode=" + ws.mode + " clock=" + ws.clock_mode +
         " smooth_p90=" + std::to_string(ws.smooth_drift_p90_m * 1e3) + "mm max=" +
@@ -179,98 +184,91 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
              : std::string()));
     timed("LAS drift warp");
   }
-  const LasDriftWarp* active_las_warp =
-      (las_drift_warp && las_drift_warp->Active()) ? &*las_drift_warp : nullptr;
+  const LasDriftWarp* active_las_warp = las_drift_warp.Active() ? &las_drift_warp : nullptr;
   std::unordered_map<uint32_t, CalibratedPhoto> calibrated_photos;
   std::unordered_map<uint32_t, double> blur_weights;
-  std::unique_ptr<LasSurfelCache> shared_surfel_cache;
-  if (options.enabled && options.static_masks) {
-    auto built = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
-                                  options.cache_mb, active_las_warp, include_ply);
-    masks = std::move(built.masks_dir);
-    shared_surfel_cache = std::move(built.surfel_cache);
-    static_request = {{"rules", StaticMaskRules()},
-                      {"file", FileMetadata(masks / "static_masks.json")}};
-    static_summary = ReadJson(masks / "static_masks.json").at("result");
-    if (static_summary.contains("blur_weights")) {
-      for (const auto& bw_item : static_summary.at("blur_weights")) {
-        blur_weights.emplace(bw_item.at("image_index").get<uint32_t>(),
-                             bw_item.at("blur_weight").get<double>());
-      }
+  auto built = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
+                                options.cache_mb, active_las_warp, true);
+  const fs::path masks = std::move(built.masks_dir);
+  std::unique_ptr<LasSurfelCache> shared_surfel_cache = std::move(built.surfel_cache);
+  Json static_request = {{"rules", StaticMaskRules()},
+                         {"file", FileMetadata(masks / "static_masks.json")}};
+  Json static_summary = ReadJson(masks / "static_masks.json").at("result");
+  if (static_summary.contains("blur_weights")) {
+    for (const auto& bw_item : static_summary.at("blur_weights")) {
+      blur_weights.emplace(bw_item.at("image_index").get<uint32_t>(),
+                           bw_item.at("blur_weight").get<double>());
     }
-    if (static_summary.contains("photometric") &&
-        static_summary.at("photometric").contains("exposure") &&
-        static_summary.at("photometric").at("exposure").value("calibrated", false) &&
-        static_summary.contains("exposure_ev")) {
-      const auto& pm = static_summary.at("photometric");
-      photometric_calibrated = true;
-      active_light_scene = pm.contains("active_light") && pm.at("active_light").value("active", false);
-      exposure_ref_ev = pm.at("exposure").value("reference_ev", 0.0);
-      if (pm.contains("white_balance"))
-        wb_calibrated = pm.at("white_balance").value("calibrated", false);
-      if (pm.contains("homogenization"))
-        homog_mode = pm.at("homogenization").value("mode", std::string("safe_bounded"));
-      if (pm.contains("vignetting_coeffs_rgb") && pm.at("vignetting_coeffs_rgb").size() == 2) {
-        for (size_t c = 0; c < 2; ++c)
-          for (size_t ch = 0; ch < 3; ++ch)
-            for (size_t k = 0; k < 3; ++k)
-              vig_coeffs_rgb[c][ch][k] = pm.at("vignetting_coeffs_rgb")[c][ch][k].get<double>();
-      }
-      for (const auto& item : static_summary.at("exposure_ev")) {
-        CalibratedPhoto cp;
-        const uint32_t img_idx = item.at("image_index").get<uint32_t>();
-        cp.ev = item.at("ev").get<double>();
-        cp.pixel_ev_shift = item.value("pixel_ev_shift", 0.0);
-        cp.residual_ev = item.value("residual_ev", cp.ev);
-        if (item.contains("wb_gains") && item.at("wb_gains").size() == 3) {
-          for (int ch = 0; ch < 3; ++ch)
-            cp.wb_gains[size_t(ch)] = item.at("wb_gains")[size_t(ch)].get<double>();
-        }
-        cp.blur_weight = item.value("blur_weight", 1.0);
-        if (const auto bw_it = blur_weights.find(img_idx); bw_it != blur_weights.end())
-          cp.blur_weight = bw_it->second;
-        calibrated_photos.emplace(img_idx, cp);
-      }
-    }
-    static_summary.erase("component_rows");
-    static_summary.erase("exposure_ev");
-    static_summary.erase("blur_weights");
-    options.fuse_geo_sky = options.enabled && options.static_masks &&
-                           static_summary.contains("sky") &&
-                           static_summary.at("sky").value("kept", false);
-    options.ignore_out_of_box = options.enabled && options.static_masks && include_ply;
-    timed("static masks");
   }
-  // Photos and masks are independent files; cap at 16 so concurrent LAS PLY export is not starved.
-  const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  if (static_summary.contains("photometric") &&
+      static_summary.at("photometric").contains("exposure") &&
+      static_summary.at("photometric").at("exposure").value("calibrated", false) &&
+      static_summary.contains("exposure_ev")) {
+    const auto& pm = static_summary.at("photometric");
+    photometric_calibrated = true;
+    active_light_scene = pm.contains("active_light") && pm.at("active_light").value("active", false);
+    exposure_ref_ev = pm.at("exposure").value("reference_ev", 0.0);
+    if (pm.contains("white_balance"))
+      wb_calibrated = pm.at("white_balance").value("calibrated", false);
+    if (pm.contains("homogenization"))
+      homog_mode = pm.at("homogenization").value("mode", std::string("safe_bounded"));
+    if (pm.contains("vignetting_coeffs_rgb") && pm.at("vignetting_coeffs_rgb").size() == 2) {
+      for (size_t c = 0; c < 2; ++c)
+        for (size_t ch = 0; ch < 3; ++ch)
+          for (size_t k = 0; k < 3; ++k)
+            vig_coeffs_rgb[c][ch][k] = pm.at("vignetting_coeffs_rgb")[c][ch][k].get<double>();
+    }
+    for (const auto& item : static_summary.at("exposure_ev")) {
+      CalibratedPhoto cp;
+      const uint32_t img_idx = item.at("image_index").get<uint32_t>();
+      cp.ev = item.at("ev").get<double>();
+      cp.pixel_ev_shift = item.value("pixel_ev_shift", 0.0);
+      cp.residual_ev = item.value("residual_ev", cp.ev);
+      if (item.contains("wb_gains") && item.at("wb_gains").size() == 3) {
+        for (int ch = 0; ch < 3; ++ch)
+          cp.wb_gains[size_t(ch)] = item.at("wb_gains")[size_t(ch)].get<double>();
+      }
+      cp.blur_weight = item.value("blur_weight", 1.0);
+      if (const auto bw_it = blur_weights.find(img_idx); bw_it != blur_weights.end())
+        cp.blur_weight = bw_it->second;
+      calibrated_photos.emplace(img_idx, cp);
+    }
+  }
+  static_summary.erase("component_rows");
+  static_summary.erase("exposure_ev");
+  static_summary.erase("blur_weights");
+  options.fuse_geo_sky = static_summary.contains("sky") &&
+                         static_summary.at("sky").value("kept", false);
+  options.ignore_out_of_box = true;
+  timed("static masks");
+  const int eff_workers =
+      workers > 0 ? std::clamp(workers, 1, 128) : ActiveHardwareProfile().AutoWorkers();
   std::vector<const Exposure*> registered;
   for (const auto& e : scene.images)
     if (selected.images[e.id].registered)
       registered.push_back(&e);
-  std::optional<std::array<CropWindow, 2>> windows;
-  if (crop) {
-    std::vector<int> mcus(registered.size());
-    ParallelFor(registered.size(), workers, 8,
-                [&](size_t i) { mcus[i] = JpegMcuSize(registered[i]->source); });
-    int mcu = 0;
-    for (const int size : mcus)
-      mcu = std::max(mcu, size);
-    windows = ValidDomainCrop(scene, selected, masks, rolling ? motion.axis : 1, mcu, workers,
-                              static_summary.is_null() ? nullptr : &static_summary);
-    options.crop = windows;
-    timed("crop windows");
-  }
+  std::vector<int> mcus(registered.size());
+  ParallelFor(registered.size(), eff_workers, 8,
+              [&](size_t i) { mcus[i] = JpegMcuSize(registered[i]->source); });
+  int mcu = 0;
+  for (const int size : mcus)
+    mcu = std::max(mcu, size);
+  const std::array<CropWindow, 2> windows =
+      ValidDomainCrop(scene, selected, masks, rolling ? motion.axis : 1, mcu, eff_workers,
+                      &static_summary);
+  options.crop = windows;
+  timed("crop windows");
   Json request = {{"static_masks", static_request},
                   {"scene_file", FileMetadata(work / "scene.json")},
                   {"model_file", FileMetadata(SelectedModelPath(work, report))},
-                  {"include_ply", include_ply},
-                  {"voxel", voxel}};
+                  {"mask_format", kBundleMaskFormat},
+                  {"voxel", voxel},
+                  {"crop",
+                   {{"mode", "valid_domain"},
+                    {"windows", {windows[0].ToJson(), windows[1].ToJson()}}}}};
   if (rolling)
     request["rolling_shutter"] = {{"motion_file", FileMetadata(work / "cache/shutter.json")},
                                   {"photos", "original"}};
-  if (windows)
-    request["crop"] = {{"mode", "valid_domain"},
-                       {"windows", {(*windows)[0].ToJson(), (*windows)[1].ToJson()}}};
   const bool normalize_delivered_jpegs = photometric_calibrated && !active_light_scene;
   if (photometric_calibrated)
     request["photometric_normalization"] = {{"enabled", true},
@@ -290,14 +288,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                                             {"photometric_weights",
                                              {{"enabled", true},
                                               {"storage", "manifest_scalar"}}}};
-  if (include_ply)
-    request["ply_filter"] = {{"max_range_m", 50.0},
-                             {"max_points", ply_max_points},
-                             {"adaptive_near_voxel", true},
-                             {"coverage_first", true},
-                             {"importance_subsampling", true}};
-  if (options.enabled)
-    request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
+  request["ply_filter"] = {{"max_range_m", 50.0},
+                           {"max_points", ply_max_points},
+                           {"adaptive_near_voxel", true},
+                           {"coverage_first", true},
+                           {"importance_subsampling", true}};
+  request["supervision"] = SupervisionRequest(scene, selected, masks, options, rolling);
   timed("request");
   if (fs::exists(output)) {
 #ifdef GEOSUN_DELIVERY_MODE
@@ -313,7 +309,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   for (const auto& e : scene.images)
     if (selected.images[e.id].registered && FileMetadata(e.source) != e.source_file)
       throw std::runtime_error("Source image changed since reconstruction: " + e.name);
-  if ((include_ply || options.enabled) && FileMetadata(scene.las) != scene.sources.at("las"))
+  if (FileMetadata(scene.las) != scene.sources.at("las"))
     throw std::runtime_error("LAS changed since reconstruction; choose a new work directory");
   auto pending = output;
   pending += ".pending";
@@ -321,18 +317,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   fs::create_directories(pending / "sparse/0");
   timed("source checks");
   const ShutterMotion uncropped_motion = motion;
-  if (windows && rolling)
-    motion = CropMotion(motion, selected, *windows);
-  Reconstruction model =
-      windows ? CropModel(selected, *windows, rolling ? &motion : nullptr) : selected;
-  if (!windows && rolling) {
-    for (auto& point : model.points)
-      point.error = ShutterPointError(model, motion, point);
-  }
+  if (rolling)
+    motion = CropMotion(motion, selected, windows);
+  Reconstruction model = CropModel(selected, windows, rolling ? &motion : nullptr);
   WriteColmap(pending / "sparse/0", scene, model);
   timed("model");
-  const bool supervision_writes_masks =
-      options.enabled && (options.fuse_geo_sky || options.ignore_out_of_box);
   const size_t registered_count = registered.size();
   const auto cap_resolver = [registered_count, ply_max_points](uint64_t geom_points) -> uint64_t {
     const uint64_t cap_geom =
@@ -346,11 +335,9 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     return std::clamp<uint64_t>(scaled, std::min<uint64_t>(100000ULL, ply_max_points),
                                 ply_max_points);
   };
-  const int ply_workers =
-      include_ply ? std::clamp(int(std::thread::hardware_concurrency()) / 3, 4, 8) : 1;
+  const int ply_workers = std::clamp(int(std::thread::hardware_concurrency()) / 3, 4, 8);
   const fs::path diffuse_views_path = masks / "diffuse_views.bin";
-  const bool run_recolor =
-      include_ply && photometric_calibrated && fs::is_regular_file(diffuse_views_path);
+  const bool run_recolor = photometric_calibrated && fs::is_regular_file(diffuse_views_path);
   struct RoiPromiseGuard {
     std::promise<std::optional<RoiCropBox>>& promise;
     bool fulfilled = false;
@@ -376,25 +363,16 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_initialization{initialization_job};
-  std::shared_ptr<DynamicLasFilter> dynamic_las_filter;
-  if (options.enabled && options.static_masks) {
-    dynamic_las_filter =
-        std::make_shared<DynamicLasFilter>(scene, selected, masks, imu_time_offset);
-  }
-  const bool reuse_shared_surfels = options.enabled && shared_surfel_cache != nullptr;
-  const bool need_reach_from_proj = include_ply && !reuse_shared_surfels;
-  const bool ply_needs_dynamic_filter = reuse_shared_surfels && dynamic_las_filter != nullptr;
+  auto dynamic_las_filter =
+      std::make_shared<DynamicLasFilter>(scene, selected, masks, imu_time_offset);
+  const bool reuse_shared_surfels = shared_surfel_cache != nullptr;
+  const bool need_reach_from_proj = !reuse_shared_surfels;
+  const bool ply_needs_dynamic_filter = reuse_shared_surfels;
   LasHeader shared_las_header;
   if (reuse_shared_surfels) {
     shared_las_header = ReadSceneLas(scene);
-    if (dynamic_las_filter)
-      shared_surfel_cache->PrimeDynamicFilterClock(shared_las_header, *dynamic_las_filter);
-    if (include_ply)
-      reach_promise.set_value(shared_surfel_cache->ReachData());
-    else
-      reach_promise.set_value(nullptr);
-  } else if (!options.enabled || !include_ply) {
-    reach_promise.set_value(nullptr);
+    shared_surfel_cache->PrimeDynamicFilterClock(shared_las_header, *dynamic_las_filter);
+    reach_promise.set_value(shared_surfel_cache->ReachData());
   }
   std::future<SupervisionLasProjections> las_proj_job;
   struct JoinLasProj {
@@ -404,111 +382,89 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         job.wait();
     }
   } join_las_proj{las_proj_job};
-  if (options.enabled)
-    fs::create_directories(pending / ".las_scratch");
-  if (options.enabled)
-    las_proj_job = std::async(std::launch::async, [&] {
-      struct ReachPromiseGuard {
-        std::promise<std::shared_ptr<const LasReachData>>& promise;
-        bool active = false;
-        ~ReachPromiseGuard() {
-          if (active) {
-            try {
-              promise.set_value(nullptr);
-            } catch (...) {
-            }
+  fs::create_directories(pending / ".las_scratch");
+  las_proj_job = std::async(std::launch::async, [&] {
+    struct ReachPromiseGuard {
+      std::promise<std::shared_ptr<const LasReachData>>& promise;
+      bool active = false;
+      ~ReachPromiseGuard() {
+        if (active) {
+          try {
+            promise.set_value(nullptr);
+          } catch (...) {
           }
         }
-      } reach_guard{reach_promise, need_reach_from_proj};
-      if (reuse_shared_surfels && dynamic_las_filter) {
-        const int dyn_workers = std::clamp(workers / 3, 2, 6);
-        shared_surfel_cache->ApplyDynamicFilter(shared_las_header, *dynamic_las_filter, true,
-                                                dyn_workers);
       }
-      auto res = PrepareSupervisionLasProjections(
-          scene, model, pending, options, rolling ? &motion : nullptr,
-          reuse_shared_surfels ? shared_surfel_cache.get() : nullptr, need_reach_from_proj,
-          need_reach_from_proj ? &reach_promise : nullptr, dynamic_las_filter.get(),
-          active_las_warp);
-      reach_guard.active = false;
-      return res;
-    });
-  if (include_ply)
-    initialization_job = std::async(
-        std::launch::async,
-        [&, ply_filter = std::shared_ptr<const DynamicLasFilter>(
-                ply_needs_dynamic_filter ? dynamic_las_filter : nullptr)] {
-          RoiPromiseGuard roi_guard{roi_promise};
-          InitJobResult out;
-          {
-            const auto reach_data = reach_future.get();
-            std::function<void(const LasHeader&, const std::vector<LasPoint>&,
-                               std::vector<uint8_t>&)>
-                reach_filter;
-            if (ply_filter) {
-              reach_filter = [ply_filter, ply_workers](const LasHeader& fh,
-                                                       const std::vector<LasPoint>& pts,
-                                                       std::vector<uint8_t>& drop) {
-                uint64_t near_c = 0;
-                uint64_t sync_c = 0;
-                ply_filter->FilterPointsConst(fh, pts, drop, near_c, sync_c, ply_workers);
-              };
-            }
-            out.init = ExportLasPly(
-                scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
-                cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
-                reach_data.get(), ply_workers, run_recolor ? &out.ply_vertices_buf : nullptr,
-                reach_filter, pending / "sparse/0/init_shards", 50.0, false);
+    } reach_guard{reach_promise, need_reach_from_proj};
+    if (reuse_shared_surfels) {
+      const int dyn_workers = std::clamp(eff_workers / 3, 2, 6);
+      shared_surfel_cache->ApplyDynamicFilter(shared_las_header, *dynamic_las_filter, true,
+                                              dyn_workers);
+    }
+    auto res = PrepareSupervisionLasProjections(
+        scene, model, pending, options, rolling ? &motion : nullptr,
+        reuse_shared_surfels ? shared_surfel_cache.get() : nullptr, need_reach_from_proj,
+        need_reach_from_proj ? &reach_promise : nullptr, dynamic_las_filter.get(),
+        active_las_warp);
+    reach_guard.active = false;
+    return res;
+  });
+  initialization_job = std::async(
+      std::launch::async,
+      [&, ply_filter = std::shared_ptr<const DynamicLasFilter>(
+              ply_needs_dynamic_filter ? dynamic_las_filter : nullptr)] {
+        RoiPromiseGuard roi_guard{roi_promise};
+        InitJobResult out;
+        {
+          const auto reach_data = reach_future.get();
+          std::function<void(const LasHeader&, const std::vector<LasPoint>&,
+                             std::vector<uint8_t>&)>
+              reach_filter;
+          if (ply_filter) {
+            reach_filter = [ply_filter, ply_workers](const LasHeader& fh,
+                                                     const std::vector<LasPoint>& pts,
+                                                     std::vector<uint8_t>& drop) {
+              uint64_t near_c = 0;
+              uint64_t sync_c = 0;
+              ply_filter->FilterPointsConst(fh, pts, drop, near_c, sync_c, ply_workers);
+            };
           }
-          roi_guard.Fulfill(std::nullopt);
-          return out;
-        });
-  else
-    roi_promise.set_value(std::nullopt);
+          out.init = ExportLasPly(
+              scene.las, ReadSceneLas(scene), pending / "sparse/0/points3D.ply", voxel, &model,
+              cap_resolver, [&](const RoiCropBox& box) { roi_guard.Fulfill(box); },
+              reach_data.get(), ply_workers, run_recolor ? &out.ply_vertices_buf : nullptr,
+              reach_filter, pending / "sparse/0/init_shards", 50.0, false);
+        }
+        roi_guard.Fulfill(std::nullopt);
+        return out;
+      });
   for (const auto* e : registered) {
     fs::create_directories((pending / "images" / fs::u8path(e->name)).parent_path());
-    fs::create_directories((pending / kBundleMaskDir / fs::u8path(e->name + ".png")).parent_path());
+    fs::create_directories(
+        (pending / kBundleMaskDir / fs::u8path(e->name + kBundleMaskExt)).parent_path());
   }
   std::array<VignettingLut, 2> vig_luts;
   std::array<VignettingMap, 2> vig_maps;
   if (normalize_delivered_jpegs) {
     for (int c = 0; c < 2; ++c) {
       vig_luts[size_t(c)] = BuildVignettingLut(selected.cameras[c], vig_coeffs_rgb[size_t(c)]);
-      const std::optional<CropWindow> win =
-          windows ? std::optional<CropWindow>((*windows)[c]) : std::nullopt;
-      vig_maps[size_t(c)] = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)], win,
-                                               &vig_luts[size_t(c)]);
+      vig_maps[size_t(c)] = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)],
+                                               windows[c], &vig_luts[size_t(c)]);
     }
   }
-  const bool sanitize_raw_masks = !options.static_masks;
-  const auto write_raw_delivered_mask = [&](const fs::path& src, const fs::path& dst,
-                                            const std::optional<CropWindow>& win) {
-    Image m = ReadImage(src, ImageReadMode::Gray);
-    if (win)
-      m = Crop(m, {win->x, win->y, win->width, win->height});
-    if (sanitize_raw_masks) {
-      for (uint8_t& v : m.bytes)
-        if (v == 64 || v == 96)
-          v = 255;
-    }
-    WriteImage(dst, m, 1);
-  };
   std::unique_ptr<SupervisionPhotoSink> photo_sink;
-  if (options.enabled && normalize_delivered_jpegs) {
+  if (normalize_delivered_jpegs) {
     const int geo_input_size = SupervisionGeometryInputSize(options.geometry_models);
     const std::array<Camera, 2> sup_cams{MapCamera(model.cameras[0], options.max_size),
                                          MapCamera(model.cameras[1], options.max_size)};
     photo_sink = std::make_unique<SupervisionPhotoSink>(
         pending / ".las_scratch/sup_photos.bin", geo_input_size, sup_cams, model.images.size());
   }
-  const int photo_workers =
-      (include_ply || options.enabled) ? std::max(1, std::min(workers - 2, 16)) : workers;
+  const int photo_workers = std::max(1, std::min(eff_workers - 2, 16));
   std::vector<Json> rows(registered.size());
   ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
     const auto& e = *registered[i];
     const auto destination = pending / "images" / fs::u8path(e.name);
-    const auto mask = pending / kBundleMaskDir / fs::u8path(e.name + ".png");
-    const auto source_mask = MaskCacheFile(masks, e.id);
     const auto cal_it = calibrated_photos.find(e.id);
     if (normalize_delivered_jpegs) {
       PhotometricCorrection corr;
@@ -522,37 +478,25 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         corr.wb_gains = {1.0, 1.0, 1.0};
         corr.pixel_ev_shift = 0.0;
       }
-      const std::optional<CropWindow> win =
-          windows ? std::optional<CropWindow>((*windows)[e.camera]) : std::nullopt;
       std::function<void(ImageView)> on_rgb;
       if (photo_sink) {
         on_rgb = [&, id = e.id, cam = e.camera](ImageView rgb) {
           photo_sink->RecordNormalizedRgb(id, cam, rgb);
         };
       }
-      ExportNormalizedJpeg(e.source, destination, win, corr, 95, &vig_luts[e.camera],
-                           &vig_maps[e.camera], on_rgb);
-      if (!supervision_writes_masks)
-        write_raw_delivered_mask(source_mask, mask, win);
+      ExportNormalizedJpeg(e.source, destination, windows[e.camera], corr, 95,
+                           &vig_luts[e.camera], &vig_maps[e.camera], on_rgb);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while normalizing: " + e.name);
-    } else if (windows) {
-      CropJpeg(e.source, destination, (*windows)[e.camera]);
-      if (!supervision_writes_masks)
-        write_raw_delivered_mask(source_mask, mask, (*windows)[e.camera]);
+    } else {
+      CropJpeg(e.source, destination, windows[e.camera]);
       if (FileMetadata(e.source) != e.source_file)
         throw std::runtime_error("Source image changed while cropping: " + e.name);
-    } else {
-      fs::copy_file(e.source, destination);
-      if (fs::file_size(destination) != e.source_file.at("size_bytes").get<uint64_t>())
-        throw std::runtime_error("Source image changed while copying: " + e.name);
-      if (!supervision_writes_masks)
-        write_raw_delivered_mask(source_mask, mask, std::nullopt);
     }
     rows[i] = {{"image_index", e.id},
                {"name", e.name},
                {"camera", e.camera},
-               {"mask_size", supervision_writes_masks ? uint64_t(0) : fs::file_size(mask)},
+               {"mask_size", uint64_t(0)},
                {"image_size", fs::file_size(destination)}};
     const bool has_blur_weights = !blur_weights.empty();
     if (has_blur_weights || photometric_calibrated) {
@@ -580,36 +524,31 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   for (auto& row : rows)
     photos.push_back(std::move(row));
   timed("photos and masks");
-  Json supervision = nullptr;
   std::optional<SupervisionLasProjections> precomputed_las;
-  if (options.enabled) {
-    precomputed_las.emplace(las_proj_job.get());
-    shared_surfel_cache.reset();
-    dynamic_las_filter.reset();
-    supervision = ExportSupervision(
-        scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
-        [roi_future]() { return roi_future.get(); }, &*precomputed_las,
-        precomputed_photos ? &*precomputed_photos : nullptr);
-    precomputed_photos.reset();
-    supervision["photometric_weights"] = {{"enabled", !blur_weights.empty() || photometric_calibrated},
-                                          {"storage", "manifest_scalar"}};
-    if (!precomputed_las->dynamic_las_filter.is_null())
-      supervision["dynamic_las_filter"] = precomputed_las->dynamic_las_filter;
-    if (las_drift_warp)
-      supervision["las_drift_warp"] = las_drift_warp->Stats().ToJson();
-#ifndef GEOSUN_DELIVERY_MODE
-    WriteJson(pending / "supervision.json", supervision);
-#endif
-  }
+  precomputed_las.emplace(las_proj_job.get());
+  shared_surfel_cache.reset();
+  dynamic_las_filter.reset();
+  Json supervision = ExportSupervision(
+      scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
+      [roi_future]() { return roi_future.get(); }, &*precomputed_las,
+      precomputed_photos ? &*precomputed_photos : nullptr);
   precomputed_photos.reset();
+  supervision["photometric_weights"] = {{"enabled", !blur_weights.empty() || photometric_calibrated},
+                                        {"storage", "manifest_scalar"}};
+  if (!precomputed_las->dynamic_las_filter.is_null())
+    supervision["dynamic_las_filter"] = precomputed_las->dynamic_las_filter;
+  supervision["las_drift_warp"] = las_drift_warp.Stats().ToJson();
+#ifndef GEOSUN_DELIVERY_MODE
+  WriteJson(pending / "supervision.json", supervision);
+#endif
   precomputed_las.reset();
-  InitJobResult init_result = include_ply ? initialization_job.get() : InitJobResult{};
+  InitJobResult init_result = initialization_job.get();
   Json initialization = std::move(init_result.init);
   if (run_recolor) {
     // Run GPU-accelerated diffuse recoloring once ExportSupervision has released TRT/CUDA VRAM,
     // loading diffuse_views.bin a single time for both points3D.ply and init_shards.
     DiffuseRecolorer recolorer(selected, rolling ? &uncropped_motion : nullptr, diffuse_views_path,
-                               workers);
+                               eff_workers);
     const uint64_t total_ply_pts = initialization.at("points").get<uint64_t>();
     const Json diffuse_ply = recolorer.RecolorPlyBuffer(
         init_result.ply_vertices_buf, total_ply_pts, pending / "sparse/0/points3D.ply");
@@ -623,35 +562,35 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       initialization["init_shards"]["diffuse_recoloring"] = diffuse_shards;
     }
   }
-  if (supervision_writes_masks) {
-    for (size_t i = 0; i < registered.size(); ++i) {
-      const auto mask = pending / kBundleMaskDir / fs::u8path(registered[i]->name + ".png");
-      photos[i]["mask_size"] = fs::file_size(mask);
-    }
+  for (size_t i = 0; i < registered.size(); ++i) {
+    const auto mask = pending / kBundleMaskDir / fs::u8path(registered[i]->name + kBundleMaskExt);
+    photos[i]["mask_size"] = fs::file_size(mask);
   }
   timed("PLY and supervision");
   const auto registration = ModelRegistration(model, scene);
   const auto& report_quality = report.at("quality");
-  auto quality = report_quality;
-  if (rolling || windows.has_value()) {
-    const double median = quality.at("limits").at("median_px"),
-                 p90 = quality.at("limits").at("p90_px");
-    quality = ModelQuality(model, windows ? CropScene(scene, *windows) : scene, median, p90,
-                           rolling ? &motion : nullptr);
-    if (report_quality.contains("visual_seams")) {
-      const auto& seam_audit = report_quality.at("visual_seams");
-      quality["visual_seams"] = seam_audit;
-      if (!seam_audit.at("passed").get<bool>()) {
-        quality["passed"] = false;
-        quality["failures"].push_back("Unresolved visual trajectory seam tear");
-      }
+  auto quality = ModelQuality(model, CropScene(scene, windows),
+                              report_quality.at("limits").at("median_px"),
+                              report_quality.at("limits").at("p90_px"),
+                              rolling ? &motion : nullptr);
+  if (report_quality.contains("visual_seams")) {
+    const auto& seam_audit = report_quality.at("visual_seams");
+    quality["visual_seams"] = seam_audit;
+    if (!seam_audit.at("passed").get<bool>()) {
+      quality["passed"] = false;
+      quality["failures"].push_back("Unresolved visual trajectory seam tear");
     }
   }
   if (!quality.at("passed").get<bool>())
     throw std::runtime_error("Bundle geometry failed acceptance");
 
   SceneBundle bundle;
-  bundle.flags = SceneBundle::kFlagHasMasks;
+  bundle.flags = SceneBundle::kFlagHasMasks | SceneBundle::kFlagHasSupervision |
+                 SceneBundle::kFlagHasDepths | SceneBundle::kFlagHasNormals |
+                 SceneBundle::kFlagHasSsiDepth | SceneBundle::kFlagHasRayDistance |
+                 SceneBundle::kFlagHasNormalsCameraOpenCV | SceneBundle::kFlagHasMetricDepthRanges;
+  if (options.fuse_geo_sky)
+    bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
   if (!initialization.is_null()) {
     ApplyRoiCropBoxToBundle(initialization, bundle);
     bundle.init_point_count = initialization.at("points").get<uint64_t>();
@@ -662,22 +601,14 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   bundle.registered_images = static_cast<uint32_t>(registration.at("registered_images").get<size_t>());
   bundle.selected_images = static_cast<uint32_t>(registration.at("selected_images").get<size_t>());
   std::unordered_map<uint32_t, std::pair<float, float>> depth_ranges;
-  if (options.enabled) {
-    bundle.flags |= SceneBundle::kFlagHasSupervision | SceneBundle::kFlagHasDepths |
-                    SceneBundle::kFlagHasNormals | SceneBundle::kFlagHasSsiDepth |
-                    SceneBundle::kFlagHasRayDistance | SceneBundle::kFlagHasNormalsCameraOpenCV |
-                    SceneBundle::kFlagHasMetricDepthRanges;
-    if (options.fuse_geo_sky)
-      bundle.flags |= SceneBundle::kFlagHasSolidMaskBand;
-    for (const auto& row : supervision.at("images")) {
-      const uint32_t idx = row.at("image_index").get<uint32_t>();
-      const auto& mono = row.at("monocular");
-      const double min_d = mono.at("min_distance_m").get<double>();
-      const double max_d = mono.at("max_distance_m").get<double>();
-      if (std::isfinite(min_d) && std::isfinite(max_d) && min_d > 0.0 && max_d > min_d) {
-        depth_ranges.emplace(idx, std::make_pair(static_cast<float>(min_d),
-                                                 static_cast<float>(max_d)));
-      }
+  for (const auto& row : supervision.at("images")) {
+    const uint32_t idx = row.at("image_index").get<uint32_t>();
+    const auto& mono = row.at("monocular");
+    const double min_d = mono.at("min_distance_m").get<double>();
+    const double max_d = mono.at("max_distance_m").get<double>();
+    if (std::isfinite(min_d) && std::isfinite(max_d) && min_d > 0.0 && max_d > min_d) {
+      depth_ranges.emplace(idx, std::make_pair(static_cast<float>(min_d),
+                                               static_cast<float>(max_d)));
     }
   }
   const bool emit_blur_weights = !blur_weights.empty() || photometric_calibrated;
@@ -721,22 +652,19 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   WriteJson(pending / "quality.json", quality);
   // Stage reports travel with the delivery; production runs remove the work directory.
   WriteJson(pending / "result.json", report);
-  if (include_ply)
-    WriteJson(pending / "initialization.json", initialization);
+  WriteJson(pending / "initialization.json", initialization);
   Json sizes = Json::object();
   for (const auto* file : {"cameras.bin", "images.bin", "points3D.bin", "rigs.bin", "frames.bin"})
     sizes[file] = fs::file_size(pending / "sparse/0" / file);
   Json manifest = {{"project", scene.project.empty() ? std::string() : scene.project.filename().u8string()},
+                   {"mask_format", kBundleMaskFormat},
                    {"request", request},
                    {"registration", registration},
                    {"images", photos},
                    {"model_files", sizes},
-                   {"initialization", initialization}};
-  if (options.enabled) {
-    manifest["supervision"] = supervision;
-    if (!static_summary.is_null())
-      manifest["static_masks"] = static_summary;
-  }
+                   {"initialization", initialization},
+                   {"supervision", supervision},
+                   {"static_masks", static_summary}};
   if (rolling)
     manifest["rolling_shutter"] = {{"file", "rolling_shutter.json"},
                                    {"size_bytes", fs::file_size(pending / "rolling_shutter.json")}};
@@ -844,8 +772,12 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   const char* mask_dir = fs::is_directory(output / ".gs/c0") ? ".gs/c0" : "masks";
   const char* depth_dir = fs::is_directory(output / ".gs/c1") ? ".gs/c1" : "depths";
   const char* normal_dir = fs::is_directory(output / ".gs/c2") ? ".gs/c2" : "normals";
+  const bool has_solid_mask_band = (bundle.flags & SceneBundle::kFlagHasSolidMaskBand) != 0;
 
   if (has_manifest) {
+    if (!manifest.contains("mask_format") || !manifest.at("mask_format").is_string() ||
+        manifest.at("mask_format").get<std::string>() != kBundleMaskFormat)
+      throw std::runtime_error("Invalid or unsupported mask_format in manifest.json");
     if (manifest.at("images").size() != scene.images.size())
       throw std::runtime_error("Bundle exposure count differs");
     if (rolling != fs::exists(output / "rolling_shutter.json"))
@@ -856,14 +788,33 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
       throw std::runtime_error("Rolling-shutter file size differs");
   }
 
-  const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  const fs::path mask_root = output / mask_dir;
+  if (!fs::is_directory(mask_root))
+    throw std::runtime_error("Missing bundle mask directory");
+  for (const auto& entry : fs::recursive_directory_iterator(mask_root)) {
+    if (entry.is_regular_file() && HasPngExtension(entry.path()))
+      throw std::runtime_error("Unexpected PNG mask in bundle mask directory: " +
+                               entry.path().filename().u8string());
+  }
+
+  std::array<uint8_t, 256> allowed_mask_values{};
+  allowed_mask_values[0] = 1;
+  allowed_mask_values[255] = 1;
+  if (has_solid_mask_band) {
+    allowed_mask_values[128] = 1;
+    allowed_mask_values[192] = 1;
+  }
+
+  const int check_workers = ActiveHardwareProfile().AutoIoWorkers();
   ParallelFor(scene.images.size(), check_workers, 4, [&](size_t idx) {
     const auto& e = scene.images[idx];
     const auto& rec = bundle.images[idx];
     if (rec.name != e.name || rec.camera_id != int32_t(e.camera + 1))
       throw std::runtime_error("Bundle image identity differs");
     const auto image = output / "images" / fs::u8path(e.name);
-    const auto mask = output / mask_dir / fs::u8path(e.name + ".png");
+    const auto mask = mask_root / fs::u8path(e.name + kBundleMaskExt);
+    if (!fs::is_regular_file(mask))
+      throw std::runtime_error("Missing mask file: " + e.name);
     if (has_manifest) {
       const auto& saved = manifest.at("images")[idx];
       if (saved.at("name") != e.name || saved.at("camera") != e.camera)
@@ -878,6 +829,15 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
         ih.at("orientation") != 1 || mh.at("width") != camera.width ||
         mh.at("height") != camera.height || mh.at("mode") != "L")
       throw std::runtime_error("Image/mask geometry differs");
+    const Image decoded_mask = ReadImage(mask, ImageReadMode::Gray);
+    if (decoded_mask.width != camera.width || decoded_mask.height != camera.height ||
+        decoded_mask.channels != 1 || decoded_mask.type != PixelType::U8)
+      throw std::runtime_error("Decoded mask geometry differs: " + e.name);
+    for (uint8_t v : decoded_mask.bytes) {
+      if (!allowed_mask_values[v])
+        throw std::runtime_error("Invalid mask semantic value " + std::to_string(v) + " in " +
+                                 e.name);
+    }
     if (has_blur_weights) {
       if (!std::isfinite(rec.blur_weight) || rec.blur_weight <= 0.0f || rec.blur_weight > 1.0f)
         throw std::runtime_error("Photometric blur_weight out of range for " + e.name);

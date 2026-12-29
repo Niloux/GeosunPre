@@ -1475,7 +1475,13 @@ class LasPointCache {
   }
 };
 fs::path ExtraMask(const SupervisionOptions& options, const std::string& name) {
-  return options.mask_dir / fs::u8path(name + ".png");
+  const fs::path png = options.mask_dir / fs::u8path(name + ".png");
+  if (fs::exists(png))
+    return png;
+  const fs::path gsmk = options.mask_dir / fs::u8path(name + kBundleMaskExt);
+  if (fs::exists(gsmk))
+    return gsmk;
+  return png;
 }
 fs::path StaticMaskPath(const fs::path& masks, uint32_t image) {
   return MaskCacheFile(masks, image);
@@ -1552,16 +1558,14 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
                                             uint32_t image, const Camera& camera,
                                             const SupervisionOptions& options) {
   Image raw = ReadImage(StaticMaskPath(masks, image), ImageReadMode::Gray);
-  if (!options.static_masks) {
-    for (uint8_t& v : raw.bytes)
-      if (v == 64 || v == 96)
-        v = 255;
-  }
   Image extra;
-  if (!options.mask_dir.empty() && fs::exists(ExtraMask(options, scene.images[image].name))) {
-    extra = ReadImage(ExtraMask(options, scene.images[image].name), ImageReadMode::Gray);
-    if (extra.width != raw.width || extra.height != raw.height)
-      throw std::runtime_error("Geometry exclusion mask must match its original image");
+  if (!options.mask_dir.empty()) {
+    const fs::path extra_path = ExtraMask(options, scene.images[image].name);
+    if (fs::exists(extra_path)) {
+      extra = ReadImage(extra_path, ImageReadMode::Gray);
+      if (extra.width != raw.width || extra.height != raw.height)
+        throw std::runtime_error("Geometry exclusion mask must match its original image");
+    }
   }
   int wx = 0, wy = 0, cw = raw.width, ch = raw.height;
   if (options.crop) {
@@ -2859,8 +2863,6 @@ Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h) {
 }
 SupervisionOptions ParseSupervisionOptions(const Arguments& args) {
   SupervisionOptions options;
-  options.enabled = args.Get("--no-las-supervision") != "true";
-  options.static_masks = args.Get("--no-static-masks") != "true";
   options.max_size = args.Integer("--supervision-max-size", 1024);
   options.boundary = args.Integer("--supervision-boundary", 4);
   options.cache_mb = args.Integer("--supervision-cache-mb", 4096);
@@ -2871,22 +2873,13 @@ SupervisionOptions ParseSupervisionOptions(const Arguments& args) {
     throw std::runtime_error("Supervision max size must be 128-4096 and boundary 1-32 pixels");
   if (options.cache_mb < 1 || options.cache_mb > 8192)
     throw std::runtime_error("Supervision cache budget must be 1-8192 MiB");
-  if (!options.enabled &&
-      (args.values.count("--supervision-max-size") || args.values.count("--supervision-boundary") ||
-       args.values.count("--supervision-cache-mb") || !options.mask_dir.empty() ||
-       args.values.count("--supervision-models")))
-    throw std::runtime_error("Supervision options cannot be used with --no-las-supervision");
   if (!options.mask_dir.empty() && !fs::is_directory(options.mask_dir))
     throw std::runtime_error("Geometry exclusion mask directory does not exist");
-  if (!options.enabled)
-    return options;
   if (!args.Get("--supervision-models").empty())
     options.geometry_models = args.Path("--supervision-models");
   return options;
 }
 void ResolveSupervisionModels(SupervisionOptions& options, const fs::path& package) {
-  if (!options.enabled)
-    return;
   // Without --supervision-models, the model package of the reconstruction.
   if (options.geometry_models.empty())
     options.geometry_models = package;
@@ -2913,15 +2906,16 @@ Image BuildSupervisionAllowedMask(const Scene& scene, const fs::path& masks, uin
 }
 Json SupervisionRequest(const Scene& scene, const Reconstruction& model, const fs::path& masks_dir,
                         const SupervisionOptions& options, bool rolling) {
-  if (!options.enabled)
-    return nullptr;
   Json masks = Json::object(), static_masks = Json::object();
   for (const auto& image : scene.images) {
     if (!model.images[image.id].registered)
       continue;
     static_masks[image.name] = FileMetadata(StaticMaskPath(masks_dir, image.id));
-    if (!options.mask_dir.empty() && fs::exists(ExtraMask(options, image.name)))
-      masks[image.name] = FileMetadata(ExtraMask(options, image.name));
+    if (!options.mask_dir.empty()) {
+      const fs::path extra_path = ExtraMask(options, image.name);
+      if (fs::exists(extra_path))
+        masks[image.name] = FileMetadata(extra_path);
+    }
   }
   Json request = {{"source", SupervisionSource},
                   {"depth_source", DepthSource},
@@ -3823,7 +3817,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         if (created_dirs.insert(n_dir).second)
           fs::create_directories(n_dir);
         if (write_mask) {
-          const auto m_rel = fs::u8path(scene.images[id].name + ".png");
+          const auto m_rel = fs::u8path(scene.images[id].name + kBundleMaskExt);
           const auto m_dir = (output / kBundleMaskDir / m_rel).parent_path();
           if (created_dirs.insert(m_dir).second)
             fs::create_directories(m_dir);
@@ -3849,7 +3843,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const auto& name = scene.images[id].name;
       const auto dp = output / kBundleDepthDir / fs::u8path(name + kSupervisionDepthExt),
                  np = output / kBundleNormalDir / fs::u8path(name + kSupervisionNormalExt);
-      const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + ".png");
+      const auto dst_mask = output / kBundleMaskDir / fs::u8path(name + kBundleMaskExt);
       const auto waiting = Clock::now();
       write_pool.Enqueue(
           [=, allowed = std::move(loaded.allowed), full_mask = std::move(loaded.full_mask),

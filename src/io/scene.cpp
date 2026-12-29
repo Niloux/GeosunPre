@@ -327,10 +327,35 @@ Image DecodePng(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs:
 }
 
 constexpr char kGsmkMagic[8] = {'G', 'S', 'M', 'K', '\0', '\0', '\0', '\1'};
+constexpr uint32_t kGsmkMaxDim = 65536u;
+constexpr uint64_t kGsmkMaxPixels = 1ULL << 30;
+}  // namespace
 
-void EncodeGsmk(const ImageView& image, std::vector<uint8_t>& out_bytes, const fs::path& path) {
-  if (image.channels != 1 || image.type != PixelType::U8 || image.width <= 0 || image.height <= 0)
-    throw std::runtime_error("GSMK mask cache requires 1-channel U8 image: " + path.u8string());
+GsmkHeader ProbeGsmkHeader(const fs::path& path) {
+  std::error_code ec;
+  const uint64_t file_size = fs::file_size(path, ec);
+  if (ec || file_size < 16 || ((file_size - 16) % 4) != 0)
+    throw std::runtime_error("Corrupt GSMK mask: " + path.u8string());
+  std::ifstream stream(path, std::ios::binary);
+  std::array<uint8_t, 16> header{};
+  stream.read(reinterpret_cast<char*>(header.data()), std::streamsize(header.size()));
+  if (stream.gcount() != 16 || std::memcmp(header.data(), kGsmkMagic, 8) != 0)
+    throw std::runtime_error("Invalid GSMK mask header: " + path.u8string());
+  uint32_t w = 0, h = 0;
+  std::memcpy(&w, header.data() + 8, 4);
+  std::memcpy(&h, header.data() + 12, 4);
+  if (w == 0 || h == 0 || w > kGsmkMaxDim || h > kGsmkMaxDim ||
+      uint64_t(w) * uint64_t(h) > kGsmkMaxPixels)
+    throw std::runtime_error("Invalid GSMK dimensions: " + path.u8string());
+  return {w, h};
+}
+
+void EncodeGsmk(ImageView image, std::vector<uint8_t>& out_bytes, const fs::path& path) {
+  if (image.channels != 1 || image.type != PixelType::U8 || image.width <= 0 || image.height <= 0 ||
+      uint32_t(image.width) > kGsmkMaxDim || uint32_t(image.height) > kGsmkMaxDim ||
+      uint64_t(image.width) * uint64_t(image.height) > kGsmkMaxPixels)
+    throw std::runtime_error("GSMK mask requires 1-channel U8 image within limits: " +
+                             path.u8string());
   const uint32_t w = uint32_t(image.width), h = uint32_t(image.height);
   const uint8_t* src = image.TypedData<uint8_t>();
   const size_t n = image.Pixels();
@@ -366,11 +391,12 @@ void EncodeGsmk(const ImageView& image, std::vector<uint8_t>& out_bytes, const f
 Image DecodeGsmk(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs::path& path) {
   if (bytes.size() < 16 || std::memcmp(bytes.data(), kGsmkMagic, 8) != 0 ||
       ((bytes.size() - 16) % 4) != 0)
-    throw std::runtime_error("Corrupt GSMK mask cache: " + path.u8string());
+    throw std::runtime_error("Corrupt GSMK mask: " + path.u8string());
   uint32_t w = 0, h = 0;
   std::memcpy(&w, bytes.data() + 8, 4);
   std::memcpy(&h, bytes.data() + 12, 4);
-  if (w == 0 || h == 0 || w > 65536 || h > 65536)
+  if (w == 0 || h == 0 || w > kGsmkMaxDim || h > kGsmkMaxDim ||
+      uint64_t(w) * uint64_t(h) > kGsmkMaxPixels)
     throw std::runtime_error("Invalid GSMK dimensions: " + path.u8string());
   Image gray = Image::Create(int(w), int(h), 1, PixelType::U8, false);
   const size_t total = gray.Pixels();
@@ -405,6 +431,8 @@ Image DecodeGsmk(const std::vector<uint8_t>& bytes, ImageReadMode mode, const fs
     return Resize(rgb, std::max(1, int(w) / 4), std::max(1, int(h) / 4), ResizeMode::Area);
   return rgb;
 }
+
+namespace {
 
 GEOSUN_NOINLINE bool EncodePngRaw(PngWriteGuard* guard, const ImageView& image, int png_compression,
                                   std::vector<uint8_t>* out_bytes, std::vector<png_bytep>* row_ptrs,
@@ -535,18 +563,14 @@ std::pair<int, double> TimeName(const std::string& name, int& frame, std::string
 }
 }  // namespace
 Json ImageHeader(const fs::path& path) {
+  if (LowerExt(path) == ".gsmk") {
+    const GsmkHeader gh = ProbeGsmkHeader(path);
+    return {{"width", gh.width}, {"height", gh.height}, {"orientation", 1}, {"mode", "L"}};
+  }
   std::ifstream stream(path, std::ios::binary);
   std::array<uint8_t, 29> header{};
   stream.read(reinterpret_cast<char*>(header.data()), header.size());
   const auto got = stream.gcount();
-  if (LowerExt(path) == ".gsmk" && got >= 16 && !std::memcmp(header.data(), kGsmkMagic, 8)) {
-    uint32_t w = 0, h = 0;
-    std::memcpy(&w, header.data() + 8, 4);
-    std::memcpy(&h, header.data() + 12, 4);
-    if (w == 0 || h == 0)
-      throw std::runtime_error("Invalid GSMK mask header");
-    return {{"width", w}, {"height", h}, {"orientation", 1}, {"mode", "L"}};
-  }
   if (got == std::streamsize(header.size()) &&
       !std::memcmp(header.data(), "\x89PNG\r\n\x1a\n", 8)) {
     if (std::memcmp(header.data() + 12, "IHDR", 4))

@@ -633,13 +633,6 @@ std::optional<double> ReadJpegExifEv(const fs::path& path) {
   }
   return std::nullopt;
 }
-void CropMask(const fs::path& source, const fs::path& destination, const CropWindow& window) {
-  const Image mask = ReadImage(source, ImageReadMode::Gray);
-  if (window.x + window.width > mask.width || window.y + window.height > mask.height)
-    throw std::runtime_error("Crop window lies outside mask " + source.u8string());
-  const Image cropped = Crop(mask, Rect{window.x, window.y, window.width, window.height});
-  WriteImage(destination, cropped, 1);
-}
 VignettingLut BuildVignettingLut(const Camera& cam,
                                   const std::array<std::array<double, 3>, 3>& vig_coeffs_rgb) {
   const double fx = cam.params[0], fy = cam.params[1], cx = cam.params[2], cy = cam.params[3];
