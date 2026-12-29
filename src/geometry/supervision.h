@@ -221,6 +221,9 @@ class SupervisionPhotoSink {
   SupervisionPhotoSink& operator=(const SupervisionPhotoSink&) = delete;
 
   void RecordNormalizedRgb(uint32_t image_id, uint32_t camera_id, ImageView rgb);
+  void RecordPrecomputed(uint32_t image_id, const SquareInputTransform& transform,
+                         ImageView prepared_rgb, const std::vector<uint8_t>& packed_blind,
+                         int grid_w = 0, int grid_h = 0);
   SupervisionPrecomputedPhotos Finish();
 
  private:
@@ -236,7 +239,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        LasSurfelCache* surfel_cache = nullptr,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
                        SupervisionLasProjections* precomputed_las = nullptr,
-                       const SupervisionPrecomputedPhotos* precomputed_photos = nullptr);
+                       const SupervisionPrecomputedPhotos* precomputed_photos = nullptr,
+                       int workers = 0);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

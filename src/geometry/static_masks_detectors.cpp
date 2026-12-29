@@ -1,4 +1,8 @@
 #include "geometry/static_masks_internal.h"
+#include "gpu/device.h"
+#include "gpu/nvjpeg_codec.h"
+#include "gpu/photometric_norm_cuda.h"
+#include "io/raw_jpeg_cache.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -402,32 +406,87 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
 
   const int min_w = std::max(grid.width, dgrid.width);
   const int min_h = std::max(grid.height, dgrid.height);
-  Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::ColorQuarter);
-  if (bgr.Empty() || bgr.channels != 3 || bgr.width < min_w || bgr.height < min_h)
-    bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
-  if (bgr.Empty() || bgr.channels != 3)
-    throw std::runtime_error("Invalid photo channels for photometric mask: " +
-                             context.scene.images[id].name);
-
   const Image& full_domain = context.full_domains[cid];
-  if (bgr.height >= 8 && bgr.width >= 8) {
-    const Image gray_bgr = BgrToGray(bgr);
+  Image gray_bgr;
+  Image small_bgr;
+  bool used_gpu = false;
+  if (context.nvjpeg_pool && IsJpegPath(context.scene.images[id].source)) {
+    const auto raw_bytes = ReadImageBytesCachedShared(context.scene.images[id].source);
+    auto slot = context.nvjpeg_pool->AcquireSlot();
+    int full_w = 0, full_h = 0;
+    uint8_t* d_rgb = nullptr;
+    context.nvjpeg_pool->DecodeToDeviceRgb(*slot, raw_bytes->data(), raw_bytes->size(), full_w,
+                                           full_h, d_rgb);
+    if (full_w <= 0 || full_h <= 0)
+      throw std::runtime_error("Invalid decoded photo size for photometric mask: " +
+                               context.scene.images[id].name);
+    int q_w = std::max(1, (full_w + 3) / 4);
+    int q_h = std::max(1, (full_h + 3) / 4);
+    if (q_w < min_w || q_h < min_h) {
+      q_w = full_w;
+      q_h = full_h;
+    }
+    auto scratch = context.gpu_scratch.Acquire();
+    struct ScratchRelease {
+      GpuScratchPool& pool;
+      std::unique_ptr<GpuScratchItem> item;
+      ~ScratchRelease() { pool.Release(std::move(item)); }
+    } scratch_guard{context.gpu_scratch, std::move(scratch)};
+    auto ensure_buf = [](std::unique_ptr<DeviceBuffer>& buf, size_t bytes) {
+      if (!buf || buf->bytes < bytes)
+        buf = std::make_unique<DeviceBuffer>(bytes);
+    };
+    const size_t diff_bytes = size_t(dgrid.width) * size_t(dgrid.height) * 3u;
+    const size_t photo_bytes = size_t(grid.width) * size_t(grid.height) * 3u;
+    const size_t qgray_bytes = size_t(q_w) * size_t(q_h);
+    ensure_buf(scratch_guard.item->a, diff_bytes);
+    ensure_buf(scratch_guard.item->b, photo_bytes);
+    ensure_buf(scratch_guard.item->c, qgray_bytes);
+    LaunchStaticMasksPass1DownsampleCuda(
+        d_rgb, full_w, full_h, dgrid.width, dgrid.height, grid.width, grid.height, q_w, q_h,
+        static_cast<uint8_t*>(scratch_guard.item->a->data),
+        static_cast<uint8_t*>(scratch_guard.item->b->data),
+        static_cast<uint8_t*>(scratch_guard.item->c->data), slot.Stream());
+    view.diffuse_bgr = Image::Create(dgrid.width, dgrid.height, 3, PixelType::U8, false);
+    small_bgr = Image::Create(grid.width, grid.height, 3, PixelType::U8, false);
+    gray_bgr = Image::Create(q_w, q_h, 1, PixelType::U8, false);
+    CopyD2HAsync(view.diffuse_bgr.bytes.data(), scratch_guard.item->a->data, diff_bytes,
+                 slot.Stream());
+    CopyD2HAsync(small_bgr.bytes.data(), scratch_guard.item->b->data, photo_bytes, slot.Stream());
+    CopyD2HAsync(gray_bgr.bytes.data(), scratch_guard.item->c->data, qgray_bytes, slot.Stream());
+    SynchronizeStream(slot.Stream());
+    used_gpu = true;
+  }
+  if (!used_gpu) {
+    Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::ColorQuarter);
+    if (bgr.Empty() || bgr.channels != 3 || bgr.width < min_w || bgr.height < min_h)
+      bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
+    if (bgr.Empty() || bgr.channels != 3)
+      throw std::runtime_error("Invalid photo channels for photometric mask: " +
+                               context.scene.images[id].name);
+    if (bgr.height >= 8 && bgr.width >= 8)
+      gray_bgr = BgrToGray(bgr);
+    view.diffuse_bgr = Resize(bgr, dgrid.width, dgrid.height, ResizeMode::Area);
+    small_bgr = Resize(bgr, grid.width, grid.height, ResizeMode::Area);
+  }
+  if (!gray_bgr.Empty() && gray_bgr.height >= 8 && gray_bgr.width >= 8) {
     const Image static_sharp =
-        SampleMaskPredicateNearest(full_mask, &full_domain, 255, true, bgr.width, bgr.height);
-    Image gray_f = Image::Create(bgr.width, bgr.height, 1, PixelType::F32, false);
+        SampleMaskPredicateNearest(full_mask, &full_domain, 255, true, gray_bgr.width,
+                                   gray_bgr.height);
+    Image gray_f = Image::Create(gray_bgr.width, gray_bgr.height, 1, PixelType::F32, false);
     float* gp = gray_f.Data<float>();
     for (size_t i = 0; i < gray_bgr.Pixels(); ++i)
       gp[i] = float(gray_bgr.bytes[i]) * (1.0f / 255.0f);
     std::vector<float> ratios;
-    ratios.reserve(size_t((bgr.height / 2) * (bgr.width / 2)) / 8);
-    for (int y = 3; y < bgr.height - 3; y += 2) {
+    ratios.reserve(size_t((gray_bgr.height / 2) * (gray_bgr.width / 2)) / 8);
+    for (int y = 3; y < gray_bgr.height - 3; y += 2) {
       const float* r_m3 = gray_f.Row<float>(y - 3);
       const float* r_m1 = gray_f.Row<float>(y - 1);
       const float* row = gray_f.Row<float>(y);
       const float* r_p1 = gray_f.Row<float>(y + 1);
       const float* r_p3 = gray_f.Row<float>(y + 3);
       const uint8_t* sp = static_sharp.Row<uint8_t>(y);
-      for (int x = 3; x < bgr.width - 3; x += 2) {
+      for (int x = 3; x < gray_bgr.width - 3; x += 2) {
         if (!sp[x] || row[x] >= 0.92f)
           continue;
         const float cgrad =
@@ -446,9 +505,6 @@ void BuildPhotoView(Context& context, uint32_t id, const Image& full_mask,
       view.sharpness_p80 = ratios[q80];
     }
   }
-
-  view.diffuse_bgr = Resize(bgr, dgrid.width, dgrid.height, ResizeMode::Area);
-  const Image small_bgr = Resize(bgr, grid.width, grid.height, ResizeMode::Area);
   data.flags = Image::Create(grid.width, grid.height, 1, PixelType::U8, true);
   Image rgb_f = Image::Create(grid.width, grid.height, 3, PixelType::F32, false);
   for (int y = 0; y < grid.height; ++y) {

@@ -23,7 +23,7 @@ class LasSurfelCache;
 Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterMotion* motion,
                  const LasHeader& header, LasSurfelCache& cache,
                  const std::function<fs::path(uint32_t)>& source,
-                 const std::function<fs::path(uint32_t)>& destination);
+                 const std::function<fs::path(uint32_t)>& destination, int workers = 0);
 // The decision rules, recorded beside the masks.
 Json StaticMaskRules();
 }  // namespace geosun

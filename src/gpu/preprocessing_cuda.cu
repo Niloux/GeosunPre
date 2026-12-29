@@ -103,6 +103,7 @@ struct ImagePreprocessor::Implementation {
   cudaEvent_t pinned_copied = nullptr;
   size_t slot = 0;
   std::shared_ptr<DeviceBuffer> source, intermediate, normalized;
+  const uint8_t* external_source = nullptr;
   std::map<std::array<int, 4>, std::unique_ptr<ResizePlan>> plans;
   int width = 0, height = 0;
   explicit Implementation(cudaStream_t value) : stream(value) {
@@ -138,6 +139,7 @@ void ImagePreprocessor::Upload(ImageView rgb) {
   CudaCheck(
       cudaMemcpyAsync(p.source->data, p.host[s].data, bytes, cudaMemcpyHostToDevice, p.stream));
   CudaCheck(cudaEventRecord(p.copied[s], p.stream));
+  p.external_source = nullptr;
   p.width = rgb.width;
   p.height = rgb.height;
 }
@@ -150,6 +152,16 @@ void ImagePreprocessor::UploadPinned(const void* pinned_rgb, int width, int heig
   Reserve(p.source, bytes);
   CudaCheck(cudaMemcpyAsync(p.source->data, pinned_rgb, bytes, cudaMemcpyHostToDevice, p.stream));
   CudaCheck(cudaEventRecord(p.pinned_copied, p.stream));
+  p.external_source = nullptr;
+  p.width = width;
+  p.height = height;
+}
+void ImagePreprocessor::AttachDeviceRgb(const uint8_t* d_rgb, int width, int height) {
+  EnsureCudaDeviceOnCurrentThread();
+  if (!d_rgb || width <= 0 || height <= 0)
+    throw std::runtime_error("Expected valid device RGB8 image");
+  auto& p = *impl_;
+  p.external_source = d_rgb;
   p.width = width;
   p.height = height;
 }
@@ -161,7 +173,10 @@ Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<floa
                                     const std::array<float, 3>& deviation) {
   EnsureCudaDeviceOnCurrentThread();
   auto& p = *impl_;
-  if (!p.source || p.width <= 0 || p.height <= 0)
+  const uint8_t* src_ptr = p.external_source ? p.external_source
+                                             : (p.source ? static_cast<const uint8_t*>(p.source->data)
+                                                         : nullptr);
+  if (!src_ptr || p.width <= 0 || p.height <= 0)
     throw std::runtime_error("ImagePreprocessor::Normalize called before Upload");
   if (width <= 0 || height <= 0)
     throw std::invalid_argument("ImagePreprocessor::Normalize requires positive dimensions");
@@ -176,8 +191,7 @@ Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<floa
              d = make_float3(deviation[0], deviation[1], deviation[2]);
   if (width == p.width && height == p.height)
     NormalizePixels<<<unsigned((count + 255) / 256), 256, 0, p.stream>>>(
-        static_cast<const uint8_t*>(p.source->data), static_cast<float*>(p.normalized->data),
-        int(count), m, d);
+        src_ptr, static_cast<float*>(p.normalized->data), int(count), m, d);
   else {
     const std::array<int, 4> key{p.width, p.height, width, height};
     auto found = p.plans.find(key);
@@ -193,8 +207,8 @@ Tensor ImagePreprocessor::Normalize(int width, int height, const std::array<floa
     const size_t horizontal = size_t(p.height) * width * 3;
     Reserve(p.intermediate, horizontal);
     Horizontal<<<unsigned((horizontal + 255) / 256), 256, 0, p.stream>>>(
-        static_cast<const uint8_t*>(p.source->data), static_cast<uint8_t*>(p.intermediate->data),
-        p.width, width, p.height, static_cast<const int*>(plan.horizontal.offsets.data),
+        src_ptr, static_cast<uint8_t*>(p.intermediate->data), p.width, width, p.height,
+        static_cast<const int*>(plan.horizontal.offsets.data),
         static_cast<const int*>(plan.horizontal.starts.data),
         static_cast<const int*>(plan.horizontal.values.data));
     CudaCheck(cudaGetLastError());

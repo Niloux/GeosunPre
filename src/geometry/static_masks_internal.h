@@ -4,17 +4,59 @@
 #include "geometry/photometric.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace geosun {
+class NvJpegPool;
 class SkyRefineGpuPool;
+struct DeviceBuffer;
 }
 
 namespace geosun::static_masks_internal {
+
+inline bool IsJpegPath(const fs::path& path) {
+  std::string ext = path.extension().u8string();
+  for (char& ch : ext) {
+    if (ch >= 'A' && ch <= 'Z')
+      ch = char(ch - 'A' + 'a');
+  }
+  return ext == ".jpg" || ext == ".jpeg";
+}
+
+struct GpuScratchItem {
+  std::unique_ptr<DeviceBuffer> a;
+  std::unique_ptr<DeviceBuffer> b;
+  std::unique_ptr<DeviceBuffer> c;
+};
+
+struct GpuScratchPool {
+  std::mutex mu;
+  std::deque<std::unique_ptr<GpuScratchItem>> free_items;
+  std::unique_ptr<GpuScratchItem> Acquire() {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!free_items.empty()) {
+      auto item = std::move(free_items.back());
+      free_items.pop_back();
+      return item;
+    }
+    return std::make_unique<GpuScratchItem>();
+  }
+  void Release(std::unique_ptr<GpuScratchItem> item) {
+    if (!item)
+      return;
+    std::lock_guard<std::mutex> lock(mu);
+    free_items.push_back(std::move(item));
+  }
+};
 
 inline constexpr uint8_t RawMaskMovable = 64;
 inline constexpr uint8_t RawMaskMirror = 96;
@@ -233,6 +275,8 @@ struct Context {
   double photo_seconds = 0.0;
   bool keep_sky = true;
   SkyRefineGpuPool* sky_gpu = nullptr;
+  NvJpegPool* nvjpeg_pool = nullptr;
+  mutable GpuScratchPool gpu_scratch;
 };
 
 struct ApplyCounts {

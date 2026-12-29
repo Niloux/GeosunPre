@@ -1,4 +1,5 @@
 #include "gpu/diffuse_recolor_cuda.h"
+#include "core/hardware_profile.h"
 #include "gpu/device_cuda.h"
 #include <algorithm>
 #include <cmath>
@@ -818,11 +819,8 @@ GpuDiffuseRecolorer::GpuDiffuseRecolorer(
   }
 
   const size_t bytes_per_slot = slot_stride_px_ * 6u + sizeof(GpuViewMeta);
-  const DeviceMemoryInfo mem = QueryDeviceMemory();
-  const size_t reserve = std::max<size_t>(1024ULL << 20, mem.total_bytes / 6u);
-  const size_t usable = (mem.free_bytes > reserve) ? ((mem.free_bytes - reserve) * 3u / 4u) : 0u;
-  constexpr size_t kMaxPoolBytes = 8ULL << 30;  // cap pool at 8 GiB even on 24+ GiB GPUs
-  const size_t pool_budget = std::min(usable, kMaxPoolBytes);
+  const HardwareProfile hw = RefreshHardwareProfile();
+  const size_t pool_budget = size_t(hw.GpuCacheBudgetBytes(1ULL << 30));
   uint32_t max_slots =
       static_cast<uint32_t>(std::min<size_t>(total_views, pool_budget / bytes_per_slot));
   if (max_view_slots_override > 0)

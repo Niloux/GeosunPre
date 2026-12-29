@@ -1,4 +1,5 @@
 #include "io/las.h"
+#include "core/hardware_profile.h"
 #include "io/cache.h"
 #include "io/init_shards.h"
 #include "geometry/model.h"
@@ -945,7 +946,7 @@ void RecheckLasSupportDistances(const fs::path& las, const LasHeader& header,
   size_t remaining_unresolved = n;
 
   const auto before = FileMetadata(las);
-  const int n_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  const int n_workers = std::clamp(ActiveHardwareProfile().AutoWorkers(), 1, 32);
   constexpr uint64_t kChunkRecords = 1000000;
   const uint16_t rec_size = header.record_size;
 
@@ -1141,7 +1142,7 @@ Json ExportLasPly(
     throw std::runtime_error("PLY output already exists");
   fs::create_directories(output.parent_path());
   const int n_workers =
-      workers > 0 ? workers : std::clamp(int(std::thread::hardware_concurrency()) / 2, 1, 8);
+      workers > 0 ? workers : std::clamp(ActiveHardwareProfile().AutoWorkers() / 2, 4, 24);
   const auto source = FileMetadata(las);
   const Eigen::Vector3d bounds_lo = (reach_cache && reach_cache->has_bounds)
                                         ? h.lower.cwiseMin(reach_cache->bounds_lower)
@@ -1805,7 +1806,7 @@ Json ExportLasPly(
       sv.flags_raw_count = uint16_t((raw_cnt << 1) | (is_corridor ? 1u : 0u));
       return sv;
     };
-    const int merge_workers = std::clamp(n_workers, 1, 4);
+    const int merge_workers = std::clamp(n_workers, 1, 16);
     ParallelFor(kPlyBuckets, merge_workers, 1, [&](size_t i) {
       auto& br = bucket_results[i];
       std::array<std::vector<ScoredVertex>, 4> stage_bufs;

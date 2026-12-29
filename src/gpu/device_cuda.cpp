@@ -213,6 +213,11 @@ void ComputeStream::Wait(const ComputeEvent& event) const {
   CudaCheck(cudaStreamWaitEvent(static_cast<cudaStream_t>(native_), ToCudaEvent(event), 0));
 }
 
+void StreamWaitEvent(StreamHandle stream, const ComputeEvent& event) {
+  EnsureCudaDeviceOnCurrentThread();
+  CudaCheck(cudaStreamWaitEvent(ToCudaStream(stream), ToCudaEvent(event), 0));
+}
+
 DeviceBuffer::DeviceBuffer(size_t n) : bytes(n) {
   if (n) {
     EnsureCudaDeviceOnCurrentThread();
@@ -241,6 +246,9 @@ void CopyH2D(void* dst, const void* src, size_t bytes) {
   if (bytes) {
     EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    // Pageable-source cudaMemcpy returns once staging completes on stream 0 without ordering
+    // cudaStreamNonBlocking consumers; synchronize stream 0 so all streams see the upload.
+    CudaCheck(cudaStreamSynchronize(nullptr));
   }
 }
 
@@ -269,6 +277,8 @@ void MemsetDevice(void* dst, int value, size_t bytes) {
   if (bytes) {
     EnsureCudaDeviceOnCurrentThread();
     CudaCheck(cudaMemset(dst, value, bytes));
+    // Keep synchronous semantics across cudaStreamNonBlocking consumers.
+    CudaCheck(cudaStreamSynchronize(nullptr));
   }
 }
 

@@ -15,6 +15,9 @@ class ImagePreprocessor {
   // Zero-memcpy async H2D upload from caller-owned page-locked RGB8 host memory (must remain
   // alive until the stream completes or WaitUpload() returns).
   void UploadPinned(const void* pinned_rgb, int width, int height);
+  // Zero-copy attachment of caller-owned device RGB8 memory (pitch = width * 3). Caller must keep
+  // d_rgb alive and unmodified until Normalize() / downstream kernels on this stream complete.
+  void AttachDeviceRgb(const uint8_t* d_rgb, int width, int height);
   void WaitUpload();
   Tensor Normalize(int width, int height, const std::array<float, 3>& mean = {0, 0, 0},
                    const std::array<float, 3>& deviation = {1, 1, 1});

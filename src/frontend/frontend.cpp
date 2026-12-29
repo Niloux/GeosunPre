@@ -1,9 +1,13 @@
 #include "frontend/frontend.h"
 #include "core/hardware_profile.h"
 #include "core/image_ops.h"
+#include "gpu/device.h"
 #include "gpu/inference.h"
+#include "gpu/nvjpeg_codec.h"
+#include "gpu/photometric_norm_cuda.h"
 #include "gpu/preprocessing.h"
 #include "io/cache.h"
+#include "io/raw_jpeg_cache.h"
 #include <fstream>
 #include <list>
 #include <numeric>
@@ -38,10 +42,13 @@ bool FacesAway(const Scene& scene, const std::vector<Eigen::Vector3d>& velocitie
 }
 struct FrontendTiming {
   size_t computed = 0, reused = 0;
+  uint64_t nvjpeg_decoded = 0, cpu_fallback_decoded = 0;
   double decode = 0, preprocess = 0, wait = 0, gpu_pipeline = 0, postprocess = 0, write = 0;
   Json Report(Clock::time_point started, Models* models = nullptr) const {
     Json report = {{"computed", computed},
                    {"reused", reused},
+                   {"nvjpeg_decoded", nvjpeg_decoded},
+                   {"cpu_fallback_decoded", cpu_fallback_decoded},
                    {"seconds", Seconds(started)},
                    {"decode_seconds", decode},
                    {"cpu_preprocess_seconds", preprocess},
@@ -54,10 +61,22 @@ struct FrontendTiming {
     return report;
   }
 };
+bool IsJpegFile(const fs::path& path) {
+  std::string ext = path.extension().u8string();
+  for (char& ch : ext) {
+    if (ch >= 'A' && ch <= 'Z')
+      ch = char(ch - 'A' + 'a');
+  }
+  return ext == ".jpg" || ext == ".jpeg";
+}
 struct PreparedImage {
-  uint32_t id;
+  uint32_t id = 0;
   Image rgb, mask, grounding, det_mask;
   std::shared_ptr<HostBuffer> pinned_rgb;
+  std::shared_ptr<DeviceBuffer> d_grounding;
+  std::shared_ptr<DeviceBuffer> d_feat_rgb;
+  uint8_t* d_raw_rgb = nullptr;
+  std::unique_ptr<NvJpegPool::SlotGuard> nvjpeg_slot;
   int rgb_width = 0, rgb_height = 0;
   SquareInputTransform grounding_transform;
   double decode = 0, preprocess = 0;
@@ -70,10 +89,12 @@ class ImageReader {
   const std::array<Rect, 2> grounding_rois;
   const std::array<Point2i, 2> camera_sizes;
   const std::array<std::array<int, 2>, 2> det_sizes;
+  std::unique_ptr<NvJpegPool> nvjpeg_pool;
   size_t max_in_flight = 8;
   std::vector<PreparedImage> slots;
   std::vector<uint8_t> ready_flags;
   std::vector<std::shared_ptr<HostBuffer>> pinned_pool;
+  std::vector<std::shared_ptr<DeviceBuffer>> device_pool;
   size_t next_fetch = 0, next_consume = 0;
   bool stopping = false;
   std::exception_ptr error;
@@ -93,11 +114,115 @@ class ImageReader {
     return nullptr;
   }
 
+  std::shared_ptr<DeviceBuffer> AcquireDevice(size_t bytes) {
+    std::lock_guard<std::mutex> lock(mu);
+    for (size_t i = 0; i < device_pool.size(); ++i) {
+      if (device_pool[i] && device_pool[i].use_count() == 1 && device_pool[i]->bytes >= bytes) {
+        auto buf = std::move(device_pool[i]);
+        device_pool.erase(device_pool.begin() + std::ptrdiff_t(i));
+        return buf;
+      }
+    }
+    return nullptr;
+  }
+
   PreparedImage LoadOne(const Exposure& record) {
     PreparedImage image;
     image.id = record.id;
     auto started = Clock::now();
     const Rect& roi = grounding_rois[record.camera];
+    const bool try_gpu =
+        nvjpeg_pool && nvjpeg_pool->GpuAvailable() && IsJpegFile(record.source);
+    if (try_gpu) {
+      const auto raw_bytes = ReadImageBytesCachedShared(record.source);
+      auto slot = std::make_unique<NvJpegPool::SlotGuard>(nvjpeg_pool->AcquireSlot());
+      int full_w = 0, full_h = 0;
+      uint8_t* d_rgb = nullptr;
+      nvjpeg_pool->DecodeToDeviceRgb(**slot, raw_bytes->data(), raw_bytes->size(), full_w, full_h,
+                                     d_rgb);
+      image.decode = Seconds(started);
+      started = Clock::now();
+      if (grounding) {
+        Rect scaled_roi = roi;
+        const Point2i cam_sz = camera_sizes[record.camera];
+        if (!scaled_roi.Empty() && cam_sz.x > 0 && cam_sz.y > 0 &&
+            (full_w != cam_sz.x || full_h != cam_sz.y)) {
+          const double sx = double(full_w) / double(cam_sz.x);
+          const double sy = double(full_h) / double(cam_sz.y);
+          const int x0 = std::clamp(int(std::lround(roi.x * sx)), 0, full_w - 1);
+          const int y0 = std::clamp(int(std::lround(roi.y * sy)), 0, full_h - 1);
+          const int rw = std::clamp(int(std::lround(roi.width * sx)), 1, full_w - x0);
+          const int rh = std::clamp(int(std::lround(roi.height * sy)), 1, full_h - y0);
+          scaled_roi = {x0, y0, rw, rh};
+        }
+        const int rx = scaled_roi.Empty() ? 0 : scaled_roi.x;
+        const int ry = scaled_roi.Empty() ? 0 : scaled_roi.y;
+        const int rw = scaled_roi.Empty() ? full_w : scaled_roi.width;
+        const int rh = scaled_roi.Empty() ? full_h : scaled_roi.height;
+        image.grounding_transform = PlanSquareInputTransform(rw, rh, grounding);
+        const size_t out_bytes = size_t(grounding) * size_t(grounding) * 3u;
+        auto dbuf = AcquireDevice(out_bytes);
+        if (!dbuf) {
+          EnsureCudaDeviceOnCurrentThread();
+          dbuf = std::make_shared<DeviceBuffer>(out_bytes);
+        }
+        LaunchCropResizeAreaRgbCuda(
+            d_rgb, full_w, full_h, rx, ry, rw, rh, grounding, grounding,
+            image.grounding_transform.pad_x, image.grounding_transform.pad_y,
+            image.grounding_transform.content_w, image.grounding_transform.content_h, true, false,
+            static_cast<uint8_t*>(dbuf->data), slot->Stream());
+        SynchronizeStream(slot->Stream());
+        image.d_grounding = std::move(dbuf);
+        slot.reset();
+      } else {
+        image.mask = ReadImage(MaskPath(work, record.id), ImageReadMode::Gray);
+        int rx0 = 0, ry0 = 0, rw = full_w, rh = full_h;
+        if (!roi.Empty()) {
+          if (full_w != image.mask.width || full_h != image.mask.height)
+            throw std::runtime_error("Mask size differs from photo: " + record.name);
+          rx0 = roi.x;
+          ry0 = roi.y;
+          rw = roi.width;
+          rh = roi.height;
+          image.mask = Crop(image.mask, roi);
+        }
+        if (rx0 == 0 && ry0 == 0 && rw == full_w && rh == full_h) {
+          SynchronizeStream(slot->Stream());
+          image.d_raw_rgb = d_rgb;
+          image.nvjpeg_slot = std::move(slot);
+        } else {
+          const size_t crop_bytes = size_t(rw) * size_t(rh) * 3u;
+          auto dbuf = AcquireDevice(crop_bytes);
+          if (!dbuf) {
+            EnsureCudaDeviceOnCurrentThread();
+            dbuf = std::make_shared<DeviceBuffer>(crop_bytes);
+          }
+          LaunchCropRgbU8Cuda(d_rgb, full_w, full_h, rx0, ry0, rw, rh, false,
+                              static_cast<uint8_t*>(dbuf->data), slot->Stream());
+          SynchronizeStream(slot->Stream());
+          image.d_feat_rgb = std::move(dbuf);
+          slot.reset();
+        }
+        image.rgb_width = rw;
+        image.rgb_height = rh;
+
+        const auto& dsz = det_sizes[record.camera];
+        if (dsz[0] > 0 && dsz[1] > 0) {
+          Image static_bin =
+              Image::Create(image.mask.width, image.mask.height, 1, PixelType::U8, false);
+          for (size_t i = 0; i < static_bin.bytes.size(); ++i) {
+            const uint8_t mv = image.mask.bytes[i];
+            static_bin.bytes[i] = (mv == 255 || mv == 64) ? 255 : 0;
+          }
+          image.det_mask = Resize(static_bin, dsz[0], dsz[1], ResizeMode::Area);
+          for (uint8_t& v : image.det_mask.bytes)
+            v = v > 0 ? 1 : 0;
+        }
+      }
+      image.preprocess = Seconds(started);
+      return image;
+    }
+
     // Keep a margin below the 1.05 direct-resize threshold so half-res rounding cannot flip
     // scaled_roi into letterboxing while MakeMasks expects a direct square grid.
     const bool square_roi =
@@ -143,8 +268,6 @@ class ImageReader {
         rh = roi.height;
         image.mask = Crop(image.mask, roi);
       }
-      // Copy cropped RGB directly into a recycled pinned HostBuffer off the main GPU thread so
-      // MakeFeatures uploads with zero main-thread memcpy and zero intermediate Crop allocation.
       const size_t rgb_bytes = size_t(rw) * size_t(rh) * 3;
       auto buf = AcquirePinned(rgb_bytes);
       if (!buf) {
@@ -167,8 +290,6 @@ class ImageReader {
             Image::Create(image.mask.width, image.mask.height, 1, PixelType::U8, false);
         for (size_t i = 0; i < static_bin.bytes.size(); ++i) {
           const uint8_t mv = image.mask.bytes[i];
-          // Keep static (255) and movable candidates (64, e.g. parked cars/exhibits) for SfM
-          // features; exclude person/outside (0), mirror (96), and sky (128).
           static_bin.bytes[i] = (mv == 255 || mv == 64) ? 255 : 0;
         }
         image.det_mask = Resize(static_bin, dsz[0], dsz[1], ResizeMode::Area);
@@ -218,9 +339,19 @@ class ImageReader {
         grounding_rois(rois),
         camera_sizes(cam_sizes),
         det_sizes(detector_sizes) {
-    const int hw = std::clamp(int(std::thread::hardware_concurrency()) / 2, 4, 8);
-    const int n_threads = std::clamp(hw, 1, int(std::max<size_t>(1, images.size())));
-    max_in_flight = std::max<size_t>(6, size_t(n_threads) + 2);
+    const HardwareProfile hw = RefreshHardwareProfile();
+    nvjpeg_pool = std::make_unique<NvJpegPool>(hw.NvJpegStreams());
+    int n_threads = 1;
+    if (nvjpeg_pool->GpuAvailable()) {
+      const size_t pool_slots = std::max<size_t>(1, nvjpeg_pool->SlotCount());
+      n_threads = std::clamp(int(pool_slots), 1, int(std::max<size_t>(1, images.size())));
+      // Keep max_in_flight <= pool_slots for MakeFeatures (which can hold a SlotGuard until Next()).
+      max_in_flight = grounding > 0 ? std::max<size_t>(pool_slots, pool_slots + 2) : pool_slots;
+    } else {
+      const int cpu_io = std::clamp(hw.AutoIoWorkers(), 4, 24);
+      n_threads = std::clamp(cpu_io, 1, int(std::max<size_t>(1, images.size())));
+      max_in_flight = std::max<size_t>(6, size_t(n_threads) + 2);
+    }
     slots.resize(max_in_flight);
     ready_flags.assign(max_in_flight, 0);
     workers.reserve(size_t(n_threads));
@@ -236,6 +367,9 @@ class ImageReader {
     for (auto& w : workers)
       if (w.joinable())
         w.join();
+    slots.clear();
+    device_pool.clear();
+    nvjpeg_pool.reset();
   }
   PreparedImage Next() {
     std::unique_lock<std::mutex> lock(mu);
@@ -257,6 +391,17 @@ class ImageReader {
     std::lock_guard<std::mutex> lock(mu);
     if (pinned_pool.size() < max_in_flight + 2)
       pinned_pool.push_back(std::move(buf));
+  }
+  void RecycleDevice(std::shared_ptr<DeviceBuffer> buf) {
+    if (!buf)
+      return;
+    std::lock_guard<std::mutex> lock(mu);
+    if (device_pool.size() < max_in_flight + 2)
+      device_pool.push_back(std::move(buf));
+  }
+  uint64_t GpuDecoded() const noexcept { return nvjpeg_pool ? nvjpeg_pool->GpuDecoded() : 0; }
+  uint64_t CpuFallbackDecoded() const noexcept {
+    return nvjpeg_pool ? nvjpeg_pool->CpuFallbackDecoded() : 0;
   }
 };
 class WriterPool {
@@ -1897,9 +2042,17 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    pixels.Upload(image.grounding);
+    if (image.d_grounding)
+      pixels.AttachDeviceRgb(static_cast<const uint8_t*>(image.d_grounding->data), grounding_size,
+                             grounding_size);
+    else
+      pixels.Upload(image.grounding);
     auto outputs =
         models.Predict("grounding", {pixels.Normalize(grounding_size, grounding_size)});
+    if (image.d_grounding) {
+      SynchronizeStream(models.Stream());
+      reader.RecycleDevice(std::move(image.d_grounding));
+    }
     timing.gpu_pipeline += Seconds(phase);
     if (outputs.size() != 1 ||
         outputs[0].shape !=
@@ -1939,6 +2092,8 @@ Json MakeMasks(const Scene& scene, const fs::path& work, const fs::path& root, i
       flush_head(c);
   }
   writer.Finish();
+  timing.nvjpeg_decoded = reader.GpuDecoded();
+  timing.cpu_fallback_decoded = reader.CpuFallbackDecoded();
   timing.postprocess = post_pool.seconds + temp_fill_seconds;
   timing.write = writer.seconds;
   auto report = timing.Report(started, &models);
@@ -2005,8 +2160,17 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
                      [](const Exposure& a, const Exposure& b) { return a.camera < b.camera; });
   }
   ImageReader reader(pending, work, 0, rois, {}, det_sizes);
-  WriterPool writer;
+  WriterPool writer(std::clamp(ActiveHardwareProfile().AutoWorkers(), 2, 32));
   std::shared_ptr<HostBuffer> in_flight_pinned;
+  std::shared_ptr<DeviceBuffer> in_flight_dev_rgb;
+  std::unique_ptr<NvJpegPool::SlotGuard> in_flight_slot;
+  constexpr size_t kMaxFeatColors = 3072u;
+  DeviceBuffer d_sample_xy(kMaxFeatColors * 2u * sizeof(int));
+  DeviceBuffer d_sample_rgb(kMaxFeatColors * 3u);
+  std::vector<int> h_sample_xy;
+  std::vector<uint8_t> h_sample_rgb;
+  h_sample_xy.reserve(kMaxFeatColors * 2u);
+  h_sample_rgb.reserve(kMaxFeatColors * 3u);
   struct FeatureStreamGuard {
     StreamHandle stream;
     ~FeatureStreamGuard() {
@@ -2027,8 +2191,19 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     timing.decode += image.decode;
     timing.preprocess += image.preprocess;
     phase = Clock::now();
-    in_flight_pinned = image.pinned_rgb;
-    pixels.UploadPinned(image.pinned_rgb->data, image.rgb_width, image.rgb_height);
+    const uint8_t* active_d_rgb = nullptr;
+    if (image.d_feat_rgb) {
+      in_flight_dev_rgb = image.d_feat_rgb;
+      active_d_rgb = static_cast<const uint8_t*>(in_flight_dev_rgb->data);
+      pixels.AttachDeviceRgb(active_d_rgb, image.rgb_width, image.rgb_height);
+    } else if (image.nvjpeg_slot && image.d_raw_rgb) {
+      in_flight_slot = std::move(image.nvjpeg_slot);
+      active_d_rgb = image.d_raw_rgb;
+      pixels.AttachDeviceRgb(active_d_rgb, image.rgb_width, image.rgb_height);
+    } else {
+      in_flight_pinned = image.pinned_rgb;
+      pixels.UploadPinned(image.pinned_rgb->data, image.rgb_width, image.rgb_height);
+    }
     const auto detected = models.Predict("detector", {pixels.Normalize(width, height)}, true)[0];
     const auto raw = keypoint_detector.Detect(detected, width, height, 12288, models.Stream(),
                                               image.det_mask.bytes.data());
@@ -2058,21 +2233,47 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
     f.normalized.reserve(selected.size());
     f.scores.reserve(selected.size());
     f.colors.reserve(selected.size());
-    const auto* rgb_ptr = static_cast<const uint8_t*>(image.pinned_rgb->data);
-    const size_t rgb_stride = size_t(image.rgb_width) * 3;
-    for (size_t i : selected) {
-      const auto& p = candidates[i];
-      const int rx = int(p[0]) - roi.x, ry = int(p[1]) - roi.y;
-      f.pixels.push_back({p[0], p[1]});
-      f.normalized.push_back(
-          {2 * (p[0] - roi.x) / roi.width - 1, 2 * (p[1] - roi.y) / roi.height - 1});
-      f.scores.push_back(p[2]);
-      const uint8_t* px = rgb_ptr + size_t(ry) * rgb_stride + size_t(rx) * 3;
-      f.colors.push_back({px[0], px[1], px[2]});
+    if (active_d_rgb) {
+      h_sample_xy.clear();
+      for (size_t i : selected) {
+        const auto& p = candidates[i];
+        const int rx = int(p[0]) - roi.x, ry = int(p[1]) - roi.y;
+        f.pixels.push_back({p[0], p[1]});
+        f.normalized.push_back(
+            {2 * (p[0] - roi.x) / roi.width - 1, 2 * (p[1] - roi.y) / roi.height - 1});
+        f.scores.push_back(p[2]);
+        h_sample_xy.push_back(rx);
+        h_sample_xy.push_back(ry);
+      }
+      const int n_pts = int(selected.size());
+      h_sample_rgb.resize(size_t(n_pts) * 3u);
+      CopyH2DAsync(d_sample_xy.data, h_sample_xy.data(), size_t(n_pts) * 2u * sizeof(int),
+                   models.Stream());
+      LaunchSampleRgbPointsCuda(active_d_rgb, image.rgb_width, image.rgb_height,
+                                static_cast<const int*>(d_sample_xy.data), n_pts,
+                                static_cast<uint8_t*>(d_sample_rgb.data), models.Stream());
+      CopyD2HAsync(h_sample_rgb.data(), d_sample_rgb.data, size_t(n_pts) * 3u, models.Stream());
+      SynchronizeStream(models.Stream());
+      for (int i = 0; i < n_pts; ++i)
+        f.colors.push_back({h_sample_rgb[size_t(i) * 3u + 0], h_sample_rgb[size_t(i) * 3u + 1],
+                            h_sample_rgb[size_t(i) * 3u + 2]});
+    } else {
+      const auto* rgb_ptr = static_cast<const uint8_t*>(image.pinned_rgb->data);
+      const size_t rgb_stride = size_t(image.rgb_width) * 3;
+      for (size_t i : selected) {
+        const auto& p = candidates[i];
+        const int rx = int(p[0]) - roi.x, ry = int(p[1]) - roi.y;
+        f.pixels.push_back({p[0], p[1]});
+        f.normalized.push_back(
+            {2 * (p[0] - roi.x) / roi.width - 1, 2 * (p[1] - roi.y) / roi.height - 1});
+        f.scores.push_back(p[2]);
+        const uint8_t* px = rgb_ptr + size_t(ry) * rgb_stride + size_t(rx) * 3;
+        f.colors.push_back({px[0], px[1], px[2]});
+      }
+      pixels.WaitUpload();
+      in_flight_pinned.reset();
+      reader.RecyclePinned(std::move(image.pinned_rgb));
     }
-    pixels.WaitUpload();
-    in_flight_pinned.reset();
-    reader.RecyclePinned(std::move(image.pinned_rgb));
     timing.postprocess += Seconds(phase);
     phase = Clock::now();
     auto description = models.Predict(
@@ -2081,6 +2282,12 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
                                      selected.size() * 2)})[0];
     if (description.shape != std::vector<int64_t>{1, int64_t(selected.size()), 256})
       throw std::runtime_error("Unexpected descriptor output dimensions");
+    if (active_d_rgb) {
+      SynchronizeStream(models.Stream());
+      in_flight_dev_rgb.reset();
+      reader.RecycleDevice(std::move(image.d_feat_rgb));
+    }
+    in_flight_slot.reset();
     timing.gpu_pipeline += Seconds(phase);
     const auto path = FeaturePath(work, record.id);
     const size_t n_sel = selected.size();
@@ -2103,6 +2310,8 @@ Json MakeFeatures(const Scene& scene, const fs::path& work, const fs::path& root
       Log("Features " + std::to_string(record.id + 1) + "/" + std::to_string(scene.images.size()));
   }
   writer.Finish();
+  timing.nvjpeg_decoded = reader.GpuDecoded();
+  timing.cpu_fallback_decoded = reader.CpuFallbackDecoded();
   timing.write = writer.seconds;
   return feature_report(&models);
 }
@@ -2400,13 +2609,14 @@ Json MakeMatches(const Scene& scene, const fs::path& work, const fs::path& root,
     Models models(root);
     FeatureCache cache(work, scene.images.size());
     ArchiveWriterQueue writer(archive_path);
-    int max_batch = models.MaxBatch("matcher");
-    if (max_batch > 4) {
-      const auto mem = QueryDeviceMemory();
-      if (mem.free_bytes < size_t(5) * 1024 * 1024 * 1024)
-        max_batch = 4;
+    const HardwareProfile hw = RefreshHardwareProfile();
+    int max_batch = std::max(1, models.MaxBatch("matcher"));
+    if (max_batch > 1) {
+      const uint64_t budget = hw.GpuCacheBudgetBytes(1536ULL << 20);
+      constexpr uint64_t kEstBytesPerBatchSlot = 384ULL << 20;
+      const int fit_batch = std::max(1, int(budget / kEstBytesPerBatchSlot));
+      max_batch = std::min(max_batch, fit_batch);
     }
-    max_batch = std::max(1, max_batch);
     cache.EnsureMinCapacity(size_t(max_batch) * 4 + 16);
     constexpr int64_t capacity = 3072;
     constexpr size_t kKpBytes = size_t(capacity) * 2 * sizeof(float);

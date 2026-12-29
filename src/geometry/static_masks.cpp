@@ -1,5 +1,8 @@
 #include "geometry/static_masks_internal.h"
+#include "core/hardware_profile.h"
 #include "geometry/supervision.h"
+#include "gpu/device.h"
+#include "gpu/nvjpeg_codec.h"
 #include "gpu/sky_refine_cuda.h"
 #include <algorithm>
 #include <condition_variable>
@@ -1146,9 +1149,13 @@ Json StaticMaskRules() {
 Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterMotion* motion,
                  const LasHeader& header, LasSurfelCache& cache,
                  const std::function<fs::path(uint32_t)>& source,
-                 const std::function<fs::path(uint32_t)>& destination) {
+                 const std::function<fs::path(uint32_t)>& destination, int workers_arg) {
   const auto started = Clock::now();
   Context context{scene, model, motion, source, destination};
+  const HardwareProfile hw = RefreshHardwareProfile();
+  const int workers = workers_arg > 0 ? std::clamp(workers_arg, 1, 128) : hw.AutoWorkers();
+  std::unique_ptr<NvJpegPool> nvjpeg_pool = std::make_unique<NvJpegPool>(hw.NvJpegStreams());
+  context.nvjpeg_pool = nvjpeg_pool->GpuAvailable() ? nvjpeg_pool.get() : nullptr;
   context.thumbs.resize(model.images.size());
   context.movable_thumbs.resize(model.images.size());
   context.las_sky_guard.resize(model.images.size());
@@ -1223,7 +1230,6 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
     context.seconds.push_back(ExposureTime(image));
   // Pass 1: every image's candidates and their places, while the LAS is projected.
   const auto pass1_started = Clock::now();
-  const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
   const int pool_workers = workers;
   size_t images = 0;
   {
@@ -1326,7 +1332,7 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   const auto map_camera = [&](uint32_t id) { return MapCamera(model.cameras[model.images[id].camera], MapSize); };
   std::unique_ptr<SkyRefineGpuPool> sky_gpu_pool;
   if (context.keep_sky) {
-    sky_gpu_pool = std::make_unique<SkyRefineGpuPool>(3);
+    sky_gpu_pool = std::make_unique<SkyRefineGpuPool>(RefreshHardwareProfile().SkyRefineStreams());
     context.sky_gpu = sky_gpu_pool.get();
   }
   Pass3CpuTimingUs pass3_timing;
@@ -1338,6 +1344,14 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
   });
   context.sky_gpu = nullptr;
   sky_gpu_pool.reset();
+  const uint64_t nvjpeg_decoded = nvjpeg_pool ? nvjpeg_pool->GpuDecoded() : 0;
+  const uint64_t nvjpeg_cpu_fallback = nvjpeg_pool ? nvjpeg_pool->CpuFallbackDecoded() : 0;
+  context.nvjpeg_pool = nullptr;
+  nvjpeg_pool.reset();
+  {
+    std::lock_guard<std::mutex> lock(context.gpu_scratch.mu);
+    context.gpu_scratch.free_items.clear();
+  }
   const double pass3_seconds = Seconds(pass3_started);
   const double pass3_read_cpu_s = double(pass3_timing.read_us.load()) * 1e-6;
   const double pass3_sky_cpu_s = double(pass3_timing.sky_us.load()) * 1e-6;
@@ -1520,6 +1534,9 @@ Json StaticMasks(const Scene& scene, const Reconstruction& model, const ShutterM
             {"movable_seconds", mov_seconds},
             {"pass3_seconds", pass3_seconds},
             {"diffuse_write_seconds", diffuse_write_seconds}}},
+          {"nvjpeg",
+           {{"gpu_decoded", nvjpeg_decoded},
+            {"cpu_fallback_decoded", nvjpeg_cpu_fallback}}},
           {"rules", StaticMaskRules()},
           {"seconds", Seconds(started)},
           {"exposure_ev", exposure_ev},

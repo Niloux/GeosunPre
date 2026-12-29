@@ -1,11 +1,15 @@
 #include "export/bundle_export.h"
 #include "core/hardware_profile.h"
 #include "core/image_ops.h"
+#include "gpu/device.h"
+#include "gpu/nvjpeg_codec.h"
+#include "gpu/photometric_norm_cuda.h"
 #include "io/cache.h"
 #include "io/colmap.h"
 #include "io/crop.h"
 #include "io/init_shards.h"
 #include "io/las.h"
+#include "io/raw_jpeg_cache.h"
 #include "io/scene.h"
 #include "io/scene_bundle.h"
 #include "io/supervision_map.h"
@@ -16,8 +20,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -61,7 +69,8 @@ struct StaticMasksBuildResult {
 StaticMasksBuildResult BuildStaticMasks(const Scene& scene, const Reconstruction& selected,
                                         const ShutterMotion* motion, const fs::path& work,
                                         const Json& report, int cache_mb,
-                                        const LasDriftWarp* drift_warp, bool save_rgb) {
+                                        const LasDriftWarp* drift_warp, bool save_rgb,
+                                        int workers) {
   const auto source = work / "cache/masks", target = work / "cache/static_masks";
   Json inputs = Json::object();
   for (const auto& image : scene.images)
@@ -94,7 +103,7 @@ StaticMasksBuildResult BuildStaticMasks(const Scene& scene, const Reconstruction
   const auto result =
       StaticMasks(scene, selected, motion, header, *surfel_cache,
                   [&](uint32_t id) { return MaskCacheFile(source, id); },
-                  [&](uint32_t id) { return MaskCacheFile(pending, id); });
+                  [&](uint32_t id) { return MaskCacheFile(pending, id); }, workers);
   WriteJson(pending / "static_masks.json", {{"request", request}, {"result", result}});
   RemoveAll(target);
   PublishDirectory(pending, target);
@@ -187,8 +196,10 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const LasDriftWarp* active_las_warp = las_drift_warp.Active() ? &las_drift_warp : nullptr;
   std::unordered_map<uint32_t, CalibratedPhoto> calibrated_photos;
   std::unordered_map<uint32_t, double> blur_weights;
+  const int eff_workers =
+      workers > 0 ? std::clamp(workers, 1, 128) : ActiveHardwareProfile().AutoWorkers();
   auto built = BuildStaticMasks(scene, selected, rolling ? &motion : nullptr, work, report,
-                                options.cache_mb, active_las_warp, true);
+                                options.cache_mb, active_las_warp, true, eff_workers);
   const fs::path masks = std::move(built.masks_dir);
   std::unique_ptr<LasSurfelCache> shared_surfel_cache = std::move(built.surfel_cache);
   Json static_request = {{"rules", StaticMaskRules()},
@@ -241,8 +252,6 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
                          static_summary.at("sky").value("kept", false);
   options.ignore_out_of_box = true;
   timed("static masks");
-  const int eff_workers =
-      workers > 0 ? std::clamp(workers, 1, 128) : ActiveHardwareProfile().AutoWorkers();
   std::vector<const Exposure*> registered;
   for (const auto& e : scene.images)
     if (selected.images[e.id].registered)
@@ -335,7 +344,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     return std::clamp<uint64_t>(scaled, std::min<uint64_t>(100000ULL, ply_max_points),
                                 ply_max_points);
   };
-  const int ply_workers = std::clamp(int(std::thread::hardware_concurrency()) / 3, 4, 8);
+  const int ply_workers = std::clamp(eff_workers / 2, 4, 24);
   const fs::path diffuse_views_path = masks / "diffuse_views.bin";
   const bool run_recolor = photometric_calibrated && fs::is_regular_file(diffuse_views_path);
   struct RoiPromiseGuard {
@@ -397,7 +406,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
       }
     } reach_guard{reach_promise, need_reach_from_proj};
     if (reuse_shared_surfels) {
-      const int dyn_workers = std::clamp(eff_workers / 3, 2, 6);
+      const int dyn_workers = std::clamp(eff_workers / 2, 2, 16);
       shared_surfel_cache->ApplyDynamicFilter(shared_las_header, *dynamic_las_filter, true,
                                               dyn_workers);
     }
@@ -444,77 +453,343 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
         (pending / kBundleMaskDir / fs::u8path(e->name + kBundleMaskExt)).parent_path());
   }
   std::array<VignettingLut, 2> vig_luts;
-  std::array<VignettingMap, 2> vig_maps;
-  if (normalize_delivered_jpegs) {
-    for (int c = 0; c < 2; ++c) {
-      vig_luts[size_t(c)] = BuildVignettingLut(selected.cameras[c], vig_coeffs_rgb[size_t(c)]);
-      vig_maps[size_t(c)] = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)],
-                                               windows[c], &vig_luts[size_t(c)]);
-    }
-  }
+  std::array<GpuVignettingData, 2> gpu_vig;
+  std::unique_ptr<PhotometricNormTables> norm_tables;
+  std::unique_ptr<NvJpegPool> nvjpeg_pool;
   std::unique_ptr<SupervisionPhotoSink> photo_sink;
+  const std::array<Camera, 2> sup_cams{MapCamera(model.cameras[0], options.max_size),
+                                       MapCamera(model.cameras[1], options.max_size)};
+  int geo_input_size = 0;
+  bool use_gpu_export = false;
   if (normalize_delivered_jpegs) {
-    const int geo_input_size = SupervisionGeometryInputSize(options.geometry_models);
-    const std::array<Camera, 2> sup_cams{MapCamera(model.cameras[0], options.max_size),
-                                         MapCamera(model.cameras[1], options.max_size)};
+    const HardwareProfile hw = RefreshHardwareProfile();
+    nvjpeg_pool = std::make_unique<NvJpegPool>(hw.NvJpegStreams());
+    use_gpu_export = nvjpeg_pool->GpuAvailable();
+    for (int c = 0; c < 2; ++c)
+      vig_luts[size_t(c)] = BuildVignettingLut(selected.cameras[c], vig_coeffs_rgb[size_t(c)]);
+    if (use_gpu_export) {
+      norm_tables = std::make_unique<PhotometricNormTables>();
+      const size_t map0_bytes =
+          size_t(windows[0].width) * size_t(windows[0].height) * 3u * sizeof(float);
+      const size_t map1_bytes =
+          size_t(windows[1].width) * size_t(windows[1].height) * 3u * sizeof(float);
+      const DeviceMemoryInfo mem = QueryDeviceMemory();
+      const bool use_gpu_vig_map = mem.free_bytes > map0_bytes + map1_bytes + (2ULL << 30);
+      for (int c = 0; c < 2; ++c) {
+        if (use_gpu_vig_map) {
+          VignettingMap host_map = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)],
+                                                      windows[c], &vig_luts[size_t(c)]);
+          gpu_vig[size_t(c)] =
+              BuildGpuVignettingData(selected.cameras[c], vig_luts[size_t(c)], &host_map);
+        } else {
+          gpu_vig[size_t(c)] =
+              BuildGpuVignettingData(selected.cameras[c], vig_luts[size_t(c)], nullptr);
+        }
+      }
+      Log("Export photometric GPU pipeline: streams=" + std::to_string(nvjpeg_pool->SlotCount()) +
+          ", vignetting=" + (use_gpu_vig_map ? "map" : "lut"));
+      (void)use_gpu_vig_map;
+    }
+    geo_input_size = SupervisionGeometryInputSize(options.geometry_models);
     photo_sink = std::make_unique<SupervisionPhotoSink>(
         pending / ".las_scratch/sup_photos.bin", geo_input_size, sup_cams, model.images.size());
   }
-  const int photo_workers = std::max(1, std::min(eff_workers - 2, 16));
+
+  // Fallback CPU vignetting maps (only built when nvJPEG GPU export is unavailable).
+  std::array<VignettingMap, 2> cpu_vig_maps;
+  if (normalize_delivered_jpegs && !use_gpu_export) {
+    for (int c = 0; c < 2; ++c)
+      cpu_vig_maps[size_t(c)] = BuildVignettingMap(selected.cameras[c], vig_coeffs_rgb[size_t(c)],
+                                                   windows[c], &vig_luts[size_t(c)]);
+  }
+
+  struct ExportNormScratch {
+    std::unique_ptr<DeviceBuffer> d_norm_rgb;
+    std::unique_ptr<DeviceBuffer> d_prepared_rgb;
+    std::unique_ptr<DeviceBuffer> d_grid_rgb;
+    std::unique_ptr<DeviceBuffer> d_packed_blind;
+    std::vector<uint8_t> h_prepared_rgb;
+    std::vector<uint8_t> h_packed_blind;
+    std::vector<uint8_t> out_jpeg;
+    void Ensure(std::unique_ptr<DeviceBuffer>& buf, size_t bytes) {
+      if (!buf || buf->bytes < bytes)
+        buf = std::make_unique<DeviceBuffer>(bytes);
+    }
+  };
+  class AsyncPhotoWriter {
+    std::deque<std::function<void()>> queue_;
+    std::mutex mu_;
+    std::condition_variable cv_push_, cv_pop_;
+    std::vector<std::thread> workers_;
+    std::exception_ptr err_;
+    size_t max_queue_ = 16;
+    bool stop_ = false;
+    void Loop() {
+      for (;;) {
+        std::function<void()> fn;
+        {
+          std::unique_lock<std::mutex> lock(mu_);
+          cv_pop_.wait(lock, [&] { return !queue_.empty() || stop_; });
+          if (queue_.empty() && stop_)
+            return;
+          fn = std::move(queue_.front());
+          queue_.pop_front();
+        }
+        cv_push_.notify_one();
+        try {
+          fn();
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(mu_);
+          if (!err_)
+            err_ = std::current_exception();
+          stop_ = true;
+          cv_push_.notify_all();
+          cv_pop_.notify_all();
+          return;
+        }
+      }
+    }
+
+   public:
+    explicit AsyncPhotoWriter(int threads) {
+      const int n = std::clamp(threads, 1, 32);
+      max_queue_ = std::max<size_t>(8, size_t(n) * 2);
+      workers_.reserve(size_t(n));
+      for (int i = 0; i < n; ++i)
+        workers_.emplace_back([this] { Loop(); });
+    }
+    ~AsyncPhotoWriter() {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+      }
+      cv_push_.notify_all();
+      cv_pop_.notify_all();
+      for (auto& w : workers_)
+        if (w.joinable())
+          w.join();
+    }
+    void Submit(std::function<void()> fn) {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_push_.wait(lock, [&] { return queue_.size() < max_queue_ || err_ != nullptr || stop_; });
+      if (err_)
+        std::rethrow_exception(err_);
+      queue_.push_back(std::move(fn));
+      cv_pop_.notify_one();
+    }
+    void Finish() {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+      }
+      cv_pop_.notify_all();
+      for (auto& w : workers_)
+        if (w.joinable())
+          w.join();
+      if (err_)
+        std::rethrow_exception(err_);
+    }
+  };
+
+  const int io_writer_workers = std::clamp(eff_workers, 2, 32);
+  const int photo_workers = use_gpu_export
+                                ? std::clamp(int(nvjpeg_pool->SlotCount()), 1, 32)
+                                : io_writer_workers;
+  std::mutex scratch_mu;
+  std::deque<std::unique_ptr<ExportNormScratch>> free_scratch;
+  auto acquire_scratch = [&]() {
+    std::lock_guard<std::mutex> lock(scratch_mu);
+    if (!free_scratch.empty()) {
+      auto s = std::move(free_scratch.back());
+      free_scratch.pop_back();
+      return s;
+    }
+    return std::make_unique<ExportNormScratch>();
+  };
+  auto release_scratch = [&](std::unique_ptr<ExportNormScratch> s) {
+    std::lock_guard<std::mutex> lock(scratch_mu);
+    free_scratch.push_back(std::move(s));
+  };
+
   std::vector<Json> rows(registered.size());
-  ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
-    const auto& e = *registered[i];
-    const auto destination = pending / "images" / fs::u8path(e.name);
-    const auto cal_it = calibrated_photos.find(e.id);
-    if (normalize_delivered_jpegs) {
-      PhotometricCorrection corr;
-      corr.source_camera = selected.cameras[e.camera];
-      corr.vig_coeffs_rgb = vig_coeffs_rgb[e.camera];
+  uint64_t export_nvjpeg_decoded = 0, export_cpu_decoded = 0;
+  uint64_t export_nvjpeg_encoded = 0, export_cpu_encoded = 0;
+  {
+    AsyncPhotoWriter photo_writer(io_writer_workers);
+    ParallelFor(registered.size(), photo_workers, 1, [&](size_t i) {
+      const auto& e = *registered[i];
+      const auto destination = pending / "images" / fs::u8path(e.name);
+      const auto cal_it = calibrated_photos.find(e.id);
+      uint64_t out_image_size = 0;
+      if (normalize_delivered_jpegs && use_gpu_export) {
+        const auto raw_bytes = ReadImageBytesCachedShared(e.source);
+        const JpegHeaderScan hdr = ScanJpegHeaderAndMarkers(raw_bytes->data(), raw_bytes->size());
+        const CropWindow& win = windows[e.camera];
+        const auto& sc = sup_cams[e.camera];
+        std::array<double, 3> wb_gains{1.0, 1.0, 1.0};
+        double pixel_ev_shift = 0.0;
+        if (cal_it != calibrated_photos.end()) {
+          wb_gains = cal_it->second.wb_gains;
+          pixel_ev_shift = cal_it->second.pixel_ev_shift;
+        }
+        auto scratch = acquire_scratch();
+        struct ScratchGuard {
+          decltype(release_scratch)& rel;
+          std::unique_ptr<ExportNormScratch> s;
+          ~ScratchGuard() { rel(std::move(s)); }
+        } scratch_guard{release_scratch, std::move(scratch)};
+        auto& s = *scratch_guard.s;
+        std::vector<uint8_t> jpeg_to_write;
+        {
+          auto slot = nvjpeg_pool->AcquireSlot();
+          int src_w = 0, src_h = 0;
+          uint8_t* d_src_rgb = nullptr;
+          nvjpeg_pool->DecodeToDeviceRgb(*slot, raw_bytes->data(), raw_bytes->size(), src_w, src_h,
+                                         d_src_rgb);
+          const auto& cam = selected.cameras[e.camera];
+          if (src_w != cam.width || src_h != cam.height)
+            throw std::runtime_error("Unexpected image geometry in " + e.source.u8string());
+          if (win.x < 0 || win.y < 0 || win.width <= 0 || win.height <= 0 ||
+              win.x + win.width > src_w || win.y + win.height > src_h)
+            throw std::runtime_error("Crop window lies outside " + e.source.u8string());
+
+          const size_t norm_bytes = size_t(win.width) * size_t(win.height) * 3u;
+          const size_t prep_bytes = size_t(geo_input_size) * size_t(geo_input_size) * 3u;
+          const size_t grid_px = size_t(sc.width) * size_t(sc.height);
+          const size_t blind_bytes = (grid_px + 7u) / 8u;
+          s.Ensure(s.d_norm_rgb, norm_bytes);
+          s.Ensure(s.d_prepared_rgb, prep_bytes);
+          s.Ensure(s.d_packed_blind, blind_bytes);
+
+          LaunchPhotometricNormalizeCuda(
+              d_src_rgb, src_w, src_h, win.x, win.y, win.width, win.height, gpu_vig[e.camera],
+              *norm_tables, wb_gains, pixel_ev_shift,
+              static_cast<uint8_t*>(s.d_norm_rgb->data), slot.Stream());
+
+          const SquareInputTransform tr =
+              PlanSquareInputTransform(win.width, win.height, geo_input_size);
+          LaunchCropResizeAreaRgbCuda(
+              static_cast<const uint8_t*>(s.d_norm_rgb->data), win.width, win.height, 0, 0,
+              win.width, win.height, geo_input_size, geo_input_size, tr.pad_x, tr.pad_y,
+              tr.content_w, tr.content_h, tr.letterboxed, false,
+              static_cast<uint8_t*>(s.d_prepared_rgb->data), slot.Stream());
+
+          const uint8_t* d_grid_ptr = static_cast<const uint8_t*>(s.d_norm_rgb->data);
+          if (win.width != sc.width || win.height != sc.height) {
+            s.Ensure(s.d_grid_rgb, grid_px * 3u);
+            LaunchCropResizeAreaRgbCuda(
+                static_cast<const uint8_t*>(s.d_norm_rgb->data), win.width, win.height, 0, 0,
+                win.width, win.height, sc.width, sc.height, 0, 0, sc.width, sc.height, false, false,
+                static_cast<uint8_t*>(s.d_grid_rgb->data), slot.Stream());
+            d_grid_ptr = static_cast<const uint8_t*>(s.d_grid_rgb->data);
+          }
+          LaunchBuildPhotometricBlindMaskPackedCuda(
+              d_grid_ptr, sc.width, sc.height, static_cast<uint8_t*>(s.d_packed_blind->data),
+              slot.Stream());
+
+          s.h_prepared_rgb.resize(prep_bytes);
+          s.h_packed_blind.resize(blind_bytes);
+          CopyD2HAsync(s.h_prepared_rgb.data(), s.d_prepared_rgb->data, prep_bytes, slot.Stream());
+          CopyD2HAsync(s.h_packed_blind.data(), s.d_packed_blind->data, blind_bytes, slot.Stream());
+
+          nvjpeg_pool->EncodeFromDeviceRgb(*slot, static_cast<const uint8_t*>(s.d_norm_rgb->data),
+                                           win.width, win.height, 95, hdr, s.out_jpeg);
+          SynchronizeStream(slot.Stream());
+          photo_sink->RecordPrecomputed(
+              e.id, tr,
+              ImageView{s.h_prepared_rgb.data(), geo_input_size, geo_input_size, 3, PixelType::U8},
+              s.h_packed_blind, sc.width, sc.height);
+          jpeg_to_write = std::move(s.out_jpeg);
+        }
+        out_image_size = uint64_t(jpeg_to_write.size());
+        photo_writer.Submit([destination, bytes = std::move(jpeg_to_write)]() {
+          std::ofstream out(destination, std::ios::binary | std::ios::trunc);
+          if (!out)
+            throw std::runtime_error("Cannot write normalized image: " + destination.u8string());
+          if (!bytes.empty())
+            out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+          out.close();
+          if (!out)
+            throw std::runtime_error("Incomplete image write: " + destination.u8string());
+        });
+        if (FileMetadata(e.source) != e.source_file)
+          throw std::runtime_error("Source image changed while normalizing: " + e.name);
+      } else if (normalize_delivered_jpegs) {
+        PhotometricCorrection corr;
+        corr.source_camera = selected.cameras[e.camera];
+        corr.vig_coeffs_rgb = vig_coeffs_rgb[e.camera];
+        if (cal_it != calibrated_photos.end()) {
+          const auto& cp = cal_it->second;
+          corr.wb_gains = cp.wb_gains;
+          corr.pixel_ev_shift = cp.pixel_ev_shift;
+        } else {
+          corr.wb_gains = {1.0, 1.0, 1.0};
+          corr.pixel_ev_shift = 0.0;
+        }
+        std::function<void(ImageView)> on_rgb;
+        if (photo_sink) {
+          on_rgb = [&, id = e.id, cam = e.camera](ImageView rgb) {
+            photo_sink->RecordNormalizedRgb(id, cam, rgb);
+          };
+        }
+        ExportNormalizedJpeg(e.source, destination, windows[e.camera], corr, 95,
+                             &vig_luts[e.camera], &cpu_vig_maps[e.camera], on_rgb);
+        if (FileMetadata(e.source) != e.source_file)
+          throw std::runtime_error("Source image changed while normalizing: " + e.name);
+        out_image_size = fs::file_size(destination);
+      } else {
+        CropJpeg(e.source, destination, windows[e.camera]);
+        if (FileMetadata(e.source) != e.source_file)
+          throw std::runtime_error("Source image changed while cropping: " + e.name);
+        out_image_size = fs::file_size(destination);
+      }
+      rows[i] = {{"image_index", e.id},
+                 {"name", e.name},
+                 {"camera", e.camera},
+                 {"mask_size", uint64_t(0)},
+                 {"image_size", out_image_size}};
+      const bool has_blur_weights = !blur_weights.empty();
+      if (has_blur_weights || photometric_calibrated) {
+        double bw = 1.0;
+        if (const auto bw_it = blur_weights.find(e.id); bw_it != blur_weights.end())
+          bw = bw_it->second;
+        else if (cal_it != calibrated_photos.end())
+          bw = cal_it->second.blur_weight;
+        rows[i]["blur_weight"] = bw;
+      }
       if (cal_it != calibrated_photos.end()) {
         const auto& cp = cal_it->second;
-        corr.wb_gains = cp.wb_gains;
-        corr.pixel_ev_shift = cp.pixel_ev_shift;
-      } else {
-        corr.wb_gains = {1.0, 1.0, 1.0};
-        corr.pixel_ev_shift = 0.0;
+        rows[i]["residual_ev"] = cp.residual_ev;
+        rows[i]["raw_relative_ev"] = cp.ev;
+        rows[i]["pixel_ev_shift"] = cp.pixel_ev_shift;
+        rows[i]["wb_gains"] = {cp.wb_gains[0], cp.wb_gains[1], cp.wb_gains[2]};
       }
-      std::function<void(ImageView)> on_rgb;
-      if (photo_sink) {
-        on_rgb = [&, id = e.id, cam = e.camera](ImageView rgb) {
-          photo_sink->RecordNormalizedRgb(id, cam, rgb);
-        };
-      }
-      ExportNormalizedJpeg(e.source, destination, windows[e.camera], corr, 95,
-                           &vig_luts[e.camera], &vig_maps[e.camera], on_rgb);
-      if (FileMetadata(e.source) != e.source_file)
-        throw std::runtime_error("Source image changed while normalizing: " + e.name);
-    } else {
-      CropJpeg(e.source, destination, windows[e.camera]);
-      if (FileMetadata(e.source) != e.source_file)
-        throw std::runtime_error("Source image changed while cropping: " + e.name);
-    }
-    rows[i] = {{"image_index", e.id},
-               {"name", e.name},
-               {"camera", e.camera},
-               {"mask_size", uint64_t(0)},
-               {"image_size", fs::file_size(destination)}};
-    const bool has_blur_weights = !blur_weights.empty();
-    if (has_blur_weights || photometric_calibrated) {
-      double bw = 1.0;
-      if (const auto bw_it = blur_weights.find(e.id); bw_it != blur_weights.end())
-        bw = bw_it->second;
-      else if (cal_it != calibrated_photos.end())
-        bw = cal_it->second.blur_weight;
-      rows[i]["blur_weight"] = bw;
-    }
-    if (cal_it != calibrated_photos.end()) {
-      const auto& cp = cal_it->second;
-      rows[i]["residual_ev"] = cp.residual_ev;
-      rows[i]["raw_relative_ev"] = cp.ev;
-      rows[i]["pixel_ev_shift"] = cp.pixel_ev_shift;
-      rows[i]["wb_gains"] = {cp.wb_gains[0], cp.wb_gains[1], cp.wb_gains[2]};
-    }
-  });
+    });
+    photo_writer.Finish();
+  }
+  if (nvjpeg_pool) {
+    export_nvjpeg_decoded = nvjpeg_pool->GpuDecoded();
+    export_cpu_decoded = nvjpeg_pool->CpuFallbackDecoded();
+    export_nvjpeg_encoded = nvjpeg_pool->GpuEncoded();
+    export_cpu_encoded = nvjpeg_pool->CpuFallbackEncoded();
+    Log("Export image codec: gpu_dec=" + std::to_string(export_nvjpeg_decoded) +
+        ", cpu_dec=" + std::to_string(export_cpu_decoded) +
+        ", gpu_enc=" + std::to_string(export_nvjpeg_encoded) +
+        ", cpu_enc=" + std::to_string(export_cpu_encoded));
+  }
+  (void)export_nvjpeg_decoded;
+  (void)export_cpu_decoded;
+  (void)export_nvjpeg_encoded;
+  (void)export_cpu_encoded;
+  // Explicitly release all GPU codec/vignetting buffers and raw JPEG pageable cache BEFORE
+  // ExportSupervision (TRT geometry inference) and DiffuseRecolorer run so VRAM/RAM never stack.
+  free_scratch.clear();
+  gpu_vig[0] = {};
+  gpu_vig[1] = {};
+  norm_tables.reset();
+  nvjpeg_pool.reset();
+  ClearActiveRawJpegCache();
+
   std::optional<SupervisionPrecomputedPhotos> precomputed_photos;
   if (photo_sink) {
     precomputed_photos.emplace(photo_sink->Finish());
@@ -531,7 +806,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   Json supervision = ExportSupervision(
       scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
       [roi_future]() { return roi_future.get(); }, &*precomputed_las,
-      precomputed_photos ? &*precomputed_photos : nullptr);
+      precomputed_photos ? &*precomputed_photos : nullptr, eff_workers);
   precomputed_photos.reset();
   supervision["photometric_weights"] = {{"enabled", !blur_weights.empty() || photometric_calibrated},
                                         {"storage", "manifest_scalar"}};

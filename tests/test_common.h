@@ -10,7 +10,9 @@
 #include "gpu/device.h"
 #include "gpu/inference.h"
 #include "gpu/nvjpeg_codec.h"
+#include "gpu/photometric_norm_cuda.h"
 #include "gpu/preprocessing.h"
+#include "io/raw_jpeg_cache.h"
 #include "geometry/camera.h"
 #include "geometry/dynamic_las_filter.h"
 #include "geometry/las_warp.h"
@@ -413,5 +415,6 @@ void TestHardwareProfileAdaptiveBudgetsAndResolution();
 void TestFrontendFusedComposeFullMaskBitExactParity();
 void TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject();
 void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene();
+void TestGpuPhotometricNormalizeAndSupervisionDownsampleParity();
 
 }  // namespace geosun

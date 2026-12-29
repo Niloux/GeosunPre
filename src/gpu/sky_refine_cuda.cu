@@ -793,7 +793,6 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
                                               const uint8_t* dom_roi, const uint8_t* las_lock_roi,
                                               float* out_alpha_sky, uint8_t* out_flags) {
   EnsureCudaDeviceOnCurrentThread();
-  SkyRefineGpuResult res;
   const int w = params.width, h = params.height;
   if (w <= 0 || h <= 0 || !bgr_roi || !mask_roi || !dom_roi || !las_lock_roi || !out_alpha_sky ||
       !out_flags)
@@ -804,26 +803,59 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
   st.Reserve(w, h, use_sub_gf);
 
   const size_t n = size_t(w) * size_t(h);
-  const size_t slot_f = st.cap_dt;
-  auto fslot = [&](int k) -> float* {
-    return static_cast<float*>(st.d_floats->data) + size_t(k) * slot_f;
-  };
-  uint8_t* d_u8_base = static_cast<uint8_t*>(st.d_u8->data);
-  uint8_t* d_bgr = d_u8_base;
-  uint8_t* d_mask = d_bgr + 3 * n;
-  uint8_t* d_dom = d_mask + n;
-  uint8_t* d_las = d_dom + n;
-  uint8_t* d_flags = d_las + n;
-  uint8_t* d_out_flags = d_flags + n;
-
-  // Stage inputs into pinned host memory and upload in one contiguous H2D copy.
+  uint8_t* d_bgr = static_cast<uint8_t*>(st.d_u8->data);
   uint8_t* h_in_base = static_cast<uint8_t*>(st.h_in->data);
   std::memcpy(h_in_base, bgr_roi, 3 * n);
   std::memcpy(h_in_base + 3 * n, mask_roi, n);
   std::memcpy(h_in_base + 4 * n, dom_roi, n);
   std::memcpy(h_in_base + 5 * n, las_lock_roi, n);
   CudaCheck(cudaMemcpyAsync(d_bgr, h_in_base, 6 * n, cudaMemcpyHostToDevice, st.stream));
-  CudaCheck(cudaMemsetAsync(st.d_scalars->data, 0, 256, st.stream));
+  return RunDeviceBgr(params, d_bgr, FromCudaStream(st.stream), nullptr, nullptr, nullptr,
+                      out_alpha_sky, out_flags, nullptr);
+}
+
+SkyRefineGpuResult SkyRefineGpuWorkspace::RunDeviceBgr(const SkyRefineGpuParams& params,
+                                                       const uint8_t* d_bgr_roi,
+                                                       StreamHandle caller_stream,
+                                                       const uint8_t* mask_roi,
+                                                       const uint8_t* dom_roi,
+                                                       const uint8_t* las_lock_roi,
+                                                       float* out_alpha_sky, uint8_t* out_flags,
+                                                       uint8_t* out_bgr_roi_if_pores) {
+  EnsureCudaDeviceOnCurrentThread();
+  SkyRefineGpuResult res;
+  const int w = params.width, h = params.height;
+  if (w <= 0 || h <= 0 || !d_bgr_roi || !out_alpha_sky || !out_flags)
+    throw std::invalid_argument("Invalid SkyRefineGpuWorkspace::RunDeviceBgr arguments");
+
+  const bool use_sub_gf = params.allow_half_sub_gf && params.r_gf >= 6 && w >= 64 && h >= 64;
+  auto& st = *impl_;
+  st.Reserve(w, h, use_sub_gf);
+  const cudaStream_t run_stream = caller_stream ? ToCudaStream(caller_stream) : st.stream;
+
+  const size_t n = size_t(w) * size_t(h);
+  const size_t slot_f = st.cap_dt;
+  auto fslot = [&](int k) -> float* {
+    return static_cast<float*>(st.d_floats->data) + size_t(k) * slot_f;
+  };
+  uint8_t* d_u8_base = static_cast<uint8_t*>(st.d_u8->data);
+  const uint8_t* d_bgr = d_bgr_roi;
+  uint8_t* d_mask = d_u8_base + 3 * n;
+  uint8_t* d_dom = d_mask + n;
+  uint8_t* d_las = d_dom + n;
+  uint8_t* d_flags = d_las + n;
+  uint8_t* d_out_flags = d_flags + n;
+
+  // When mask/dom/las are provided (direct device BGR path), stage and upload only those 3 planes.
+  if (mask_roi && dom_roi && las_lock_roi) {
+    uint8_t* h_in_base = static_cast<uint8_t*>(st.h_in->data);
+    std::memcpy(h_in_base + 3 * n, mask_roi, n);
+    std::memcpy(h_in_base + 4 * n, dom_roi, n);
+    std::memcpy(h_in_base + 5 * n, las_lock_roi, n);
+    CudaCheck(cudaMemcpyAsync(d_mask, h_in_base + 3 * n, 3 * n, cudaMemcpyHostToDevice,
+                              run_stream));
+  }
+  CudaCheck(cudaMemsetAsync(st.d_scalars->data, 0, 256, run_stream));
 
   // 1) Exact L2 distance transforms: dist_in (padded 1-px zero border) and dist_out (unpadded).
   float* d_dist_in = fslot(0);
@@ -838,31 +870,31 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
   const dim3 t_grid_wh((w + 15) / 16, (h + 15) / 16);
   const dim3 t_grid_hw((h + 15) / 16, (w + 15) / 16);
 
-  DtColsBinaryKernel<true><<<(w + 255) / 256, 256, 0, st.stream>>>(d_mask, d_dt_col, w, h);
-  TransposeF32Kernel<<<t_grid_wh, t_block, 0, st.stream>>>(d_dt_col, d_dt_col_t, w, h);
-  DtRowsTransposedKernel<true><<<(h + 255) / 256, 256, 0, st.stream>>>(d_dt_col_t, d_dt_row_t,
-                                                                       d_dt_v, d_dt_z, w, h);
-  TransposeF32Kernel<<<t_grid_hw, t_block, 0, st.stream>>>(d_dt_row_t, d_dist_in, h, w);
+  DtColsBinaryKernel<true><<<(w + 255) / 256, 256, 0, run_stream>>>(d_mask, d_dt_col, w, h);
+  TransposeF32Kernel<<<t_grid_wh, t_block, 0, run_stream>>>(d_dt_col, d_dt_col_t, w, h);
+  DtRowsTransposedKernel<true><<<(h + 255) / 256, 256, 0, run_stream>>>(d_dt_col_t, d_dt_row_t,
+                                                                         d_dt_v, d_dt_z, w, h);
+  TransposeF32Kernel<<<t_grid_hw, t_block, 0, run_stream>>>(d_dt_row_t, d_dist_in, h, w);
 
-  DtColsBinaryKernel<false><<<(w + 255) / 256, 256, 0, st.stream>>>(d_mask, d_dt_col, w, h);
-  TransposeF32Kernel<<<t_grid_wh, t_block, 0, st.stream>>>(d_dt_col, d_dt_col_t, w, h);
-  DtRowsTransposedKernel<false><<<(h + 255) / 256, 256, 0, st.stream>>>(d_dt_col_t, d_dt_row_t,
-                                                                        d_dt_v, d_dt_z, w, h);
-  TransposeF32Kernel<<<t_grid_hw, t_block, 0, st.stream>>>(d_dt_row_t, d_dist_out, h, w);
+  DtColsBinaryKernel<false><<<(w + 255) / 256, 256, 0, run_stream>>>(d_mask, d_dt_col, w, h);
+  TransposeF32Kernel<<<t_grid_wh, t_block, 0, run_stream>>>(d_dt_col, d_dt_col_t, w, h);
+  DtRowsTransposedKernel<false><<<(h + 255) / 256, 256, 0, run_stream>>>(d_dt_col_t, d_dt_row_t,
+                                                                          d_dt_v, d_dt_z, w, h);
+  TransposeF32Kernel<<<t_grid_hw, t_block, 0, run_stream>>>(d_dt_row_t, d_dist_out, h, w);
   CudaCheck(cudaGetLastError());
 
   // 2) Classify pixel flags and count sky_core / fg_seed_primary / fg_seed_fallback.
   auto* d_counts = static_cast<unsigned long long*>(st.d_scalars->data);
   const int count_blocks = std::min(512, int((n + 255) / 256));
-  ClassifyFlagsAndCountKernel<<<count_blocks, 256, 0, st.stream>>>(
+  ClassifyFlagsAndCountKernel<<<count_blocks, 256, 0, run_stream>>>(
       d_mask, d_dom, d_las, d_dist_in, d_dist_out, d_flags, d_counts, int(n), float(params.r_in),
       float(params.r_out), float(params.r_fg), float(params.r_canopy));
   CudaCheck(cudaGetLastError());
 
   auto* h_counts = static_cast<unsigned long long*>(st.h_scalars->data);
   CudaCheck(cudaMemcpyAsync(h_counts, d_counts, 3 * sizeof(unsigned long long),
-                            cudaMemcpyDeviceToHost, st.stream));
-  CudaCheck(cudaStreamSynchronize(st.stream));
+                            cudaMemcpyDeviceToHost, run_stream));
+  CudaCheck(cudaStreamSynchronize(run_stream));
   if (h_counts[0] < uint64_t(params.min_seed_count))
     return res;
   uint8_t fg_seed_bit = kInternalFgPrimary;
@@ -890,19 +922,19 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
 
   auto run_local_stats = [&](uint8_t seed_bit, float min_var, float* out_mu_base,
                              float* out_var_base) {
-    CudaCheck(cudaMemsetAsync(d_g_accum, 0, 7 * sizeof(double), st.stream));
+    CudaCheck(cudaMemsetAsync(d_g_accum, 0, 7 * sizeof(double), run_stream));
     const dim3 acc_block(16, 8);
     const dim3 acc_grid((ds_w + 15) / 16, (ds_h + 7) / 8);
-    AccumLocalColorStats4xKernel<<<acc_grid, acc_block, 0, st.stream>>>(
+    AccumLocalColorStats4xKernel<<<acc_grid, acc_block, 0, run_stream>>>(
         d_bgr, d_flags, seed_bit, w, h, ds_w, ds_h, d_ds_base, d_g_accum);
     CudaCheck(cudaGetLastError());
-    LaunchBoxFilterF64(d_ds_base + 0 * ds_n, d_ds_tmp, d_sw, ds_w, ds_h, r_ds, st.stream);
+    LaunchBoxFilterF64(d_ds_base + 0 * ds_n, d_ds_tmp, d_sw, ds_w, ds_h, r_ds, run_stream);
     for (int c = 0; c < 3; ++c) {
       LaunchBoxFilterF64(d_ds_base + size_t(1 + c) * ds_n, d_ds_tmp, d_sm, ds_w, ds_h, r_ds,
-                         st.stream);
+                         run_stream);
       LaunchBoxFilterF64(d_ds_base + size_t(4 + c) * ds_n, d_ds_tmp, d_sm2, ds_w, ds_h, r_ds,
-                         st.stream);
-      FinalizeLocalColorStatsKernel<<<(ds_n + 255) / 256, 256, 0, st.stream>>>(
+                         run_stream);
+      FinalizeLocalColorStatsKernel<<<(ds_n + 255) / 256, 256, 0, run_stream>>>(
           d_sw, d_sm, d_sm2, d_g_accum, c, int(ds_n), min_var, out_mu_base + size_t(c) * ds_n,
           out_var_base + size_t(c) * ds_n);
       CudaCheck(cudaGetLastError());
@@ -916,12 +948,12 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
   float* d_tmp_h = fslot(1);
   float* d_p_prior = fslot(2);
   LaunchBoxFilterF32<1, false>(nullptr, nullptr, d_mask, d_tmp_h, d_p_prior, nullptr, nullptr, w, h,
-                               params.r_gf, 0, 0, 0.0f, st.stream);
+                               params.r_gf, 0, 0, 0.0f, run_stream);
 
   const dim3 px_block(16, 16);
   const dim3 px_grid((w + 15) / 16, (h + 15) / 16);
-  ComputeP0Kernel<<<px_grid, px_block, 0, st.stream>>>(d_bgr, d_mask, d_dom, d_flags, d_p_prior,
-                                                       d_ds_stats, w, h, ds_w, ds_h, d_p0);
+  ComputeP0Kernel<<<px_grid, px_block, 0, run_stream>>>(d_bgr, d_mask, d_dom, d_flags, d_p_prior,
+                                                        d_ds_stats, w, h, ds_w, ds_h, d_p0);
   CudaCheck(cudaGetLastError());
 
   // 5) GuidedFilterColor (either direct on W*H or subsampled on (W/2)*(H/2)).
@@ -941,83 +973,82 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
     float* ch_sub[3] = {d_sub_base, d_sub_base + sub_n, d_sub_base + 2 * sub_n};
     float* p_sub = d_sub_base + 3 * sub_n;
     const dim3 sub_grid((coef_w + 15) / 16, (coef_h + 15) / 16);
-    DownsampleAreaSubKernel<<<sub_grid, px_block, 0, st.stream>>>(
+    DownsampleAreaSubKernel<<<sub_grid, px_block, 0, run_stream>>>(
         d_bgr, d_p0, w, h, coef_w, coef_h, ch_sub[0], ch_sub[1], ch_sub[2], p_sub);
     CudaCheck(cudaGetLastError());
 
     LaunchBoxFilterF32<0, false>(p_sub, nullptr, nullptr, d_tmp_h, d_mean_p, nullptr, nullptr,
-                                 coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                 coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
     for (int c = 0; c < 3; ++c) {
       LaunchBoxFilterF32<0, false>(ch_sub[c], nullptr, nullptr, d_tmp_h, d_mean_i[c], nullptr,
-                                   nullptr, coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                   nullptr, coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
       LaunchBoxFilterF32<5, true>(ch_sub[c], p_sub, nullptr, d_tmp_h, d_cov_ip[c], d_mean_i[c],
-                                  d_mean_p, coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                  d_mean_p, coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
     }
     LaunchBoxFilterF32<5, true>(ch_sub[0], ch_sub[0], nullptr, d_tmp_h, d_v[0], d_mean_i[0],
-                                d_mean_i[0], coef_w, coef_h, r_sub, 0, 0, kEps, st.stream);
+                                d_mean_i[0], coef_w, coef_h, r_sub, 0, 0, kEps, run_stream);
     LaunchBoxFilterF32<5, true>(ch_sub[0], ch_sub[1], nullptr, d_tmp_h, d_v[1], d_mean_i[0],
-                                d_mean_i[1], coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                d_mean_i[1], coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
     LaunchBoxFilterF32<5, true>(ch_sub[0], ch_sub[2], nullptr, d_tmp_h, d_v[2], d_mean_i[0],
-                                d_mean_i[2], coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                d_mean_i[2], coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
     LaunchBoxFilterF32<5, true>(ch_sub[1], ch_sub[1], nullptr, d_tmp_h, d_v[3], d_mean_i[1],
-                                d_mean_i[1], coef_w, coef_h, r_sub, 0, 0, kEps, st.stream);
+                                d_mean_i[1], coef_w, coef_h, r_sub, 0, 0, kEps, run_stream);
     LaunchBoxFilterF32<5, true>(ch_sub[1], ch_sub[2], nullptr, d_tmp_h, d_v[4], d_mean_i[1],
-                                d_mean_i[2], coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                d_mean_i[2], coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
     LaunchBoxFilterF32<5, true>(ch_sub[2], ch_sub[2], nullptr, d_tmp_h, d_v[5], d_mean_i[2],
-                                d_mean_i[2], coef_w, coef_h, r_sub, 0, 0, kEps, st.stream);
-    SolveGuided3x3InPlaceKernel<<<(sub_n + 255) / 256, 256, 0, st.stream>>>(
+                                d_mean_i[2], coef_w, coef_h, r_sub, 0, 0, kEps, run_stream);
+    SolveGuided3x3InPlaceKernel<<<(sub_n + 255) / 256, 256, 0, run_stream>>>(
         d_v[0], d_v[1], d_v[2], d_v[3], d_v[4], d_v[5], d_cov_ip[0], d_cov_ip[1], d_cov_ip[2],
         d_mean_i[0], d_mean_i[1], d_mean_i[2], d_mean_p, int(sub_n));
     CudaCheck(cudaGetLastError());
-    // Box-filter a[0..2], b (stored in d_v[0..3]) into ma[0..2] (d_cov_ip[0..2]) and mb (d_mean_p).
     for (int c = 0; c < 3; ++c)
       LaunchBoxFilterF32<0, false>(d_v[c], nullptr, nullptr, d_tmp_h, d_cov_ip[c], nullptr, nullptr,
-                                   coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                   coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
     LaunchBoxFilterF32<0, false>(d_v[3], nullptr, nullptr, d_tmp_h, d_mean_p, nullptr, nullptr,
-                                 coef_w, coef_h, r_sub, 0, 0, 0.0f, st.stream);
+                                 coef_w, coef_h, r_sub, 0, 0, 0.0f, run_stream);
   } else {
     const int rg = params.r_gf;
     LaunchBoxFilterF32<0, false>(d_p0, nullptr, nullptr, d_tmp_h, d_mean_p, nullptr, nullptr, w, h,
-                                 rg, 0, 0, 0.0f, st.stream);
+                                 rg, 0, 0, 0.0f, run_stream);
     for (int c = 0; c < 3; ++c) {
       LaunchBoxFilterF32<2, false>(nullptr, nullptr, d_bgr, d_tmp_h, d_mean_i[c], nullptr, nullptr,
-                                   w, h, rg, c, 0, 0.0f, st.stream);
+                                   w, h, rg, c, 0, 0.0f, run_stream);
       LaunchBoxFilterF32<3, true>(d_p0, nullptr, d_bgr, d_tmp_h, d_cov_ip[c], d_mean_i[c], d_mean_p,
-                                  w, h, rg, c, 0, 0.0f, st.stream);
+                                  w, h, rg, c, 0, 0.0f, run_stream);
     }
     LaunchBoxFilterF32<4, true>(nullptr, nullptr, d_bgr, d_tmp_h, d_v[0], d_mean_i[0], d_mean_i[0],
-                                w, h, rg, 0, 0, kEps, st.stream);
+                                w, h, rg, 0, 0, kEps, run_stream);
     LaunchBoxFilterF32<4, true>(nullptr, nullptr, d_bgr, d_tmp_h, d_v[1], d_mean_i[0], d_mean_i[1],
-                                w, h, rg, 0, 1, 0.0f, st.stream);
+                                w, h, rg, 0, 1, 0.0f, run_stream);
     LaunchBoxFilterF32<4, true>(nullptr, nullptr, d_bgr, d_tmp_h, d_v[2], d_mean_i[0], d_mean_i[2],
-                                w, h, rg, 0, 2, 0.0f, st.stream);
+                                w, h, rg, 0, 2, 0.0f, run_stream);
     LaunchBoxFilterF32<4, true>(nullptr, nullptr, d_bgr, d_tmp_h, d_v[3], d_mean_i[1], d_mean_i[1],
-                                w, h, rg, 1, 1, kEps, st.stream);
+                                w, h, rg, 1, 1, kEps, run_stream);
     LaunchBoxFilterF32<4, true>(nullptr, nullptr, d_bgr, d_tmp_h, d_v[4], d_mean_i[1], d_mean_i[2],
-                                w, h, rg, 1, 2, 0.0f, st.stream);
+                                w, h, rg, 1, 2, 0.0f, run_stream);
     LaunchBoxFilterF32<4, true>(nullptr, nullptr, d_bgr, d_tmp_h, d_v[5], d_mean_i[2], d_mean_i[2],
-                                w, h, rg, 2, 2, kEps, st.stream);
-    SolveGuided3x3InPlaceKernel<<<(n + 255) / 256, 256, 0, st.stream>>>(
+                                w, h, rg, 2, 2, kEps, run_stream);
+    SolveGuided3x3InPlaceKernel<<<(n + 255) / 256, 256, 0, run_stream>>>(
         d_v[0], d_v[1], d_v[2], d_v[3], d_v[4], d_v[5], d_cov_ip[0], d_cov_ip[1], d_cov_ip[2],
         d_mean_i[0], d_mean_i[1], d_mean_i[2], d_mean_p, int(n));
     CudaCheck(cudaGetLastError());
     for (int c = 0; c < 3; ++c)
       LaunchBoxFilterF32<0, false>(d_v[c], nullptr, nullptr, d_tmp_h, d_cov_ip[c], nullptr, nullptr,
-                                   w, h, rg, 0, 0, 0.0f, st.stream);
+                                   w, h, rg, 0, 0, 0.0f, run_stream);
     LaunchBoxFilterF32<0, false>(d_v[3], nullptr, nullptr, d_tmp_h, d_mean_p, nullptr, nullptr, w,
-                                 h, rg, 0, 0, 0.0f, st.stream);
+                                 h, rg, 0, 0, 0.0f, run_stream);
   }
 
   // 6) Finalize alpha_sky + post-rescue mask_is_255 + canopy pore candidates + pore_count.
-  float* d_alpha_out = d_v[0];  // free after ma/mb computed
+  float* d_alpha_out = d_v[0];
   auto* d_pore_count = d_counts + 3;
   if (use_sub_gf) {
-    FinalizeAlphaAndPoresKernel<true><<<px_grid, px_block, 0, st.stream>>>(
+    FinalizeAlphaAndPoresKernel<true><<<px_grid, px_block, 0, run_stream>>>(
         d_bgr, d_mask, d_flags, d_p0, d_cov_ip[0], d_cov_ip[1], d_cov_ip[2], d_mean_p, d_ds_stats,
         w, h, coef_w, coef_h, ds_w, ds_h, params.alpha_threshold, d_alpha_out, d_out_flags,
         d_pore_count);
   } else {
-    FinalizeAlphaAndPoresKernel<false><<<px_grid, px_block, 0, st.stream>>>(
+    FinalizeAlphaAndPoresKernel<false><<<px_grid, px_block, 0, run_stream>>>(
         d_bgr, d_mask, d_flags, d_p0, d_cov_ip[0], d_cov_ip[1], d_cov_ip[2], d_mean_p, d_ds_stats,
         w, h, coef_w, coef_h, ds_w, ds_h, params.alpha_threshold, d_alpha_out, d_out_flags,
         d_pore_count);
@@ -1029,16 +1060,21 @@ SkyRefineGpuResult SkyRefineGpuWorkspace::Run(const SkyRefineGpuParams& params,
   float* h_alpha = reinterpret_cast<float*>(h_out_base);
   uint8_t* h_flags = h_out_base + n * sizeof(float);
   CudaCheck(cudaMemcpyAsync(h_alpha, d_alpha_out, n * sizeof(float), cudaMemcpyDeviceToHost,
-                            st.stream));
-  CudaCheck(cudaMemcpyAsync(h_flags, d_out_flags, n, cudaMemcpyDeviceToHost, st.stream));
+                            run_stream));
+  CudaCheck(cudaMemcpyAsync(h_flags, d_out_flags, n, cudaMemcpyDeviceToHost, run_stream));
   CudaCheck(cudaMemcpyAsync(h_counts + 3, d_pore_count, sizeof(unsigned long long),
-                            cudaMemcpyDeviceToHost, st.stream));
-  CudaCheck(cudaStreamSynchronize(st.stream));
+                            cudaMemcpyDeviceToHost, run_stream));
+  CudaCheck(cudaStreamSynchronize(run_stream));
 
   std::memcpy(out_alpha_sky, h_alpha, n * sizeof(float));
   std::memcpy(out_flags, h_flags, n);
   res.valid = true;
   res.pore_count = h_counts[3];
+  if (res.pore_count > 0 && out_bgr_roi_if_pores) {
+    CudaCheck(cudaMemcpyAsync(out_bgr_roi_if_pores, d_bgr, 3 * n, cudaMemcpyDeviceToHost,
+                              run_stream));
+    CudaCheck(cudaStreamSynchronize(run_stream));
+  }
   return res;
 }
 
@@ -1097,6 +1133,37 @@ SkyRefineGpuResult SkyRefineGpuPool::Run(const SkyRefineGpuParams& params, const
   } release{st, slot};
   return st.workspaces[slot]->Run(params, bgr_roi, mask_roi, dom_roi, las_lock_roi, out_alpha_sky,
                                   out_flags);
+}
+
+SkyRefineGpuResult SkyRefineGpuPool::RunDeviceBgr(const SkyRefineGpuParams& params,
+                                                  const uint8_t* d_bgr_roi,
+                                                  StreamHandle caller_stream,
+                                                  const uint8_t* mask_roi, const uint8_t* dom_roi,
+                                                  const uint8_t* las_lock_roi, float* out_alpha_sky,
+                                                  uint8_t* out_flags,
+                                                  uint8_t* out_bgr_roi_if_pores) {
+  auto& st = *impl_;
+  size_t slot = 0;
+  {
+    std::unique_lock<std::mutex> lock(st.mu);
+    st.cv.wait(lock, [&] { return !st.idle.empty(); });
+    slot = st.idle.front();
+    st.idle.pop_front();
+  }
+  struct Release {
+    Impl& st;
+    size_t slot;
+    ~Release() {
+      {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.idle.push_back(slot);
+      }
+      st.cv.notify_one();
+    }
+  } release{st, slot};
+  return st.workspaces[slot]->RunDeviceBgr(params, d_bgr_roi, caller_stream, mask_roi, dom_roi,
+                                           las_lock_roi, out_alpha_sky, out_flags,
+                                           out_bgr_roi_if_pores);
 }
 
 }  // namespace geosun

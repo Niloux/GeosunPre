@@ -4,6 +4,7 @@
 #include "io/las.h"
 #include "export/bundle_export.h"
 #include "io/cache.h"
+#include "io/raw_jpeg_cache.h"
 #include "frontend/frontend.h"
 #include "gpu/inference.h"
 #include "sfm/reconstruction.h"
@@ -689,6 +690,26 @@ void Run(const Arguments& args) {
       WriteProgressLine(progress_file,
                         {{"type", "plan"}, {"stages", run_stages}, {"stage_count", total_stages}});
 #endif
+      uint64_t total_scene_jpeg_bytes = 0;
+      if (requested == "all") {
+        for (const auto& img : scene.images) {
+          if (img.source_file.is_object() && img.source_file.contains("size_bytes") &&
+              img.source_file.at("size_bytes").is_number_unsigned()) {
+            total_scene_jpeg_bytes += img.source_file.at("size_bytes").get<uint64_t>();
+          }
+        }
+      }
+      const uint64_t raw_jpeg_budget = hw.HostCacheBudgetBytes() / 2;
+      const bool enable_raw_jpeg_cache =
+          requested == "all" && total_scene_jpeg_bytes > 0 &&
+          total_scene_jpeg_bytes <= raw_jpeg_budget;
+      std::unique_ptr<ScopedRawJpegCache> scoped_jpeg_cache;
+      if (enable_raw_jpeg_cache) {
+        scoped_jpeg_cache = std::make_unique<ScopedRawJpegCache>(raw_jpeg_budget);
+        Log("Raw JPEG byte cache enabled: scene=" +
+            std::to_string(total_scene_jpeg_bytes >> 20) + " MiB, budget=" +
+            std::to_string(raw_jpeg_budget >> 20) + " MiB");
+      }
       size_t stage_idx = 0;
       for (const auto& stage : stages) {
         if (requested != "all" && stage != requested)

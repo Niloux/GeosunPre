@@ -1,4 +1,5 @@
 #include "geometry/supervision.h"
+#include "core/hardware_profile.h"
 #include "geometry/dynamic_las_filter.h"
 #include "geometry/las_warp.h"
 #include "core/image_ops.h"
@@ -3458,21 +3459,59 @@ void SupervisionPhotoSink::RecordNormalizedRgb(uint32_t image_id, uint32_t camer
   }
   std::vector<uint8_t> packed_blind;
   PackBinaryMaskBits(rgb_blind, packed_blind);
+  RecordPrecomputed(image_id, transform, prepared_rgb.View(), packed_blind, sc.width, sc.height);
+}
+
+void SupervisionPhotoSink::RecordPrecomputed(uint32_t image_id,
+                                             const SquareInputTransform& transform,
+                                             ImageView prepared_rgb,
+                                             const std::vector<uint8_t>& packed_blind, int grid_w,
+                                             int grid_h) {
+  auto& st = *impl_;
+  if (image_id >= st.records.size())
+    throw std::runtime_error("SupervisionPhotoSink index out of range");
+  const size_t expected_prep_bytes =
+      size_t(st.input_size) * size_t(st.input_size) * 3u;
+  if (prepared_rgb.Empty() || prepared_rgb.type != PixelType::U8 || prepared_rgb.channels != 3 ||
+      prepared_rgb.width != st.input_size || prepared_rgb.height != st.input_size ||
+      prepared_rgb.ByteSize() != expected_prep_bytes)
+    throw std::runtime_error("SupervisionPhotoSink received invalid prepared_rgb");
+
+  int resolved_w = grid_w;
+  int resolved_h = grid_h;
+  if (resolved_w <= 0 || resolved_h <= 0) {
+    for (int c = 0; c < 2; ++c) {
+      const size_t n_px =
+          size_t(st.sup_cameras[size_t(c)].width) * size_t(st.sup_cameras[size_t(c)].height);
+      if (n_px > 0 && (n_px + 7u) / 8u == packed_blind.size()) {
+        resolved_w = st.sup_cameras[size_t(c)].width;
+        resolved_h = st.sup_cameras[size_t(c)].height;
+        break;
+      }
+    }
+    if (resolved_w <= 0 || resolved_h <= 0)
+      throw std::runtime_error("SupervisionPhotoSink packed_blind size does not match cameras");
+  } else {
+    const size_t n_px = size_t(resolved_w) * size_t(resolved_h);
+    if ((n_px + 7u) / 8u != packed_blind.size())
+      throw std::runtime_error("SupervisionPhotoSink packed_blind byte count mismatch");
+  }
 
   std::lock_guard<std::mutex> lock(st.mu);
   const uint64_t rec_off = st.offset;
-  st.out.write(reinterpret_cast<const char*>(prepared_rgb.bytes.data()),
-               std::streamsize(prepared_rgb.bytes.size()));
-  st.out.write(reinterpret_cast<const char*>(packed_blind.data()),
-               std::streamsize(packed_blind.size()));
+  st.out.write(reinterpret_cast<const char*>(prepared_rgb.data),
+               std::streamsize(expected_prep_bytes));
+  if (!packed_blind.empty())
+    st.out.write(reinterpret_cast<const char*>(packed_blind.data()),
+                 std::streamsize(packed_blind.size()));
   if (!st.out)
     throw std::runtime_error("Cannot write temporary supervision photo cache");
-  st.offset += uint64_t(prepared_rgb.bytes.size()) + uint64_t(packed_blind.size());
+  st.offset += uint64_t(expected_prep_bytes) + uint64_t(packed_blind.size());
   st.records[image_id] = {rec_off,
-                          uint32_t(prepared_rgb.bytes.size()),
+                          uint32_t(expected_prep_bytes),
                           uint32_t(packed_blind.size()),
-                          sc.width,
-                          sc.height,
+                          resolved_w,
+                          resolved_h,
                           transform,
                           true};
 }
@@ -3496,7 +3535,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
                        SupervisionLasProjections* precomputed_las,
-                       const SupervisionPrecomputedPhotos* precomputed_photos) {
+                       const SupervisionPrecomputedPhotos* precomputed_photos, int workers) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
@@ -3536,14 +3575,17 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     const auto cam = MapCamera(model.cameras[cid], options.max_size);
     max_grid_pixels = std::max(max_grid_pixels, size_t(cam.width) * size_t(cam.height));
   }
-  constexpr size_t kWritePoolBudgetBytes = 8ULL << 30;
+  const HardwareProfile hw = RefreshHardwareProfile();
+  const int eff_workers = workers > 0 ? std::clamp(workers, 1, 128) : hw.AutoWorkers();
+  const uint64_t write_pool_budget_bytes =
+      std::min<uint64_t>(hw.HostCacheBudgetBytes() / 2, 16ULL << 30);
   const size_t est_worker_bytes = std::max<size_t>(1, max_grid_pixels) * 140ULL;
   const int mem_worker_cap =
-      std::max(1, int(kWritePoolBudgetBytes / std::max<size_t>(est_worker_bytes, 1)));
-  const int hw_write_workers = std::clamp(int(std::thread::hardware_concurrency()) - 2, 4, 22);
-  const int write_workers = std::clamp(std::min(hw_write_workers, mem_worker_cap), 1, 22);
+      std::max(1, int(write_pool_budget_bytes / std::max<size_t>(est_worker_bytes, 1)));
+  const int hw_write_workers = std::clamp(eff_workers, 4, 32);
+  const int write_workers = std::clamp(std::min(hw_write_workers, mem_worker_cap), 1, 32);
   const size_t max_pending_writes =
-      std::clamp(size_t(write_workers) * 2, size_t(2), size_t(48));
+      std::clamp(size_t(write_workers) * 2, size_t(2), size_t(64));
   // Lens plans must outlive write_pool even during exception unwinding.
   std::array<std::optional<MonocularLens>, 2> lens_plans;
   SupervisionWritePool write_pool(write_workers, max_pending_writes);
@@ -3579,8 +3621,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     std::vector<uint32_t> las_normal_codes;
   };
   const int geo_input_size = estimator->InputSize();
-  const int load_workers =
-      std::clamp(int(std::thread::hardware_concurrency()) / 4, 4, 6);
+  const int load_workers = std::clamp(eff_workers / 2, 4, 16);
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
     std::vector<uint32_t> images;
     for (uint32_t i = 0; i < model.images.size(); ++i)
@@ -4068,7 +4109,7 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
     throw std::runtime_error("Unexpected supervision output contract");
   const char* d_dir = (depth_dir && *depth_dir) ? depth_dir : kBundleDepthDir;
   const char* n_dir = (normal_dir && *normal_dir) ? normal_dir : kBundleNormalDir;
-  const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  const int check_workers = std::clamp(ActiveHardwareProfile().AutoWorkers(), 1, 32);
   std::vector<std::pair<uint64_t, uint64_t>> per_image(photos.size(), {0, 0});
   ParallelFor(photos.size(), check_workers, 2, [&](size_t i) {
     const auto& image = photos[i];
@@ -4117,7 +4158,7 @@ Json CheckSupervisionBundle(const fs::path& output, const Reconstruction& model,
   const bool has_metric_ranges = (bundle.flags & SceneBundle::kFlagHasMetricDepthRanges) != 0;
   const bool has_depths = (bundle.flags & SceneBundle::kFlagHasDepths) != 0;
   const bool has_normals = (bundle.flags & SceneBundle::kFlagHasNormals) != 0;
-  const int check_workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 16);
+  const int check_workers = std::clamp(ActiveHardwareProfile().AutoWorkers(), 1, 32);
   std::vector<std::pair<uint64_t, uint64_t>> per_image(bundle.images.size(), {0, 0});
   ParallelFor(bundle.images.size(), check_workers, 2, [&](size_t i) {
     const auto& rec = bundle.images[i];

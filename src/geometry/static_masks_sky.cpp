@@ -1,5 +1,9 @@
 #include "geometry/static_masks_internal.h"
+#include "gpu/device.h"
+#include "gpu/nvjpeg_codec.h"
+#include "gpu/photometric_norm_cuda.h"
 #include "gpu/sky_refine_cuda.h"
+#include "io/raw_jpeg_cache.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -333,10 +337,6 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     const int y1 = std::min(camera.height, sky_box.y + sky_box.height + pad);
     const Rect roi{x0, y0, x1 - x0, y1 - y0};
 
-    const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
-    if (bgr.width != camera.width || bgr.height != camera.height || bgr.channels != 3)
-      throw std::runtime_error("Photo size differs from its camera: " + context.scene.images[id].name);
-    const Image bgr_roi = Crop(bgr, roi);
     const Image mask_roi = Crop(mask, roi);
     const Image dom_roi = Crop(context.full_domains[cam_idx], roi);
     Image las_lock = Image::Create(roi.width, roi.height, 1, PixelType::U8, true);
@@ -368,11 +368,59 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
     gpu_params.allow_half_sub_gf = true;
     gpu_params.alpha_threshold = float(SkyEdgeAlphaThreshold);
 
+    Image bgr_roi;
     Image alpha_sky;
     std::vector<uint8_t> out_flags;
-    const SkyRefineGpuResult gpu_res =
-        ExecuteSkyRefineGpu(context, gpu_params, bgr_roi, mask_roi, dom_roi, las_lock, alpha_sky,
-                            out_flags);
+    SkyRefineGpuResult gpu_res;
+    if (context.nvjpeg_pool && IsJpegPath(context.scene.images[id].source)) {
+      const auto raw_bytes = ReadImageBytesCachedShared(context.scene.images[id].source);
+      auto slot = context.nvjpeg_pool->AcquireSlot();
+      int full_w = 0, full_h = 0;
+      uint8_t* d_rgb = nullptr;
+      context.nvjpeg_pool->DecodeToDeviceRgb(*slot, raw_bytes->data(), raw_bytes->size(), full_w,
+                                             full_h, d_rgb);
+      if (full_w != camera.width || full_h != camera.height)
+        throw std::runtime_error("Photo size differs from its camera: " +
+                                 context.scene.images[id].name);
+      auto scratch = context.gpu_scratch.Acquire();
+      struct ScratchRelease {
+        GpuScratchPool& pool;
+        std::unique_ptr<GpuScratchItem> item;
+        ~ScratchRelease() { pool.Release(std::move(item)); }
+      } scratch_guard{context.gpu_scratch, std::move(scratch)};
+      const size_t roi_bytes = size_t(roi.width) * size_t(roi.height) * 3u;
+      if (!scratch_guard.item->a || scratch_guard.item->a->bytes < roi_bytes)
+        scratch_guard.item->a = std::make_unique<DeviceBuffer>(roi_bytes);
+      LaunchCropRgbU8Cuda(d_rgb, full_w, full_h, roi.x, roi.y, roi.width, roi.height, true,
+                          static_cast<uint8_t*>(scratch_guard.item->a->data), slot.Stream());
+      alpha_sky = Image::Create(roi.width, roi.height, 1, PixelType::F32, false);
+      out_flags.resize(size_t(roi.width) * size_t(roi.height));
+      if (context.sky_gpu) {
+        gpu_res = context.sky_gpu->RunDeviceBgr(
+            gpu_params, static_cast<const uint8_t*>(scratch_guard.item->a->data), slot.Stream(),
+            mask_roi.Data<uint8_t>(), dom_roi.Data<uint8_t>(), las_lock.Data<uint8_t>(),
+            alpha_sky.Data<float>(), out_flags.data(), nullptr);
+      } else {
+        SkyRefineGpuWorkspace single_ws;
+        gpu_res = single_ws.RunDeviceBgr(
+            gpu_params, static_cast<const uint8_t*>(scratch_guard.item->a->data), slot.Stream(),
+            mask_roi.Data<uint8_t>(), dom_roi.Data<uint8_t>(), las_lock.Data<uint8_t>(),
+            alpha_sky.Data<float>(), out_flags.data(), nullptr);
+      }
+      if (gpu_res.valid && gpu_res.pore_count > 0) {
+        bgr_roi = Image::Create(roi.width, roi.height, 3, PixelType::U8, false);
+        CopyD2HAsync(bgr_roi.bytes.data(), scratch_guard.item->a->data, roi_bytes, slot.Stream());
+        SynchronizeStream(slot.Stream());
+      }
+    } else {
+      const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::Color);
+      if (bgr.width != camera.width || bgr.height != camera.height || bgr.channels != 3)
+        throw std::runtime_error("Photo size differs from its camera: " +
+                                 context.scene.images[id].name);
+      bgr_roi = Crop(bgr, roi);
+      gpu_res = ExecuteSkyRefineGpu(context, gpu_params, bgr_roi, mask_roi, dom_roi, las_lock,
+                                    alpha_sky, out_flags);
+    }
     if (!gpu_res.valid)
       return;
 
@@ -409,12 +457,20 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
 
   // Half-res (~2K) refinement for > 2200px photos; GuidedFilterColor runs with allow_half_sub=false
   // so its effective filtering resolution stays identical while cutting work by 4x.
-  const Image bgr = ReadImage(context.scene.images[id].source, ImageReadMode::ColorHalf);
-  if (bgr.Empty() || bgr.channels != 3 ||
-      std::abs(bgr.width * 2 - camera.width) > 2 || std::abs(bgr.height * 2 - camera.height) > 2)
-    throw std::runtime_error("Half-res photo size differs from its camera: " +
-                             context.scene.images[id].name);
-  const int work_w = bgr.width, work_h = bgr.height;
+  const bool use_gpu_half = context.nvjpeg_pool && IsJpegPath(context.scene.images[id].source);
+  Image bgr_half_cpu;
+  int work_w = (camera.width + 1) / 2;
+  int work_h = (camera.height + 1) / 2;
+  if (!use_gpu_half) {
+    bgr_half_cpu = ReadImage(context.scene.images[id].source, ImageReadMode::ColorHalf);
+    if (bgr_half_cpu.Empty() || bgr_half_cpu.channels != 3 ||
+        std::abs(bgr_half_cpu.width * 2 - camera.width) > 2 ||
+        std::abs(bgr_half_cpu.height * 2 - camera.height) > 2)
+      throw std::runtime_error("Half-res photo size differs from its camera: " +
+                               context.scene.images[id].name);
+    work_w = bgr_half_cpu.width;
+    work_h = bgr_half_cpu.height;
+  }
   const double scale_w = std::clamp(std::max(work_w, work_h) / 4000.0, 0.25, 2.0);
   const int r_in = std::max(3, int(std::lround(18.0 * scale_w)));
   const int r_out = std::max(5, int(std::lround(28.0 * scale_w)));
@@ -485,8 +541,6 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
                   : uint8_t(0);
     }
   }
-  const Image bgr_roi_w = Crop(bgr, roi_w);
-
   SkyRefineGpuParams gpu_params;
   gpu_params.width = roi_w.width;
   gpu_params.height = roi_w.height;
@@ -500,11 +554,57 @@ void RefineOutdoorSkyBoundary(const Context& context, uint32_t id, Image& mask,
   gpu_params.allow_half_sub_gf = false;
   gpu_params.alpha_threshold = float(SkyEdgeAlphaThreshold);
 
+  Image bgr_roi_w;
   Image alpha_sky_w;
   std::vector<uint8_t> out_flags_w;
-  const SkyRefineGpuResult gpu_res =
-      ExecuteSkyRefineGpu(context, gpu_params, bgr_roi_w, mask_roi_w, dom_roi_w, las_lock_w,
-                          alpha_sky_w, out_flags_w);
+  SkyRefineGpuResult gpu_res;
+  if (use_gpu_half) {
+    const auto raw_bytes = ReadImageBytesCachedShared(context.scene.images[id].source);
+    auto slot = context.nvjpeg_pool->AcquireSlot();
+    int full_w = 0, full_h = 0;
+    uint8_t* d_rgb = nullptr;
+    context.nvjpeg_pool->DecodeToDeviceRgb(*slot, raw_bytes->data(), raw_bytes->size(), full_w,
+                                           full_h, d_rgb);
+    if (full_w != camera.width || full_h != camera.height)
+      throw std::runtime_error("Photo size differs from its camera: " +
+                               context.scene.images[id].name);
+    auto scratch = context.gpu_scratch.Acquire();
+    struct ScratchRelease {
+      GpuScratchPool& pool;
+      std::unique_ptr<GpuScratchItem> item;
+      ~ScratchRelease() { pool.Release(std::move(item)); }
+    } scratch_guard{context.gpu_scratch, std::move(scratch)};
+    const size_t roi_bytes = size_t(roi_w.width) * size_t(roi_w.height) * 3u;
+    if (!scratch_guard.item->a || scratch_guard.item->a->bytes < roi_bytes)
+      scratch_guard.item->a = std::make_unique<DeviceBuffer>(roi_bytes);
+    LaunchCropResizeAreaRgbCuda(d_rgb, full_w, full_h, roi_full.x, roi_full.y, roi_full.width,
+                                roi_full.height, roi_w.width, roi_w.height, 0, 0, roi_w.width,
+                                roi_w.height, false, true,
+                                static_cast<uint8_t*>(scratch_guard.item->a->data), slot.Stream());
+    alpha_sky_w = Image::Create(roi_w.width, roi_w.height, 1, PixelType::F32, false);
+    out_flags_w.resize(size_t(roi_w.width) * size_t(roi_w.height));
+    if (context.sky_gpu) {
+      gpu_res = context.sky_gpu->RunDeviceBgr(
+          gpu_params, static_cast<const uint8_t*>(scratch_guard.item->a->data), slot.Stream(),
+          mask_roi_w.Data<uint8_t>(), dom_roi_w.Data<uint8_t>(), las_lock_w.Data<uint8_t>(),
+          alpha_sky_w.Data<float>(), out_flags_w.data(), nullptr);
+    } else {
+      SkyRefineGpuWorkspace single_ws;
+      gpu_res = single_ws.RunDeviceBgr(
+          gpu_params, static_cast<const uint8_t*>(scratch_guard.item->a->data), slot.Stream(),
+          mask_roi_w.Data<uint8_t>(), dom_roi_w.Data<uint8_t>(), las_lock_w.Data<uint8_t>(),
+          alpha_sky_w.Data<float>(), out_flags_w.data(), nullptr);
+    }
+    if (gpu_res.valid && gpu_res.pore_count > 0) {
+      bgr_roi_w = Image::Create(roi_w.width, roi_w.height, 3, PixelType::U8, false);
+      CopyD2HAsync(bgr_roi_w.bytes.data(), scratch_guard.item->a->data, roi_bytes, slot.Stream());
+      SynchronizeStream(slot.Stream());
+    }
+  } else {
+    bgr_roi_w = Crop(bgr_half_cpu, roi_w);
+    gpu_res = ExecuteSkyRefineGpu(context, gpu_params, bgr_roi_w, mask_roi_w, dom_roi_w, las_lock_w,
+                                  alpha_sky_w, out_flags_w);
+  }
   if (!gpu_res.valid)
     return;
 

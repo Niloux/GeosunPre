@@ -5978,4 +5978,399 @@ void TestFrontendFusedComposeFullMaskBitExactParity() {
   }
 }
 
+void TestGpuPhotometricNormalizeAndSupervisionDownsampleParity() {
+  TempDirGuard tmp("gpu_photo_norm_parity");
+  auto make_synthetic_rgb = [](int w, int h) {
+    Image rgb = Image::Create(w, h, 3, PixelType::U8, false);
+    std::mt19937 rng(70707u);
+    for (int y = 0; y < h; ++y) {
+      uint8_t* row = rgb.Row<uint8_t>(y);
+      for (int x = 0; x < w; ++x) {
+        uint8_t r = 0, g = 0, b = 0;
+        if (y < h / 6 && x < w / 3) {
+          // Underexposed black crush region (Y <= 0.05) -> photometric blind dark
+          r = uint8_t((x + y) % 10);
+          g = uint8_t((x + 2 * y) % 10);
+          b = uint8_t((2 * x + y) % 10);
+        } else if (y < h / 6 && x >= w / 3 && x < (2 * w) / 3) {
+          // Saturated white highlight region (RGB >= 250) -> highlight-safe WB + soft-knee
+          r = uint8_t(250 + (x % 6));
+          g = uint8_t(251 + (y % 5));
+          b = uint8_t(250 + ((x + y) % 6));
+        } else if (y < h / 6) {
+          // Warm saturated near-clip region (testing soft-knee compression per channel)
+          r = uint8_t(242 + (x % 14));
+          g = uint8_t(232 + (y % 20));
+          b = uint8_t(224 + ((x ^ y) % 24));
+        } else if (y >= h / 6 && y < h / 2) {
+          // Smooth multi-channel gradients
+          r = uint8_t((x * 255) / std::max(1, w - 1));
+          g = uint8_t((y * 255) / std::max(1, h - 1));
+          b = uint8_t(((x + y) * 255) / std::max(1, w + h - 2));
+        } else {
+          // Textured multi-frequency natural-like detail (smoothly varying chroma + mid-contrast
+          // patches, avoiding synthetic 200-LSB single-pixel rectangular step walls that distort
+          // libjpeg-turbo vs nvJPEG 4:2:0 DCT quantization rounding comparisons).
+          const double fx = double(x) / double(std::max(1, w - 1));
+          const double fy = double(y) / double(std::max(1, h - 1));
+          const double low_r = 128.0 + 70.0 * std::sin(fx * 11.0 + 0.3) * std::cos(fy * 9.0);
+          const double low_g = 128.0 + 68.0 * std::cos(fx * 8.0) * std::sin(fy * 12.0 + 0.5);
+          const double low_b = 128.0 + 66.0 * std::sin(fx * 7.0 + fy * 10.0);
+          const double wave = 16.0 * std::sin(double(x) * 0.14) * std::cos(double(y) * 0.11);
+          const int n = int(std::lround(wave)) + int(rng() % 5) - 2;
+          r = uint8_t(std::clamp(int(std::lround(low_r)) + n, 0, 255));
+          g = uint8_t(std::clamp(int(std::lround(low_g)) + n, 0, 255));
+          b = uint8_t(std::clamp(int(std::lround(low_b)) + (n / 2), 0, 255));
+        }
+        row[3 * x + 0] = r;
+        row[3 * x + 1] = g;
+        row[3 * x + 2] = b;
+      }
+    }
+    return rgb;
+  };
+
+  auto write_jpeg_with_markers = [](const fs::path& path, const Image& rgb, int quality,
+                                    const std::array<int, 3>& h_samp,
+                                    const std::array<int, 3>& v_samp, double ev,
+                                    const std::vector<uint8_t>& app2_payload,
+                                    const std::vector<uint8_t>& com_payload) {
+    // Write EXIF-bearing stub, then raw JPEG via CPU codec, then splice EXIF + APP2 + COM.
+    const fs::path raw_path = path.string() + ".raw.jpg";
+    Image bgr = SwapRedBlue(rgb);
+    WriteImage(raw_path, bgr, quality);
+    std::vector<uint8_t> raw_bytes;
+    {
+      std::ifstream in(raw_path, std::ios::binary);
+      raw_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    std::error_code ec;
+    fs::remove(raw_path, ec);
+
+    // Re-encode with desired chroma subsampling using NvJpegPool CPU or GPU path via header scan.
+    JpegHeaderScan hdr{};
+    hdr.width = rgb.width;
+    hdr.height = rgb.height;
+    hdr.components = 3;
+    hdr.h_samp = h_samp;
+    hdr.v_samp = v_samp;
+    hdr.supported_by_nvjpeg_encode = true;
+    // Build EXIF APP1 bytes from helper.
+    const fs::path exif_tmp = path.string() + ".exif.jpg";
+    WriteTestExifJpeg(exif_tmp, ev);
+    std::vector<uint8_t> exif_file;
+    {
+      std::ifstream in(exif_tmp, std::ios::binary);
+      exif_file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    fs::remove(exif_tmp, ec);
+    Require(exif_file.size() > 8 && exif_file[2] == 0xFF && exif_file[3] == 0xE1,
+            "Unexpected synthetic EXIF marker layout");
+    const size_t exif_seg_len = (size_t(exif_file[4]) << 8) | size_t(exif_file[5]);
+    std::vector<uint8_t> exif_payload(exif_file.begin() + 6,
+                                      exif_file.begin() + 4 + std::ptrdiff_t(exif_seg_len));
+
+    std::vector<JpegAppMarker> non_exif_markers;
+    non_exif_markers.push_back({0xE2, app2_payload});
+    non_exif_markers.push_back({0xFE, com_payload});
+
+    DeviceBuffer d_rgb(rgb.ByteSize());
+    CopyH2D(d_rgb.data, rgb.bytes.data(), rgb.ByteSize());
+    NvJpegPool enc_pool(1);
+    auto slot = enc_pool.AcquireSlot();
+    std::vector<uint8_t> encoded;
+    enc_pool.EncodeFromDeviceRgb(*slot, static_cast<const uint8_t*>(d_rgb.data), rgb.width,
+                                 rgb.height, quality, hdr, encoded);
+    SynchronizeStream(slot.Stream());
+    std::vector<uint8_t> with_non_exif;
+    SpliceNonExifMarkersIntoJpeg(encoded, non_exif_markers, with_non_exif);
+    // Prepend EXIF APP1 right after SOI (FF D8) so the synthetic source JPEG carries real EXIF EV.
+    Require(with_non_exif.size() >= 2 && with_non_exif[0] == 0xFF && with_non_exif[1] == 0xD8,
+            "Unexpected JPEG SOI header");
+    std::vector<uint8_t> with_markers;
+    with_markers.reserve(with_non_exif.size() + 4 + exif_payload.size());
+    with_markers.push_back(0xFF);
+    with_markers.push_back(0xD8);
+    with_markers.push_back(0xFF);
+    with_markers.push_back(0xE1);
+    const uint16_t exif_len_be = uint16_t(exif_payload.size() + 2);
+    with_markers.push_back(uint8_t((exif_len_be >> 8) & 0xFFu));
+    with_markers.push_back(uint8_t(exif_len_be & 0xFFu));
+    with_markers.insert(with_markers.end(), exif_payload.begin(), exif_payload.end());
+    with_markers.insert(with_markers.end(), with_non_exif.begin() + 2, with_non_exif.end());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    Require(bool(out), "Failed to write test source JPEG");
+    out.write(reinterpret_cast<const char*>(with_markers.data()),
+              std::streamsize(with_markers.size()));
+    out.close();
+    Require(bool(out) && ReadJpegExifEv(path).has_value(),
+            "Synthetic source JPEG must contain readable EXIF EV");
+  };
+
+  auto compute_psnr = [](const Image& a, const Image& b) {
+    Require(a.width == b.width && a.height == b.height && a.channels == 3 && b.channels == 3,
+            "PSNR dimension mismatch");
+    double sse = 0.0;
+    const size_t n = a.bytes.size();
+    for (size_t i = 0; i < n; ++i) {
+      const double d = double(a.bytes[i]) - double(b.bytes[i]);
+      sse += d * d;
+    }
+    if (sse <= 0.0)
+      return 120.0;
+    const double mse = sse / double(n);
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+  };
+
+  // 1) Pixel math parity (1024x768 -> crop 912x672, 3-ch KB8 vignetting, EV=-0.25, WB={1.12,1,0.87})
+  //    in BOTH VignettingMap and VignettingLut modes, plus end-to-end GPU JPEG export parity.
+  const std::vector<uint8_t> app2_payload{'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E',
+                                          0,   1,   1,   0,   0x42, 0x77, 0x99};
+  const std::vector<uint8_t> com_payload{'G', 'S', '-', 'C', 'O', 'M', '-', 'T', 'E', 'S', 'T'};
+
+  for (const bool use_444 : {false, true}) {
+    const int w = 1024, h = 768;
+    const CropWindow win{48, 32, 912, 672};
+    Camera cam;
+    cam.label = "L";
+    cam.width = w;
+    cam.height = h;
+    cam.params = {360.0, 355.0, 510.0, 386.0, 0.04, -0.015, 0.002, -0.0003};
+
+    PhotometricCorrection corr;
+    corr.source_camera = cam;
+    corr.vig_coeffs_rgb = {{{-0.42, 0.08, -0.02}, {-0.38, 0.06, -0.01}, {-0.46, 0.10, -0.03}}};
+    corr.wb_gains = {1.12, 1.0, 0.87};
+    corr.pixel_ev_shift = -0.25;
+
+    const Image src_rgb = make_synthetic_rgb(w, h);
+    const fs::path src_jpg = tmp.path / (use_444 ? "src_444.jpg" : "src_420.jpg");
+    const std::array<int, 3> hs = use_444 ? std::array<int, 3>{1, 1, 1} : std::array<int, 3>{2, 1, 1};
+    const std::array<int, 3> vs = use_444 ? std::array<int, 3>{1, 1, 1} : std::array<int, 3>{2, 1, 1};
+    write_jpeg_with_markers(src_jpg, src_rgb, 95, hs, vs, -0.5, app2_payload, com_payload);
+
+    const VignettingLut vig_lut = BuildVignettingLut(cam, corr.vig_coeffs_rgb);
+    const VignettingMap vig_map = BuildVignettingMap(cam, corr.vig_coeffs_rgb, win, &vig_lut);
+
+    // CPU reference normalized export & hot RGB capture
+    Image ref_norm_rgb;
+    const fs::path cpu_jpg = tmp.path / (use_444 ? "cpu_444.jpg" : "cpu_420.jpg");
+    ExportNormalizedJpeg(src_jpg, cpu_jpg, win, corr, 95, &vig_lut, &vig_map,
+                         [&](ImageView v) {
+                           ref_norm_rgb = Image::Create(v.width, v.height, 3, PixelType::U8, false);
+                           std::memcpy(ref_norm_rgb.bytes.data(), v.data, v.ByteSize());
+                         });
+    Require(!ref_norm_rgb.Empty() && !ReadJpegExifEv(cpu_jpg).has_value(),
+            "CPU reference ExportNormalizedJpeg failed");
+
+    // Same-input RGB math parity: decode CPU reference JPEG input identically for CPU vs GPU.
+    // Run CPU ExportNormalizedJpeg math on decoded src_jpg bytes (matches ref_norm_rgb directly).
+    const Image decoded_src = ReadImage(src_jpg, ImageReadMode::ColorRgb);
+    DeviceBuffer d_src_exact(decoded_src.ByteSize());
+    DeviceBuffer d_norm_out(size_t(win.width) * size_t(win.height) * 3);
+    CopyH2D(d_src_exact.data, decoded_src.bytes.data(), decoded_src.ByteSize());
+    PhotometricNormTables tables;
+    ComputeStream stream;
+
+    for (const bool force_lut : {false, true}) {
+      const GpuVignettingData gpu_vig =
+          BuildGpuVignettingData(cam, vig_lut, force_lut ? nullptr : &vig_map);
+      Require(force_lut ? (!gpu_vig.HasMap() && gpu_vig.HasLut()) : gpu_vig.HasMap(),
+              "GpuVignettingData mode selection mismatch");
+      LaunchPhotometricNormalizeCuda(
+          static_cast<const uint8_t*>(d_src_exact.data), w, h, win.x, win.y, win.width, win.height,
+          gpu_vig, tables, corr.wb_gains, corr.pixel_ev_shift,
+          static_cast<uint8_t*>(d_norm_out.data), stream.Handle());
+      std::vector<uint8_t> got_norm(d_norm_out.bytes);
+      CopyD2HAsync(got_norm.data(), d_norm_out.data, d_norm_out.bytes, stream.Handle());
+      stream.Synchronize();
+
+      int max_abs_diff = 0;
+      for (size_t i = 0; i < got_norm.size(); ++i) {
+        const int d = std::abs(int(got_norm[i]) - int(ref_norm_rgb.bytes[i]));
+        max_abs_diff = std::max(max_abs_diff, d);
+      }
+      Require(max_abs_diff <= 1,
+              std::string("GPU photometric normalize parity exceeded 1 LSB (mode=") +
+                  (force_lut ? "lut" : "map") + ", sub=" + (use_444 ? "444" : "420") +
+                  ", max_diff=" + std::to_string(max_abs_diff) + ")");
+    }
+
+    // End-to-end GPU normalized JPEG export: nvJPEG decode -> GPU normalize -> nvJPEG encode + splice
+    std::vector<uint8_t> src_bytes;
+    {
+      std::ifstream in(src_jpg, std::ios::binary);
+      src_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const JpegHeaderScan hdr = ScanJpegHeaderAndMarkers(src_bytes.data(), src_bytes.size());
+    NvJpegPool pool(1);
+    auto slot = pool.AcquireSlot();
+    int dec_w = 0, dec_h = 0;
+    uint8_t* d_dec_rgb = nullptr;
+    const bool dec_gpu =
+        pool.DecodeToDeviceRgb(*slot, src_bytes.data(), src_bytes.size(), dec_w, dec_h, d_dec_rgb);
+    Require(dec_gpu && dec_w == w && dec_h == h, "Expected nvJPEG GPU decode on synthetic JPEG");
+
+    const GpuVignettingData gpu_vig = BuildGpuVignettingData(cam, vig_lut, &vig_map);
+    LaunchPhotometricNormalizeCuda(
+        d_dec_rgb, dec_w, dec_h, win.x, win.y, win.width, win.height, gpu_vig, tables,
+        corr.wb_gains, corr.pixel_ev_shift, static_cast<uint8_t*>(d_norm_out.data), slot.Stream());
+    std::vector<uint8_t> gpu_jpeg;
+    const bool enc_gpu =
+        pool.EncodeFromDeviceRgb(*slot, static_cast<const uint8_t*>(d_norm_out.data), win.width,
+                                 win.height, 95, hdr, gpu_jpeg);
+    SynchronizeStream(slot.Stream());
+    Require(enc_gpu, "Expected nvJPEG GPU encode on synthetic JPEG");
+
+    const fs::path gpu_jpg = tmp.path / (use_444 ? "gpu_444.jpg" : "gpu_420.jpg");
+    {
+      std::ofstream out(gpu_jpg, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(gpu_jpeg.data()), std::streamsize(gpu_jpeg.size()));
+    }
+    Require(!ReadJpegExifEv(gpu_jpg).has_value(), "GPU normalized JPEG must strip EXIF APP1");
+    const JpegHeaderScan out_hdr = ScanJpegHeaderAndMarkers(gpu_jpeg.data(), gpu_jpeg.size());
+    Require(out_hdr.width == win.width && out_hdr.height == win.height &&
+                out_hdr.h_samp == hdr.h_samp && out_hdr.v_samp == hdr.v_samp,
+            "GPU normalized JPEG chroma subsampling or dimensions mismatch");
+    bool found_app2 = false, found_com = false;
+    for (const auto& m : out_hdr.non_exif_markers) {
+      if (m.marker == 0xE2 && m.data == app2_payload)
+        found_app2 = true;
+      if (m.marker == 0xFE && m.data == com_payload)
+        found_com = true;
+    }
+    Require(found_app2 && found_com, "GPU normalized JPEG must preserve APP2 and COM markers");
+
+    const Image cpu_dec = ReadImage(cpu_jpg, ImageReadMode::ColorRgb);
+    const Image gpu_dec = ReadImage(gpu_jpg, ImageReadMode::ColorRgb);
+    const double psnr_cpu = compute_psnr(ref_norm_rgb, cpu_dec);
+    const double psnr_gpu = compute_psnr(ref_norm_rgb, gpu_dec);
+    const double delta_psnr = std::abs(psnr_gpu - psnr_cpu);
+    double sum_abs = 0.0;
+    for (size_t i = 0; i < cpu_dec.bytes.size(); ++i)
+      sum_abs += std::abs(double(gpu_dec.bytes[i]) - double(cpu_dec.bytes[i]));
+    const double mean_abs = sum_abs / double(cpu_dec.bytes.size());
+    Require(delta_psnr < 0.05 && mean_abs < 0.5,
+            "End-to-end GPU normalized JPEG parity failed (delta_psnr=" +
+                std::to_string(delta_psnr) + " dB, mean_abs=" + std::to_string(mean_abs) +
+                " LSB, sub=" + (use_444 ? "444" : "420") + ")");
+  }
+
+  // 2) GPU 1008x1008 supervision input + 1024-grid photometric-blind mask parity (downsample case
+  //    1280x960 letterboxed -> 1008x1008 & 1024x768 grid, plus direct 1200x1184 -> 1008x1008).
+  for (const auto& [sw, sh, gw, gh] :
+       std::vector<std::tuple<int, int, int, int>>{{1280, 960, 1024, 768}, {1200, 1184, 1024, 1010}}) {
+    const Image rgb = make_synthetic_rgb(sw, sh);
+    const SquareInputTransform tr = PlanSquareInputTransform(sw, sh, 1008);
+    Image ref_prepared, ref_grid;
+    if (!tr.letterboxed) {
+      ResizeDualAreaRgbU8(rgb, 1008, 1008, gw, gh, ref_prepared, ref_grid);
+    } else {
+      Image ref_content;
+      ResizeDualAreaRgbU8(rgb, tr.content_w, tr.content_h, gw, gh, ref_content, ref_grid);
+      ref_prepared = Image::Create(1008, 1008, 3, PixelType::U8, false);
+      std::memset(ref_prepared.bytes.data(), 128, ref_prepared.bytes.size());
+      const size_t row_bytes = size_t(tr.content_w) * 3;
+      for (int y = 0; y < tr.content_h; ++y)
+        std::memcpy(ref_prepared.Row<uint8_t>(tr.pad_y + y) + size_t(tr.pad_x) * 3,
+                    ref_content.Row<uint8_t>(y), row_bytes);
+    }
+    const Image ref_blind = BuildPhotometricBlindMask(ref_grid);
+    const size_t grid_px = size_t(gw) * size_t(gh);
+    const size_t packed_bytes = (grid_px + 7) / 8;
+
+    DeviceBuffer d_src(rgb.ByteSize());
+    DeviceBuffer d_prep(1008u * 1008u * 3u);
+    DeviceBuffer d_grid(grid_px * 3u);
+    DeviceBuffer d_packed(packed_bytes);
+    CopyH2D(d_src.data, rgb.bytes.data(), rgb.ByteSize());
+    ComputeStream stream;
+    LaunchCropResizeAreaRgbCuda(static_cast<const uint8_t*>(d_src.data), sw, sh, 0, 0, sw, sh,
+                                1008, 1008, tr.pad_x, tr.pad_y, tr.content_w, tr.content_h, true,
+                                false, static_cast<uint8_t*>(d_prep.data), stream.Handle());
+    LaunchCropResizeAreaRgbCuda(static_cast<const uint8_t*>(d_src.data), sw, sh, 0, 0, sw, sh, gw,
+                                gh, 0, 0, gw, gh, false, false,
+                                static_cast<uint8_t*>(d_grid.data), stream.Handle());
+    LaunchBuildPhotometricBlindMaskPackedCuda(static_cast<const uint8_t*>(d_grid.data), gw, gh,
+                                              static_cast<uint8_t*>(d_packed.data),
+                                              stream.Handle());
+
+    std::vector<uint8_t> got_prep(d_prep.bytes);
+    std::vector<uint8_t> got_grid(d_grid.bytes);
+    std::vector<uint8_t> got_packed(packed_bytes);
+    CopyD2HAsync(got_prep.data(), d_prep.data, d_prep.bytes, stream.Handle());
+    CopyD2HAsync(got_grid.data(), d_grid.data, d_grid.bytes, stream.Handle());
+    CopyD2HAsync(got_packed.data(), d_packed.data, packed_bytes, stream.Handle());
+    stream.Synchronize();
+
+    int max_prep_diff = 0;
+    for (size_t i = 0; i < got_prep.size(); ++i)
+      max_prep_diff = std::max(max_prep_diff, std::abs(int(got_prep[i]) - int(ref_prepared.bytes[i])));
+    Require(max_prep_diff <= 1,
+            "GPU supervision prepared RGB exceeded 1 LSB (max_diff=" +
+                std::to_string(max_prep_diff) + ")");
+    int max_grid_diff = 0;
+    for (size_t i = 0; i < got_grid.size(); ++i)
+      max_grid_diff = std::max(max_grid_diff, std::abs(int(got_grid[i]) - int(ref_grid.bytes[i])));
+    Require(max_grid_diff <= 1,
+            "GPU supervision grid RGB exceeded 1 LSB (max_diff=" + std::to_string(max_grid_diff) +
+                ")");
+
+    size_t match_bits = 0;
+    for (size_t i = 0; i < grid_px; ++i) {
+      const bool ref_bit = ref_blind.bytes[i] != 0;
+      const bool gpu_bit = (got_packed[i >> 3] & uint8_t(1u << (i & 7))) != 0;
+      if (ref_bit == gpu_bit)
+        ++match_bits;
+    }
+    const double bit_parity = double(match_bits) / double(grid_px);
+    Require(bit_parity >= 0.999,
+            "GPU photometric blind mask bit parity below 99.9% (got=" +
+                std::to_string(bit_parity) + ")");
+
+    // Verify SupervisionPhotoSink::RecordPrecomputed accepts GPU outputs directly.
+    Camera sc;
+    sc.label = "L";
+    sc.width = gw;
+    sc.height = gh;
+    sc.params = {360.0, 360.0, double(gw) * 0.5, double(gh) * 0.5, 0.0, 0.0, 0.0, 0.0};
+    SupervisionPhotoSink sink(tmp.path / ("sup_" + std::to_string(sw) + ".bin"), 1008, {sc, sc}, 2);
+    sink.RecordPrecomputed(0, tr, ImageView{got_prep.data(), 1008, 1008, 3, PixelType::U8},
+                           got_packed);
+    auto finished = sink.Finish();
+    Require(finished.records[0].valid && finished.records[0].blind_bytes == packed_bytes &&
+                finished.records[0].prepared_bytes == got_prep.size(),
+            "SupervisionPhotoSink::RecordPrecomputed metadata mismatch");
+  }
+
+  // 3) RawJpegMemoryCache sanity: inactive passthrough, active hit/miss, budget bound, Clear().
+  {
+    const fs::path cache_file = tmp.path / "cached.bin";
+    const std::vector<uint8_t> payload{1, 2, 3, 4, 5, 6, 7, 8};
+    {
+      std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+    }
+    Require(ReadImageBytesCached(cache_file) == payload, "Inactive cache must read directly");
+    {
+      ScopedRawJpegCache scoped(64);
+      const auto a = ReadImageBytesCached(cache_file);
+      const auto b = ReadImageBytesCached(cache_file);
+      Require(a == payload && b == payload, "Cached byte read mismatch");
+      Require(scoped.Cache().Misses() == 1 && scoped.Cache().Hits() == 1 &&
+                  scoped.Cache().UsedBytes() == payload.size(),
+              "RawJpegMemoryCache hit/miss/used accounting mismatch");
+      ClearActiveRawJpegCache();
+      Require(scoped.Cache().UsedBytes() == 0 && scoped.Cache().EntryCount() == 0,
+              "ClearActiveRawJpegCache must release entries immediately");
+    }
+    {
+      ScopedRawJpegCache tiny(4);  // smaller than payload -> never caches
+      const auto c = ReadImageBytesCached(cache_file);
+      Require(c == payload && tiny.Cache().UsedBytes() == 0 && tiny.Cache().EntryCount() == 0,
+              "Bounded RawJpegMemoryCache must not exceed budget");
+    }
+  }
+}
+
 }  // namespace geosun

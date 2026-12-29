@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/device.h"
 #include <cstdint>
 #include <memory>
 
@@ -40,6 +41,14 @@ class SkyRefineGpuWorkspace {
                          const uint8_t* mask_roi, const uint8_t* dom_roi,
                          const uint8_t* las_lock_roi, float* out_alpha_sky, uint8_t* out_flags);
 
+  // Zero-copy device BGR input variant executing directly on caller_stream (when valid).
+  // When pore_count > 0 and out_bgr_roi_if_pores is non-null, copies d_bgr_roi D2H for pore check.
+  SkyRefineGpuResult RunDeviceBgr(const SkyRefineGpuParams& params, const uint8_t* d_bgr_roi,
+                                  StreamHandle caller_stream, const uint8_t* mask_roi,
+                                  const uint8_t* dom_roi, const uint8_t* las_lock_roi,
+                                  float* out_alpha_sky, uint8_t* out_flags,
+                                  uint8_t* out_bgr_roi_if_pores = nullptr);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
@@ -56,6 +65,14 @@ class SkyRefineGpuPool {
   SkyRefineGpuResult Run(const SkyRefineGpuParams& params, const uint8_t* bgr_roi,
                          const uint8_t* mask_roi, const uint8_t* dom_roi,
                          const uint8_t* las_lock_roi, float* out_alpha_sky, uint8_t* out_flags);
+
+  // Zero-copy device BGR input variant executing directly on caller_stream (when valid).
+  // When pore_count > 0 and out_bgr_roi_if_pores is non-null, copies d_bgr_roi D2H for pore check.
+  SkyRefineGpuResult RunDeviceBgr(const SkyRefineGpuParams& params, const uint8_t* d_bgr_roi,
+                                  StreamHandle caller_stream, const uint8_t* mask_roi,
+                                  const uint8_t* dom_roi, const uint8_t* las_lock_roi,
+                                  float* out_alpha_sky, uint8_t* out_flags,
+                                  uint8_t* out_bgr_roi_if_pores = nullptr);
 
  private:
   struct Impl;

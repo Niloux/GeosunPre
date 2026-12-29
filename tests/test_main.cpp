@@ -137,6 +137,8 @@ int main(int argc, char** argv) {
        geosun::TestCoreIoFeatureCacheV2Fp16RoundTripAndV1Reject},
       {"Gpu_NvJpegDecodeEncodeFallbackAndMarkerHygiene",
        geosun::TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene},
+      {"Gpu_PhotometricNormalizeAndSupervisionDownsampleParity",
+       geosun::TestGpuPhotometricNormalizeAndSupervisionDownsampleParity},
   };
 
   std::string filter;

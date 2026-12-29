@@ -83,6 +83,7 @@ void CopyD2HAsync(void* dst, const void* src, size_t bytes, StreamHandle stream)
 void CopyD2DAsync(void* dst, const void* src, size_t bytes, StreamHandle stream);
 void MemsetDevice(void* dst, int value, size_t bytes);
 void MemsetDeviceAsync(void* dst, int value, size_t bytes, StreamHandle stream);
+void StreamWaitEvent(StreamHandle stream, const ComputeEvent& event);
 void SynchronizeStream(StreamHandle stream);
 
 struct DeviceMemoryInfo {
