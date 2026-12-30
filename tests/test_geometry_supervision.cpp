@@ -6639,4 +6639,117 @@ void TestGpuPhotometricNormalizeAndSupervisionDownsampleParity() {
   }
 }
 
+void TestSupervisionWritePoolDrainAllNeverDropsLastResultOrError() {
+  // 1) Deterministic reproduction of the DrainAll unlock-window race:
+  //    While DrainAll's consume() runs on item 0 (mutex unlocked), the final worker finishes
+  //    item 1, appends it to completed_, and decrements in_flight_ to 0. DrainAll must still
+  //    consume item 1 rather than breaking early on in_flight_ == 0.
+  for (int trial = 0; trial < 32; ++trial) {
+    BoundedResultPool<int> pool(2, 4);
+    std::promise<void> release_last;
+    std::shared_future<void> wait_last = release_last.get_future().share();
+    std::atomic<bool> first_finished{false};
+    std::atomic<bool> last_returning{false};
+    std::vector<int> consumed;
+    auto consume = [&](int v) {
+      consumed.push_back(v);
+      if (v == 0) {
+        release_last.set_value();
+        while (!last_returning.load(std::memory_order_acquire))
+          std::this_thread::yield();
+        // Give the worker ample time to push item 1 into completed_ and drop in_flight_ to 0
+        // before DrainLocked re-acquires the mutex.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    };
+    pool.Enqueue(
+        [&]() {
+          first_finished.store(true, std::memory_order_release);
+          return 0;
+        },
+        consume);
+    pool.Enqueue(
+        [&]() {
+          wait_last.wait();
+          last_returning.store(true, std::memory_order_release);
+          return 1;
+        },
+        consume);
+    while (!first_finished.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    pool.DrainAll(consume);
+    Require(consumed.size() == 2 && consumed[0] == 0 && consumed[1] == 1,
+            "BoundedResultPool::DrainAll dropped the last completed item during consume()");
+  }
+
+  // 2) Same unlock-window race when the final worker throws an exception: must never swallow err_.
+  for (int trial = 0; trial < 16; ++trial) {
+    BoundedResultPool<int> pool(2, 4);
+    std::promise<void> release_last;
+    std::shared_future<void> wait_last = release_last.get_future().share();
+    std::atomic<bool> first_finished{false};
+    std::atomic<bool> last_throwing{false};
+    auto consume = [&](int v) {
+      if (v == 0) {
+        release_last.set_value();
+        while (!last_throwing.load(std::memory_order_acquire))
+          std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    };
+    pool.Enqueue(
+        [&]() {
+          first_finished.store(true, std::memory_order_release);
+          return 0;
+        },
+        consume);
+    pool.Enqueue(
+        [&]() -> int {
+          wait_last.wait();
+          last_throwing.store(true, std::memory_order_release);
+          throw std::runtime_error("last_worker_boom");
+        },
+        consume);
+    while (!first_finished.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    bool caught = false;
+    try {
+      pool.DrainAll(consume);
+    } catch (const std::runtime_error& e) {
+      caught = (std::string(e.what()) == "last_worker_boom");
+    }
+    Require(caught, "BoundedResultPool::DrainAll swallowed exception from final worker");
+  }
+
+  // 3) High-concurrency stress test: every enqueued ID [0..N) must be consumed exactly once.
+  {
+    constexpr int kCount = 2000;
+    BoundedResultPool<int> pool(16, 32);
+    std::vector<int> seen(kCount, 0);
+    int total = 0;
+    auto consume = [&](int id) {
+      Require(id >= 0 && id < kCount, "BoundedResultPool produced out-of-range id");
+      ++seen[size_t(id)];
+      ++total;
+    };
+    for (int i = 0; i < kCount; ++i) {
+      pool.Enqueue(
+          [i]() {
+            if ((i & 31) == 0)
+              std::this_thread::yield();
+            return i;
+          },
+          consume);
+    }
+    pool.DrainAll(consume);
+    Require(total == kCount,
+            "BoundedResultPool stress count mismatch: got " + std::to_string(total));
+    for (int i = 0; i < kCount; ++i)
+      Require(seen[size_t(i)] == 1,
+              "BoundedResultPool stress missing/duplicate id " + std::to_string(i));
+  }
+}
+
 }  // namespace geosun

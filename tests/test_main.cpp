@@ -142,6 +142,8 @@ int main(int argc, char** argv) {
        geosun::TestGpuPhotometricNormalizeAndSupervisionDownsampleParity},
       {"Supervision_OutdoorOutOfBoxDemotesSolidToTransitionOnly",
        geosun::TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly},
+      {"Supervision_WritePoolDrainAllNeverDropsLastResultOrError",
+       geosun::TestSupervisionWritePoolDrainAllNeverDropsLastResultOrError},
   };
 
   std::string filter;

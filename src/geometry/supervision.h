@@ -2,9 +2,17 @@
 #include "core/image_ops.h"
 #include "geometry/model.h"
 #include "io/scene.h"
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
+#include <vector>
 
 namespace geosun {
 struct LasReachData;
@@ -270,4 +278,116 @@ void CheckSupervision(const fs::path& output, const Reconstruction& model, const
 Json CheckSupervisionBundle(const fs::path& output, const Reconstruction& model,
                             const SceneBundle& bundle, const char* depth_dir,
                             const char* normal_dir);
+
+// Bounded worker pool with single-threaded result consumption and deterministic drain semantics.
+template <class T>
+class BoundedResultPool {
+ public:
+  BoundedResultPool(int workers, size_t max_pending)
+      : max_pending_(std::max<size_t>(1, max_pending)) {
+    const int n = std::max(1, workers);
+    threads_.reserve(size_t(n));
+    for (int i = 0; i < n; ++i)
+      threads_.emplace_back([this] { Loop(); });
+  }
+  ~BoundedResultPool() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopping_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& t : threads_)
+      if (t.joinable())
+        t.join();
+  }
+  BoundedResultPool(const BoundedResultPool&) = delete;
+  BoundedResultPool& operator=(const BoundedResultPool&) = delete;
+
+  template <class Fn, class Consume>
+  void Enqueue(Fn&& fn, Consume&& consume) {
+    std::unique_lock<std::mutex> lock(mu_);
+    while (in_flight_ >= max_pending_ || !completed_.empty() || err_ != nullptr) {
+      if (!completed_.empty() || err_ != nullptr) {
+        DrainLocked(lock, consume);
+        continue;
+      }
+      cv_space_.wait(lock, [&] {
+        return in_flight_ < max_pending_ || !completed_.empty() || err_ != nullptr;
+      });
+    }
+    queue_.emplace_back(std::forward<Fn>(fn));
+    ++in_flight_;
+    lock.unlock();
+    cv_work_.notify_one();
+  }
+
+  template <class Consume>
+  void DrainAll(Consume&& consume) {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+      DrainLocked(lock, consume);
+      if (in_flight_ == 0 && completed_.empty() && err_ == nullptr)
+        break;
+      cv_done_.wait(lock, [&] {
+        return !completed_.empty() || in_flight_ == 0 || err_ != nullptr;
+      });
+    }
+  }
+
+ private:
+  template <class Consume>
+  void DrainLocked(std::unique_lock<std::mutex>& lock, Consume&& consume) {
+    while (!completed_.empty() || err_ != nullptr) {
+      if (err_) {
+        auto ex = err_;
+        err_ = nullptr;
+        lock.unlock();
+        std::rethrow_exception(ex);
+      }
+      std::deque<T> ready;
+      ready.swap(completed_);
+      lock.unlock();
+      for (auto& item : ready)
+        consume(std::move(item));
+      lock.lock();
+    }
+  }
+
+  void Loop() {
+    for (;;) {
+      std::function<T()> task;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_work_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+        if (stopping_ && queue_.empty())
+          return;
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      try {
+        T res = task();
+        std::lock_guard<std::mutex> lock(mu_);
+        completed_.push_back(std::move(res));
+        --in_flight_;
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!err_)
+          err_ = std::current_exception();
+        --in_flight_;
+      }
+      cv_space_.notify_all();
+      cv_done_.notify_all();
+    }
+  }
+
+  size_t max_pending_;
+  std::mutex mu_;
+  std::condition_variable cv_work_, cv_space_, cv_done_;
+  std::deque<std::function<T()>> queue_;
+  std::deque<T> completed_;
+  std::vector<std::thread> threads_;
+  size_t in_flight_ = 0;
+  bool stopping_ = false;
+  std::exception_ptr err_;
+};
 }  // namespace geosun
