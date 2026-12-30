@@ -934,7 +934,8 @@ PhotometricCalibration SolvePhotometricCalibration(
     rg_by_cam[cam].push_back(rg_slot[s]);
     bg_by_cam[cam].push_back(bg_slot[s]);
   }
-  cal.reference_ev = ComputeKdeMode(valid_evs);
+  cal.reference_ev =
+      cal.active_light ? ComputeKdeMode(valid_evs) : ComputeBrightSideReferenceEv(valid_evs);
 
   const bool holdout_ok =
       holdout.lum_samples == 0 ||
@@ -1202,7 +1203,7 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
 }
 
 Json PhotometricRules() {
-  return {{"photometric_version", 8},
+  return {{"photometric_version", 9},
           {"min_srgb", kMinSrgb},
           {"max_srgb", kMaxSrgb},
           {"max_seed_grad", kMaxSeedGrad},
@@ -1251,6 +1252,8 @@ Json PhotometricRules() {
           {"wb_smooth_weight", kWbSmoothWeight},
           {"wb_max_abs_ev", kWbMaxAbsEv},
           {"kde_bandwidth_ev", kKdeBandwidthEv},
+          {"ref_bright_mode_min_height_ratio", kRefBrightModeMinHeightRatio},
+          {"ref_max_above_p10_ev", kRefMaxAboveP10Ev},
           {"safe_max_brighten_ev", kSafeMaxBrightenEv},
           {"safe_brighten_target_lin", kSafeBrightenTargetLin},
           {"safe_max_darken_ev", kSafeMaxDarkenEv},

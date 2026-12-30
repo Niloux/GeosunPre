@@ -2103,6 +2103,57 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
     }
     Require(threw_r, "CheckBundle must reject rs_rotation > ShutterRotationBound");
   }
+
+  // 6) kFlagActiveLight without kFlagHasPhotometricInfo must THROW; paired flags must PASS.
+  {
+    SceneBundle bad_al = make_valid_bundle();
+    bad_al.flags |= SceneBundle::kFlagActiveLight;
+    WriteSceneBundle(bundle_dir / "scene.dat", bad_al);
+    bool threw_al = false;
+    try {
+      (void)CheckBundle(bundle_dir);
+    } catch (const std::runtime_error&) {
+      threw_al = true;
+    }
+    Require(threw_al, "CheckBundle must reject kFlagActiveLight without kFlagHasPhotometricInfo");
+
+    SceneBundle ok_passive = make_valid_bundle();
+    ok_passive.flags |= SceneBundle::kFlagHasPhotometricInfo;
+    ok_passive.images[0].residual_ev = 2.75f;
+    WriteSceneBundle(bundle_dir / "scene.dat", ok_passive);
+    (void)CheckBundle(bundle_dir);
+
+    SceneBundle ok_active = make_valid_bundle();
+    ok_active.flags |= SceneBundle::kFlagHasPhotometricInfo | SceneBundle::kFlagActiveLight;
+    ok_active.images[0].residual_ev = -0.45f;
+    WriteSceneBundle(bundle_dir / "scene.dat", ok_active);
+    (void)CheckBundle(bundle_dir);
+
+    // Finite residual_ev without kFlagHasPhotometricInfo must THROW.
+    SceneBundle bad_no_photo = make_valid_bundle();
+    bad_no_photo.images[0].residual_ev = 1.25f;
+    WriteSceneBundle(bundle_dir / "scene.dat", bad_no_photo);
+    bool threw_no_photo = false;
+    try {
+      (void)CheckBundle(bundle_dir);
+    } catch (const std::runtime_error&) {
+      threw_no_photo = true;
+    }
+    Require(threw_no_photo, "CheckBundle must reject finite residual_ev without kFlagHasPhotometricInfo");
+
+    // Out-of-bounds |residual_ev| > 16.0 must THROW.
+    SceneBundle bad_res_oob = make_valid_bundle();
+    bad_res_oob.flags |= SceneBundle::kFlagHasPhotometricInfo;
+    bad_res_oob.images[0].residual_ev = 17.5f;
+    WriteSceneBundle(bundle_dir / "scene.dat", bad_res_oob);
+    bool threw_oob = false;
+    try {
+      (void)CheckBundle(bundle_dir);
+    } catch (const std::runtime_error&) {
+      threw_oob = true;
+    }
+    Require(threw_oob, "CheckBundle must reject |residual_ev| > 16.0");
+  }
 }
 
 void TestBatch4P2EdgeCasesAndRegressions() {

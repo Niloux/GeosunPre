@@ -843,10 +843,25 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
       const auto& wb = context.photo_cal.wb_gains[id];
       const auto& vc = context.photo_cal.vig_coeffs_rgb[cid];
       const int ord = context.photo_cal.vig_order[cid];
-      const double ev_scale =
-          context.photo_cal.exposure_valid[id]
-              ? std::exp2(context.photo_cal.reference_ev - context.photo_cal.exposure_ev[id])
-              : 1.0;
+      const double ev_scale = ComputeDiffuseViewEvScale(context.photo_cal, id);
+      const float wb_r = float(wb[0]);
+      const float wb_g = float(wb[1]);
+      const float wb_b = float(wb[2]);
+      const bool highlight_wb_enabled =
+          !comp_active_light && wb_r > 0.0f && wb_g > 0.0f && wb_b > 0.0f;
+      const float wb_sat = std::max({1.0f, wb_r, wb_g, wb_b});
+      auto soft_knee = [](float v) -> float {
+        constexpr float kKnee = 0.92f;
+        constexpr float kHeadroom = 1.0f - kKnee;
+        if (!(v > 0.0f))
+          return 0.0f;
+        if (v <= kKnee)
+          return v;
+        if (!std::isfinite(v))
+          return 1.0f;
+        const float over = v - kKnee;
+        return std::clamp(kKnee + kHeadroom * (over / (over + kHeadroom)), 0.0f, 1.0f);
+      };
       const double gamma_i =
           (comp_active_light && id < context.photo_cal.active_light_gamma.size())
               ? context.photo_cal.active_light_gamma[id]
@@ -905,9 +920,28 @@ void DetectPhotometricTransients(Context& context, const std::vector<uint32_t>& 
           const float bl = SrgbToLin(float(calp[3 * x]) * (1.0f / 255.0f));
           const float gl = SrgbToLin(float(calp[3 * x + 1]) * (1.0f / 255.0f));
           const float rl = SrgbToLin(float(calp[3 * x + 2]) * (1.0f / 255.0f));
-          const float cr = float(double(rl) / vr * wb[0] * scale);
-          const float cg = float(double(gl) / vg * wb[1] * scale);
-          const float cb = float(double(bl) / vb * wb[2] * scale);
+          float er = wb_r, eg = wb_g, eb = wb_b;
+          if (highlight_wb_enabled) {
+            constexpr float kSatLoLin = 0.88f;
+            constexpr float kSatHiLin = 0.985f;
+            constexpr float kInvSatSpan = 1.0f / (kSatHiLin - kSatLoLin);
+            const float min_lin = std::min({rl, gl, bl});
+            if (min_lin > kSatLoLin) {
+              const float u = std::min(1.0f, (min_lin - kSatLoLin) * kInvSatSpan);
+              const float t = u * u * (3.0f - 2.0f * u);
+              er += t * (wb_sat - wb_r);
+              eg += t * (wb_sat - wb_g);
+              eb += t * (wb_sat - wb_b);
+            }
+          }
+          float cr = float(double(rl) / vr * double(er) * scale);
+          float cg = float(double(gl) / vg * double(eg) * scale);
+          float cb = float(double(bl) / vb * double(eb) * scale);
+          if (!comp_active_light) {
+            cr = soft_knee(cr);
+            cg = soft_knee(cg);
+            cb = soft_knee(cb);
+          }
           calp[3 * x] = lin_to_srgb_u8(cr);
           calp[3 * x + 1] = lin_to_srgb_u8(cg);
           calp[3 * x + 2] = lin_to_srgb_u8(cb);

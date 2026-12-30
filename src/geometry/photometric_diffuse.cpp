@@ -20,7 +20,7 @@ using photometric_internal::ViewCellHash;
 using photometric_internal::ViewCellKey;
 
 constexpr char kDiffuseMagic[4] = {'G', 'S', 'D', 'V'};
-constexpr uint32_t kDiffuseVersion = 2;
+constexpr uint32_t kDiffuseVersion = kDiffuseViewsFormatVersion;
 
 struct LoadedDiffuseGrid {
   int32_t width = 0, height = 0;

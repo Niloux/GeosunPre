@@ -114,8 +114,28 @@ void PlanSafeHomogenization(const Reconstruction& model, const std::vector<uint3
                             const std::vector<PhotometricViewData>& views,
                             PhotometricCalibration& cal);
 
+// Computes a bright-side / highlight-safe reference EV for passive-light scenes: picks the
+// lowest-EV substantial KDE mode (>= 25% of peak density) capped at p10 + 0.60 EV so bimodal
+// outdoor+indoor scenes anchor on the sunlit mode instead of a narrower dark mode.
+double ComputeBrightSideReferenceEv(const std::vector<double>& vals);
+
 // Decision constants recorded in static_masks.json for cache invalidation.
 Json PhotometricRules();
+
+inline constexpr uint32_t kDiffuseViewsFormatVersion = 4;
+
+// Computes the linear exposure multiplier applied when building diffuse views for PLY recoloring.
+// Both passive-light and active-light scenes normalize diffuse observations into the canonical
+// reference_ev exposure space (reference_ev - exposure_ev), preventing indoor/shadow auto-exposure
+// boost from baking into points3D.ply while downstream PPISP initializes directly from residual_ev.
+inline double ComputeDiffuseViewEvScale(const PhotometricCalibration& cal, uint32_t image_id) {
+  if (image_id < cal.exposure_valid.size() && cal.exposure_valid[image_id] &&
+      image_id < cal.exposure_ev.size() && std::isfinite(cal.exposure_ev[image_id]) &&
+      std::isfinite(cal.reference_ev)) {
+    return std::exp2(cal.reference_ev - cal.exposure_ev[image_id]);
+  }
+  return 1.0;
+}
 
 struct DiffuseViewRecord {
   uint32_t image_id = 0;

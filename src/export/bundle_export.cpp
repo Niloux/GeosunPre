@@ -24,6 +24,7 @@
 #include <deque>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -281,7 +282,7 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const bool normalize_delivered_jpegs = photometric_calibrated && !active_light_scene;
   if (photometric_calibrated)
     request["photometric_normalization"] = {{"enabled", true},
-                                            {"version", 8},
+                                            {"version", 9},
                                             {"mode", homog_mode},
                                             {"images_normalized", normalize_delivered_jpegs},
                                             {"active_light_passthrough", active_light_scene},
@@ -918,6 +919,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   const bool emit_blur_weights = !blur_weights.empty() || photometric_calibrated;
   if (emit_blur_weights)
     bundle.flags |= SceneBundle::kFlagHasBlurWeights;
+  if (photometric_calibrated) {
+    bundle.flags |= SceneBundle::kFlagHasPhotometricInfo;
+    if (active_light_scene)
+      bundle.flags |= SceneBundle::kFlagActiveLight;
+  }
   if (rolling) {
     bundle.flags |= SceneBundle::kFlagHasRollingShutter;
     if (motion.axis)
@@ -937,6 +943,12 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
     if (const auto dit = depth_ranges.find(e.id); dit != depth_ranges.end()) {
       rec.depth_min_m = dit->second.first;
       rec.depth_max_m = dit->second.second;
+    }
+    if (const auto cit = calibrated_photos.find(e.id);
+        cit != calibrated_photos.end() && std::isfinite(cit->second.residual_ev)) {
+      rec.residual_ev = static_cast<float>(cit->second.residual_ev);
+    } else {
+      rec.residual_ev = std::numeric_limits<float>::quiet_NaN();
     }
     if (rolling) {
       const auto& w = motion.rotation[e.id];
@@ -1018,6 +1030,17 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
       manifest.at("request").contains("photometric_normalization") &&
       manifest.at("request").at("photometric_normalization").value("images_normalized", true);
 
+  if ((bundle.flags & SceneBundle::kFlagActiveLight) != 0 &&
+      (bundle.flags & SceneBundle::kFlagHasPhotometricInfo) == 0)
+    throw std::runtime_error("scene.dat has active light flag without photometric info");
+  if ((bundle.flags & SceneBundle::kFlagHasPhotometricInfo) != 0 && has_manifest &&
+      manifest.contains("request") && manifest.at("request").contains("photometric_normalization")) {
+    const bool manifest_active =
+        manifest.at("request").at("photometric_normalization").value("active_light_passthrough", false);
+    const bool bundle_active = (bundle.flags & SceneBundle::kFlagActiveLight) != 0;
+    if (manifest_active != bundle_active)
+      throw std::runtime_error("scene.dat active light flag disagrees with manifest.json");
+  }
   if ((bundle.flags & SceneBundle::kFlagHasCropboxRotation) != 0 &&
       (bundle.flags & SceneBundle::kFlagHasCropbox) == 0)
     throw std::runtime_error("scene.dat has cropbox rotation flag without cropbox");
@@ -1146,6 +1169,27 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
     if (has_blur_weights) {
       if (!std::isfinite(rec.blur_weight) || rec.blur_weight <= 0.0f || rec.blur_weight > 1.0f)
         throw std::runtime_error("Photometric blur_weight out of range for " + e.name);
+    }
+    if (std::isinf(rec.residual_ev))
+      throw std::runtime_error("Photometric residual_ev is infinite for " + e.name);
+    if (std::isfinite(rec.residual_ev)) {
+      if ((bundle.flags & SceneBundle::kFlagHasPhotometricInfo) == 0)
+        throw std::runtime_error("scene.dat has finite residual_ev without photometric info for " +
+                                 e.name);
+      if (std::abs(rec.residual_ev) > 16.0f)
+        throw std::runtime_error("Photometric residual_ev out of range for " + e.name);
+    }
+    if (has_manifest) {
+      const auto& saved = manifest.at("images")[idx];
+      if (saved.contains("residual_ev") && saved.at("residual_ev").is_number()) {
+        const double man_res = saved.at("residual_ev").get<double>();
+        if (!std::isfinite(rec.residual_ev) || std::abs(double(rec.residual_ev) - man_res) > 1e-4)
+          throw std::runtime_error("scene.dat residual_ev disagrees with manifest.json for " +
+                                   e.name);
+      } else if (std::isfinite(rec.residual_ev)) {
+        throw std::runtime_error("scene.dat has residual_ev missing from manifest.json for " +
+                                 e.name);
+      }
     }
     if (photometric_images_normalized && ReadJpegExifEv(image).has_value())
       throw std::runtime_error("Normalized JPEG unexpectedly contains EXIF exposure tags: " + e.name);

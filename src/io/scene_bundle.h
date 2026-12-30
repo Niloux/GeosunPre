@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,7 +37,7 @@ inline constexpr const char* kBundleMaskFormat = "gsmk_rle_v1";
 
 struct SceneBundle {
   static constexpr uint32_t kMagic = 0x31425347u;  // "GSB1"
-  static constexpr uint32_t kVersion = 2u;
+  static constexpr uint32_t kVersion = 3u;
 
   enum Flags : uint32_t {
     kFlagHasCropbox = 1u << 0,
@@ -54,6 +55,8 @@ struct SceneBundle {
     kFlagHasSupervision = 1u << 12,
     kFlagHasSolidMaskBand = 1u << 13,
     kFlagHasInitShards = 1u << 14,
+    kFlagHasPhotometricInfo = 1u << 15,
+    kFlagActiveLight = 1u << 16,
   };
 
   struct RsCamera {
@@ -68,6 +71,8 @@ struct SceneBundle {
     float blur_weight = 1.0f;
     float depth_min_m = 0.0f;
     float depth_max_m = 0.0f;
+    // Per-frame residual EV relative to canonical reference_ev (NaN when exposure_valid == false).
+    float residual_ev = std::numeric_limits<float>::quiet_NaN();
     std::array<double, 3> rs_rotation{};
     std::array<double, 3> rs_velocity{};
     std::array<double, 3> rs_translation{};
@@ -199,7 +204,7 @@ inline bool TryReadSceneBundle(const std::filesystem::path& path,
     }
   }
 
-  if (static_cast<uint64_t>(image_count) * 95ULL > static_cast<uint64_t>(payload_size - off)) {
+  if (static_cast<uint64_t>(image_count) * 99ULL > static_cast<uint64_t>(payload_size - off)) {
     out_error = "Invalid dataset metadata image table size";
     return false;
   }
@@ -219,8 +224,9 @@ inline bool TryReadSceneBundle(const std::filesystem::path& path,
         !detail::ReadPodLe(buf, off, payload_size, rec.blur_weight) ||
         !detail::ReadPodLe(buf, off, payload_size, rec.depth_min_m) ||
         !detail::ReadPodLe(buf, off, payload_size, rec.depth_max_m) ||
+        !detail::ReadPodLe(buf, off, payload_size, rec.residual_ev) ||
         !std::isfinite(rec.blur_weight) || !std::isfinite(rec.depth_min_m) ||
-        !std::isfinite(rec.depth_max_m)) {
+        !std::isfinite(rec.depth_max_m) || std::isinf(rec.residual_ev)) {
       out_error = "Invalid dataset metadata image scalars";
       return false;
     }
@@ -297,11 +303,14 @@ inline void WriteSceneBundle(const std::filesystem::path& path, const SceneBundl
     const size_t off = buf.size();
     buf.resize(off + name_len);
     std::memcpy(buf.data() + off, name.data(), name_len);
+    if (std::isinf(rec.residual_ev))
+      throw std::runtime_error("Invalid dataset metadata residual_ev");
     detail::AppendPodLe(buf, rec.camera_id);
     detail::AppendPodLe(buf, rec.image_id);
     detail::AppendPodLe(buf, rec.blur_weight);
     detail::AppendPodLe(buf, rec.depth_min_m);
     detail::AppendPodLe(buf, rec.depth_max_m);
+    detail::AppendPodLe(buf, rec.residual_ev);
     for (double v : rec.rs_rotation)
       detail::AppendPodLe(buf, v);
     for (double v : rec.rs_velocity)

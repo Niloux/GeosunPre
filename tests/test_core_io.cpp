@@ -1016,7 +1016,8 @@ void TestSceneBundleRoundtripAndBounds() {
   const fs::path min_path = tmp / "min_scene.dat";
   SceneBundle empty_bundle;
   empty_bundle.geom_point_count = 1234567ULL;
-  empty_bundle.flags = SceneBundle::kFlagHasSupervision;
+  empty_bundle.flags = SceneBundle::kFlagHasSupervision | SceneBundle::kFlagHasPhotometricInfo |
+                       SceneBundle::kFlagActiveLight;
   WriteSceneBundle(min_path, empty_bundle);
   Require(fs::file_size(min_path) == 124ULL, "Minimal SceneBundle should be 124 bytes");
 
@@ -1024,9 +1025,119 @@ void TestSceneBundleRoundtripAndBounds() {
   std::string err;
   Require(TryReadSceneBundle(min_path, loaded, err),
           "TryReadSceneBundle should accept minimal 124-byte bundle: " + err);
-  Require(SceneBundle::kVersion == 2u && loaded.geom_point_count == 1234567ULL &&
-              (loaded.flags & SceneBundle::kFlagHasSupervision) != 0u && loaded.images.empty(),
-          "Minimal v2 SceneBundle roundtrip mismatch");
+  Require(SceneBundle::kVersion == 3u && loaded.geom_point_count == 1234567ULL &&
+              (loaded.flags & SceneBundle::kFlagHasSupervision) != 0u &&
+              (loaded.flags & SceneBundle::kFlagHasPhotometricInfo) != 0u &&
+              (loaded.flags & SceneBundle::kFlagActiveLight) != 0u && loaded.images.empty(),
+          "Minimal v3 SceneBundle roundtrip mismatch");
+
+  // v3 ImageRecord residual_ev roundtrip: finite values + NaN sentinel + Inf rejection.
+  {
+    SceneBundle res_bundle;
+    res_bundle.flags = SceneBundle::kFlagHasPhotometricInfo;
+    res_bundle.registered_images = 2;
+    res_bundle.selected_images = 2;
+    SceneBundle::ImageRecord r0;
+    r0.name = "L/0001.JPG";
+    r0.camera_id = 1;
+    r0.image_id = 1;
+    r0.residual_ev = 4.16f;
+    SceneBundle::ImageRecord r1;
+    r1.name = "R/0002.JPG";
+    r1.camera_id = 2;
+    r1.image_id = 2;
+    Require(std::isnan(r1.residual_ev), "Default ImageRecord::residual_ev must be NaN, never 0");
+    res_bundle.images = {r0, r1};
+    const fs::path res_path = tmp / "res_scene.dat";
+    WriteSceneBundle(res_path, res_bundle);
+    SceneBundle res_loaded;
+    Require(TryReadSceneBundle(res_path, res_loaded, err),
+            "TryReadSceneBundle must accept v3 finite + NaN residual_ev: " + err);
+    Require(res_loaded.images.size() == 2 &&
+                std::abs(res_loaded.images[0].residual_ev - 4.16f) < 1e-6f &&
+                std::isnan(res_loaded.images[1].residual_ev),
+            "v3 residual_ev finite/NaN roundtrip mismatch");
+
+    SceneBundle inf_bundle = res_bundle;
+    inf_bundle.images[0].residual_ev = std::numeric_limits<float>::infinity();
+    bool threw_inf = false;
+    try {
+      WriteSceneBundle(tmp / "inf_scene.dat", inf_bundle);
+    } catch (const std::runtime_error&) {
+      threw_inf = true;
+    }
+    Require(threw_inf, "WriteSceneBundle must reject infinite residual_ev");
+  }
+
+  // ComputeDiffuseViewEvScale: both passive-light and active-light use reference_ev - exposure_ev,
+  // returning 1.0 when exposure_valid is false.
+  {
+    PhotometricCalibration passive;
+    passive.calibrated = true;
+    passive.active_light = false;
+    passive.reference_ev = -0.93;
+    passive.exposure_ev = {3.23, -0.90, 2.0};
+    passive.exposure_valid = {1, 1, 0};
+    passive.pixel_ev_shift = {0.0, 0.03, 0.0};
+    RequireNearScalar(ComputeDiffuseViewEvScale(passive, 0), std::exp2(-0.93 - 3.23), 1e-12,
+                      "Passive-light diffuse view EV scale must normalize into reference_ev space");
+    RequireNearScalar(ComputeDiffuseViewEvScale(passive, 1), std::exp2(-0.93 - (-0.90)), 1e-12,
+                      "Passive-light normal frame diffuse view EV scale mismatch");
+    RequireNearScalar(ComputeDiffuseViewEvScale(passive, 2), 1.0, 1e-12,
+                      "Invalid exposure frame must return 1.0 EV scale");
+
+    PhotometricCalibration active = passive;
+    active.active_light = true;
+    RequireNearScalar(ComputeDiffuseViewEvScale(active, 0), std::exp2(-0.93 - 3.23), 1e-12,
+                      "Active-light diffuse view EV scale must keep reference_ev - exposure_ev");
+  }
+
+  // ComputeBrightSideReferenceEv:
+  // 1) Dark-heavy bimodal outdoor+indoor scene (70% at +2.6, 30% at -0.9) anchors on sunlit -0.9.
+  // 2) Skewed shoulder scene (like 厦门室内: main peak +0.34, p10 = -0.80) caps at p10 + 0.60.
+  // 3) Small noisy bright outlier tail (5% at -3.0, 95% at 0.0) stays anchored at 0.0.
+  {
+    std::vector<double> bimodal;
+    for (int i = 0; i < 30; ++i)
+      bimodal.push_back(-0.90 + 0.005 * double(i - 15));
+    for (int i = 0; i < 70; ++i)
+      bimodal.push_back(2.60 + 0.004 * double(i - 35));
+    const double ref_bi = ComputeBrightSideReferenceEv(bimodal);
+    Require(ref_bi < -0.70 && ref_bi > -1.10,
+            "Dark-heavy bimodal scene must anchor reference_ev on sunlit bright mode");
+
+    std::vector<double> skewed;
+    for (int i = 0; i < 15; ++i)
+      skewed.push_back(-1.10 + 0.04 * double(i));
+    for (int i = 0; i < 85; ++i)
+      skewed.push_back(0.34 + 0.003 * double(i - 42));
+    const double ref_skew = ComputeBrightSideReferenceEv(skewed);
+    Require(ref_skew <= -0.10,
+            "Skewed bright-shoulder scene must cap reference_ev near p10 + 0.60 EV");
+
+    std::vector<double> outlier;
+    for (int i = 0; i < 5; ++i)
+      outlier.push_back(-3.0);
+    for (int i = 0; i < 95; ++i)
+      outlier.push_back(0.0 + 0.002 * double(i - 47));
+    const double ref_out = ComputeBrightSideReferenceEv(outlier);
+    Require(std::abs(ref_out) < 0.10,
+            "Tiny 5% bright outlier cluster must not hijack reference_ev away from main mode");
+
+    // 4) Non-finite entries (NaN / +/-Inf) must be ignored instead of poisoning reference_ev.
+    std::vector<double> with_nonfinite = bimodal;
+    with_nonfinite.push_back(std::numeric_limits<double>::quiet_NaN());
+    with_nonfinite.push_back(std::numeric_limits<double>::infinity());
+    with_nonfinite.push_back(-std::numeric_limits<double>::infinity());
+    const double ref_nf = ComputeBrightSideReferenceEv(with_nonfinite);
+    Require(std::isfinite(ref_nf) && std::abs(ref_nf - ref_bi) < 1e-12,
+            "ComputeBrightSideReferenceEv must ignore non-finite entries");
+    RequireNearScalar(ComputeBrightSideReferenceEv(
+                          {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}),
+                      0.0, 1e-12,
+                      "ComputeBrightSideReferenceEv must return 0.0 when no finite values exist");
+  }
 
   // Corrupt checksum byte and ensure rejection.
   {

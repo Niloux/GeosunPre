@@ -1048,11 +1048,17 @@ std::vector<double> SmoothWbChannel(const Reconstruction& model, const std::vect
 }
 
 double ComputeKdeMode(const std::vector<double>& vals) {
-  if (vals.empty())
+  std::vector<double> clean;
+  clean.reserve(vals.size());
+  for (const double v : vals) {
+    if (std::isfinite(v))
+      clean.push_back(v);
+  }
+  if (clean.empty())
     return 0.0;
-  auto [it_min, it_max] = std::minmax_element(vals.begin(), vals.end());
+  auto [it_min, it_max] = std::minmax_element(clean.begin(), clean.end());
   const double vmin = *it_min, vmax = *it_max;
-  if (vmax - vmin <= 1e-6 || vals.size() < 2)
+  if (vmax - vmin <= 1e-6 || clean.size() < 2)
     return vmin;
   constexpr int kBins = 400;
   const double inv_2bw2 = 0.5 / (kKdeBandwidthEv * kKdeBandwidthEv);
@@ -1060,7 +1066,7 @@ double ComputeKdeMode(const std::vector<double>& vals) {
   for (int b = 0; b < kBins; ++b) {
     const double g = vmin + (vmax - vmin) * (double(b) / double(kBins - 1));
     double score = 0.0;
-    for (const double v : vals) {
+    for (const double v : clean) {
       const double d = g - v;
       score += std::exp(-d * d * inv_2bw2);
     }
@@ -1073,3 +1079,61 @@ double ComputeKdeMode(const std::vector<double>& vals) {
 }
 
 }  // namespace geosun::photometric_internal
+
+namespace geosun {
+
+double ComputeBrightSideReferenceEv(const std::vector<double>& vals) {
+  using namespace photometric_internal;
+  std::vector<double> clean;
+  clean.reserve(vals.size());
+  for (const double v : vals) {
+    if (std::isfinite(v))
+      clean.push_back(v);
+  }
+  if (clean.empty())
+    return 0.0;
+  auto [it_min, it_max] = std::minmax_element(clean.begin(), clean.end());
+  const double vmin = *it_min, vmax = *it_max;
+  if (vmax - vmin <= 1e-6 || clean.size() < 2)
+    return vmin;
+  constexpr int kBins = 400;
+  const double inv_2bw2 = 0.5 / (kKdeBandwidthEv * kKdeBandwidthEv);
+  std::array<double, kBins> scores{};
+  double max_score = -1.0;
+  int best_bin = 0;
+  for (int b = 0; b < kBins; ++b) {
+    const double g = vmin + (vmax - vmin) * (double(b) / double(kBins - 1));
+    double score = 0.0;
+    for (const double v : clean) {
+      const double d = g - v;
+      score += std::exp(-d * d * inv_2bw2);
+    }
+    scores[size_t(b)] = score;
+    if (score > max_score) {
+      max_score = score;
+      best_bin = b;
+    }
+  }
+  const auto bin_ev = [&](double b_pos) {
+    return vmin + (vmax - vmin) * (b_pos / double(kBins - 1));
+  };
+  double bright_mode = bin_ev(double(best_bin));
+  const double min_mode_score = kRefBrightModeMinHeightRatio * max_score;
+  for (int b = 0; b < kBins;) {
+    const double sc = scores[size_t(b)];
+    int r = b;
+    while (r + 1 < kBins && scores[size_t(r + 1)] == sc)
+      ++r;
+    const bool left_ok = (b == 0) || (scores[size_t(b - 1)] < sc);
+    const bool right_ok = (r == kBins - 1) || (scores[size_t(r + 1)] < sc);
+    if (left_ok && right_ok && sc >= min_mode_score) {
+      bright_mode = bin_ev(0.5 * double(b + r));
+      break;
+    }
+    b = r + 1;
+  }
+  const double p10 = PercentileOf(clean, 0.10);
+  return std::min(bright_mode, p10 + kRefMaxAboveP10Ev);
+}
+
+}  // namespace geosun

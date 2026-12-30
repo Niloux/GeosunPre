@@ -1332,3 +1332,32 @@
 | **`涵洞-v5`** (`832` / `10k` 对标 §58) | `832/832` **PASS** | `0.727 / 1.801` | `6.75 / 25.29` | `82.1%` | **`14.4564`** (vs §58 `14.02`, **`+0.44 dB`**) | **`14.4957`** | **`14.6558`** (`+0.06 dB`) | **`-0.0302`** | `0.4344 / 0.4271` | **`13.97°`** / **`0.02275`** | 端到端含 `dynamic_mask_consistency`（仅 `1.42M` px / `0.021%`），主动补光暗隧零紫斑回退（§48 守恒），`depth_absrel` 再降 `6.4%`；末端 `00427-L..00442-L` 背向手持雷达盲锥局部无点云空洞维持原状 |
 | **`电力-v5`** (`740` / `33k` 全程) | `740/740` **PASS** | `0.560 / 1.610` | `6.73 / 69.96` | `90.5%` | **`17.0640`** (较 `v3` **`+0.21 dB`**) | **`17.3952`** (**`+0.22 dB`**) | **`17.3945`** | **`-0.1035`** | **`0.4547 / 0.4730`** | **`17.35°`** / `0.03378` | 端到端含 `dynamic_mask_consistency` 与右截断天空监督：高空 `[4.5, 18m]` 1–3 px 悬空细导线高斯保留 **`172,893` 颗**（较 `v4` `172,537` 颗 `100.2%` 完整保留，中位不透明度 `0.9114` 连续锐利）、白色电杆顶段实心零黑洞（§54 守恒）、镂空护栏未封孔 |
 | **`树林`** (`635` / `30k` 全程) | `635/635` **PASS** | `0.770 / 1.848` | `20.26 / 66.98` | `90.3%` | **`16.8023`** | **`17.3119`** | **`17.0055`** | — | **`0.5280 / 0.5649`** | `22.69°` / `0.01623` | 密集松林树冠孔隙与远景 `176` 边界干净，树梢上方零暗色飞碟巨盘 |
+
+---
+
+## 67. 跨仓曝光锚点与斜率解耦（`s=1, b=0` + `scene.dat` v3 `residual_ev`）及薄实体前景实心保护（`古建筑` / `日本` / `涵洞` 实景闭环，2026-12-30）
+
+- **问题根因与两轮排障教训**：
+  1. **晴天 PLY 漂白 + `日本` W 型钢护栏变虚（§66 后遗症）**：§66 切线性光 + `PPISP ⊥ BilateralGrid` 正交化后，`PPISP::project_mean()` 强制全帧算术均值为 `0`，将 `日本`（深谷 `residual_ev = +2.95 EV`）与 `古建筑`（暗廊 `+4.3..+5.1 EV`）的右偏均值全局扣成负截距（`b = -1.0..-1.2 EV`），把 919 帧晴天公路拉至 `-0.90 EV`、底色 `SH0` 漂白（`>0.95` 达 `20.97%` / 图 1 周边 `29.57%`）；同时 `c379d60a7` 将 `couple_normal_alpha` 改为 `!value_only_geom`（`false`）后，双面强光比 3 mm 钢板护栏在 `SH0`-only 表达下叠加负 EV 与 `zero_dc_per_image` 跷跷板被掏空为半透明幽灵薄纱（`op_p50 = 0.173, eff_cov = 0.27–0.38`）。
+  2. **中间态反例（`benchmark-20261230` 拆东墙补西墙教训）**：首轮若通过 `points3D.ply` 改按 `-pixel_ev_shift` 着色、被动光禁用 Visit-1 初始化 + 1-epoch warmup、`exposure_l1 = 0.015` 以及 `BilateralGrid` `±2.5 EV / 100×` 硬壁垒把截距 $b$ 拉回 `0`，会同步把多场景 `PPISP` 斜率 $s$ 腰斩打崩（`古建筑` 分块 Stage-1 `s = 0.328` 受 `1.39 EV` Adam 行程硬顶封死、`日本` 66k `span95` 由 `4.00 → 1.13 EV` 萎缩 `72%`、`小场景` 萎缩 `81%`），导致 `古建筑` 亭廊敞口靠 3D 视差套利长出 `117` 颗悬空黑烟漂浮点（`Z∈[1.0,2.3] d≥15cm` 达 `219` 颗），而新增的 `solid_surface_guard` 与 `exposure_bleach_reg` 均证实完全无罪。
+
+- **终版解耦架构（方案 ①：纯物理单曝光 `s=1, b=0` + 定向实心保护）**：
+  - **`GeosunPre`**：
+    1. [src/geometry/photometric.h](../src/geometry/photometric.h) / [src/geometry/static_masks_detectors.cpp](../src/geometry/static_masks_detectors.cpp)：恢复被动光与主动光统一按 `reference_ev - exposure_ev` 着色（保留高光中性 WB 与 `0.92` 软拐点，升级 `kDiffuseViewsFormatVersion = 4`、`photometric_version = 9`），消除初始点云 4 EV 空间亮度撕裂。
+    2. [src/geometry/photometric_solver.cpp](../src/geometry/photometric_solver.cpp) / [src/geometry/photometric.cpp](../src/geometry/photometric.cpp)：新增 `ComputeBrightSideReferenceEv`（过滤非有限值，选取 `>= 25%` 峰值密度的最亮 KDE 众数并封顶 `p10 + 0.60 EV`），被动光锚定亮侧晴天主峰（14 景离线核验：`厦门室内` `-0.53 EV`、`友好医院` `-0.62 EV` 精准回正），主动光（`涵洞`）保持原 KDE 众数不变。
+    3. [src/io/scene_bundle.h](../src/io/scene_bundle.h) / [src/export/bundle_export.cpp](../src/export/bundle_export.cpp) / [docs/output.md](output.md)：`SceneBundle` 升至 `kVersion = 3`，新增 `kFlagHasPhotometricInfo` / `kFlagActiveLight` 标志位及每帧 `float residual_ev`（无效帧显式写 `NaN`，`CheckBundle` 严格回读校验）。
+  - **`GeosunSplat`**：
+    1. [src/io/scene_bundle.hpp](../../GeosunSplat/src/io/scene_bundle.hpp) / [src/training/trainer_step_appearance.cpp](../../GeosunSplat/src/training/trainer_step_appearance.cpp)：支持 `scene.dat` v3 `residual_ev`（兼容 v2 / 纯 COLMAP 回退 Visit-1 冷启动）；由 `kFlagHasPhotometricInfo` / `kFlagActiveLight` 门控 `CameraLightGrid` / `CameraVeilingGlare`（纯被动光关闭，主动光全开）。
+    2. [src/training/components/ppisp.cpp](../../GeosunSplat/src/training/components/ppisp.cpp) / [src/training/kernels/ppisp.cu](../../GeosunSplat/src/training/kernels/ppisp.cu)：按 `residual_ev` 直接初始化 `PPISP`（`warmup = 0`，第 0 步即 `s=1, b=0`，Single 与 Partition Stage-1 彻底消除 Adam 行程上限）；`project_mean()` 升级为先验偏置零均值 `e_i -= mean_valid(e_j - prior_j)`；被动光启用温和先验中心 Charbonnier 锚定 `exposure_prior_reg = 0.006`（主动光 `0.0`，抑制长训弱连通子区斜率过冲而不阻挡坏帧吸收）+ 前景 `exposure_bleach_reg = 4.0`（跳过天空并按整图像素归一化，防负 EV 漂白）；删除过渡态废弃的 `exposure_l1` 字段与旁路。
+    3. [src/training/kernels/bilateral_grid_backward.cu](../../GeosunSplat/src/training/kernels/bilateral_grid_backward.cu)：`zero_dc_per_image` 支撑权重增加 `y_w = min(y_fg, 0.50)` 限幅防局部高光主宰零均值支点，恢复宽松 TV 软边界。
+    4. [src/training/kernels/depth_loss.cu](../../GeosunSplat/src/training/kernels/depth_loss.cu) / [src/training/kernels/depth_distortion_loss.cu](../../GeosunSplat/src/training/kernels/depth_distortion_loss.cu) / [src/training/rasterization/gsplat/Ops.h](../../GeosunSplat/src/training/rasterization/gsplat/Ops.h) / [RasterizeToPixelsFromWorld3DGSBwd{Impl,Micro}.cuh](../../GeosunSplat/src/training/rasterization/gsplat/RasterizeToPixelsFromWorld3DGSBwdMicro.cuh)：新增定向 `solid_surface_guard` / `solid_surface_opacity_pull`（`8%` 后开启，仅在 `Solid Keep 255` 且 `!in_free_space` 的近 LAS 穿透/严重空洞像素上对 `opac ∈ [0.03, 0.85)` 施加单向实心保护）与 `depth_distortion_loss` 穿透前景豁免，并在 `trainer.cpp` 完整纳入显存释放生命周期。
+
+- **双仓单测与三景实测闭环（独立目录 `work/opt1-review-20261230`，对比 `work/benchmark-20261230`）**：
+  - **编译与单测**：`GeosunPre` Dev & Delivery 零警告编译、CTest `2/2` PASS；`GeosunSplat` Dev（CTest `431/431` PASS）与 `windows-delivery`（`gs_train.exe`）零警告编译；旧 `scene.dat` v2 兼容 1500 步实训冒烟零 NaN PASS。
+  - **`古建筑`（53k Single + 8GB Partition）**：`PPISP` 回归 `s = 1.065, b = -0.086, R² = 0.987`（Partition Stage-1 `s = 1.025, b = -0.034`）；走廊 ROI 漂浮点 `d≥40 cm` **`117 → 0`**、`Z∈[1.0,2.3] d≥15 cm` **`219 → 8`**；庭院 `>0.95` 仅 `0.478%`（零漂白）；6 视角 `hole05 = 0.0000`。
+  - **`日本`（66k Single）**：`PPISP` 回归 `s = 1.130, b = -0.198, R² = 0.963`（大车阴影坏帧 `00369-L` 吸收至 `-3.17 EV`）；公路↔山谷过渡区漂浮点 `d≥40 cm` **`83,268 → 12,849`（`-84.6%`）**、`d≥100 cm` **`13,375 → 948`（`-92.9%`）**；公路 `p50 = 0.420`（`>0.95 = 8.21%` 无漂白）；W 型钢护栏 `<=10 cm` 覆盖 **`96.93%`**、`alpha p50 = 0.969`、`hole05 = 0.0000`。
+  - **`涵洞`（38k Single，主动光）**：`active_light = on`、`CameraLightGrid` + `CameraVeilingGlare` 全开启，6 视角 **Aligned PSNR `11.49 → 12.52 dB`（`+1.04 dB`）**、`SSIM 0.448 → 0.502`、`hole05 = 0.0000`，洞内明亮清晰。
+
+- **后续遗留优化项（Deferred Backlog）**：
+  - **方案 ②（训练期保持物理一致 `s=1, b=0` + 导出 PLY / 查看器阶段显式暗部 Tone-Mapping）**：当前方案 ① 为纯物理单曝光 PLY，在 0 EV 裸看下比晴天暗 `4–5 EV` 的无补光灯深暗区（如 `古建筑` 暗廊深处、`日本` 深竹林谷底）按真实物理偏暗（当前已确认可接受）。后续如需让独立导出的 PLY 同时呈现“晴天不过曝 + 0 漂浮点 + 深暗廊道/谷底明亮通透”，严禁在训练期压缩 `PPISP` 斜率（必生遮光漂浮帘），应保持训练期物理守恒，仅在**导出 PLY / 查看器阶段**叠加可控暗部提亮曲线或基于邻域相机 `PPISP EV` 的 3D 空间局部影调烘焙（几何与不透明度已冻结，零漂浮风险）。
+  - 另记：`日本` Partition (8GB)、`厦门室内` 下游实训及全量 15 场景回归待按需安排；`GeosunPre` 既有无关单测 `Batch4_P2EdgeCasesAndRegressions`（`DynamicLasFilter::FilterChunk` 高负载并发偶发竞态）待单独排查。
