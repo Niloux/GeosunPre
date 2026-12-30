@@ -1003,6 +1003,55 @@ void TestSupervisionIndoorOutOfBoxMapsStaticOnlyToIgnore() {
     const uint8_t v = mask.bytes[i];
     Require(v == 0 || v == 255, "Indoor mask must remain strictly {0, 255}");
   }
+
+  // Regression guard for BuildIndoorSkyIgnoreGrid: a narrow indoor clerestory window opening to
+  // outdoor sky (raw geo_sky 6 rows x 12 cols -> 2x8 = 16 grid pixels after 5x5 ellipse erosion,
+  // exact OutOfBoxMinCompArea = 16 boundary) must NOT suffer an unintended second 3x3 erosion that
+  // would erase 2-row clerestory panes to 0 pixels, while sub-16-px specks stay filtered out.
+  Camera src;
+  src.label = "L";
+  src.width = 128;
+  src.height = 128;
+  src.params = {40.0, 40.0, 64.0, 64.0, 0.0, 0.0, 0.0, 0.0};
+  src.principal_offset = {0.0, 0.0};
+  const Camera sup_grid = MapCamera(src, 64);
+
+  Eigen::Matrix3d r_cw;
+  r_cw << 0.0, -1.0,  0.0,
+          0.0,  0.0, -1.0,
+          1.0,  0.0,  0.0;
+  Pose pose;
+  pose.Set(Eigen::Quaterniond(r_cw), Eigen::Vector3d::Zero());
+
+  Image geo_sky = Image::Create(64, 64, 1, PixelType::U8, true);
+  // Clerestory window in upper hemisphere (y in [8, 14), x in [22, 34)): 5x5 ellipse erosion
+  // trims 2 px on each side -> y in [10, 12), x in [24, 32) = 2 * 8 = 16 grid pixels.
+  for (int y = 8; y < 14; ++y)
+    for (int x = 22; x < 34; ++x)
+      geo_sky.At<uint8_t>(y, x) = 255;
+  // Sub-threshold sky speck (5x5 -> 1 px after 5x5 erosion < 16) must be rejected.
+  for (int y = 8; y < 13; ++y)
+    for (int x = 44; x < 49; ++x)
+      geo_sky.At<uint8_t>(y, x) = 255;
+
+  Image raw_ignore = Image::Create(64, 64, 1, PixelType::U8, true);
+  Image indoor_full = Image::Create(128, 128, 1, PixelType::U8, false);
+  std::fill(indoor_full.bytes.begin(), indoor_full.bytes.end(), uint8_t(255));
+
+  const Image sky_ignore_grid = BuildIndoorWindowSkyIgnoreGrid(
+      src, sup_grid, pose, geo_sky, nullptr, indoor_full, raw_ignore);
+  Require(CountNonZero(sky_ignore_grid) == 16,
+          "Expected narrow 2x8 post-erosion indoor clerestory window sky pane (16 px) to be "
+          "preserved intact without extra 3x3 erosion");
+  Require(sky_ignore_grid.At<uint8_t>(10, 28) == 255 && sky_ignore_grid.At<uint8_t>(11, 28) == 255,
+          "Clerestory window sky rows must remain marked 255 in indoor ignore grid");
+  Require(sky_ignore_grid.At<uint8_t>(10, 46) == 0,
+          "Sub-16-px sky speck must be rejected by connected-component filter");
+
+  const uint64_t sky_ignored_full = ApplyIndoorOutOfBoxGridToMask(sky_ignore_grid, indoor_full);
+  Require(sky_ignored_full == 64, "Expected 16 grid pixels (2x scale) to ignore 64 full-res pixels");
+  for (uint8_t v : indoor_full.bytes)
+    Require(v == 0 || v == 255, "Indoor window-sky masked output must stay strictly {0, 255}");
 }
 
 
@@ -1038,8 +1087,12 @@ void TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly() {
     for (int x = 0; x < 8; ++x)
       raw_ignore_grid.At<uint8_t>(y, x) = 255;
 
-  // OOB patch covering right side of the solid lower hemisphere (grid x in [36, 56), y in [40, 60)).
+  // OOB patch covering both above-horizon distant building (grid y in [18, 28), x in [48, 60))
+  // and right side of the solid lower hemisphere (grid x in [36, 56), y in [40, 60)).
   Image oob_grid = Image::Create(64, 64, 1, PixelType::U8, true);
+  for (int y = 18; y < 28; ++y)
+    for (int x = 48; x < 60; ++x)
+      oob_grid.At<uint8_t>(y, x) = 255;
   for (int y = 40; y < 60; ++y)
     for (int x = 36; x < 56; ++x)
       oob_grid.At<uint8_t>(y, x) = 255;
@@ -1065,25 +1118,54 @@ void TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly() {
 
   uint64_t final_zeros = 0;
   for (uint8_t v : full_mask.bytes) {
-    Require(v == 0 || v == 128 || v == 192 || v == 255,
-            "Outdoor fused mask must stay strictly in {0, 128, 192, 255}");
+    Require(v == 0 || v == 128 || v == kMaskExteriorTransition || v == 192 || v == 255,
+            "Outdoor fused mask must stay strictly in {0, 128, 176, 192, 255}");
     if (v == 0)
       ++final_zeros;
   }
   Require(final_zeros == initial_zeros,
           "Outdoor OOB must never punch new 0 (Ignore) holes into static 255 pixels");
   Require(summary.sky_promoted > 0, "Expected upper geo_sky patch to promote 255 -> 128");
-  Require(summary.oob_demoted > 0, "Expected outdoor OOB patch to demote Solid 255 -> Transition 192");
+  Require(summary.oob_demoted > 0,
+          "Expected outdoor OOB patches to encode into 176 (Exterior Transition Keep)");
   Require(summary.solid_keep > 0, "Expected uncovered lower-hemisphere ground to stay Solid 255");
-  // Spot-check interior of OOB patch (full-res x in [76..108], y in [84..116]) -> strictly 192.
-  Require(full_mask.At<uint8_t>(96, 88) == 192,
-          "Outdoor OOB pixel must be demoted to 192 (Transition Keep)");
+  // Spot-check interior of lower-hemisphere OOB patch -> strictly 176.
+  Require(full_mask.At<uint8_t>(96, 88) == kMaskExteriorTransition,
+          "Outdoor lower-hemisphere OOB pixel must be encoded as 176 (Exterior Transition Keep)");
+  // Spot-check interior of above-horizon OOB distant building (grid x=54, y=22 -> full x=108, y=44) -> strictly 176.
+  Require(full_mask.At<uint8_t>(44, 108) == kMaskExteriorTransition,
+          "Outdoor above-horizon OOB building pixel must be encoded as 176 (Exterior Transition Keep)");
+  // Spot-check uncovered above-horizon in-box no-LAS foreground (grid x=12, y=22 -> full x=24, y=44) -> strictly 192.
+  Require(full_mask.At<uint8_t>(44, 24) == 192,
+          "Uncovered in-box above-horizon no-LAS pixel must remain 192 (In-Box Transition Keep)");
   // Spot-check uncovered lower-hemisphere solid ground (full-res x=32, y=96) -> strictly 255.
   Require(full_mask.At<uint8_t>(96, 32) == 255,
           "Uncovered solid ground pixel must remain 255 (Solid Keep)");
   // Spot-check promoted geo_sky center (grid x=32, y=14 -> full-res x=64, y=28) -> strictly 128.
   Require(full_mask.At<uint8_t>(28, 64) == 128,
           "Upper geo_sky center must be promoted to 128 (Sky)");
+
+  // Sky-touching OOB silhouette check: when an out-of-box distant building directly abuts 128 Sky,
+  // sky_rim_full must NOT promote the OOB building's upper edge from 176 back to 192.
+  Image sky_adj_oob = Image::Create(64, 64, 1, PixelType::U8, true);
+  for (int y = 4; y < 16; ++y)
+    for (int x = 48; x < 62; ++x)
+      sky_adj_oob.At<uint8_t>(y, x) = 255;
+  Image sky_adj_mask = Image::Create(128, 128, 1, PixelType::U8, false);
+  std::fill(sky_adj_mask.bytes.begin(), sky_adj_mask.bytes.end(), uint8_t(255));
+  for (int y = 0; y < 8; ++y)
+    for (int x = 96; x < 124; ++x)
+      sky_adj_mask.At<uint8_t>(y, x) = 128;
+  (void)FuseOutdoorMaskInPlace(
+      src, grid, pose, Image::Create(64, 64, 1, PixelType::U8, true), geo_invalid, geo_see_through,
+      nullptr, nullptr, nullptr, &sky_adj_oob, raw_ignore_grid, sky_adj_mask);
+  for (int y = 8; y <= 11; ++y) {
+    Require(sky_adj_mask.At<uint8_t>(y, 108) == kMaskExteriorTransition,
+            "Sky-adjacent OOB building rim must stay 176 (Exterior Transition), never leak 192");
+  }
+  // Meanwhile, in-box foreground adjacent to 128 Sky (x=94, y=6, outside OOB) still gets 192 rim.
+  Require(sky_adj_mask.At<uint8_t>(6, 95) == 192,
+          "In-box foreground adjacent to 128 Sky must preserve 192 anti-aliasing rim");
 }
 
 
@@ -6750,6 +6832,446 @@ void TestSupervisionWritePoolDrainAllNeverDropsLastResultOrError() {
       Require(seen[size_t(i)] == 1,
               "BoundedResultPool stress missing/duplicate id " + std::to_string(i));
   }
+}
+
+void TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion() {
+  TempDirGuard tmp("dyn_las_v3");
+  Camera cam0;
+  cam0.label = "L";
+  cam0.width = 256;
+  cam0.height = 256;
+  cam0.params = {100.0, 100.0, 128.0, 128.0, 0.0, 0.0, 0.0, 0.0};
+
+  // Scenario 1: Foreground static pillar occlusion immunity (single-window synchronous frames).
+  // Frame 0 (t=100.0) stands at (0, 0, 0) behind a static pillar at z=2.5 m (mask=255 everywhere);
+  // Frame 1 (t=100.2) stands sideways at (2.0, 0, 3.0) with an unobstructed view of the dynamic
+  // person at (0, 0, 7.0) (projected into dynamic mask==0). Without static_zbuf occlusion gating,
+  // Frame 0's foreground pillar ray grants false static confirmation to (0, 0, 7.0)!
+  {
+    Scene scene;
+    Reconstruction model;
+    model.cameras = {cam0};
+    scene.images.resize(2);
+    model.images.resize(2);
+    for (uint32_t i = 0; i < 2; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].week = 2447;
+      scene.images[i].seconds = 100.0 + 0.2 * double(i);
+      scene.images[i].name = "L/occ_" + std::to_string(i) + ".JPG";
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+    }
+    model.images[0].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+    // Frame 1 at (2.0, 0, 3.0) looking along +Z: person at (0, 0, 7.0) has xc = (-2.0, 0, 4.0).
+    model.images[1].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-2.0, 0.0, -3.0));
+
+    auto make_valid_mask = []() {
+      Image m = Image::Create(256, 256, 1, PixelType::U8, true);
+      for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 256; ++x)
+          if (std::hypot(x - 128.0, y - 128.0) <= 118.0)
+            m.At<uint8_t>(y, x) = 255;
+      return m;
+    };
+    WriteImage(MaskCacheFile(tmp.path, 0), make_valid_mask());
+    Image m1 = make_valid_mask();
+    // Project xc = (-2.0, 0, 4.0): theta = atan2(2, 4) = 0.46365 => u = 128 - 46.365 = 81.6, v = 128.
+    for (int y = 104; y < 152; ++y)
+      for (int x = 60; x < 104; ++x)
+        m1.At<uint8_t>(y, x) = 0;
+    WriteImage(MaskCacheFile(tmp.path, 1), m1);
+
+    LasHeader h;
+    h.format = 3;
+    h.scale = Eigen::Vector3d(0.001, 0.001, 0.001);
+    h.origin = Eigen::Vector3d::Zero();
+    auto make_pt = [&](double x, double y, double z, double t) {
+      LasPoint p;
+      p.raw = {int32_t(std::llround(x * 1000.0)), int32_t(std::llround(y * 1000.0)),
+               int32_t(std::llround(z * 1000.0))};
+      p.gps_time = t;
+      return p;
+    };
+
+    std::vector<LasPoint> chunk;
+    // Dense foreground static pillar at z = 2.5 m around center ray of Frame 0.
+    for (int iy = -3; iy <= 3; ++iy)
+      for (int ix = -3; ix <= 3; ++ix)
+        chunk.push_back(make_pt(ix * 0.03, iy * 0.03, 2.50, 100.1));
+    const size_t person_idx = chunk.size();
+    chunk.push_back(make_pt(0.0, 0.0, 7.00, 100.1));  // Behind pillar in Frame 0, dynamic in Frame 1!
+
+    DynamicLasFilter filter(scene, model, tmp.path, 0.0);
+    std::vector<uint8_t> drop;
+    filter.FilterChunk(h, chunk, drop, 2);
+    for (size_t i = 0; i < person_idx; ++i)
+      Require(drop[i] == 0, "Foreground static pillar points must be preserved");
+    Require(drop[person_idx] == 1,
+            "Dynamic person occluded by foreground pillar in Frame 0 must still be culled by Frame 1");
+  }
+
+  // Scenario 2: Multi-episode wooden bench + seated people (Pass 1 empty bench at d=3.5 m,
+  // Pass 2 & Pass 4 seated person missed by far d=14.0 m segmentation state==0, Pass 3 close
+  // d=3.5 m dynamic segmentation state==1 with dilated mask overlapping the wooden bench top).
+  {
+    const fs::path masks2 = tmp.path / "bench_masks";
+    fs::create_directories(masks2);
+    Scene scene;
+    Reconstruction model;
+    model.cameras = {cam0};
+    // 5 episodes: Pass 1 (t=100, d=3.5m empty bench), Pass 2 (t=130, d=14m far miss),
+    // Pass 3 (t=160, d=3.5m close dynamic), Pass 3b (t=175, d=15m far miss between two LAS sweeps
+    // with zero simultaneous LAS hits), Pass 4 (t=190, d=14m far miss).
+    const std::array<double, 5> pass_t{100.0, 130.0, 160.0, 175.0, 190.0};
+    const std::array<double, 5> cam_z{-3.5, -14.0, -3.5, -15.0, -14.0};
+    scene.images.resize(5);
+    model.images.resize(5);
+    for (uint32_t i = 0; i < 5; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].week = 2447;
+      scene.images[i].seconds = pass_t[i];
+      scene.images[i].name = "L/pass_" + std::to_string(i) + ".JPG";
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0.0, 0.0, -cam_z[i]));
+
+      Image m = Image::Create(256, 256, 1, PixelType::U8, true);
+      for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 256; ++x)
+          if (std::hypot(x - 128.0, y - 128.0) <= 118.0)
+            m.At<uint8_t>(y, x) = 255;
+      if (i == 2) {
+        // Only close Pass 3 (t=160, d=3.5 m) segments the seated person, and its dilated dynamic
+        // mask overlaps the wooden bench at y=0 as well as the torso at y=-0.45 m!
+        for (int y = 96; y < 148; ++y)
+          for (int x = 104; x < 152; ++x)
+            m.At<uint8_t>(y, x) = 0;
+      }
+      WriteImage(MaskCacheFile(masks2, i), m);
+    }
+
+    LasHeader h;
+    h.format = 3;
+    h.scale = Eigen::Vector3d(0.001, 0.001, 0.001);
+    h.origin = Eigen::Vector3d::Zero();
+
+    std::vector<Vec3i> coords;
+    std::vector<float> gps_rel;
+    const double gps_t0 = 100.0;
+    auto push_pt = [&](double x, double y, double z, double abs_t) {
+      coords.push_back(Vec3i{int32_t(std::llround(x * 1000.0)), int32_t(std::llround(y * 1000.0)),
+                             int32_t(std::llround(z * 1000.0))});
+      gps_rel.push_back(float(abs_t - gps_t0));
+    };
+
+    // [0..24): Pass 1 empty wooden bench at y = +0.02 m, z = 0.0 m (d = 3.5 m in Pass 1) -> MUST 100% SURVIVE!
+    for (int k = 0; k < 24; ++k)
+      push_pt((k - 12) * 0.005, 0.02, 0.0, 100.05);
+    const size_t n_bench_pass1 = coords.size();
+
+    // [24..48): Seated person torso above bench at y = -0.45 m, z = 0.0 m scanned during Pass 2 (far miss t=130),
+    //           Pass 3 (close dynamic t=160), and Pass 4 (far miss t=190) -> ALL MUST BE CULLED!
+    for (int k = 0; k < 8; ++k)
+      push_pt((k - 4) * 0.005, -0.45, 0.0, 130.05);  // Pass 2 far miss (14 m)
+    for (int k = 0; k < 8; ++k)
+      push_pt((k - 4) * 0.005, -0.45, 0.0, 160.05);  // Pass 3 close dynamic (3.5 m)
+    for (int k = 0; k < 8; ++k)
+      push_pt((k - 4) * 0.005, -0.45, 0.0, 190.05);  // Pass 4 far miss (14 m)
+    // Posture-sway far-only points (+11 cm shift into adjacent 6 cm voxel, hit ONLY during far
+    // 14 m Pass 4 miss and never seen in close Pass 1 or Pass 3) -> MUST ALSO BE CULLED!
+    for (int k = 0; k < 4; ++k)
+      push_pt((k - 2) * 0.005, -0.56, 0.0, 190.05);
+
+    const fs::path c_path = tmp.path / "bench_coords.bin";
+    const fs::path g_path = tmp.path / "bench_gps.bin";
+    {
+      std::ofstream co(c_path, std::ios::binary | std::ios::trunc);
+      std::ofstream go(g_path, std::ios::binary | std::ios::trunc);
+      co.write(reinterpret_cast<const char*>(coords.data()),
+               std::streamsize(coords.size() * sizeof(Vec3i)));
+      go.write(reinterpret_cast<const char*>(gps_rel.data()),
+               std::streamsize(gps_rel.size() * sizeof(float)));
+    }
+
+    DynamicLasFilter filter(scene, model, masks2, 0.0);
+    filter.PrimeFromPackedCache(h, c_path, g_path, gps_t0, coords.size(), 2);
+    Require(filter.IsPrimed() && filter.Stats().synced_gps_time,
+            "DynamicLasFilter::PrimeFromPackedCache must prime 3D voxel table");
+
+    std::vector<uint8_t> drop;
+    uint64_t near_c = 0, sync_c = 0;
+    filter.FilterPackedPointsConst(h, coords.data(), sizeof(Vec3i), gps_t0, gps_rel.data(),
+                                   coords.size(), drop, near_c, sync_c, 2);
+    for (size_t i = 0; i < n_bench_pass1; ++i)
+      Require(drop[i] == 0, "Pass 1 wooden bench point must suffer 0% false erosion");
+    for (size_t i = n_bench_pass1; i < coords.size(); ++i)
+      Require(drop[i] == 1,
+              "Seated person points across Pass 2/3/4 (including 14 m far misses) must be culled");
+
+    // Also verify >100M voxel-deduped surfel interval {min_t = Pass 2 (30 s), max_t = Pass 4 (90 s)}
+    // (where both endpoints were 14 m far misses and Pass 3 was an interior timestamp!) is culled
+    // on the seated torso while preserved on the wooden bench ({min_t = Pass 1 (0 s), max_t = Pass 3 (60 s)}).
+    const std::vector<Vec3i> dedup_raws{
+        coords[0],               // Wooden bench hit in Pass 1 and Pass 3 -> KEEP
+        coords[n_bench_pass1],   // Seated torso hit in Pass 2, Pass 3, Pass 4 -> DROP
+    };
+    const std::vector<Vec2f> dedup_intervals{
+        {0.05f, 60.05f},
+        {30.05f, 90.05f},
+    };
+    std::vector<uint8_t> dedup_drop;
+    filter.FilterRawPointsFromRelIntervals(h, dedup_raws.data(), sizeof(Vec3i), gps_t0,
+                                           dedup_intervals.data(), dedup_raws.size(), dedup_drop,
+                                           near_c, sync_c, 2);
+    Require(dedup_drop.size() == 2 && dedup_drop[0] == 0 && dedup_drop[1] == 1,
+            "Primed interval filter must preserve bench surfel and cull Pass 2..4 seated surfel");
+
+    // Verify 3D -> 2D synchronous dynamic mask consistency (BuildDynamicOcclusionGrid):
+    //   (a) Pass 1 (t=100, empty bench): 0 pixels masked.
+    //   (b) Pass 2 (t=130, 14 m far miss), Pass 3b (t=175, 15 m inter-sweep far miss with
+    //       time-merged Pass-1 back wall las_depth = 17.5 m behind the 15 m person!), and
+    //       Pass 4 (t=190, 14 m far miss): seated torso projected pixels are masked to 255 -> 0
+    //       in full_mask while wooden bench pixels at y=128 stay untouched.
+    //   (c) Foreground static red pillar (las_depth = 3.5 m < 14 m seated person) shields the
+    //       pillar silhouette with 0 false masking.
+    Require(filter.DynamicClusterCount() == 1,
+            "Expected seated torso + posture-sway voxels to form 1 unified 4D dynamic cluster");
+    const Image occ_pass1 =
+        filter.BuildDynamicOcclusionGrid(0, cam0, model.images[0].pose, nullptr, 1, nullptr);
+    Require(occ_pass1.Empty() || CountNonZero(occ_pass1) == 0,
+            "Empty-bench Pass 1 must suffer 0 pixels of 2D dynamic occlusion masking");
+
+    Image back_wall_las = Image::Create(256, 256, 1, PixelType::F32, false);
+    std::fill(back_wall_las.Data<float>(), back_wall_las.Data<float>() + 256 * 256, 17.5f);
+    for (uint32_t fid : {1u, 3u, 4u}) {
+      const Image occ_far = filter.BuildDynamicOcclusionGrid(
+          fid, cam0, model.images[fid].pose, nullptr, 1, &back_wall_las);
+      Require(!occ_far.Empty() && CountNonZero(occ_far) > 0,
+              "Far-pass 2D segmentation miss (including inter-sweep frame) must be masked");
+      // Torso at y = -0.45 m from cam_z = -14..-15 m projects ~3.2..3.5 px above principal point
+      // (128, 125), whereas wooden bench at y = +0.02 m projects at (128, 128..129).
+      const int torso_y = (fid == 3u) ? 125 : 124;
+      Require(occ_far.At<uint8_t>(torso_y, 128) == 255,
+              "Seated person torso projection must be marked 255 in BuildDynamicOcclusionGrid");
+      Require(occ_far.At<uint8_t>(131, 128) == 0,
+              "Static wooden bench below seated torso must remain 0 in BuildDynamicOcclusionGrid");
+      Image full_m = Image::Create(256, 256, 1, PixelType::U8, false);
+      std::fill(full_m.bytes.begin(), full_m.bytes.end(), uint8_t(255));
+      const uint64_t masked_px = ApplyIndoorOutOfBoxGridToMask(occ_far, full_m);
+      Require(masked_px > 0 && full_m.At<uint8_t>(torso_y, 128) == 0 &&
+                  full_m.At<uint8_t>(131, 128) == 255,
+              "ApplyIndoorOutOfBoxGridToMask must map active dynamic projection to 0 in .gsmk");
+    }
+
+    Image fg_pillar_las = back_wall_las;
+    for (int y = 115; y <= 135; ++y)
+      for (int x = 118; x <= 138; ++x)
+        fg_pillar_las.At<float>(y, x) = 3.5f;  // Static red pillar in front of 14 m seated person!
+    const Image occ_shielded = filter.BuildDynamicOcclusionGrid(
+        4, cam0, model.images[4].pose, nullptr, 1, &fg_pillar_las);
+    Require(occ_shielded.Empty() || CountNonZero(occ_shielded) == 0,
+            "Foreground static pillar (3.5 m < 14 m dynamic voxel) must 100% shield 2D mask");
+  }
+
+  // Scenario 3: Walking pedestrian trail across a close static door (z = 2.8 m) + near-camera
+  // giant foreground operator silhouette occluding a distant static roof eave (z = 12.0 m).
+  //   (a) Pedestrian walks from x = -2.0 m (t=100) through x = 0.0 m (t=102) to x = +2.0 m (t=104)
+  //       at z = 1.5 m (contiguous 12 cm step trail). At t=100 and t=104, the vacated center door
+  //       around pixel (128, 128) (x = 0, z = 2.8 m, confident static state==0 with synchronous
+  //       pass-through LiDAR hits on the door) must suffer 0 false dynamic occlusion pixels.
+  //   (b) Static roof eave at (0.0, -2.5, 12.0) grazed by LiDAR only at t=110.05 while Frame 5
+  //       (t=110.0) has a giant near-camera operator silhouette (130x130 px state==1) covering the
+  //       sightline, whereas Frames 0..4 see the roof eave cleanly static: roof eave points must
+  //       NOT be culled in 3D nor masked in 2D.
+  {
+    const fs::path masks3 = tmp.path / "walk_trail_masks";
+    fs::create_directories(masks3);
+    Scene scene;
+    Reconstruction model;
+    model.cameras = {cam0};
+    const std::array<double, 6> ft{100.0, 101.0, 102.0, 103.0, 104.0, 110.0};
+    const std::array<double, 5> ped_x{-2.0, -1.0, 0.0, +1.0, +2.0};
+    scene.images.resize(6);
+    model.images.resize(6);
+    for (uint32_t i = 0; i < 6; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].week = 2447;
+      scene.images[i].seconds = ft[i];
+      scene.images[i].name = "L/walk_" + std::to_string(i) + ".JPG";
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+
+      Image m = Image::Create(256, 256, 1, PixelType::U8, true);
+      for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 256; ++x)
+          if (std::hypot(x - 128.0, y - 128.0) <= 118.0)
+            m.At<uint8_t>(y, x) = 255;
+      if (i < 5) {
+        // Project pedestrian at (ped_x[i], 0.0, 1.5) onto cam0 (f=100, c=128) with ~24 px half-width.
+        const double r = std::abs(ped_x[i]);
+        const double theta = std::atan2(r, 1.5);
+        const int u_ped = int(std::lround(128.0 + (ped_x[i] >= 0.0 ? 1.0 : -1.0) * 100.0 * theta));
+        for (int y = 100; y <= 156; ++y)
+          for (int x = std::max(0, u_ped - 22); x <= std::min(255, u_ped + 22); ++x)
+            m.At<uint8_t>(y, x) = 0;
+      } else {
+        // Frame 5 (t=110.0): giant near-camera operator silhouette covering [60..196, 40..176]
+        // (occluding distant roof eave at (0, -2.5, 12.0) -> u=128, v=128 - 20.5 = 107.5).
+        for (int y = 40; y <= 176; ++y)
+          for (int x = 60; x <= 196; ++x)
+            m.At<uint8_t>(y, x) = 0;
+      }
+      WriteImage(MaskCacheFile(masks3, i), m);
+    }
+
+    LasHeader h;
+    h.format = 3;
+    h.scale = Eigen::Vector3d(0.001, 0.001, 0.001);
+    h.origin = Eigen::Vector3d::Zero();
+    std::vector<Vec3i> coords;
+    std::vector<float> gps_rel;
+    const double gps_t0 = 100.0;
+    auto push_pt = [&](double x, double y, double z, double abs_t) {
+      coords.push_back(Vec3i{int32_t(std::llround(x * 1000.0)), int32_t(std::llround(y * 1000.0)),
+                             int32_t(std::llround(z * 1000.0))});
+      gps_rel.push_back(float(abs_t - gps_t0));
+    };
+
+    // Synchronous static door behind walkway at z = 2.8 m (x in [-0.4, +0.4], y in [-0.4, +0.4])
+    // scanned at t = 100.05 and t = 104.05 when center door is unoccluded.
+    for (double td : {100.05, 104.05}) {
+      for (int iy = -4; iy <= 4; ++iy)
+        for (int ix = -4; ix <= 4; ++ix)
+          push_pt(ix * 0.10, iy * 0.10, 2.80, td);
+    }
+    const size_t roof_start = coords.size();
+    // Distant static roof eave at (0, -2.5, 12.0) grazed ONLY at t = 110.05 behind giant operator mask!
+    for (int k = -3; k <= 3; ++k)
+      push_pt(k * 0.04, -2.50, 12.00, 110.05);
+    const size_t roof_end = coords.size();
+
+    // Contiguous 10 cm-spaced walking trail from x = -2.0 m (t=100.0) to x = +2.0 m (t=104.0) at z = 1.5 m.
+    for (int step = 0; step <= 40; ++step) {
+      const double xw = -2.0 + 0.10 * double(step);
+      const double tw = 100.0 + 0.10 * double(step);
+      for (int iy = -1; iy <= 1; ++iy)
+        push_pt(xw, iy * 0.06, 1.50, tw);
+    }
+
+    const fs::path c_path = tmp.path / "walk_coords.bin";
+    const fs::path g_path = tmp.path / "walk_gps.bin";
+    {
+      std::ofstream co(c_path, std::ios::binary | std::ios::trunc);
+      std::ofstream go(g_path, std::ios::binary | std::ios::trunc);
+      co.write(reinterpret_cast<const char*>(coords.data()),
+               std::streamsize(coords.size() * sizeof(Vec3i)));
+      go.write(reinterpret_cast<const char*>(gps_rel.data()),
+               std::streamsize(gps_rel.size() * sizeof(float)));
+    }
+
+    DynamicLasFilter filter(scene, model, masks3, 0.0);
+    filter.PrimeFromPackedCache(h, c_path, g_path, gps_t0, coords.size(), 2);
+
+    std::vector<uint8_t> drop;
+    uint64_t near_c = 0, sync_c = 0;
+    filter.FilterPackedPointsConst(h, coords.data(), sizeof(Vec3i), gps_t0, gps_rel.data(),
+                                   coords.size(), drop, near_c, sync_c, 2);
+    for (size_t i = roof_start; i < roof_end; ++i) {
+      Require(drop[i] == 0,
+              "Distant static roof eave behind near-camera giant operator silhouette must survive");
+    }
+
+    Image door_las = Image::Create(256, 256, 1, PixelType::F32, false);
+    std::fill(door_las.Data<float>(), door_las.Data<float>() + 256 * 256, 2.80f);
+    for (uint32_t fid : {0u, 4u}) {
+      const Image occ =
+          filter.BuildDynamicOcclusionGrid(fid, cam0, model.images[fid].pose, nullptr, 1, &door_las);
+      const bool center_masked = !occ.Empty() && occ.At<uint8_t>(128, 128) != 0;
+      Require(!center_masked,
+              "Vacated close-range static door (x=0, z=2.8m) must suffer 0 false walking-trail masking");
+      const bool roof_masked = !occ.Empty() && occ.At<uint8_t>(108, 128) != 0;
+      Require(!roof_masked,
+              "Distant static roof eave must suffer 0 false 2D occlusion masking");
+    }
+  }
+}
+
+void TestSupervisionLasSolidFretworkPassthroughAndBlindGlareVeto() {
+  constexpr int W = 96, H = 96;
+  constexpr double kFocal = 305.0;  // Matches 1024-grid fisheye focal length in 古建筑.
+  Image las = Image::Create(W, H, 1, PixelType::F32, true);
+  Image md = Image::Create(W, H, 1, PixelType::F32, true);
+  Image inv = Image::Create(W, H, 1, PixelType::U8, true);
+  Image blind = Image::Create(W, H, 1, PixelType::U8, true);
+
+  // 1) Carved wooden fretwork (挂落) at d = 5.35 m [8..44, 8..44) with 3x3 hollow openings every
+  //    6 px where smooth monocular depth bridges across at 5.35 m while LiDAR penetrates through
+  //    the openings to the rear eave beam at 5.95 m (+0.60 m < old 0.15*5.35 = 0.80 m tolerance!).
+  for (int y = 8; y < 44; ++y) {
+    for (int x = 8; x < 44; ++x) {
+      md.At<float>(y, x) = 5.35f;
+      const bool in_hole = ((x - 8) % 6 >= 2 && (x - 8) % 6 <= 4 &&
+                            (y - 8) % 6 >= 2 && (y - 8) % 6 <= 4);
+      las.At<float>(y, x) = in_hole ? 5.95f : 5.35f;
+    }
+  }
+
+  // 2) Overexposed sky/glare fretwork opening [16..21, 60..65) (5x5 hole, las == 0, rgb_blind == 255)
+  //    surrounded by wooden frame [8..32, 52..76) at d = 5.35 m with smooth metric_depth = 5.35 m.
+  for (int y = 8; y < 32; ++y) {
+    for (int x = 52; x < 76; ++x) {
+      md.At<float>(y, x) = 5.35f;
+      const bool glare_hole = (y >= 17 && y <= 19 && x >= 61 && x <= 63);
+      if (glare_hole) {
+        las.At<float>(y, x) = 0.0f;
+        blind.At<uint8_t>(y, x) = 255;
+      } else {
+        las.At<float>(y, x) = 5.35f;
+      }
+    }
+  }
+
+  // 3) Dark tunnel wall [54..88, 12..46) at d = 2.0 m with rgb_blind == 255 AND sparse 2-px LAS
+  //    hits (every 3x3 window still contains foreground LAS support -> MUST bridge >= 95% Solid!).
+  for (int y = 54; y < 88; ++y) {
+    for (int x = 12; x < 46; ++x) {
+      md.At<float>(y, x) = 2.0f;
+      blind.At<uint8_t>(y, x) = 255;
+      if ((x % 2 == 0) && (y % 2 == 0))
+        las.At<float>(y, x) = 2.0f;
+    }
+  }
+
+  const Image solid = BuildLasSolidGrid(&las, &md, inv, kFocal, blind);
+
+  int fretwork_hole_solid = 0;
+  for (int y = 10; y < 42; ++y) {
+    for (int x = 10; x < 42; ++x) {
+      const bool in_hole = ((x - 8) % 6 >= 2 && (x - 8) % 6 <= 4 &&
+                            (y - 8) % 6 >= 2 && (y - 8) % 6 <= 4);
+      if (in_hole && solid.At<uint8_t>(y, x) != 0)
+        ++fretwork_hole_solid;
+    }
+  }
+  Require(fretwork_hole_solid == 0,
+          "Carved wooden fretwork openings with +0.60 m pass-through LiDAR returns must stay 0% Solid");
+  Require(solid.At<uint8_t>(18, 62) == 0,
+          "Overexposed rgb_blind hole with zero 3x3 LAS support must not be bridged to Solid");
+
+  int dark_tot = 0, dark_solid = 0;
+  for (int y = 62; y < 80; ++y) {
+    for (int x = 20; x < 38; ++x) {
+      ++dark_tot;
+      if (solid.At<uint8_t>(y, x) != 0)
+        ++dark_solid;
+    }
+  }
+  Require(dark_solid * 20 >= dark_tot * 19,
+          "Dark wall with sparse 2-px LAS support must still bridge to >= 95% Solid");
 }
 
 }  // namespace geosun

@@ -1833,18 +1833,24 @@ void TestBatch3DeliveryCheckBundleAndInvariants() {
   }
   WriteImage(mask0, mask);
 
-  // 1c) Outdoor delivery bundle (kFlagHasSolidMaskBand != 0) allows {0, 128, 192, 255},
-  //     rejects {64, 96, 200}.
+  // 1c) Outdoor delivery bundle (kFlagHasSolidMaskBand != 0) allows {0, 128, 176, 192, 255},
+  //     rejects {64, 96, 200}, while indoor rejects 176 as well.
   {
+    WriteImage(mask0, make_mask_with(kMaskExteriorTransition));
+    expect_throws([&]() { (void)CheckBundle(bundle_dir); },
+                  "Indoor delivery CheckBundle must reject mask value 176");
+    WriteImage(mask0, mask);
+
     WriteSceneBundle(bundle_dir / "scene.dat", make_valid_bundle(true));
     Image outdoor_mask = Image::Create(64, 64, 1, PixelType::U8, false);
     std::memset(outdoor_mask.bytes.data(), 255, outdoor_mask.bytes.size());
     outdoor_mask.At<uint8_t>(0, 0) = 0;
     outdoor_mask.At<uint8_t>(0, 1) = 128;
     outdoor_mask.At<uint8_t>(0, 2) = 192;
+    outdoor_mask.At<uint8_t>(0, 3) = kMaskExteriorTransition;
     WriteImage(mask0, outdoor_mask);
     Require(CheckBundle(bundle_dir).at("passed").get<bool>(),
-            "Outdoor delivery CheckBundle must accept {0, 128, 192, 255}");
+            "Outdoor delivery CheckBundle must accept {0, 128, 176, 192, 255}");
     for (uint8_t bad_val : {uint8_t(64), uint8_t(96), uint8_t(200)}) {
       WriteImage(mask0, make_mask_with(bad_val));
       expect_throws([&]() { (void)CheckBundle(bundle_dir); },

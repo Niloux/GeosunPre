@@ -419,5 +419,7 @@ void TestGpuNvJpegDecodeEncodeFallbackAndMarkerHygiene();
 void TestGpuPhotometricNormalizeAndSupervisionDownsampleParity();
 void TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly();
 void TestSupervisionWritePoolDrainAllNeverDropsLastResultOrError();
+void TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion();
+void TestSupervisionLasSolidFretworkPassthroughAndBlindGlareVeto();
 
 }  // namespace geosun

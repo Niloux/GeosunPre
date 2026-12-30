@@ -57,7 +57,7 @@ constexpr int GeoSkyIgnoreMarginGridPx = 2;
 constexpr double FarHorizonMinWorldRayZ = -0.35;
 constexpr double FarHorizonExitRatio = 0.50;
 constexpr double FarHorizonMinDepthM = 8.0;
-constexpr int OutOfBoxIgnoreVersion = 2;
+constexpr int OutOfBoxIgnoreVersion = 4;
 constexpr int PhotometricBlindVersion = 1;
 constexpr int LasVerificationVersion = 2;
 constexpr double OutOfBoxLasMarginM = 1.0;
@@ -264,9 +264,23 @@ class LasPointCache {
     const bool write_rgb = save_rgb && (header.format == 2 || header.format == 3);
     const bool las_has_gps = (header.format == 1 || header.format == 3 || header.format >= 6);
     const bool retain_gps = retain_gps_for_dynamic_filter && !dynamic_filter && las_has_gps;
+    const bool temp_gps_for_dyn = (dynamic_filter != nullptr) && las_has_gps;
+    const bool write_scan_gps = retain_gps || temp_gps_for_dyn;
     coordinates_file_ = output / "las-coordinates.cache";
     if (retain_gps)
       gpstime_file_ = output / "las-gpstime.cache";
+    fs::path temp_dyn_gps_file =
+        temp_gps_for_dyn ? (output / "las-dyn-gpstime.cache") : fs::path{};
+    struct TempDynGpsGuard {
+      fs::path& path;
+      ~TempDynGpsGuard() {
+        if (!path.empty()) {
+          std::error_code ec;
+          fs::remove(path, ec);
+          path.clear();
+        }
+      }
+    } temp_dyn_gps_guard{temp_dyn_gps_file};
     std::shared_ptr<LasReachData> reach;
     if (save_rgb) {
       reach = std::make_shared<LasReachData>();
@@ -306,11 +320,11 @@ class LasPointCache {
         if (!rgb_out)
           throw std::runtime_error("Cannot create LAS RGB cache");
       }
-      std::vector<char> gps_io(retain_gps ? (4ULL << 20) : 0);
+      std::vector<char> gps_io(write_scan_gps ? (4ULL << 20) : 0);
       std::ofstream gps_out;
-      if (retain_gps) {
+      if (write_scan_gps) {
         gps_out.rdbuf()->pubsetbuf(gps_io.data(), std::streamsize(gps_io.size()));
-        gps_out.open(gpstime_file_, std::ios::binary);
+        gps_out.open(retain_gps ? gpstime_file_ : temp_dyn_gps_file, std::ios::binary);
         if (!gps_out)
           throw std::runtime_error("Cannot create LAS GPS time cache");
       }
@@ -318,9 +332,8 @@ class LasPointCache {
       std::vector<std::array<uint16_t, 3>> kept_rgb;
       std::vector<float> kept_gps;
       std::vector<LasPoint> in_reach_candidates;
-      std::vector<uint8_t> dynamic_drop;
       auto push_gps_rel = [&](double t) {
-        if (!retain_gps)
+        if (!write_scan_gps)
           return;
         if (std::isfinite(t)) {
           if (!gps_t0_set) {
@@ -336,9 +349,9 @@ class LasPointCache {
         kept.clear();
         if (write_rgb)
           kept_rgb.clear();
-        if (retain_gps)
+        if (write_scan_gps)
           kept_gps.clear();
-        if (dynamic_filter || apply_warp) {
+        if (apply_warp) {
           in_reach_candidates.clear();
           in_reach_candidates.reserve(chunk.size());
           for (const auto& point : chunk) {
@@ -352,16 +365,8 @@ class LasPointCache {
             }
             in_reach_candidates.push_back(point);
           }
-          if (apply_warp)
-            drift_warp->WarpChunkToRaw(header, in_reach_candidates);
-          if (dynamic_filter)
-            dynamic_filter->FilterChunk(header, in_reach_candidates, dynamic_drop);
-          for (size_t idx = 0; idx < in_reach_candidates.size(); ++idx) {
-            if (dynamic_filter && dynamic_drop[idx]) {
-              ++excluded_count;
-              continue;
-            }
-            const auto& point = in_reach_candidates[idx];
+          drift_warp->WarpChunkToRaw(header, in_reach_candidates);
+          for (const auto& point : in_reach_candidates) {
             kept.push_back(Vec3i{point.raw[0], point.raw[1], point.raw[2]});
             min_kept_raw = Vec3i{std::min(min_kept_raw.x, point.raw[0]),
                                  std::min(min_kept_raw.y, point.raw[1]),
@@ -407,7 +412,7 @@ class LasPointCache {
           if (!rgb_out)
             throw std::runtime_error("Cannot write LAS RGB cache");
         }
-        if (retain_gps) {
+        if (write_scan_gps) {
           gps_out.write(reinterpret_cast<const char*>(kept_gps.data()),
                         std::streamsize(kept_gps.size() * sizeof(float)));
           if (!gps_out)
@@ -423,12 +428,149 @@ class LasPointCache {
         if (!rgb_out)
           throw std::runtime_error("Incomplete LAS RGB cache write");
       }
-      if (retain_gps) {
+      if (write_scan_gps) {
         gps_out.close();
         if (!gps_out)
           throw std::runtime_error("Incomplete LAS GPS time cache write");
-        gps_t0_ = gps_t0;
+        if (retain_gps)
+          gps_t0_ = gps_t0;
       }
+    }
+    if (dynamic_filter && count_ > 0) {
+      if (!las_has_gps) {
+        dynamic_filter->PrimeFromPackedCache(header, {}, {}, 0.0, 0);
+        dynamic_filter->AccumulateStats(count_, 0, 0);
+      } else {
+        dynamic_filter->PrimeFromPackedCache(header, coordinates_file_, temp_dyn_gps_file, gps_t0,
+                                             count_);
+        if (!dynamic_filter->Stats().synced_gps_time) {
+          dynamic_filter->AccumulateStats(count_, 0, 0);
+        } else {
+          const fs::path filt_coords = output / "las-coordinates.filtered";
+          const fs::path filt_rgb = write_rgb ? (output / "las-rgb.filtered") : fs::path{};
+          struct FiltTempGuard {
+            fs::path c, r;
+            ~FiltTempGuard() {
+              std::error_code ec;
+              if (!c.empty())
+                fs::remove(c, ec);
+              if (!r.empty())
+                fs::remove(r, ec);
+            }
+          } filt_guard{filt_coords, filt_rgb};
+
+          std::vector<char> cin_io(4ULL << 20), gin_io(4ULL << 20), cout_io(4ULL << 20);
+          std::ifstream c_in, g_in, r_in;
+          std::ofstream c_out, r_out;
+          c_in.rdbuf()->pubsetbuf(cin_io.data(), std::streamsize(cin_io.size()));
+          g_in.rdbuf()->pubsetbuf(gin_io.data(), std::streamsize(gin_io.size()));
+          c_out.rdbuf()->pubsetbuf(cout_io.data(), std::streamsize(cout_io.size()));
+          c_in.open(coordinates_file_, std::ios::binary);
+          g_in.open(temp_dyn_gps_file, std::ios::binary);
+          c_out.open(filt_coords, std::ios::binary | std::ios::trunc);
+          if (!c_in || !g_in || !c_out)
+            throw std::runtime_error("Cannot open LAS caches for dynamic filtering compaction");
+          std::vector<char> rin_io(write_rgb ? (4ULL << 20) : 0),
+              rout_io(write_rgb ? (4ULL << 20) : 0);
+          if (write_rgb) {
+            r_in.rdbuf()->pubsetbuf(rin_io.data(), std::streamsize(rin_io.size()));
+            r_out.rdbuf()->pubsetbuf(rout_io.data(), std::streamsize(rout_io.size()));
+            r_in.open(reach->rgb_file, std::ios::binary);
+            r_out.open(filt_rgb, std::ios::binary | std::ios::trunc);
+            if (!r_in || !r_out)
+              throw std::runtime_error("Cannot open LAS RGB caches for dynamic filtering");
+          }
+
+          const uint64_t pre_count = count_;
+          count_ = 0;
+          min_kept_raw = Vec3i{inf32, inf32, inf32};
+          max_kept_raw = Vec3i{ninf32, ninf32, ninf32};
+          std::fill(histogram.begin(), histogram.end(), 0ULL);
+
+          const size_t ccap = static_cast<size_t>(std::min<uint64_t>(PointChunk, pre_count));
+          std::vector<Vec3i> c_chunk(ccap), c_kept;
+          std::vector<float> g_chunk(ccap);
+          std::vector<std::array<uint16_t, 3>> r_chunk(write_rgb ? ccap : 0), r_kept;
+          std::vector<uint8_t> drop;
+          c_kept.reserve(ccap);
+          if (write_rgb)
+            r_kept.reserve(ccap);
+
+          for (uint64_t off = 0; off < pre_count; off += PointChunk) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(PointChunk, pre_count - off));
+            if (!c_in.read(reinterpret_cast<char*>(c_chunk.data()),
+                           std::streamsize(n * sizeof(Vec3i))) ||
+                !g_in.read(reinterpret_cast<char*>(g_chunk.data()),
+                           std::streamsize(n * sizeof(float))))
+              throw std::runtime_error("Truncated LAS caches during dynamic filtering compaction");
+            if (write_rgb &&
+                !r_in.read(reinterpret_cast<char*>(r_chunk.data()),
+                           std::streamsize(n * sizeof(std::array<uint16_t, 3>))))
+              throw std::runtime_error("Truncated LAS RGB cache during dynamic filtering");
+
+            uint64_t near_c = 0, sync_c = 0;
+            dynamic_filter->FilterPackedPointsConst(header, c_chunk.data(), sizeof(Vec3i), gps_t0,
+                                                    g_chunk.data(), n, drop, near_c, sync_c);
+            dynamic_filter->AccumulateStats(n, near_c, sync_c);
+
+            c_kept.clear();
+            if (write_rgb)
+              r_kept.clear();
+            for (size_t i = 0; i < n; ++i) {
+              if (drop[i]) {
+                ++excluded_count;
+                continue;
+              }
+              const Vec3i& p = c_chunk[i];
+              c_kept.push_back(p);
+              if (write_rgb)
+                r_kept.push_back(r_chunk[i]);
+              min_kept_raw = Vec3i{std::min(min_kept_raw.x, p.x), std::min(min_kept_raw.y, p.y),
+                                   std::min(min_kept_raw.z, p.z)};
+              max_kept_raw = Vec3i{std::max(max_kept_raw.x, p.x), std::max(max_kept_raw.y, p.y),
+                                   std::max(max_kept_raw.z, p.z)};
+              const int a = axis == 0 ? p.x : axis == 1 ? p.y : p.z;
+              ++histogram[bin(a)];
+            }
+            if (!c_kept.empty()) {
+              c_out.write(reinterpret_cast<const char*>(c_kept.data()),
+                          std::streamsize(c_kept.size() * sizeof(Vec3i)));
+              if (!c_out)
+                throw std::runtime_error("Cannot write filtered LAS coordinate cache");
+              if (write_rgb) {
+                r_out.write(reinterpret_cast<const char*>(r_kept.data()),
+                            std::streamsize(r_kept.size() * sizeof(std::array<uint16_t, 3>)));
+                if (!r_out)
+                  throw std::runtime_error("Cannot write filtered LAS RGB cache");
+              }
+              count_ += c_kept.size();
+            }
+          }
+          c_in.close();
+          g_in.close();
+          c_out.close();
+          if (!c_out)
+            throw std::runtime_error("Incomplete filtered LAS coordinate cache write");
+          if (write_rgb) {
+            r_in.close();
+            r_out.close();
+            if (!r_out)
+              throw std::runtime_error("Incomplete filtered LAS RGB cache write");
+          }
+          std::error_code ec;
+          fs::remove(coordinates_file_, ec);
+          fs::rename(filt_coords, coordinates_file_);
+          filt_guard.c.clear();
+          if (write_rgb) {
+            fs::remove(reach->rgb_file, ec);
+            fs::rename(filt_rgb, reach->rgb_file);
+            filt_guard.r.clear();
+          }
+        }
+      }
+      std::error_code ec;
+      fs::remove(temp_dyn_gps_file, ec);
+      temp_dyn_gps_file.clear();
     }
     if (!count_)
       throw std::runtime_error("No valid LAS points within camera reach");
@@ -1343,6 +1485,15 @@ class LasPointCache {
     });
   }
   void PrimeDynamicFilterClock(const LasHeader& header, DynamicLasFilter& filter) const {
+    if (filter.IsPrimed())
+      return;
+    if (reach_data_ && reach_data_->has_gps_time &&
+        fs::is_regular_file(reach_data_->coordinates_file) &&
+        fs::is_regular_file(reach_data_->gpstime_file)) {
+      filter.PrimeFromPackedCache(header, reach_data_->coordinates_file, reach_data_->gpstime_file,
+                                  reach_data_->gps_t0, reach_data_->kept_count);
+      return;
+    }
     if (filter.ClockChecked())
       return;
     if (!has_surfel_gps_ || surfel_gps_file_.empty()) {
@@ -1557,7 +1708,8 @@ std::vector<LinearSpan> BuildLinearSpans(int src_n, int dst_n) {
 }
 SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& masks,
                                             uint32_t image, const Camera& camera,
-                                            const SupervisionOptions& options) {
+                                            const SupervisionOptions& options,
+                                            bool force_full_mask = false) {
   Image raw = ReadImage(StaticMaskPath(masks, image), ImageReadMode::Gray);
   Image extra;
   if (!options.mask_dir.empty()) {
@@ -1585,7 +1737,7 @@ SupervisionMasks BuildStaticAndAllowedMasks(const Scene& scene, const fs::path& 
   const int dst_w = camera.width, dst_h = camera.height;
   const auto xs = BuildFootprintOrSpans(cw, dst_w);
   const auto ys = BuildFootprintOrSpans(ch, dst_h);
-  const bool need_full = options.fuse_geo_sky || options.ignore_out_of_box;
+  const bool need_full = options.fuse_geo_sky || options.ignore_out_of_box || force_full_mask;
   const bool track_raw_ignore = need_full && !extra.Empty();
   const uint8_t all_bits = track_raw_ignore ? 7u : 3u;
   std::vector<uint8_t> horiz(size_t(ch) * size_t(dst_w), 0);
@@ -1746,15 +1898,18 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose,
   const bool rolling = !r_neg.empty();
   const Eigen::Matrix3d r_wc = pose.Rotation().toRotationMatrix().transpose();
   Image raw_oob = Image::Create(w, h, 1, PixelType::U8, true);
+  Image in_box_fg = Image::Create(w, h, 1, PixelType::U8, true);
   for (int y = 0; y < h; ++y) {
     const float* md_row = metric_depth.Row<float>(y);
     const float* las_row =
         (las_depth && !las_depth->Empty()) ? las_depth->Row<float>(y) : nullptr;
     const float* ray_row = lens.rays.Row<float>(y);
     uint8_t* dst = raw_oob.Row<uint8_t>(y);
+    uint8_t* fg_dst = in_box_fg.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       const float md = md_row[x];
-      if (!(md > 0.f))
+      const float ld = las_row ? las_row[x] : 0.f;
+      if (!(md > 0.f) && !(ld > 0.f))
         continue;
       const float* r_cv = ray_row + 3 * x;
       if (r_cv[0] == 0.f && r_cv[1] == 0.f && r_cv[2] == 0.f)
@@ -1769,10 +1924,16 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose,
       const double t_exit = RayExitObbDistance(c_loc, box_h, d_loc);
       if (!(t_exit > 0.0))
         continue;
-      if (las_row && las_row[x] > 0.f && double(las_row[x]) <= t_exit + OutOfBoxLasMarginM)
+      if (ld > 0.f && double(ld) <= t_exit + OutOfBoxLasMarginM) {
+        fg_dst[x] = 255;
+        continue;
+      }
+      if (!(md > 0.f))
         continue;
       if (double(md) > t_exit + OutOfBoxDepthMarginM)
         dst[x] = 255;
+      else
+        fg_dst[x] = 255;
     }
   }
   if (int(CountNonZero(raw_oob)) < OutOfBoxMinCompArea)
@@ -1783,6 +1944,16 @@ Image ComputeOutOfBoxGrid(const MonocularLens& lens, const Pose& pose,
     const int32_t lbl = cc.labels[i];
     if (lbl > 0 && cc.stats[size_t(lbl)].area >= OutOfBoxMinCompArea)
       filtered.bytes[i] = 255;
+  }
+  // Carve a 1-grid-pixel anti-aliasing margin ONLY around in-box foreground surfaces (door/window
+  // frames, roof ridges, bare branches), never where out-of-box buildings meet open sky or ignore.
+  if (CountNonZero(in_box_fg) > 0) {
+    const Image fg_guard =
+        Dilate(in_box_fg, 3, 3, MorphShape::Rect, BorderMode::Constant, 0.0);
+    for (size_t i = 0; i < filtered.Pixels(); ++i) {
+      if (fg_guard.bytes[i])
+        filtered.bytes[i] = 0;
+    }
   }
   return filtered;
 }
@@ -1879,7 +2050,7 @@ OutdoorMaskFusionSummary FuseGeoSkyMaskInPlace(
     int axis, const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
     const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
     const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask,
-    const fs::path& dst_mask_path) {
+    const fs::path& dst_mask_path, ImageView rgb_blind = {}) {
   const int w = lens.grid.width, h = lens.grid.height;
   if (full_mask.Empty() || full_mask.type != PixelType::U8 || full_mask.channels != 1 ||
       full_mask.width != lens.source.width || full_mask.height != lens.source.height)
@@ -1945,7 +2116,7 @@ OutdoorMaskFusionSummary FuseGeoSkyMaskInPlace(
 
   const Image las_solid = BuildLasSolidGrid(
       las_depth, metric_depth, geo_invalid,
-      0.5 * (lens.grid.params[0] + lens.grid.params[1]));
+      0.5 * (lens.grid.params[0] + lens.grid.params[1]), rgb_blind);
 
   const bool has_box = roi_box && roi_box->valid;
   const Eigen::Vector3d box_h =
@@ -2001,18 +2172,19 @@ OutdoorMaskFusionSummary FuseGeoSkyMaskInPlace(
     }
   }
 
-  // Outdoor out-of-box regions demote from Solid Keep (255) to Transition Keep (192) instead of
-  // Ignore (0), keeping symmetric multi-view RGB carving across near and far cameras while
-  // letting downstream ROI weighting (0.05x) and final export crop handle exterior background.
+  // Outdoor out-of-box regions (both below-horizon exterior ground and above-horizon distant
+  // buildings/hills with no in-box LAS support) encode into Exterior Transition Keep (176)
+  // instead of In-Box Transition Keep (192) or Ignore (0): excluding exterior surfaces from
+  // 128 skybox fitting and sky-opacity penalty while preventing downstream photometric pull and
+  // dynamic 1.0x ROI weight flips when in-box foreground splats expand toward exterior rays.
   const bool has_oob = oob_grid && !oob_grid->Empty();
-  Image oob_demoted_grid;
   if (has_oob) {
-    oob_demoted_grid = Image::Create(w, h, 1, PixelType::U8, true);
+    if (oob_grid->width != w || oob_grid->height != h || oob_grid->type != PixelType::U8 ||
+        oob_grid->channels != 1)
+      throw std::runtime_error("Outdoor OOB grid differs from supervision grid");
     for (size_t i = 0; i < solid_grid.Pixels(); ++i) {
-      if (oob_grid->bytes[i] && solid_grid.bytes[i]) {
+      if (oob_grid->bytes[i])
         solid_grid.bytes[i] = 0;
-        oob_demoted_grid.bytes[i] = 255;
-      }
     }
   }
   // Demote connected see-through transparent regions (glass curtain walls, windows, backboards)
@@ -2050,7 +2222,7 @@ OutdoorMaskFusionSummary FuseGeoSkyMaskInPlace(
   for (int y = 0; y < full_h; ++y) {
     const int sy = std::min(int(std::floor(y * sy_scale)), h - 1);
     const uint8_t* solid_row = solid_grid.Row<uint8_t>(sy);
-    const uint8_t* oob_dem_row = has_oob ? oob_demoted_grid.Row<uint8_t>(sy) : nullptr;
+    const uint8_t* oob_row = has_oob ? oob_grid->Row<uint8_t>(sy) : nullptr;
     const uint8_t* st_row = has_see_through ? see_through_filtered.Row<uint8_t>(sy) : nullptr;
     const uint8_t* rim_row = has_sky_rim ? sky_rim_full.Row<uint8_t>(y) : nullptr;
     uint8_t* row = full_mask.Row<uint8_t>(y);
@@ -2060,13 +2232,16 @@ OutdoorMaskFusionSummary FuseGeoSkyMaskInPlace(
         const bool non_solid = solid_row[sx] == 0;
         const bool is_rim = rim_row && rim_row[x] != 0;
         const bool is_st = st_row && st_row[sx] != 0;
-        if (non_solid || is_rim || is_st) {
+        const bool is_oob = oob_row && oob_row[sx] != 0;
+        if (is_oob && !is_st) {
+          row[x] = kMaskExteriorTransition;
+          ++transition_keep;
+          ++oob_demoted;
+        } else if (non_solid || is_rim || is_st) {
           row[x] = 192;
           ++transition_keep;
           if (!non_solid && !is_rim && is_st)
             ++see_through_transition;
-          else if (oob_dem_row && oob_dem_row[sx] != 0 && !is_rim && !is_st)
-            ++oob_demoted;
         } else {
           ++solid_keep;
         }
@@ -2083,10 +2258,10 @@ OutdoorMaskFusionSummary FuseGeoSkyMask(
     int axis, const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
     const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
     const Image* oob_grid, const Image& raw_ignore_grid, Image full_mask,
-    const fs::path& dst_mask_path) {
+    const fs::path& dst_mask_path, ImageView rgb_blind = {}) {
   const auto counts = FuseGeoSkyMaskInPlace(
       lens, pose, r_neg, axis, geo_sky, geo_invalid, geo_see_through, las_depth, metric_depth,
-      roi_box, oob_grid, raw_ignore_grid, full_mask, dst_mask_path);
+      roi_box, oob_grid, raw_ignore_grid, full_mask, dst_mask_path, rgb_blind);
   WriteImage(dst_mask_path, full_mask, 1);
   return counts;
 }
@@ -2101,6 +2276,7 @@ struct WrittenSupervision {
   uint64_t transition_keep_pixels = 0;
   uint64_t see_through_transition_pixels = 0;
   uint64_t sky_total_pixels = 0;
+  uint64_t dyn_masked_pixels = 0;
 };
 
 using SupervisionWritePool = BoundedResultPool<WrittenSupervision>;
@@ -2136,16 +2312,26 @@ uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mas
   }
   return oob_ignored;
 }
+Image BuildIndoorWindowSkyIgnoreGrid(const Camera& source_camera, const Camera& grid_camera,
+                                     const Pose& pose, const Image& geo_sky,
+                                     const Image* las_depth, const Image& full_mask,
+                                     const Image& raw_ignore_grid) {
+  const MonocularLens lens = PlanMonocularLens(
+      source_camera, grid_camera, std::max(grid_camera.width, grid_camera.height));
+  return BuildIndoorSkyIgnoreGrid(lens, pose, {}, 0, geo_sky, las_depth, full_mask,
+                                  raw_ignore_grid);
+}
 OutdoorMaskFusionSummary FuseOutdoorMaskInPlace(
     const Camera& source_camera, const Camera& grid_camera, const Pose& pose,
     const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
     const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
-    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask) {
+    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask,
+    ImageView rgb_blind) {
   const MonocularLens lens = PlanMonocularLens(
       source_camera, grid_camera, std::max(grid_camera.width, grid_camera.height));
   return FuseGeoSkyMaskInPlace(
       lens, pose, {}, 0, geo_sky, geo_invalid, geo_see_through, las_depth, metric_depth,
-      roi_box, oob_grid, raw_ignore_grid, full_mask, fs::path("<in-memory>"));
+      roi_box, oob_grid, raw_ignore_grid, full_mask, fs::path("<in-memory>"), rgb_blind);
 }
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
                                 float raw_las_depth, bool geo_invalid, float metric_depth,
@@ -2320,16 +2506,19 @@ Image BuildFullResSkyRimMask(ImageView full_mask, int radius) {
   return out;
 }
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
-                        const Image& geo_invalid, double focal_px) {
+                        const Image& geo_invalid, double focal_px, ImageView rgb_blind) {
   const bool has_las = las_depth && !las_depth->Empty();
   const bool has_md = metric_depth && !metric_depth->Empty();
   const bool has_inv = !geo_invalid.Empty();
+  const bool has_blind = !rgb_blind.Empty();
   if (has_las && (las_depth->type != PixelType::F32 || las_depth->channels != 1))
     throw std::runtime_error("BuildLasSolidGrid: las_depth must be 1-channel F32");
   if (has_md && (metric_depth->type != PixelType::F32 || metric_depth->channels != 1))
     throw std::runtime_error("BuildLasSolidGrid: metric_depth must be 1-channel F32");
   if (has_inv && (geo_invalid.type != PixelType::U8 || geo_invalid.channels != 1))
     throw std::runtime_error("BuildLasSolidGrid: geo_invalid must be 1-channel U8");
+  if (has_blind && (rgb_blind.type != PixelType::U8 || rgb_blind.channels != 1))
+    throw std::runtime_error("BuildLasSolidGrid: rgb_blind must be 1-channel U8");
 
   const int w = has_las ? las_depth->width : (has_md ? metric_depth->width : geo_invalid.width);
   const int h = has_las ? las_depth->height : (has_md ? metric_depth->height : geo_invalid.height);
@@ -2339,18 +2528,25 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
     throw std::runtime_error("BuildLasSolidGrid: metric_depth dimensions mismatch");
   if (has_inv && (geo_invalid.width != w || geo_invalid.height != h))
     throw std::runtime_error("BuildLasSolidGrid: geo_invalid dimensions mismatch");
+  if (has_blind && (rgb_blind.width != w || rgb_blind.height != h))
+    throw std::runtime_error("BuildLasSolidGrid: rgb_blind dimensions mismatch");
 
   const double f_eff = (std::isfinite(focal_px) && focal_px > 0.0)
                            ? focal_px
                            : (0.3125 * double(std::max(w, h)));
+  // Projective surface continuity bound up to ~80 deg grazing incidence (tan(80 deg) ~ 5.67),
+  // preventing near/mid-range 0.15*d tolerances (e.g. 0.80 m at 5.35 m) from fusing perforated
+  // foreground woodwork/lattice with rear walls across depth steps.
+  auto proj_cont_tol = [f_eff](float d, double step_px) noexcept -> float {
+    return std::min(std::max(0.15f * d, 0.25f),
+                    float((5.7 * step_px * double(d)) / f_eff) + 0.08f);
+  };
 
   Image solid = Image::Create(w, h, 1, PixelType::U8, true);
   if (has_las) {
     // 0) Fill isolated 1-px interior LAS scanline pinholes (non-cascading, pure LAS) when >= 5 of
     //    8 neighbors are valid, BOTH orthogonal opposite pairs (L&R AND U&D) bracket the pinhole,
-    //    and all valid neighbors lie on one depth-continuous surface. Requiring both orthogonal
-    //    pairs prevents 1-px empty air slits between parallel wires/struts from cascading into
-    //    las_cont, while also rejecting glass L-corners and 25% sparse grids.
+    //    and all valid neighbors lie on one projectively continuous surface.
     Image las_filled = Image::Create(w, h, 1, PixelType::F32, false);
     std::memcpy(las_filled.bytes.data(), las_depth->bytes.data(), las_depth->ByteSize());
     for (int y = 1; y + 1 < h; ++y) {
@@ -2386,15 +2582,15 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
         }
         if (valid_n < 5)
           continue;
-        if (d_max - d_min <= std::max(0.15f * d_min, 0.25f))
+        if (d_max - d_min <= proj_cont_tol(d_min, 2.82842712))
           dst_row[x] = 0.5f * (d_min + d_max);
       }
     }
 
-    // 3x3 all-8 depth continuity already enforces a 1-grid-px margin from every depth edge, thin
-    // wire, foliage discontinuity, and wall-to-glass border. Add a 2nd grid-px guard (3x3 erosion)
-    // at close range where a typical dense planar surfel radius (~1.5 cm, half of the 3 cm
-    // MaxFootprint cap) exceeds 1 grid px.
+    // 3x3 all-8 projective depth continuity enforces a 1-grid-px margin from every depth edge,
+    // fretwork opening, thin wire, foliage discontinuity, and wall-to-glass border. Add a 2nd
+    // grid-px guard (3x3 erosion) at close range where a typical dense planar surfel radius
+    // (~1.5 cm, half of the 3 cm MaxFootprint cap) exceeds 1 grid px.
     Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
     for (int y = 1; y + 1 < h; ++y) {
       const float* row_prev = las_filled.Row<float>(y - 1);
@@ -2405,13 +2601,15 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
         const float d = row_curr[x];
         if (!(d > 0.f) || !std::isfinite(d))
           continue;
-        const float tol = std::max(0.15f * d, 0.25f);
+        const float tol_orth = proj_cont_tol(d, 1.0);
+        const float tol_diag = proj_cont_tol(d, 1.41421356);
         const float* rows[3] = {row_prev, row_curr, row_next};
         bool continuous = true;
         for (int dy = 0; dy < 3 && continuous; ++dy) {
           for (int dx = -1; dx <= 1; ++dx) {
             if (dy == 1 && dx == 0)
               continue;
+            const float tol = (dy != 1 && dx != 0) ? tol_diag : tol_orth;
             const float dn = rows[dy][x + dx];
             if (!(dn > 0.f) || !std::isfinite(dn) || std::abs(dn - d) > tol) {
               continuous = false;
@@ -2432,7 +2630,30 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
       const float* d_row = las_filled.Row<float>(y);
       uint8_t* dst_row = solid.Row<uint8_t>(y);
       for (int x = 0; x < w; ++x) {
-        if (c_row[x] && (d_row[x] >= close_overhang_d || e_row[x]))
+        if (!c_row[x])
+          continue;
+        const float d = d_row[x];
+        bool require_eroded3 = (d < close_overhang_d);
+        if (!require_eroded3 && !e_row[x]) {
+          // Asymmetric foreground-occlusion overhang guard: if a background pixel at depth d lies
+          // within 2 grid pixels (5x5) of a significantly closer foreground surface (e.g. rear wall
+          // seen through a 3x3-4x4 carved fretwork hole at d >= close_overhang_d), require the
+          // 2-grid-px eroded margin so foreground splats are not rewarded by alpha>=0.98 to seal
+          // the perforation, while isolated foreground pillars (no closer neighbor) keep 1-px rims.
+          const int wy0 = std::max(0, y - 2), wy1 = std::min(h - 1, y + 2);
+          const int wx0 = std::max(0, x - 2), wx1 = std::min(w - 1, x + 2);
+          for (int wy = wy0; wy <= wy1 && !require_eroded3; ++wy) {
+            const float* wrow = las_filled.Row<float>(wy);
+            for (int wx = wx0; wx <= wx1; ++wx) {
+              const float dq = wrow[wx];
+              if (dq > 0.f && std::isfinite(dq) && d > dq + proj_cont_tol(dq, 2.0)) {
+                require_eroded3 = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!require_eroded3 || e_row[x])
           dst_row[x] = 255;
       }
     }
@@ -2484,30 +2705,37 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
   const Image md_smooth_eroded =
       Erode(md_smooth, 3, 3, MorphShape::Rect, BorderMode::Constant, 0.0);
 
-  // 2) Integral image of depth-consistent LAS hits (|las - md| <= max(0.25 * md, 0.20 m)).
-  //    Accommodates single-scale monocular drift on close curved pillars/walls while still
-  //    rejecting missing-LAS glass panes, behind-glass laser bleed-through, and no-LAS facades.
+  // 2) Integral images of depth-consistent LAS hits (|las - md| <= max(0.25 * md, 0.20 m)) and
+  //    their summed LiDAR depth (for scale-drift-invariant local foreground plane estimation).
   const size_t sat_w = size_t(w + 1);
   std::vector<int32_t> sat(size_t(h + 1) * sat_w, 0);
+  std::vector<double> sat_ld(size_t(h + 1) * sat_w, 0.0);
   for (int y = 0; y < h; ++y) {
     const float* las_row = las_depth->Row<float>(y);
     const float* md_row = metric_depth->Row<float>(y);
     const uint8_t* inv_row = has_inv ? geo_invalid.Row<uint8_t>(y) : nullptr;
     const int32_t* prev_sat = sat.data() + size_t(y) * sat_w;
     int32_t* curr_sat = sat.data() + size_t(y + 1) * sat_w;
+    const double* prev_sat_ld = sat_ld.data() + size_t(y) * sat_w;
+    double* curr_sat_ld = sat_ld.data() + size_t(y + 1) * sat_w;
     int32_t row_sum = 0;
+    double row_sum_ld = 0.0;
     for (int x = 0; x < w; ++x) {
       int32_t hit = 0;
+      double hit_ld = 0.0;
       if (!(inv_row && inv_row[x])) {
         const float ld = las_row[x];
         const float md = md_row[x];
         if (ld > 0.f && md > 0.f && std::isfinite(ld) && std::isfinite(md) &&
             std::abs(ld - md) <= std::max(0.25f * md, 0.20f)) {
           hit = 1;
+          hit_ld = double(ld);
         }
       }
       row_sum += hit;
+      row_sum_ld += hit_ld;
       curr_sat[size_t(x + 1)] = prev_sat[size_t(x + 1)] + row_sum;
+      curr_sat_ld[size_t(x + 1)] = prev_sat_ld[size_t(x + 1)] + row_sum_ld;
     }
   }
 
@@ -2521,17 +2749,31 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
     return sat[size_t(cy1) * sat_w + size_t(cx1)] - sat[size_t(cy0) * sat_w + size_t(cx1)] -
            sat[size_t(cy1) * sat_w + size_t(cx0)] + sat[size_t(cy0) * sat_w + size_t(cx0)];
   };
+  auto box_sum_ld = [&](int x0, int y0, int x1, int y1) -> double {
+    const int cx0 = std::clamp(x0, 0, w);
+    const int cy0 = std::clamp(y0, 0, h);
+    const int cx1 = std::clamp(x1, 0, w);
+    const int cy1 = std::clamp(y1, 0, h);
+    if (cx1 <= cx0 || cy1 <= cy0)
+      return 0.0;
+    return sat_ld[size_t(cy1) * sat_w + size_t(cx1)] - sat_ld[size_t(cy0) * sat_w + size_t(cx1)] -
+           sat_ld[size_t(cy1) * sat_w + size_t(cx0)] + sat_ld[size_t(cy0) * sat_w + size_t(cx0)];
+  };
 
   // 3) Distance-adaptive strictly-disjoint 4-quadrant LAS enclosure (physical radius 4.5 cm,
-  //    clamped to [2, 8] px): excludes center row y and column x so thin 1-2 px wires/poles and
-  //    wall-to-glass border pixels cannot double-count hits into opposite quadrants, while
-  //    area-scaled min_q blocks isolated dust hits on glass panes.
+  //    clamped to [2, 8] px), guarded by 3x3 pass-through LiDAR ray veto (against the local
+  //    LiDAR foreground support plane d_fg_las so single-scale monocular drift on solid walls is
+  //    unaffected while carved fretwork / lattice holes with deeper returns stay Transition) and
+  //    photometrically-blind unmeasured hole veto.
   for (int y = 0; y < h; ++y) {
     const uint8_t* sm_row = md_smooth_eroded.Row<uint8_t>(y);
     const float* md_row = metric_depth->Row<float>(y);
+    const uint8_t* blind_row = has_blind ? rgb_blind.Row<uint8_t>(y) : nullptr;
     uint8_t* dst_row = solid.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       if (dst_row[x] != 0 || sm_row[x] == 0)
+        continue;
+      if (blind_row && blind_row[x] != 0 && box_sum(x - 1, y - 1, x + 2, y + 2) == 0)
         continue;
       const double d = std::max(double(md_row[x]), 0.25);
       const int r = int(std::lround(std::clamp(0.045 * f_eff / d, 2.0, 8.0)));
@@ -2551,8 +2793,35 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
       const int tot = box_sum(x - r, y - r, x + r + 1, y + r + 1);
       const int bw = std::min(w, x + r + 1) - std::max(0, x - r);
       const int bh = std::min(h, y + r + 1) - std::max(0, y - r);
-      if (tot * 5 >= bw * bh)
-        dst_row[x] = 255;
+      if (tot <= 0 || tot * 5 < bw * bh)
+        continue;
+
+      const float d_fg_las =
+          float(box_sum_ld(x - r, y - r, x + r + 1, y + r + 1) / double(tot));
+      const float pass_tol = std::min(std::max(0.15f * d_fg_las, 0.25f),
+                                      float((5.7 * 2.0 * double(d_fg_las)) / f_eff) + 0.12f);
+      const float ld_center = las_depth->Row<float>(y)[x];
+      if (ld_center > 0.f &&
+          (!std::isfinite(ld_center) || std::abs(ld_center - d_fg_las) > pass_tol))
+        continue;
+
+      bool has_passthrough = false;
+      const int ny0 = std::max(0, y - 1), ny1 = std::min(h - 1, y + 1);
+      const int nx0 = std::max(0, x - 1), nx1 = std::min(w - 1, x + 1);
+      for (int ny = ny0; ny <= ny1 && !has_passthrough; ++ny) {
+        const float* lrow = las_depth->Row<float>(ny);
+        for (int nx = nx0; nx <= nx1; ++nx) {
+          const float ldn = lrow[nx];
+          if (ldn > 0.f && (!std::isfinite(ldn) || ldn > d_fg_las + pass_tol)) {
+            has_passthrough = true;
+            break;
+          }
+        }
+      }
+      if (has_passthrough)
+        continue;
+
+      dst_row[x] = 255;
     }
   }
   return solid;
@@ -3438,7 +3707,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const ShutterMotion* motion, LasSurfelCache* surfel_cache,
                        const std::function<std::optional<RoiCropBox>()>& roi_provider,
                        SupervisionLasProjections* precomputed_las,
-                       const SupervisionPrecomputedPhotos* precomputed_photos, int workers) {
+                       const SupervisionPrecomputedPhotos* precomputed_photos, int workers,
+                       const DynamicLasFilter* dynamic_filter) {
   const auto started = Clock::now();
   const auto request = SupervisionRequest(scene, model, masks_dir, options, motion != nullptr);
 
@@ -3473,6 +3743,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
   uint64_t solid_keep_pixels = 0, transition_keep_pixels = 0, see_through_transition_pixels = 0;
   uint64_t oob_ignored_pixels = 0, oob_ignored_images = 0;
   uint64_t oob_demoted_pixels = 0, oob_demoted_images = 0;
+  uint64_t dyn_masked_pixels_total = 0, dyn_masked_images = 0;
   size_t done = 0;
   size_t max_grid_pixels = 0;
   for (uint32_t cid = 0; cid < model.cameras.size(); ++cid) {
@@ -3510,6 +3781,10 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       ++oob_ignored_images;
     if (written.oob_demoted_pixels > 0)
       ++oob_demoted_images;
+    if (written.dyn_masked_pixels > 0) {
+      dyn_masked_pixels_total += written.dyn_masked_pixels;
+      ++dyn_masked_images;
+    }
     rows[written.id] = std::move(written.row);
     ++done;
     if (done % 16 == 0 || done == model.Registered())
@@ -3632,6 +3907,10 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       std::vector<std::thread> threads_;
     };
 
+    const bool fuse_sky = options.fuse_geo_sky;
+    const bool write_mask = fuse_sky || options.ignore_out_of_box;
+    const bool has_dyn_mask_sync =
+        dynamic_filter && dynamic_filter->IsPrimed() && dynamic_filter->DynamicClusterCount() > 0;
     const fs::path precomp_photo_path =
         (precomputed_photos && precomputed_photos->input_size == geo_input_size)
             ? precomputed_photos->file_path
@@ -3646,7 +3925,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         [&](size_t k, std::ifstream& las_in, std::ifstream& photo_in,
             std::vector<uint8_t>& packed_buf) {
           const uint32_t id = images[k];
-          auto masks = BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options);
+          auto masks =
+              BuildStaticAndAllowedMasks(scene, masks_dir, id, camera, options, has_dyn_mask_sync);
           const int static_count = int(CountNonZero(masks.static_mask));
           Image las_depth;
           std::vector<uint32_t> las_normal_codes;
@@ -3750,9 +4030,6 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                              std::move(las_normal_codes)};
         },
         las_proj_path, precomp_photo_path);
-
-    const bool fuse_sky = options.fuse_geo_sky;
-    const bool write_mask = fuse_sky || options.ignore_out_of_box;
     {
       std::set<fs::path> created_dirs;
       for (const uint32_t id : images) {
@@ -3764,7 +4041,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         const auto n_dir = (output / kBundleNormalDir / n_rel).parent_path();
         if (created_dirs.insert(n_dir).second)
           fs::create_directories(n_dir);
-        if (write_mask) {
+        if (write_mask || has_dyn_mask_sync) {
           const auto m_rel = fs::u8path(scene.images[id].name + kBundleMaskExt);
           const auto m_dir = (output / kBundleMaskDir / m_rel).parent_path();
           if (created_dirs.insert(m_dir).second)
@@ -3802,6 +4079,39 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
            static_pixels = loaded.static_pixels]() mutable {
             const std::vector<Eigen::Matrix3d> r_neg =
                 BuildRollingNegRotations(rolling_shutter ? &omega : nullptr, axis ? h : w);
+            Image dyn_ignore_grid;
+            uint64_t dyn_masked_full_pixels = 0;
+            if (dynamic_filter && dynamic_filter->IsPrimed()) {
+              const Image* pre_las_ptr = las_depth.Empty() ? nullptr : &las_depth;
+              dyn_ignore_grid = dynamic_filter->BuildDynamicOcclusionGrid(
+                  id, plan->grid, pose, rolling_shutter ? &omega : nullptr, axis, pre_las_ptr);
+              if (!dyn_ignore_grid.Empty() && CountNonZero(dyn_ignore_grid) > 0) {
+                const size_t grid_n = dyn_ignore_grid.Pixels();
+                for (size_t k = 0; k < grid_n; ++k) {
+                  if (!dyn_ignore_grid.bytes[k])
+                    continue;
+                  if (!las_depth.Empty())
+                    las_depth.Data<float>()[k] = 0.0f;
+                  if (!las_normal_codes.empty())
+                    las_normal_codes[k] = 0u;
+                  if (!raw_ignore_grid.Empty() && k < raw_ignore_grid.Pixels())
+                    raw_ignore_grid.bytes[k] = 255;
+                }
+                const int dyn_k = 2 * std::max(0, options.boundary) + 1;
+                const Image dilated_dyn =
+                    (dyn_k > 1) ? Dilate(dyn_ignore_grid, dyn_k, dyn_k, MorphShape::Rect,
+                                         BorderMode::Constant, 0.0)
+                                : dyn_ignore_grid;
+                for (size_t k = 0; k < grid_n && k < allowed.Pixels(); ++k) {
+                  if (dilated_dyn.bytes[k])
+                    allowed.bytes[k] = 0;
+                }
+                if ((write_mask || has_dyn_mask_sync) && !full_mask.Empty()) {
+                  dyn_masked_full_pixels =
+                      ApplyIndoorOutOfBoxGridToMask(dyn_ignore_grid, full_mask);
+                }
+              }
+            }
             const Image* las_ptr = las_depth.Empty() ? nullptr : &las_depth;
             const std::vector<uint32_t>* las_norm_ptr =
                 las_normal_codes.empty() ? nullptr : &las_normal_codes;
@@ -3875,7 +4185,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               const auto counts = FuseGeoSkyMask(
                   *plan, pose, r_neg, axis, ssi.geo_sky, ssi.geo_invalid, ssi.geo_see_through,
                   las_ptr, &ssi.metric_depth, roi_ptr, oob_ptr, raw_ignore_grid,
-                  std::move(full_mask), dst_mask);
+                  std::move(full_mask), dst_mask, rgb_blind);
               sky_promoted = counts.sky_promoted;
               oob_demoted = counts.oob_demoted;
               solid_keep = counts.solid_keep;
@@ -3905,7 +4215,11 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
               sky_total = uint64_t(full_mask.Pixels());
               WriteImage(dst_mask, full_mask, 1);
               row["out_of_box_ignored_pixels"] = oob_ignored;
+            } else if (dyn_masked_full_pixels > 0 && !full_mask.Empty()) {
+              WriteImage(dst_mask, full_mask, 1);
             }
+            if (dyn_masked_full_pixels > 0)
+              row["dynamic_mask_consistent_pixels"] = dyn_masked_full_pixels;
             return WrittenSupervision{id,
                                       std::move(row),
                                       sky_promoted,
@@ -3914,7 +4228,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                                       solid_keep,
                                       transition_keep,
                                       see_through_transition,
-                                      sky_total};
+                                      sky_total,
+                                      dyn_masked_full_pixels};
           },
           consume_written);
       write_wait_seconds += Seconds(waiting);
@@ -3996,7 +4311,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
     summary["out_of_box_ignore"] = {
         {"enabled", apply_oob || !options.fuse_geo_sky},
         {"version", OutOfBoxIgnoreVersion},
-        {"outdoor_mask_mode", "transition_demote"},
+        {"outdoor_mask_mode", "exterior_transition_176"},
         {"las_margin_m", OutOfBoxLasMarginM},
         {"depth_margin_m", OutOfBoxDepthMarginM},
         {"min_comp_area", OutOfBoxMinCompArea},
@@ -4007,6 +4322,13 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
         {"total_pixels", sky_total_pixels},
         {"ignored_ratio",
          sky_total_pixels ? double(oob_ignored_pixels) / double(sky_total_pixels) : 0.0}};
+  }
+  if (dynamic_filter && dynamic_filter->IsPrimed()) {
+    summary["dynamic_mask_consistency"] = {
+        {"enabled", true},
+        {"dynamic_clusters", dynamic_filter->DynamicClusterCount()},
+        {"images_masked", dyn_masked_images},
+        {"masked_pixels", dyn_masked_pixels_total}};
   }
   return summary;
 }

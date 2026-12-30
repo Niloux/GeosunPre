@@ -87,6 +87,15 @@ LasSlabPlan EvaluateLasSlabPlan(size_t free_bytes, uint64_t max_bin, bool has_re
 Image DownsampleMaskAnyOr(ImageView mask, int dst_w, int dst_h);
 // Upsamples a supervision-grid ignore mask and maps static 255 pixels to 0 (never 128/192).
 uint64_t ApplyIndoorOutOfBoxGridToMask(const Image& ignore_grid, Image& full_mask);
+// Builds the closed-indoor supervision-grid window/door sky ignore mask (255 = ignore to 0, 0 = keep)
+// from upper-hemisphere no-LAS geo_sky components (>= 16 grid pixels after 2-px 0-rim guard and 5x5
+// ellipse erosion, without any extra post-CC erosion).
+Image BuildIndoorWindowSkyIgnoreGrid(const Camera& source_camera, const Camera& grid_camera,
+                                     const Pose& pose, const Image& geo_sky,
+                                     const Image* las_depth, const Image& full_mask,
+                                     const Image& raw_ignore_grid);
+inline constexpr uint8_t kMaskExteriorTransition = 176;
+
 struct OutdoorMaskFusionSummary {
   uint64_t sky_promoted = 0;
   uint64_t oob_demoted = 0;
@@ -95,13 +104,14 @@ struct OutdoorMaskFusionSummary {
   uint64_t see_through_transition = 0;
   uint64_t total_pixels = 0;
 };
-// Applies outdoor geo-sky promotion (255 -> 128) and Solid (255) vs Transition (192) band
-// subdivision in place (OOB pixels demote 255 -> 192 and never write 0 into outdoor masks).
+// Applies outdoor geo-sky promotion (255 -> 128) and Solid (255) vs In-Box Transition (192) vs
+// Exterior OOB Transition (176) band subdivision in place (never writing new 0 holes on outdoor masks).
 OutdoorMaskFusionSummary FuseOutdoorMaskInPlace(
     const Camera& source_camera, const Camera& grid_camera, const Pose& pose,
     const Image& geo_sky, const Image& geo_invalid, const Image& geo_see_through,
     const Image* las_depth, const Image* metric_depth, const RoiCropBox* roi_box,
-    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask);
+    const Image* oob_grid, const Image& raw_ignore_grid, Image& full_mask,
+    ImageView rgb_blind = {});
 // Returns true when an outdoor no-LAS shallow below-horizon pixel should stay in 192 (Transition Keep)
 // instead of being promoted into 255 (Solid Keep).
 bool IsDistantNoLasBelowHorizon(const Pose& pose, const Eigen::Vector3d& world_ray,
@@ -117,11 +127,13 @@ void RequantizeDepthU16AfterMasking(const Image& verified_depth, Image& depth_u1
 // pixel `full_mask == 128`, 0 = outside). Returns an empty image when radius <= 0 or no sky exists.
 Image BuildFullResSkyRimMask(ImageView full_mask, int radius);
 // Builds the supervision-grid LAS-confirmed solid mask (255 = solid surface, 0 = transition/unconfirmed),
-// filling isolated 1-px interior LAS pinholes, applying a physically-scaled close-range surfel
-// overhang guard, and bridging close-range sparse LAS projection gaps on smooth metric-depth surfaces
-// while rejecting glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
+// filling isolated 1-px interior LAS pinholes, applying projective ray-angle surface continuity and
+// close-range surfel overhang guards, and bridging close-range sparse LAS projection gaps on smooth
+// metric-depth surfaces while rejecting pass-through perforations, photometrically-blind unmeasured
+// glare/dark holes, glass panes, depth-discontinuous foliage/wires, and no-LAS areas.
 Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
-                        const Image& geo_invalid, double focal_px);
+                        const Image& geo_invalid, double focal_px,
+                        ImageView rgb_blind = {});
 // Resamples static + optional exclusion masks onto the supervision grid and dilates invalid bands
 // identically to ExportSupervision, returning the U8 allowed mask (255 = allowed, 0 = excluded).
 Image BuildSupervisionAllowedMask(const Scene& scene, const fs::path& masks, uint32_t image,
@@ -264,7 +276,7 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
                        const std::function<std::optional<RoiCropBox>()>& roi_provider = {},
                        SupervisionLasProjections* precomputed_las = nullptr,
                        const SupervisionPrecomputedPhotos* precomputed_photos = nullptr,
-                       int workers = 0);
+                       int workers = 0, const DynamicLasFilter* dynamic_filter = nullptr);
 // Projects the LAS into every registered image and hands over its single-pass nearest tangent-disk
 // ray-distance map (float32, metres, 0 where no LAS record landed) on the MapCamera(max_size) grid,
 // with no mask, hole filling or occlusion handling.

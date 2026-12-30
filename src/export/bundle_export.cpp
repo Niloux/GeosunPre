@@ -831,11 +831,11 @@ Json ExportBundle(const Scene& scene, const Reconstruction& selected, const fs::
   std::optional<SupervisionLasProjections> precomputed_las;
   precomputed_las.emplace(las_proj_job.get());
   shared_surfel_cache.reset();
-  dynamic_las_filter.reset();
   Json supervision = ExportSupervision(
       scene, model, masks, pending, options, rolling ? &motion : nullptr, nullptr,
       [roi_future]() { return roi_future.get(); }, &*precomputed_las,
-      precomputed_photos ? &*precomputed_photos : nullptr, eff_workers);
+      precomputed_photos ? &*precomputed_photos : nullptr, eff_workers, dynamic_las_filter.get());
+  dynamic_las_filter.reset();
   precomputed_photos.reset();
   supervision["photometric_weights"] = {{"enabled", !blur_weights.empty() || photometric_calibrated},
                                         {"storage", "manifest_scalar"}};
@@ -1106,6 +1106,7 @@ Json CheckBundle(const fs::path& output, const std::string& project) {
   allowed_mask_values[255] = 1;
   if (has_solid_mask_band) {
     allowed_mask_values[128] = 1;
+    allowed_mask_values[kMaskExteriorTransition] = 1;
     allowed_mask_values[192] = 1;
   }
 

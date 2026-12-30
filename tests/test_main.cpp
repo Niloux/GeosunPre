@@ -144,6 +144,10 @@ int main(int argc, char** argv) {
        geosun::TestSupervisionOutdoorOutOfBoxDemotesSolidToTransitionOnly},
       {"Supervision_WritePoolDrainAllNeverDropsLastResultOrError",
        geosun::TestSupervisionWritePoolDrainAllNeverDropsLastResultOrError},
+      {"DynamicLasFilter_MultiEpisodeVoxelAndStaticOcclusion",
+       geosun::TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion},
+      {"Supervision_LasSolidFretworkPassthroughAndBlindGlareVeto",
+       geosun::TestSupervisionLasSolidFretworkPassthroughAndBlindGlareVeto},
   };
 
   std::string filter;
