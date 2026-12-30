@@ -168,27 +168,32 @@ Eigen::Matrix3d AxisAngleMatrix(const Eigen::Vector3d& w) noexcept {
 
 // Detects when a 3D point at range d (> 3.5 m) projects deep inside the interior of a much
 // closer foreground person/operator silhouette (whose apparent 2D mask spans >= 2 * half_span_m
-// across all in-domain cardinal directions at depth d, impossible for an isolated human-scale
-// object actually located at depth d).
+// continuously across all in-domain cardinal directions at depth d, exceeding even full-height
+// moving buses/trucks at depth d while reliably catching near-camera operator silhouettes).
 bool IsOccludedByForegroundDynamicSilhouette(const uint8_t* tri_mask, int gw, int gh,
                                              double f_grid, int gx, int gy, double d,
-                                             double half_span_m = 1.35) noexcept {
+                                             double half_span_m = 2.40) noexcept {
   if (!tri_mask || gw <= 0 || gh <= 0 || !(d > 3.50) || !(f_grid > 0.0))
     return false;
-  const int r_px = std::clamp(int(std::ceil((f_grid * half_span_m) / d)) + 3, 4, 64);
-  const std::array<std::pair<int, int>, 4> dirs{{{-r_px, 0}, {r_px, 0}, {0, -r_px}, {0, r_px}}};
+  const int max_r = std::max(4, std::min(gw, gh) / 2);
+  const int r_px = std::clamp(int(std::ceil((f_grid * half_span_m) / d)) + 3, 4, max_r);
+  const int mid_px = std::max(2, r_px / 2);
+  const std::array<std::pair<int, int>, 4> dirs{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
   int n_valid = 0;
   int n_dyn = 0;
-  for (const auto& [dx, dy] : dirs) {
-    const int nx = gx + dx;
-    const int ny = gy + dy;
+  for (const auto& [ux, uy] : dirs) {
+    const int nx = gx + ux * r_px;
+    const int ny = gy + uy * r_px;
     if (nx < 0 || nx >= gw || ny < 0 || ny >= gh)
       continue;
     const uint8_t st = tri_mask[static_cast<size_t>(ny) * static_cast<size_t>(gw) + size_t(nx)];
     if (st == 2)
       continue;
+    const int mx = gx + ux * mid_px;
+    const int my = gy + uy * mid_px;
+    const uint8_t stm = tri_mask[static_cast<size_t>(my) * static_cast<size_t>(gw) + size_t(mx)];
     ++n_valid;
-    if (st == 1)
+    if (st == 1 && stm == 1)
       ++n_dyn;
   }
   return n_valid >= 3 && n_dyn == n_valid;
@@ -198,6 +203,8 @@ struct VoxelObsUpdate {
   uint64_t key = ~0ULL;
   uint32_t w_dyn = 0;
   uint32_t w_stat = 0;
+  uint32_t w_close_dyn = 0;
+  uint32_t w_close_stat = 0;
   float rel_t = std::numeric_limits<float>::quiet_NaN();
   uint8_t hit_bin = 0xFFu;
   uint8_t close_stat_bin = 0xFFu;
@@ -208,6 +215,8 @@ struct VoxelAccEntry {
   uint64_t key = ~0ULL;
   uint64_t w_dyn = 0;
   uint64_t w_stat = 0;
+  uint64_t w_close_dyn = 0;
+  uint64_t w_close_stat = 0;
   uint64_t close_stat_bins = 0;
   uint64_t close_dyn_bins = 0;
   uint64_t las_hit_bins = 0;
@@ -226,7 +235,7 @@ struct DynamicVoxelMeta {
 
 class VoxelAccShard {
  public:
-  static constexpr size_t kMaxCapacity = 262144;  // 64 shards * 262144 * 40 B = 640 MB ceiling
+  static constexpr size_t kMaxCapacity = 262144;  // 64 shards * 262144 * 72 B ~= 1152 MiB ceiling
 
   VoxelAccShard() { Reset(4096); }
 
@@ -236,7 +245,8 @@ class VoxelAccShard {
     if ((used_ + 1) * 4 >= table_.size() * 3 && table_.size() < kMaxCapacity)
       Rehash(table_.size() * 2);
     const size_t mask = table_.size() - 1;
-    size_t pos = static_cast<size_t>(HashVoxelKey(u.key)) & mask;
+    // Shift off the low 6 shard-partition bits so all buckets inside the shard are reachable.
+    size_t pos = static_cast<size_t>(HashVoxelKey(u.key) >> 6) & mask;
     for (size_t probe = 0; probe < table_.size(); ++probe) {
       auto& slot = table_[pos];
       if (slot.key == u.key) {
@@ -244,8 +254,10 @@ class VoxelAccShard {
         return;
       }
       if (slot.key == ~0ULL) {
-        if ((used_ + 1) * 4 >= kMaxCapacity * 3 && table_.size() == kMaxCapacity)
-          return;  // Bounded-memory cap reached: skip inserting unseen overflow voxel.
+        if ((used_ + 1) * 4 >= kMaxCapacity * 3 && table_.size() == kMaxCapacity) {
+          ++overflow_voxels_;
+          return;  // Bounded-memory cap reached: record overflow and skip unseen voxel.
+        }
         slot = VoxelAccEntry{};
         slot.key = u.key;
         ++used_;
@@ -255,6 +267,8 @@ class VoxelAccShard {
       pos = (pos + 1) & mask;
     }
   }
+
+  uint64_t OverflowVoxels() const noexcept { return overflow_voxels_; }
 
   void CollectDynamicKeys(std::vector<uint64_t>& out,
                           std::vector<DynamicVoxelMeta>& meta_out,
@@ -271,8 +285,12 @@ class VoxelAccShard {
       if (pure_close_stat != 0ULL)
         continue;
       const bool dyn_dominates = (e.w_dyn * 100ULL > e.w_stat * 115ULL);
+      // Require close-range dynamic evidence to outweigh close-range static evidence inside the
+      // same coarse time bin before overriding far-range (> 9 m) misses, so a 1-frame close-range
+      // mask graze cannot cull a single-pass static surface confirmed cleanly in neighboring frames.
+      const bool close_dyn_dominates = (e.w_close_dyn * 100ULL > e.w_close_stat * 115ULL);
       const bool close_dyn_far_miss =
-          (e.close_dyn_bins != 0ULL && pure_close_stat == 0ULL &&
+          (e.close_dyn_bins != 0ULL && pure_close_stat == 0ULL && close_dyn_dominates &&
            e.w_dyn * 100ULL >= e.w_stat * 15ULL);
       const DynamicVoxelMeta meta{e.key,           e.w_dyn,     e.close_dyn_bins,
                                   e.las_hit_bins,  e.min_rel_t, e.max_rel_t};
@@ -294,6 +312,8 @@ class VoxelAccShard {
   static void MergeInto(VoxelAccEntry& dst, const VoxelObsUpdate& u) noexcept {
     dst.w_dyn += u.w_dyn;
     dst.w_stat += u.w_stat;
+    dst.w_close_dyn += u.w_close_dyn;
+    dst.w_close_stat += u.w_close_stat;
     if (u.hit_bin < 64u)
       dst.las_hit_bins |= (uint64_t(1) << u.hit_bin);
     if (std::isfinite(u.rel_t)) {
@@ -309,6 +329,7 @@ class VoxelAccShard {
   void Reset(size_t cap) {
     table_.assign(cap, VoxelAccEntry{});
     used_ = 0;
+    overflow_voxels_ = 0;
   }
 
   void Rehash(size_t new_cap) {
@@ -318,7 +339,7 @@ class VoxelAccShard {
     for (const auto& item : old) {
       if (item.key == ~0ULL)
         continue;
-      size_t pos = static_cast<size_t>(HashVoxelKey(item.key)) & mask;
+      size_t pos = static_cast<size_t>(HashVoxelKey(item.key) >> 6) & mask;
       while (table_[pos].key != ~0ULL)
         pos = (pos + 1) & mask;
       table_[pos] = item;
@@ -327,6 +348,7 @@ class VoxelAccShard {
 
   std::vector<VoxelAccEntry> table_;
   size_t used_ = 0;
+  uint64_t overflow_voxels_ = 0;
 };
 }  // namespace
 
@@ -378,6 +400,7 @@ Json DynamicLasFilterStats::ToJson() const {
           {"culled_near_camera", culled_near_camera},
           {"culled_sync_mask", culled_sync_mask},
           {"total_tested", total_tested},
+          {"voxel_table_overflow", voxel_table_overflow},
           {"total_kept", total_tested - culled_near_camera - culled_sync_mask}};
 }
 
@@ -663,10 +686,19 @@ bool DynamicLasFilter::IsOccludedByStatic(const FrameEntry& fe, double u, double
   return d > d_occ + std::max(kOccBaseMarginM, kOccRelMargin * d);
 }
 
+void DynamicLasFilter::FinalizeClockCheckUnsynced() noexcept {
+  if (clock_checked_)
+    return;
+  clock_checked_ = true;
+  stats_.synced_gps_time = false;
+  if (stats_.clock_mode.empty() || stats_.clock_mode == "none")
+    stats_.clock_mode = "unsynced";
+}
+
 void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::path& coords_path,
                                             const fs::path& gpstime_path, double gps_t0,
                                             uint64_t count, int workers) {
-  if (voxel_table_primed_)
+  if (voxel_table_primed_ || (clock_checked_ && !stats_.synced_gps_time))
     return;
   if (frames_.empty() || (header.format != 1 && header.format != 3 && header.format < 6)) {
     clock_checked_ = true;
@@ -674,8 +706,10 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
     stats_.clock_mode = "none";
     return;
   }
-  if (count == 0 || coords_path.empty() || gpstime_path.empty())
+  if (count == 0 || coords_path.empty() || gpstime_path.empty()) {
+    FinalizeClockCheckUnsynced();
     return;
+  }
 
   constexpr uint64_t kStreamChunk = 2000000ULL;
   const size_t buf_cap = static_cast<size_t>(std::min<uint64_t>(kStreamChunk, count));
@@ -698,6 +732,8 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
         return std::isfinite(r) ? (gps_t0 + double(r)) : std::numeric_limits<double>::quiet_NaN();
       });
     }
+    if (!clock_checked_)
+      FinalizeClockCheckUnsynced();
   }
   if (!stats_.synced_gps_time || frame_times_.empty())
     return;
@@ -858,6 +894,8 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
 
         double w_dyn = 0.0;
         double w_stat = 0.0;
+        double w_close_dyn = 0.0;
+        double w_close_stat = 0.0;
         bool saw_close_stat = false;
         bool saw_close_dyn = false;
         for (size_t fi = lo; fi < hi; ++fi) {
@@ -888,17 +926,23 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
           const double w = 1.0 / std::max(d2, 0.25);
           if (state == 1) {
             w_dyn += w;
-            if (d <= kCloseRangeMaxM)
+            if (d <= kCloseRangeMaxM) {
               saw_close_dyn = true;
+              w_close_dyn += w;
+            }
           } else if (state == 0) {
             w_stat += w;
             // +0.50 m triangle-inequality margin over kCloseRangeMaxM (8.50 + 0.18 < 9.00 m) so
             // every genuine static surface adjacent to a close-observed dynamic seed falls strictly
             // inside close_stat protection.
-            if (d <= kCloseRangeMaxM + 0.50)
+            if (d <= kCloseRangeMaxM + 0.50) {
               saw_close_stat = true;
+              w_close_stat += w;
+            }
           } else if (state == 3) {
             w_stat += kStaticBorderWeight * w;
+            if (d <= kCloseRangeMaxM + 0.50)
+              w_close_stat += kStaticBorderWeight * w;
           }
         }
         if (!(w_dyn > 0.0 || w_stat > 0.0))
@@ -912,6 +956,12 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
         upd.w_stat = static_cast<uint32_t>(
             std::min<double>(double(std::numeric_limits<uint32_t>::max()),
                              std::round(w_stat * kFixedPointWeightScale)));
+        upd.w_close_dyn = static_cast<uint32_t>(
+            std::min<double>(double(std::numeric_limits<uint32_t>::max()),
+                             std::round(w_close_dyn * kFixedPointWeightScale)));
+        upd.w_close_stat = static_cast<uint32_t>(
+            std::min<double>(double(std::numeric_limits<uint32_t>::max()),
+                             std::round(w_close_stat * kFixedPointWeightScale)));
         upd.rel_t = rel;
         upd.hit_bin = static_cast<uint8_t>(tbin);
         if (saw_close_stat)
@@ -944,8 +994,12 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
   std::vector<DynamicVoxelMeta> dyn_meta;
   std::vector<uint64_t> close_seed_keys;
   std::vector<DynamicVoxelMeta> far_only_meta;
-  for (const auto& shard : shards)
+  uint64_t total_overflow = 0;
+  for (const auto& shard : shards) {
+    total_overflow += shard.OverflowVoxels();
     shard.CollectDynamicKeys(dyn_keys, dyn_meta, close_seed_keys, far_only_meta);
+  }
+  stats_.voxel_table_overflow += total_overflow;
   std::vector<VoxelAccShard>().swap(shards);
 
   // Triangle-inequality posture-sway closure: non-rigid dynamic bodies (e.g. seated people swaying
@@ -1032,6 +1086,15 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
       }
     };
 
+    struct ClusterCandidate {
+      DynamicCluster cluster;
+      std::vector<std::pair<double, double>> exact_las_ivs;
+      uint64_t multi_pass_las_bins = 0;
+      bool has_close_dyn = false;
+      double min_rel = std::numeric_limits<double>::infinity();
+      double max_rel = -std::numeric_limits<double>::infinity();
+    };
+    std::vector<ClusterCandidate> candidates;
     std::vector<uint8_t> visited(dyn_meta.size(), 0);
     std::vector<size_t> bfs_q;
     std::vector<std::pair<double, double>> raw_las_ivs;
@@ -1091,7 +1154,7 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
               const bool time_compat =
                   !cur_has_t || !nxt_has_t || (cur_span > 4.0f) ||
                   ((nxt.max_rel_t - nxt.min_rel_t) > 4.0f) ||
-                  (cur.close_dyn_bins != 0ULL) || (nxt.close_dyn_bins != 0ULL) ||
+                  ((cur.close_dyn_bins != 0ULL) != (nxt.close_dyn_bins != 0ULL)) ||
                   (cur.min_rel_t <= nxt.max_rel_t + 3.0f && nxt.min_rel_t <= cur.max_rel_t + 3.0f);
               if (!time_compat)
                 continue;
@@ -1117,39 +1180,85 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
         }
       }
 
-      DynamicCluster cluster;
-      cluster.voxels.reserve(bfs_q.size());
+      ClusterCandidate cand;
+      cand.cluster.voxels.reserve(bfs_q.size());
       Eigen::Vector3d sum_pos = Eigen::Vector3d::Zero();
       for (const size_t vi : bfs_q) {
         const Eigen::Vector3d p = UnpackVoxelCenter(dyn_meta[vi].key);
-        cluster.voxels.push_back(p);
+        cand.cluster.voxels.push_back(p);
         sum_pos += p;
       }
-      cluster.center = sum_pos / double(cluster.voxels.size());
+      cand.cluster.center = sum_pos / double(cand.cluster.voxels.size());
       double max_r2 = 0.0;
-      for (const auto& p : cluster.voxels)
-        max_r2 = std::max(max_r2, (p - cluster.center).squaredNorm());
-      cluster.radius = std::sqrt(max_r2) + 0.87 * kVoxelSizeM;
+      for (const auto& p : cand.cluster.voxels)
+        max_r2 = std::max(max_r2, (p - cand.cluster.center).squaredNorm());
+      cand.cluster.radius = std::sqrt(max_r2) + 0.87 * kVoxelSizeM;
+      cand.exact_las_ivs = exact_las_ivs;
+      cand.multi_pass_las_bins = multi_pass_las_bins;
+      cand.has_close_dyn = has_close_dyn;
+      cand.min_rel = min_rel;
+      cand.max_rel = max_rel;
+      candidates.push_back(std::move(cand));
+    }
 
+    auto passthrough_deeper_in_zbuf = [&](const FrameEntry& fe, const CamParams& cp, double u,
+                                          double v, double d) noexcept -> bool {
+      if (fe.static_zbuf.empty() || fe.zbuf_w <= 0 || fe.zbuf_h <= 0)
+        return false;
+      const double pass_thresh = d + std::max(0.35, 0.05 * d);
+      if (d <= kCloseRangeMaxM + 1.50) {
+        const int zx = std::clamp(int(std::floor(u * cp.zsx)), 0, fe.zbuf_w - 1);
+        const int zy = std::clamp(int(std::floor(v * cp.zsy)), 0, fe.zbuf_h - 1);
+        const uint16_t zq =
+            fe.static_zbuf[static_cast<size_t>(zy) * static_cast<size_t>(fe.zbuf_w) +
+                           static_cast<size_t>(zx)];
+        return zq < kZBufEmpty && double(zq) * kZBufUnitM > pass_thresh;
+      }
+      // Beyond 10 m each 256x256 z-buffer cell spans >= 12-25 cm; require a unanimous 2x2 deeper
+      // block so a single laser beam grazing past a narrow limb cannot falsely clear the voxel.
+      const double fx_z = u * cp.zsx - 0.5;
+      const double fy_z = v * cp.zsy - 0.5;
+      const int zx0 = std::clamp(int(std::floor(fx_z)), 0, fe.zbuf_w - 1);
+      const int zy0 = std::clamp(int(std::floor(fy_z)), 0, fe.zbuf_h - 1);
+      const int zx1 = std::min(zx0 + 1, fe.zbuf_w - 1);
+      const int zy1 = std::min(zy0 + 1, fe.zbuf_h - 1);
+      const uint16_t q00 =
+          fe.static_zbuf[static_cast<size_t>(zy0) * static_cast<size_t>(fe.zbuf_w) + size_t(zx0)];
+      const uint16_t q10 =
+          fe.static_zbuf[static_cast<size_t>(zy0) * static_cast<size_t>(fe.zbuf_w) + size_t(zx1)];
+      const uint16_t q01 =
+          fe.static_zbuf[static_cast<size_t>(zy1) * static_cast<size_t>(fe.zbuf_w) + size_t(zx0)];
+      const uint16_t q11 =
+          fe.static_zbuf[static_cast<size_t>(zy1) * static_cast<size_t>(fe.zbuf_w) + size_t(zx1)];
+      if (q00 >= kZBufEmpty || q10 >= kZBufEmpty || q01 >= kZBufEmpty || q11 >= kZBufEmpty)
+        return false;
+      const uint16_t q_min = std::min(std::min(q00, q10), std::min(q01, q11));
+      return double(q_min) * kZBufUnitM > pass_thresh;
+    };
+
+    std::vector<uint8_t> keep_candidate(candidates.size(), 0);
+    ParallelFor(candidates.size(), n_workers, 4, [&](size_t ci) {
+      auto& cand = candidates[ci];
+      auto& cluster = cand.cluster;
       // Sample up to 64 representative voxels for O(1) per-frame timeline classification.
-      const size_t rep_stride = std::max<size_t>(1, cluster.voxels.size() / 64);
+      const size_t rep_stride = std::max<size_t>(1, (cluster.voxels.size() + 63) / 64);
       std::vector<Eigen::Vector3d> rep_voxels;
       rep_voxels.reserve(64);
       for (size_t vi = 0; vi < cluster.voxels.size(); vi += rep_stride)
         rep_voxels.push_back(cluster.voxels[vi]);
 
-      const bool has_las_span = std::isfinite(min_rel) && std::isfinite(max_rel);
-      const double cluster_t_min = has_las_span ? (gps_t0 + min_rel) : 1.0;
-      const double cluster_t_max = has_las_span ? (gps_t0 + max_rel) : -1.0;
+      const bool has_las_span = std::isfinite(cand.min_rel) && std::isfinite(cand.max_rel);
+      const double cluster_t_min = has_las_span ? (gps_t0 + cand.min_rel) : 1.0;
+      const double cluster_t_max = has_las_span ? (gps_t0 + cand.max_rel) : -1.0;
       const size_t min_vis_clear =
           std::min<size_t>(3, std::max<size_t>(1, (rep_voxels.size() + 1) / 2));
       auto has_exact_las_hit_near = [&](double t, double win) noexcept -> bool {
-        if (exact_las_ivs.empty())
+        if (cand.exact_las_ivs.empty())
           return false;
         const auto it = std::lower_bound(
-            exact_las_ivs.begin(), exact_las_ivs.end(), t - win,
+            cand.exact_las_ivs.begin(), cand.exact_las_ivs.end(), t - win,
             [](const std::pair<double, double>& iv, double val) { return iv.second < val; });
-        return it != exact_las_ivs.end() && it->first <= t + win;
+        return it != cand.exact_las_ivs.end() && it->first <= t + win;
       };
 
       std::vector<double> occ_times;
@@ -1160,9 +1269,11 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
         if (xc_c.z() + cluster.radius <= 0.05)
           continue;
         const double d_center = xc_c.norm();
+        if (d_center - cluster.radius > kMaxOcclusionRangeM)
+          continue;
         const auto& cp = cams_[fe.camera];
         const double f_fe_grid = 0.5 * (cp.fx * cp.sx + cp.fy * cp.sy);
-        const double fg_half_span = std::max(1.35, cluster.radius + 1.10);
+        const double fg_half_span = std::max(2.40, cluster.radius + 1.50);
         size_t n_vis = 0, n_dyn = 0, n_stat = 0, n_passthrough = 0;
         for (const auto& pw : rep_voxels) {
           const Eigen::Vector3d xc = fe.rotation * pw + fe.translation;
@@ -1193,24 +1304,15 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
             ++n_dyn;
           else if (state == 0)
             ++n_stat;
-          if (!fe.static_zbuf.empty() && fe.zbuf_w > 0 && fe.zbuf_h > 0) {
-            const int zx = std::clamp(int(std::floor(u * cp.zsx)), 0, fe.zbuf_w - 1);
-            const int zy = std::clamp(int(std::floor(v * cp.zsy)), 0, fe.zbuf_h - 1);
-            const uint16_t zq =
-                fe.static_zbuf[static_cast<size_t>(zy) * static_cast<size_t>(fe.zbuf_w) +
-                               static_cast<size_t>(zx)];
-            if (zq < kZBufEmpty &&
-                double(zq) * kZBufUnitM > d + std::max(0.35, 0.05 * d)) {
-              ++n_passthrough;
-            }
-          }
+          if (passthrough_deeper_in_zbuf(fe, cp, u, v, d))
+            ++n_passthrough;
         }
         if (n_vis == 0)
           continue;
 
         const double t = fe.sort_time;
         bool sync_las_hit = has_exact_las_hit_near(t, kSyncWindowSec);
-        if (!sync_las_hit && multi_pass_las_bins != 0ULL && n_passthrough == 0 &&
+        if (!sync_las_hit && cand.multi_pass_las_bins != 0ULL && n_passthrough == 0 &&
             has_las_span && t >= cluster_t_min - kSyncWindowSec &&
             t <= cluster_t_max + kSyncWindowSec) {
           const int tbin_lo =
@@ -1220,7 +1322,7 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
           uint64_t sync_bin_mask = 0ULL;
           for (int tb = tbin_lo; tb <= tbin_hi; ++tb)
             sync_bin_mask |= (uint64_t(1) << tb);
-          sync_las_hit = ((multi_pass_las_bins & sync_bin_mask) != 0ULL);
+          sync_las_hit = ((cand.multi_pass_las_bins & sync_bin_mask) != 0ULL);
         }
 
         const bool clear_by_passthrough =
@@ -1242,7 +1344,7 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
         }
       }
 
-      for (const auto& [iv_l, iv_r] : exact_las_ivs) {
+      for (const auto& [iv_l, iv_r] : cand.exact_las_ivs) {
         auto not_near_clear = [&](double t_las) {
           const auto it = std::lower_bound(clear_times.begin(), clear_times.end(),
                                            t_las - kSyncWindowSec);
@@ -1255,13 +1357,13 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
       }
 
       if (occ_times.empty())
-        continue;
-      if (!has_close_dyn && clear_times.empty() &&
+        return;
+      if (!cand.has_close_dyn && clear_times.empty() &&
           far_pure_static_frames >= std::max<size_t>(6, occ_times.size() * 4)) {
         // Spurious far-only cluster (e.g. elevated roof eave grazed once by foreground mask halo)
         // observed cleanly static across >= 4x more unobstructed views without ever being confirmed
         // dynamic at close range or showing pass-through clearance.
-        continue;
+        return;
       }
       std::sort(occ_times.begin(), occ_times.end());
       std::sort(clear_times.begin(), clear_times.end());
@@ -1310,7 +1412,12 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
       }
 
       if (!cluster.active_intervals.empty())
-        dynamic_clusters_.push_back(std::move(cluster));
+        keep_candidate[ci] = 1;
+    });
+
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+      if (keep_candidate[ci])
+        dynamic_clusters_.push_back(std::move(candidates[ci].cluster));
     }
   }
 
@@ -1320,7 +1427,8 @@ void DynamicLasFilter::PrimeFromPackedCache(const LasHeader& header, const fs::p
 Image DynamicLasFilter::BuildDynamicOcclusionGrid(uint32_t image_id, const Camera& grid_cam,
                                                   const Pose& pose,
                                                   const Eigen::Vector3d* rs_omega, int rs_axis,
-                                                  const Image* static_las_depth) const {
+                                                  const Image* static_las_depth,
+                                                  const Eigen::Vector3d* rs_moved) const {
   if (!voxel_table_primed_ || !stats_.synced_gps_time || dynamic_clusters_.empty() ||
       image_id >= image_to_frame_.size() || grid_cam.width <= 0 || grid_cam.height <= 0)
     return {};
@@ -1354,7 +1462,9 @@ Image DynamicLasFilter::BuildDynamicOcclusionGrid(uint32_t image_id, const Camer
 
   const Eigen::Matrix3d r_cw = pose.Rotation().toRotationMatrix();
   const Eigen::Vector3d t_cw = pose.Translation();
-  const bool has_rs = rs_omega && !rs_omega->isZero();
+  const bool has_rs_rot = rs_omega && !rs_omega->isZero();
+  const bool has_rs_trans = rs_moved && !rs_moved->isZero();
+  const bool has_rs = has_rs_rot || has_rs_trans;
   const int axis_len = rs_axis ? h : w;
   const bool has_las_d =
       static_las_depth && !static_las_depth->Empty() && static_las_depth->type == PixelType::F32 &&
@@ -1425,10 +1535,32 @@ Image DynamicLasFilter::BuildDynamicOcclusionGrid(uint32_t image_id, const Camer
                        static_cast<size_t>(zx)];
     // Synchronous LiDAR pass-through veto: if a confident-static laser ray at t_img +/- 0.60 s
     // travelled straight through pw and struck a static surface > 0.35 m behind pw, pw is
-    // physically verified empty air at t_img.
-    if (zq_center < kZBufEmpty &&
-        double(zq_center) * kZBufUnitM > d_fe + std::max(0.35, 0.05 * d_fe)) {
-      return true;
+    // physically verified empty air at t_img. Beyond 10 m require a unanimous 2x2 deeper block so
+    // a single coarse z-buffer cell (12-25 cm wide) grazing beside a limb cannot falsely veto.
+    const double pass_thresh = d_fe + std::max(0.35, 0.05 * d_fe);
+    if (d_fe <= kCloseRangeMaxM + 1.50) {
+      if (zq_center < kZBufEmpty && double(zq_center) * kZBufUnitM > pass_thresh)
+        return true;
+    } else {
+      const double fx_p = u_fe * cp_fe.zsx - 0.5;
+      const double fy_p = v_fe * cp_fe.zsy - 0.5;
+      const int px0 = std::clamp(int(std::floor(fx_p)), 0, fe.zbuf_w - 1);
+      const int py0 = std::clamp(int(std::floor(fy_p)), 0, fe.zbuf_h - 1);
+      const int px1 = std::min(px0 + 1, fe.zbuf_w - 1);
+      const int py1 = std::min(py0 + 1, fe.zbuf_h - 1);
+      const uint16_t p00 =
+          fe.static_zbuf[static_cast<size_t>(py0) * static_cast<size_t>(fe.zbuf_w) + size_t(px0)];
+      const uint16_t p10 =
+          fe.static_zbuf[static_cast<size_t>(py0) * static_cast<size_t>(fe.zbuf_w) + size_t(px1)];
+      const uint16_t p01 =
+          fe.static_zbuf[static_cast<size_t>(py1) * static_cast<size_t>(fe.zbuf_w) + size_t(px0)];
+      const uint16_t p11 =
+          fe.static_zbuf[static_cast<size_t>(py1) * static_cast<size_t>(fe.zbuf_w) + size_t(px1)];
+      if (p00 < kZBufEmpty && p10 < kZBufEmpty && p01 < kZBufEmpty && p11 < kZBufEmpty) {
+        const uint16_t p_min = std::min(std::min(p00, p10), std::min(p01, p11));
+        if (double(p_min) * kZBufUnitM > pass_thresh)
+          return true;
+      }
     }
     if (!has_las_d) {
       if (zq_center >= kZBufEmpty)
@@ -1466,6 +1598,8 @@ Image DynamicLasFilter::BuildDynamicOcclusionGrid(uint32_t image_id, const Camer
     const Eigen::Vector3d pc_center = r_cw * c->center + t_cw;
     if (pc_center.z() + c->radius <= 0.05)
       continue;
+    if (pc_center.norm() - c->radius > kMaxOcclusionRangeM)
+      continue;
     for (const auto& pw : c->voxels) {
       if (vetoed_by_sync_frame(pw))
         continue;
@@ -1479,7 +1613,8 @@ Image DynamicLasFilter::BuildDynamicOcclusionGrid(uint32_t image_id, const Camer
         for (int it = 0; it < 2; ++it) {
           const int line = std::clamp(int(std::floor(rs_axis ? vg : ug)), 0, axis_len - 1);
           const double s = (double(line) + 0.5 - 0.5 * double(axis_len)) / double(axis_len);
-          p_cv = AxisAngleMatrix(s * (*rs_omega)) * p_ref;
+          const Eigen::Vector3d shifted = has_rs_trans ? (p_ref - s * (*rs_moved)) : p_ref;
+          p_cv = has_rs_rot ? (AxisAngleMatrix(s * (*rs_omega)) * shifted) : shifted;
           if (!ProjectFisheye(p_cv, fx, fy, cx, cy, k1, k2, k3, k4, ug, vg)) {
             ok = false;
             break;
@@ -1489,7 +1624,7 @@ Image DynamicLasFilter::BuildDynamicOcclusionGrid(uint32_t image_id, const Camer
           continue;
       }
       const double d_vox = p_cv.norm();
-      if (!(d_vox > 0.15))
+      if (!(d_vox > 0.15) || d_vox > kMaxOcclusionRangeM)
         continue;
       const double r_f = std::clamp((f_grid * (1.25 * kVoxelSizeM)) / d_vox + 1.25, 1.5, 22.0);
       const int r_i = int(std::ceil(r_f));

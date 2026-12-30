@@ -21,6 +21,7 @@ struct DynamicLasFilterStats {
   uint64_t culled_near_camera = 0;
   uint64_t culled_sync_mask = 0;
   uint64_t total_tested = 0;
+  uint64_t voxel_table_overflow = 0;
   Json ToJson() const;
 };
 
@@ -32,7 +33,7 @@ struct DynamicLasFilterStats {
 //   2) Per-frame coarse static z-buffers (built only from confident 3x3 interior static hits) mask
 //      out camera frames whose line of sight to a 3D point is blocked by a closer static wall/pillar,
 //      preventing foreground walls from granting false static immunity to dynamic objects behind them.
-//   3) When primed globally over the kept in-reach scan (PrimeFromPackedCache / PrimeFromSurfels),
+//   3) When primed globally over the kept in-reach scan (PrimeFromPackedCache),
 //      6 cm 3D spatial voxels accumulate unoccluded 1/d^2 solid-angle evidence across temporal
 //      episode bins: voxels confirmed static at close/medium range (<= kCloseRangeMaxM) during any
 //      dynamic-free episode (e.g. an empty bench before people sit down) are protected as permanent
@@ -49,6 +50,7 @@ class DynamicLasFilter {
   static constexpr double kCloseRangeMaxM = 8.50;
   static constexpr double kSegReliableRangeM = 5.50;
   static constexpr double kMaxClusterRadiusM = 0.75;
+  static constexpr double kMaxOcclusionRangeM = 50.0;
   static constexpr double kMaxEpisodeBridgeSec = 180.0;
   static constexpr double kEpisodePadSec = 3.50;
   static constexpr double kTransientPadSec = 0.75;
@@ -79,11 +81,13 @@ class DynamicLasFilter {
   // suffer zero false masking while far-pass 2D segmentation misses are consistently masked.
   Image BuildDynamicOcclusionGrid(uint32_t image_id, const Camera& grid_cam, const Pose& pose,
                                   const Eigen::Vector3d* rs_omega = nullptr, int rs_axis = 1,
-                                  const Image* static_las_depth = nullptr) const;
+                                  const Image* static_las_depth = nullptr,
+                                  const Eigen::Vector3d* rs_moved = nullptr) const;
 
   // Probes relative GPS timestamp intervals {min_t, max_t} (t = gps_t0 + interval.x) to lock
   // clock mode once before concurrent const filtering across ExportLasPly and ApplyDynamicFilter.
   bool ClockChecked() const { return clock_checked_; }
+  void FinalizeClockCheckUnsynced() noexcept;
   void PrepareClockModeFromRelIntervals(const LasHeader& header, double gps_t0,
                                         const Vec2f* gps_intervals, size_t count);
 

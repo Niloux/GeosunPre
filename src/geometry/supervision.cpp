@@ -1485,7 +1485,7 @@ class LasPointCache {
     });
   }
   void PrimeDynamicFilterClock(const LasHeader& header, DynamicLasFilter& filter) const {
-    if (filter.IsPrimed())
+    if (filter.IsPrimed() || filter.ClockChecked())
       return;
     if (reach_data_ && reach_data_->has_gps_time &&
         fs::is_regular_file(reach_data_->coordinates_file) &&
@@ -1494,10 +1494,9 @@ class LasPointCache {
                                   reach_data_->gps_t0, reach_data_->kept_count);
       return;
     }
-    if (filter.ClockChecked())
-      return;
     if (!has_surfel_gps_ || surfel_gps_file_.empty()) {
       filter.PrepareClockModeFromRelIntervals(header, 0.0, nullptr, 0);
+      filter.FinalizeClockCheckUnsynced();
       return;
     }
     std::vector<char> io_buf(4ULL << 20);
@@ -1514,6 +1513,8 @@ class LasPointCache {
         throw std::runtime_error("Truncated LAS surfel GPS cache during clock probing");
       filter.PrepareClockModeFromRelIntervals(header, gps_t0_, gbuf.data(), n);
     }
+    if (!filter.ClockChecked())
+      filter.FinalizeClockCheckUnsynced();
   }
   void ApplyDynamicFilter(const LasHeader& header, DynamicLasFilter& filter,
                           bool update_stats = true, int workers = 0) {
@@ -2543,6 +2544,7 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
   };
 
   Image solid = Image::Create(w, h, 1, PixelType::U8, true);
+  Image step0_depth_step;
   if (has_las) {
     // 0) Fill isolated 1-px interior LAS scanline pinholes (non-cascading, pure LAS) when >= 5 of
     //    8 neighbors are valid, BOTH orthogonal opposite pairs (L&R AND U&D) bracket the pinhole,
@@ -2592,11 +2594,13 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
     // grid-px guard (3x3 erosion) at close range where a typical dense planar surfel radius
     // (~1.5 cm, half of the 3 cm MaxFootprint cap) exceeds 1 grid px.
     Image las_cont = Image::Create(w, h, 1, PixelType::U8, true);
+    step0_depth_step = Image::Create(w, h, 1, PixelType::U8, true);
     for (int y = 1; y + 1 < h; ++y) {
       const float* row_prev = las_filled.Row<float>(y - 1);
       const float* row_curr = las_filled.Row<float>(y);
       const float* row_next = las_filled.Row<float>(y + 1);
       uint8_t* dst_row = las_cont.Row<uint8_t>(y);
+      uint8_t* step_row = step0_depth_step.Row<uint8_t>(y);
       for (int x = 1; x + 1 < w; ++x) {
         const float d = row_curr[x];
         if (!(d > 0.f) || !std::isfinite(d))
@@ -2605,20 +2609,25 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
         const float tol_diag = proj_cont_tol(d, 1.41421356);
         const float* rows[3] = {row_prev, row_curr, row_next};
         bool continuous = true;
-        for (int dy = 0; dy < 3 && continuous; ++dy) {
+        bool has_depth_step = false;
+        for (int dy = 0; dy < 3; ++dy) {
           for (int dx = -1; dx <= 1; ++dx) {
             if (dy == 1 && dx == 0)
               continue;
             const float tol = (dy != 1 && dx != 0) ? tol_diag : tol_orth;
             const float dn = rows[dy][x + dx];
-            if (!(dn > 0.f) || !std::isfinite(dn) || std::abs(dn - d) > tol) {
+            if (!(dn > 0.f) || !std::isfinite(dn)) {
               continuous = false;
-              break;
+            } else if (std::abs(dn - d) > tol) {
+              continuous = false;
+              has_depth_step = true;
             }
           }
         }
         if (continuous)
           dst_row[x] = 255;
+        else if (has_depth_step)
+          step_row[x] = 255;
       }
     }
     const Image las_eroded3 =
@@ -2629,6 +2638,7 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
       const uint8_t* e_row = las_eroded3.Row<uint8_t>(y);
       const float* d_row = las_filled.Row<float>(y);
       uint8_t* dst_row = solid.Row<uint8_t>(y);
+      uint8_t* step_row = step0_depth_step.Row<uint8_t>(y);
       for (int x = 0; x < w; ++x) {
         if (!c_row[x])
           continue;
@@ -2655,6 +2665,8 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
         }
         if (!require_eroded3 || e_row[x])
           dst_row[x] = 255;
+        else
+          step_row[x] = 255;
       }
     }
   }
@@ -2769,9 +2781,12 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
     const uint8_t* sm_row = md_smooth_eroded.Row<uint8_t>(y);
     const float* md_row = metric_depth->Row<float>(y);
     const uint8_t* blind_row = has_blind ? rgb_blind.Row<uint8_t>(y) : nullptr;
+    const uint8_t* step_row = step0_depth_step.Empty() ? nullptr : step0_depth_step.Row<uint8_t>(y);
     uint8_t* dst_row = solid.Row<uint8_t>(y);
     for (int x = 0; x < w; ++x) {
       if (dst_row[x] != 0 || sm_row[x] == 0)
+        continue;
+      if (step_row && step_row[x] != 0)
         continue;
       if (blind_row && blind_row[x] != 0 && box_sum(x - 1, y - 1, x + 2, y + 2) == 0)
         continue;
@@ -2796,8 +2811,16 @@ Image BuildLasSolidGrid(const Image* las_depth, const Image* metric_depth,
       if (tot <= 0 || tot * 5 < bw * bh)
         continue;
 
+      // Estimate the local foreground support plane from the symmetric outer ring excluding the
+      // 3x3 center so pass-through rear-wall returns inside a fretwork opening cannot bias
+      // d_fg_las upward while keeping exact zero-bias symmetry on slanted solid walls.
+      const int c3_cnt = box_sum(x - 1, y - 1, x + 2, y + 2);
+      const int ring_cnt = tot - c3_cnt;
+      const double sum_all_ld = box_sum_ld(x - r, y - r, x + r + 1, y + r + 1);
+      const double sum_c3_ld = box_sum_ld(x - 1, y - 1, x + 2, y + 2);
       const float d_fg_las =
-          float(box_sum_ld(x - r, y - r, x + r + 1, y + r + 1) / double(tot));
+          (ring_cnt > 0) ? float((sum_all_ld - sum_c3_ld) / double(ring_cnt))
+                         : float(sum_all_ld / double(tot));
       const float pass_tol = std::min(std::max(0.15f * d_fg_las, 0.25f),
                                       float((5.7 * 2.0 * double(d_fg_las)) / f_eff) + 0.12f);
       const float ld_center = las_depth->Row<float>(y)[x];
@@ -4059,6 +4082,10 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
       const Pose pose = model.images[id].pose;
       const bool rolling_shutter = motion != nullptr;
       const Eigen::Vector3d omega = motion ? motion->rotation[id] : Eigen::Vector3d::Zero();
+      const Eigen::Vector3d moved =
+          (motion && id < motion->velocity.size())
+              ? Eigen::Vector3d(motion->readout[model.images[id].camera] * motion->velocity[id])
+              : Eigen::Vector3d(Eigen::Vector3d::Zero());
       const int axis = motion ? motion->axis : 1;
       const auto estimating = Clock::now();
       auto estimate = estimator->Estimate(loaded.prepared_rgb, loaded.transform);
@@ -4084,7 +4111,8 @@ Json ExportSupervision(const Scene& scene, const Reconstruction& model, const fs
             if (dynamic_filter && dynamic_filter->IsPrimed()) {
               const Image* pre_las_ptr = las_depth.Empty() ? nullptr : &las_depth;
               dyn_ignore_grid = dynamic_filter->BuildDynamicOcclusionGrid(
-                  id, plan->grid, pose, rolling_shutter ? &omega : nullptr, axis, pre_las_ptr);
+                  id, plan->grid, pose, rolling_shutter ? &omega : nullptr, axis, pre_las_ptr,
+                  rolling_shutter ? &moved : nullptr);
               if (!dyn_ignore_grid.Empty() && CountNonZero(dyn_ignore_grid) > 0) {
                 const size_t grid_n = dyn_ignore_grid.Pixels();
                 for (size_t k = 0; k < grid_n; ++k) {

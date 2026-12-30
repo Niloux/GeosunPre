@@ -7155,12 +7155,14 @@ void TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion() {
     const size_t roof_end = coords.size();
 
     // Contiguous 10 cm-spaced walking trail from x = -2.0 m (t=100.0) to x = +2.0 m (t=104.0) at z = 1.5 m.
+    const size_t walk_start = coords.size();
     for (int step = 0; step <= 40; ++step) {
       const double xw = -2.0 + 0.10 * double(step);
       const double tw = 100.0 + 0.10 * double(step);
       for (int iy = -1; iy <= 1; ++iy)
         push_pt(xw, iy * 0.06, 1.50, tw);
     }
+    const size_t walk_end = coords.size();
 
     const fs::path c_path = tmp.path / "walk_coords.bin";
     const fs::path g_path = tmp.path / "walk_gps.bin";
@@ -7175,6 +7177,8 @@ void TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion() {
 
     DynamicLasFilter filter(scene, model, masks3, 0.0);
     filter.PrimeFromPackedCache(h, c_path, g_path, gps_t0, coords.size(), 2);
+    Require(filter.DynamicClusterCount() > 0,
+            "Walking trail must form at least one active 4D dynamic cluster");
 
     std::vector<uint8_t> drop;
     uint64_t near_c = 0, sync_c = 0;
@@ -7183,6 +7187,20 @@ void TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion() {
     for (size_t i = roof_start; i < roof_end; ++i) {
       Require(drop[i] == 0,
               "Distant static roof eave behind near-camera giant operator silhouette must survive");
+    }
+    size_t walk_dropped = 0;
+    for (size_t i = walk_start; i < walk_end; ++i)
+      if (drop[i] != 0)
+        ++walk_dropped;
+    // The 5 pedestrian snapshots at x = {-2, -1, 0, +1, +2} cover ~65% of the 4 m trail
+    // (midpoints at +-0.5 m / +-1.5 m fall between the 1 Hz +/-22 px masks); verify the
+    // snapshot-aligned trail points (including x=0, t=102) are culled.
+    Require(walk_dropped * 2 >= (walk_end - walk_start),
+            "Snapshot-covered walking trail dynamic points must be culled in 3D");
+    for (int snap : {0, 10, 20, 30, 40}) {
+      const size_t base = walk_start + size_t(snap) * 3;
+      Require(drop[base + 1] != 0,
+              "Pedestrian snapshot center point on walking trail must be culled in 3D");
     }
 
     Image door_las = Image::Create(256, 256, 1, PixelType::F32, false);
@@ -7197,6 +7215,111 @@ void TestDynamicLasFilterMultiEpisodeVoxelAndStaticOcclusion() {
       Require(!roof_masked,
               "Distant static roof eave must suffer 0 false 2D occlusion masking");
     }
+    const Image occ_mid =
+        filter.BuildDynamicOcclusionGrid(2u, cam0, model.images[2u].pose, nullptr, 1, &door_las);
+    Require(!occ_mid.Empty() && occ_mid.At<uint8_t>(128, 128) != 0,
+            "Active pedestrian crossing in front of center door at t=102 must mask center pixel");
+  }
+
+  // Scenario 4: Regressions for (a) single-pass close static wall grazed by 1 dynamic frame inside
+  // the same >= 4 s time bin, (b) moving bus (3.2 m tall x 6.0 m wide at d = 8.0 m) interior
+  // dynamic votes surviving foreground-silhouette check, and (c) unsynced GPS latching ClockChecked.
+  {
+    const fs::path masks4 = tmp.path / "grazed_and_bus_masks";
+    fs::create_directories(masks4);
+    Scene scene;
+    Reconstruction model;
+    model.cameras = {cam0};
+    const std::array<double, 6> ft{200.0, 200.5, 201.0, 201.5, 202.0, 202.5};
+    scene.images.resize(6);
+    model.images.resize(6);
+    for (uint32_t i = 0; i < 6; ++i) {
+      scene.images[i].id = i;
+      scene.images[i].camera = 0;
+      scene.images[i].week = 2447;
+      scene.images[i].seconds = ft[i];
+      scene.images[i].name = "L/s4_" + std::to_string(i) + ".JPG";
+      model.images[i].camera = 0;
+      model.images[i].registered = true;
+      model.images[i].pose.Set(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+
+      Image m = Image::Create(256, 256, 1, PixelType::U8, true);
+      for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 256; ++x)
+          if (std::hypot(x - 128.0, y - 128.0) <= 118.0)
+            m.At<uint8_t>(y, x) = 255;
+      // (a) Frame 0 briefly grazes static wall at (-1.2, 0.0, 4.0) -> u ~= 128 - 29 = 99, v = 128.
+      if (i == 0) {
+        for (int y = 114; y <= 142; ++y)
+          for (int x = 86; x <= 112; ++x)
+            m.At<uint8_t>(y, x) = 0;
+      }
+      // (b) Moving bus at (+2.0, 0.0, 8.0) -> u ~= 128 + 24 = 152, v = 128; 3.2 m tall (~40 px +
+      //     dilation -> 48 px total height, 110..146..152) x 6 m wide (~80 px).
+      for (int y = 104; y <= 152; ++y)
+        for (int x = 116; x <= 192; ++x)
+          m.At<uint8_t>(y, x) = 0;
+      WriteImage(MaskCacheFile(masks4, i), m);
+    }
+
+    LasHeader h;
+    h.format = 3;
+    h.scale = Eigen::Vector3d(0.001, 0.001, 0.001);
+    h.origin = Eigen::Vector3d::Zero();
+    std::vector<Vec3i> coords;
+    std::vector<float> gps_rel;
+    const double gps_t0 = 200.0;
+    auto push_pt = [&](double x, double y, double z, double abs_t) {
+      coords.push_back(Vec3i{int32_t(std::llround(x * 1000.0)), int32_t(std::llround(y * 1000.0)),
+                             int32_t(std::llround(z * 1000.0))});
+      gps_rel.push_back(float(abs_t - gps_t0));
+    };
+
+    const size_t wall_start = coords.size();
+    for (double t : ft)
+      push_pt(-1.20, 0.00, 4.00, t + 0.02);
+    const size_t wall_end = coords.size();
+
+    const size_t bus_start = coords.size();
+    for (int k = 0; k < 4; ++k)
+      push_pt(2.00 + 0.02 * k, 0.00, 8.00, ft[size_t(k)] + 0.02);
+    const size_t bus_end = coords.size();
+
+    const fs::path c_path = tmp.path / "s4_coords.bin";
+    const fs::path g_path = tmp.path / "s4_gps.bin";
+    {
+      std::ofstream co(c_path, std::ios::binary | std::ios::trunc);
+      std::ofstream go(g_path, std::ios::binary | std::ios::trunc);
+      co.write(reinterpret_cast<const char*>(coords.data()),
+               std::streamsize(coords.size() * sizeof(Vec3i)));
+      go.write(reinterpret_cast<const char*>(gps_rel.data()),
+               std::streamsize(gps_rel.size() * sizeof(float)));
+    }
+
+    DynamicLasFilter filter(scene, model, masks4, 0.0);
+    filter.PrimeFromPackedCache(h, c_path, g_path, gps_t0, coords.size(), 2);
+    std::vector<uint8_t> drop;
+    uint64_t near_c = 0, sync_c = 0;
+    filter.FilterPackedPointsConst(h, coords.data(), sizeof(Vec3i), gps_t0, gps_rel.data(),
+                                   coords.size(), drop, near_c, sync_c, 2);
+    // Notice wall points observed at t = 200.5..202.5 (5 static frames vs 1 grazed frame) must
+    // keep the 6 cm voxel static so the un-grazed wall observations survive.
+    for (size_t i = wall_start + 1; i < wall_end; ++i) {
+      Require(drop[i] == 0,
+              "Single-pass close static wall grazed by 1 dynamic frame in same time bin must survive");
+    }
+    for (size_t i = bus_start; i < bus_end; ++i) {
+      Require(drop[i] != 0,
+              "Moving bus interior at d=8m must not be falsely exempted as near-camera operator");
+    }
+
+    // (c) Unsynced GPS timestamps must latch ClockChecked() after PrimeFromPackedCache returns.
+    DynamicLasFilter unsynced_filter(scene, model, masks4, 0.0);
+    unsynced_filter.PrimeFromPackedCache(h, c_path, g_path, 99999.0, coords.size(), 2);
+    Require(unsynced_filter.ClockChecked(),
+            "Unsynced PrimeFromPackedCache must latch ClockChecked() to prevent concurrent rescan");
+    Require(!unsynced_filter.Stats().synced_gps_time,
+            "Unsynced PrimeFromPackedCache must report synced_gps_time == false");
   }
 }
 
@@ -7246,6 +7369,17 @@ void TestSupervisionLasSolidFretworkPassthroughAndBlindGlareVeto() {
     }
   }
 
+  // 4) Wider 4x4 carved fretwork opening [64..68, 64..68) surrounded by wooden frame [54..80, 54..80)
+  //    at d = 5.35 m with rear wall at 5.95 m (within 0.25*md so rear hits enter sat_ld): Step 0's
+  //    overhang guard + Step 3's center-excluded ring d_fg_las must keep the 4x4 opening 0% Solid.
+  for (int y = 54; y < 80; ++y) {
+    for (int x = 54; x < 80; ++x) {
+      md.At<float>(y, x) = 5.35f;
+      const bool wide_hole = (y >= 64 && y < 68 && x >= 64 && x < 68);
+      las.At<float>(y, x) = wide_hole ? 5.95f : 5.35f;
+    }
+  }
+
   const Image solid = BuildLasSolidGrid(&las, &md, inv, kFocal, blind);
 
   int fretwork_hole_solid = 0;
@@ -7259,6 +7393,15 @@ void TestSupervisionLasSolidFretworkPassthroughAndBlindGlareVeto() {
   }
   Require(fretwork_hole_solid == 0,
           "Carved wooden fretwork openings with +0.60 m pass-through LiDAR returns must stay 0% Solid");
+  int wide_hole_solid = 0;
+  for (int y = 64; y < 68; ++y) {
+    for (int x = 64; x < 68; ++x) {
+      if (solid.At<uint8_t>(y, x) != 0)
+        ++wide_hole_solid;
+    }
+  }
+  Require(wide_hole_solid == 0,
+          "Wider 4x4 carved fretwork opening with rear wall within 0.25*md must stay 0% Solid");
   Require(solid.At<uint8_t>(18, 62) == 0,
           "Overexposed rgb_blind hole with zero 3x3 LAS support must not be bridged to Solid");
 
